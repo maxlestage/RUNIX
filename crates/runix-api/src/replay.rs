@@ -314,7 +314,7 @@ pub(crate) fn compare(
 /// given (`node: lts` → `node: 22.12.0`): a replay installs those, whatever is newest by
 /// then. A job that got none (it did not run, or was reused) keeps what it asked for.
 pub(crate) fn pinned(original: &Pipeline) -> runix_workflow::Plan {
-    let mut plan = original.plan.clone();
+    let mut plan = runix_workflow::Plan::clone(&original.plan);
     for (planned, job) in plan.jobs.iter_mut().zip(&original.jobs) {
         for used in &job.toolchains {
             if let Some(version) = planned.toolchains.get_mut(&used.language) {
@@ -359,7 +359,7 @@ pub(crate) fn again(original: &Pipeline, asked: Rebuild) -> Pipeline {
         branch: original.branch.clone(),
         tag: original.tag.clone(),
         jobs: plan.jobs.iter().map(|_| Job::queued()).collect(),
-        plan,
+        plan: std::sync::Arc::new(plan),
         approve: Vec::new(),
         replay_of: Some(original.id),
         rebuild: (asked != Rebuild::default()).then_some(asked),
@@ -459,7 +459,7 @@ pub(crate) async fn start(
     let new = inner.pipelines.last().map_or(1, |p| p.id + 1);
     pipeline.id = new;
     let count = pipeline.jobs.len();
-    inner.pipelines.push(pipeline);
+    inner.keep(pipeline);
     inner.explain();
     server.persist(&mut inner).await;
     Ok((new, count))

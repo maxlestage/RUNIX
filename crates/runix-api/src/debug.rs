@@ -66,7 +66,7 @@ pub(crate) async fn start(
     planned.cache = None;
     planned.skip = None;
     planned.allow_failure = false;
-    let mut plan = original.plan.clone();
+    let mut plan = runix_workflow::Plan::clone(&original.plan);
     plan.jobs = vec![planned];
     plan.stages = vec![vec![0]];
     plan.fast_finish = false;
@@ -76,7 +76,7 @@ pub(crate) async fn start(
         source: original.source.clone(),
         branch: original.branch.clone(),
         tag: original.tag.clone(),
-        plan,
+        plan: std::sync::Arc::new(plan),
         approve: Vec::new(),
         jobs: vec![Job::queued()].into(),
         replay_of: None,
@@ -104,7 +104,7 @@ pub(crate) async fn start(
         untold: Default::default(),
     };
     settle(&mut pipeline);
-    inner.pipelines.push(pipeline);
+    inner.keep(pipeline);
     inner.explain();
     server.persist(&mut inner).await;
     (

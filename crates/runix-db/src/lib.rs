@@ -126,7 +126,7 @@ pub struct PipelineRow {
 }
 
 /// A job of a pipeline, as it is kept.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct JobRow {
     pub state: JobState,
     pub agent_id: Option<String>,

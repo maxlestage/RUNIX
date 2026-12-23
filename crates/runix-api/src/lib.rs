@@ -55,6 +55,7 @@ pub use oidc::Oidc;
 mod github;
 pub use github::GitHubLogin;
 mod folders;
+mod once;
 mod openapi;
 mod organisations;
 mod packing;
@@ -662,8 +663,8 @@ struct Job {
     masks: Vec<String>,
     /// What it kept, on the server.
     artifacts: Vec<runix_artifacts::StoredArtifact>,
-    /// The system and the tools of the machine that ran it.
-    tools: Vec<protocol::Tool>,
+    /// The system and the tools of the machine that ran it ([`once`]).
+    tools: Arc<Vec<protocol::Tool>>,
     /// The tests of its reports.
     tests: Vec<runix_tests::TestCase>,
     /// Its code coverage, from its reports.
@@ -678,8 +679,9 @@ struct Job {
     images: Vec<runix_executor::UsedImage>,
     /// Its agent built it from nothing.
     clean: bool,
-    /// As it was last written to the database.
-    saved: Option<JobRow>,
+    /// As it was last written to the database: none when it is not known, and it is written
+    /// again if anything touches it.
+    saved: Option<once::Digest>,
     /// Lines of the log written to the database.
     saved_lines: usize,
     /// Up to which line of its log the database was asked to pack it (a job that ended is:
@@ -747,7 +749,7 @@ impl Job {
             // a machine is taken or freed, for every job that waits for one.
             waiting: None,
             artifacts: self.artifacts.clone(),
-            tools: self.tools.clone(),
+            tools: self.tools.to_vec(),
             tests: self.tests.clone(),
             coverage: self.coverage.clone(),
             cache: self.cache.clone(),
@@ -909,7 +911,8 @@ struct Pipeline {
     /// The pipeline it replays, and how, when it is not the whole of it.
     replay_of: Option<u64>,
     rebuild: Option<protocol::Rebuild>,
-    plan: Plan,
+    /// What it runs ([`once`]).
+    plan: Arc<Plan>,
     approve: Vec<String>,
     jobs: Jobs,
     /// Written to the database.
@@ -1026,7 +1029,7 @@ impl Pipeline {
             tag: self.tag.clone(),
             replay_of: self.replay_of,
             rebuild: self.rebuild.clone(),
-            plan: self.plan.clone(),
+            plan: Plan::clone(&self.plan),
             approve: self.approve.clone(),
             paused: self.paused,
             held: self.held,
@@ -1061,6 +1064,7 @@ struct Inner {
     /// The agents revoked.
     revoked: Vec<Revoked>,
     pipelines: Vec<Pipeline>,
+    once: once::Kept,
     registered: u64,
     /// The sessions of the web interface.
     sessions: Vec<ui::Session>,
@@ -1454,7 +1458,7 @@ async fn open_with(
     for stored in db.pipelines().await? {
         let id = stored.pipeline.id;
         let mut jobs = Vec::with_capacity(stored.jobs.len());
-        for (index, (row, log)) in stored.jobs.into_iter().enumerate() {
+        for (index, (mut row, log)) in stored.jobs.into_iter().enumerate() {
             let packed = stored.packed.get(index).cloned().flatten();
             let packed_upto = packed.as_ref().map_or(0, |p| p.lines);
             let log = joblog::Log::stored(packed, log);
@@ -1504,24 +1508,29 @@ async fn open_with(
                 // Were it lost, its job would never be given back otherwise.
                 agent.comes_back();
             }
+            // One that ended is hardly ever touched again: what it was is not looked for.
+            let saved = (!matches!(row.state, JobState::Done(_)))
+                .then(|| once::Digest::of(&row))
+                .flatten();
+            let tools = inner.once.tools(std::mem::take(&mut row.tools));
             jobs.push(Job {
-                state: row.state.clone(),
-                agent_id: row.agent_id.clone(),
-                agent: row.agent.clone(),
+                saved,
+                tools,
+                agent_id: row.agent_id,
+                agent: row.agent,
                 attempts: row.attempts,
                 saved_lines: log.len(),
                 packed_upto,
                 log,
-                waiting: row.waiting.clone(),
+                waiting: row.waiting,
                 masks,
-                artifacts: row.artifacts.clone(),
-                tools: row.tools.clone(),
-                tests: row.tests.clone(),
-                coverage: row.coverage.clone(),
-                cache: row.cache.clone(),
+                artifacts: row.artifacts,
+                tests: row.tests,
+                coverage: row.coverage,
+                cache: row.cache,
                 usage: row.usage,
-                toolchains: row.toolchains.clone(),
-                images: row.images.clone(),
+                toolchains: row.toolchains,
+                images: row.images,
                 clean: row.clean,
                 queued_at: (row.state == JobState::Queued).then(std::time::Instant::now),
                 no_room_since: None,
@@ -1531,7 +1540,7 @@ async fn open_with(
                 queued: row.queued_at.map(from_millis),
                 started: row.started_at.map(from_millis),
                 ended: row.ended_at.map(from_millis),
-                saved: Some(row),
+                state: row.state,
                 // What was typed and not taken is lost with the server.
                 typed: Vec::new(),
                 typed_end: false,
@@ -1549,7 +1558,7 @@ async fn open_with(
             tag: stored.pipeline.tag,
             replay_of: stored.pipeline.replay_of,
             rebuild: stored.pipeline.rebuild,
-            plan: stored.pipeline.plan,
+            plan: inner.once.plan(Arc::new(stored.pipeline.plan)),
             approve: stored.pipeline.approve,
             paused: stored.pipeline.paused,
             held: stored.pipeline.held,
@@ -2394,7 +2403,11 @@ impl Server {
             .iter()
             .find(|p| p.id == task.pipeline)
             .and_then(|p| p.jobs.get(task.job))
-            .is_some_and(|j| j.saved_lines == j.log.len() && j.saved.as_ref() == Some(&j.row()))
+            .is_some_and(|j| {
+                j.saved_lines == j.log.len()
+                    && j.saved.is_some()
+                    && j.saved == once::Digest::of(&j.row())
+            })
     }
 
     /// Another node may lead: this state is of the past, nothing of it is written, and
@@ -2463,7 +2476,7 @@ impl Server {
                         pipeline.proven_saved = true;
                         pipeline.untold.saved();
                         for (job, row) in pipeline.jobs.list.iter_mut().zip(rows) {
-                            job.saved = Some(row);
+                            job.saved = once::Digest::of(&row);
                         }
                     }
                     Err(e) => {
@@ -2474,12 +2487,17 @@ impl Server {
             }
             // The jobs that changed, and their lines: all written, or none.
             let touched = pipeline.jobs.touched();
+            let mut digests = Vec::new();
             let rows: Vec<(usize, Option<JobRow>)> = touched
                 .iter()
                 .filter_map(|&index| {
                     let job = &pipeline.jobs[index];
-                    let now = Some(job.row());
-                    let row = (job.saved != now).then_some(now).flatten();
+                    let now = job.row();
+                    let digest = once::Digest::of(&now);
+                    let row = (digest.is_none() || job.saved != digest).then_some(now);
+                    if row.is_some() {
+                        digests.push((index, digest));
+                    }
                     (row.is_some() || job.log.len() > job.saved_lines).then_some((index, row))
                 })
                 .collect();
@@ -2522,7 +2540,7 @@ impl Server {
             let mut written = Vec::new();
             if !changes.is_empty() {
                 match db.save_jobs(pipeline.id, &changes).await {
-                    Ok(()) => written = changes.into_iter().map(|c| (c.index, c.row)).collect(),
+                    Ok(()) => written = changes.iter().map(|c| c.index).collect(),
                     Err(e) if runix_db::away(&e) => {
                         failed = Some(e);
                         break;
@@ -2534,16 +2552,18 @@ impl Server {
                                 .save_jobs(pipeline.id, std::slice::from_ref(&change))
                                 .await
                             {
-                                Ok(()) => written.push((change.index, change.row)),
+                                Ok(()) => written.push(change.index),
                                 Err(e) => (failed, whole) = (Some(e), false),
                             }
                         }
                     }
                 }
             }
-            for (index, row) in written {
+            for index in written {
                 let job = &mut pipeline.jobs.list[index];
-                job.saved = row.or(job.saved.take());
+                if let Some(&(_, digest)) = digests.iter().find(|(i, _)| *i == index) {
+                    job.saved = digest;
+                }
                 job.saved_lines = job.log.len();
             }
             // The log of a job that ended, its lines all written, is kept compressed.
@@ -3915,7 +3935,7 @@ async fn hand_out(
                                 .flat_map(runix_runner::credentials::GitCredential::secrets),
                         )
                         .collect();
-                    job.tools = tools_of(&agent.profile);
+                    job.tools = inner.once.tools(tools_of(&agent.profile));
                     agent.running.push(task);
                     let assignment = Assignment {
                         task,
@@ -4755,7 +4775,7 @@ impl Inner {
             tag: context.tag.clone(),
             replay_of: None,
             rebuild: None,
-            plan,
+            plan: Arc::new(plan),
             approve,
             jobs,
             stored: false,
@@ -4780,7 +4800,7 @@ impl Inner {
             proven_saved: false,
             untold: Default::default(),
         };
-        for planned in &mut pipeline.plan.jobs {
+        for planned in &mut Arc::make_mut(&mut pipeline.plan).jobs {
             if let Some(folders) = &mut planned.folders {
                 // A fork's code reads the folders its jobs keep, never writes them.
                 folders.read_only = origin.fork;
@@ -4792,12 +4812,12 @@ impl Inner {
         }
         // A fork's network is that of the policy, whatever its workflow says.
         if let Some((network, hosts)) = &origin.network {
-            for planned in &mut pipeline.plan.jobs {
+            for planned in &mut Arc::make_mut(&mut pipeline.plan).jobs {
                 cap_network(planned, *network, hosts, "for a pull request from a fork");
             }
         }
         // As are those of the jobs the policy keeps off the network.
-        for planned in &mut pipeline.plan.jobs {
+        for planned in &mut Arc::make_mut(&mut pipeline.plan).jobs {
             if let Some(pattern) = self
                 .offline_jobs
                 .iter()
@@ -4819,7 +4839,7 @@ impl Inner {
         }
         settle(&mut pipeline);
         let count = pipeline.jobs.len();
-        self.pipelines.push(pipeline);
+        self.keep(pipeline);
         self.explain_from(self.pipelines.len() - 1);
         deploys::progress(self);
         (id, count)
@@ -4861,6 +4881,14 @@ fn cap_network(
             job.policy
                 .push(format!("network: none, {why} (the policy of this server)"));
         }
+    }
+}
+
+impl Inner {
+    /// A new pipeline, after the others.
+    fn keep(&mut self, mut pipeline: Pipeline) {
+        pipeline.plan = self.once.plan(pipeline.plan);
+        self.pipelines.push(pipeline);
     }
 }
 
@@ -4918,7 +4946,7 @@ fn view(p: &Pipeline) -> PipelineView {
                 attempts: job.attempts,
                 waiting: job.waiting.clone(),
                 artifacts: job.artifacts.clone(),
-                tools: job.tools.clone(),
+                tools: job.tools.to_vec(),
                 tests: job.tests.clone(),
                 coverage: job.coverage.clone(),
                 cache: job.cache.clone(),
