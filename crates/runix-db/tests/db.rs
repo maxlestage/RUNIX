@@ -1110,17 +1110,17 @@ async fn the_log_of_a_job_that_ended_is_kept_compressed() {
     db.add_lines(7, 0, 0, &first).await.unwrap();
     // Nothing packed yet: all its lines one by one.
     let stored = db.pipelines().await.unwrap();
-    assert_eq!(stored[0].jobs[0].1, first);
+    assert_eq!(stored[0].log(0).unwrap(), first);
     assert_eq!(stored[0].packed, [None]);
 
     // Packed: the same lines, in a fraction of their size.
     let packed = db.pack_lines(7, 0).await.unwrap().expect("lines to pack");
     assert_eq!(packed.lines, 2000);
     assert!(packed.raw > 100_000, "{packed:?}");
-    assert!(packed.stored * 5 < packed.raw, "{packed:?}");
+    assert!(packed.stored() * 5 < packed.raw, "{packed:?}");
     let stored = db.pipelines().await.unwrap();
-    assert_eq!(stored[0].jobs[0].1, first);
-    assert_eq!(stored[0].packed, [Some(packed)]);
+    assert_eq!(stored[0].log(0).unwrap(), first);
+    assert_eq!(stored[0].packed, [Some(packed.clone())]);
     // Packed once.
     assert_eq!(db.pack_lines(7, 0).await.unwrap(), None);
 
@@ -1131,8 +1131,8 @@ async fn the_log_of_a_job_that_ended_is_kept_compressed() {
     db.add_lines(7, 0, 0, &first[..2]).await.unwrap();
     let all: Vec<Line> = first.iter().chain(&second).cloned().collect();
     let stored = db.pipelines().await.unwrap();
-    assert_eq!(stored[0].jobs[0].1, all);
-    assert_eq!(stored[0].packed, [Some(packed)]);
+    assert_eq!(stored[0].log(0).unwrap(), all);
+    assert_eq!(stored[0].packed, [Some(packed.clone())]);
     let again = db.pack_lines(7, 0).await.unwrap().expect("the new lines");
     assert_eq!(again.lines, 2003);
     let stored = Db::connect(&postgres.url)
@@ -1141,7 +1141,7 @@ async fn the_log_of_a_job_that_ended_is_kept_compressed() {
         .pipelines()
         .await
         .unwrap();
-    assert_eq!(stored[0].jobs[0].1, all);
+    assert_eq!(stored[0].log(0).unwrap(), all);
     assert_eq!(stored[0].packed, [Some(again)]);
 }
 

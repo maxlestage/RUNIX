@@ -75,7 +75,7 @@ pub(crate) async fn badge(
             .filter(|p| !p.alone())
             .filter(|p| branch.is_none_or(|b| p.branch.as_ref() == Some(b)))
             .filter(|p| name.is_none_or(|n| &p.plan.name == n))
-            .find_map(|p| crate::outcome(p))
+            .find_map(crate::outcome)
     };
     let label = query
         .get("label")

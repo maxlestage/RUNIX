@@ -1421,7 +1421,7 @@ pub(crate) async fn evaluate(server: &crate::Server) -> Vec<Alert> {
         .pipelines
         .iter()
         .rev()
-        .filter_map(|p| crate::outcome(p))
+        .filter_map(crate::outcome)
         .take(20)
         .collect();
     // Jobs whose log held a credential (redacted when it arrived).
@@ -1433,7 +1433,7 @@ pub(crate) async fn evaluate(server: &crate::Server) -> Vec<Alert> {
             p.jobs
                 .iter()
                 .zip(&p.plan.jobs)
-                .filter(|(j, _)| j.leaked())
+                .filter(|(j, _)| j.log.leaked())
                 .map(move |(_, planned)| format!("#{} {}", p.id, planned.id))
         })
         .collect();

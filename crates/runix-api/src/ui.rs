@@ -2214,6 +2214,9 @@ pub(crate) async fn log_text(
         Ok(how) => how,
         Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
     };
+    // Nobody waits while it is written out.
+    let log = job.log.clone();
+    drop(inner);
     (
         [
             (header::CONTENT_TYPE, crate::log_type(how).to_owned()),
@@ -2225,7 +2228,7 @@ pub(crate) async fn log_text(
                 ),
             ),
         ],
-        crate::log_text(&job.log, 0, how),
+        crate::log_text(&log.lines(), 0, how),
     )
         .into_response()
 }
@@ -2534,7 +2537,8 @@ pub(crate) async fn job(
         let _ = write!(body, "<p class=\"sub\">{}</p>", sub.join(" · "));
     }
     // Why it did not pass, read from its state, its steps and its log.
-    if let Some(d) = crate::diagnose::diagnose(planned, &job.state, &job.log, job.usage.as_ref()) {
+    let log = job.log.lines();
+    if let Some(d) = crate::diagnose::diagnose(planned, &job.state, &log, job.usage.as_ref()) {
         let _ = write!(
             body,
             "<h2>Diagnosis</h2><div class=\"card diagnosis\"><p class=\"name\">{}</p>",
@@ -2733,7 +2737,7 @@ pub(crate) async fn job(
     if !body.ends_with("<h2>Log</h2>") {
         body.push_str("<h2>Log</h2>");
     }
-    if job.log.is_empty() {
+    if log.is_empty() {
         body.push_str("<p class=\"empty\">No output yet.</p>");
     } else {
         let name = |s: Stream| match s {
@@ -2748,10 +2752,9 @@ pub(crate) async fn job(
             .filter(|s| ["out", "err", "runix"].contains(s));
         // An unknown level is no level: the whole log.
         let least = query.level.as_deref().and_then(|l| Level::parse(l).ok());
-        let levels: Vec<Level> = job.log.iter().map(crate::levels::level).collect();
+        let levels: Vec<Level> = log.iter().map(crate::levels::level).collect();
         // The lines kept, numbered as in the whole log, so that a line keeps its address.
-        let kept: Vec<(usize, &runix_runner::protocol::Line)> = job
-            .log
+        let kept: Vec<(usize, &runix_runner::protocol::Line)> = log
             .iter()
             .enumerate()
             .filter(|(i, _)| least.is_none_or(|least| levels[*i] >= least))
@@ -2839,19 +2842,19 @@ pub(crate) async fn job(
             body,
             "<p class=\"pages\"><span>{}</span><a href=\"/pipelines/{id}/jobs/{index}/log.txt\" download>Download the log</a><a href=\"/pipelines/{id}/jobs/{index}/log.txt?timestamps=true\" download>with timestamps</a></p>",
             {
-                let mut count = if kept.len() == job.log.len() {
-                    format!("{} lines", job.log.len())
+                let mut count = if kept.len() == log.len() {
+                    format!("{} lines", log.len())
                 } else {
-                    format!("{} of {} lines", kept.len(), job.log.len())
+                    format!("{} of {} lines", kept.len(), log.len())
                 };
                 // How the database keeps it, once the job ended.
-                if let Some(p) = job.packed.filter(|p| p.raw > 0) {
+                if let Some(p) = job.log.packed().filter(|p| p.raw > 0) {
                     let _ = write!(
                         count,
                         " · {}, kept compressed in {} ({}% saved)",
                         size(p.raw),
-                        size(p.stored),
-                        100u64.saturating_sub(p.stored * 100 / p.raw)
+                        size(p.stored()),
+                        100u64.saturating_sub(p.stored() * 100 / p.raw)
                     );
                 }
                 count
@@ -3160,7 +3163,7 @@ pub(crate) async fn analytics(
                 d.measured += 1;
             }
             let ended = j.ended.map(crate::epoch_millis);
-            for step in runix_runner::phases::steps(&j.log, ended) {
+            for step in j.log.steps(ended).iter() {
                 let ms = Duration::from_millis(step.ms);
                 match step.phase {
                     Phase::Download => d.download += ms,

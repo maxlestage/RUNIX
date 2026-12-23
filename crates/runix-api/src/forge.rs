@@ -936,11 +936,7 @@ pub(crate) fn comment_of(forge: &Forge, pipeline: &Pipeline, base: Option<&Pipel
         .jobs
         .iter()
         .zip(&pipeline.plan.jobs)
-        .filter(|(j, _)| {
-            j.log.iter().any(|l| {
-                l.stream == runix_executor::Stream::Runix && l.text.starts_with(crate::LEAKED)
-            })
-        })
+        .filter(|(j, _)| j.log.leaked())
         .map(|(_, p)| p.id.as_str())
         .collect();
     let in_artifacts: Vec<String> = pipeline

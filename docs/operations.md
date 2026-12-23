@@ -501,8 +501,8 @@ asks, or is asked, every second.
 What a server did for years does not slow what it does now: the pipelines that are over are
 neither looked at nor written again when an agent or a person asks for something, whatever
 their number, and a server that starts, or takes over from another, reads them from
-PostgreSQL 200 at a time. They stay in its memory with their logs, though: count about
-150 bytes for each line of log kept.
+PostgreSQL 200 at a time. They stay in its memory, the logs of the jobs that ended
+compressed as in the database, and opened when someone reads them.
 
 An agent starts a job once the server knows that it has it: one whose network is lost just
 as it is given a job does not run it beside another agent. The lines of a job that prints

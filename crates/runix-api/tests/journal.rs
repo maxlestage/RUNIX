@@ -220,9 +220,9 @@ fn the_pipelines_of_years_cost_nothing_to_a_request_nor_much_to_a_start() {
             .unwrap();
     }
     postgres
-        .psql(&format!(
-            "UPDATE job_lines SET text = 'of ' || pipeline || ', ' || text; SELECT pg_stat_reset()"
-        ))
+        .psql(
+            "UPDATE job_lines SET text = 'of ' || pipeline || ', ' || text; SELECT pg_stat_reset()",
+        )
         .unwrap();
 
     // Read many at once, each with what is its own.

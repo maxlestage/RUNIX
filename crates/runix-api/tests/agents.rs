@@ -601,9 +601,12 @@ fn a_server_that_restarts_carries_on_where_it_was() {
             .await
             .unwrap()
     });
-    let packed = stored[0].packed[0].expect("the log of build, packed");
-    assert!(packed.lines >= 1 && packed.stored > 0, "{packed:?}");
-    assert_eq!(stored[0].jobs[0].1.len(), packed.lines);
+    let packed = stored[0].packed[0]
+        .as_ref()
+        .expect("the log of build, packed");
+    assert!(packed.lines >= 1 && packed.stored() > 0, "{packed:?}");
+    assert_eq!(stored[0].jobs[0].1, [], "kept twice");
+    assert_eq!(packed.open().unwrap().len(), packed.lines);
     assert_eq!(submit(&third, workflow, source), id + 1);
     let mut response = http()
         .get(format!("{third}{}", protocol::AGENTS))

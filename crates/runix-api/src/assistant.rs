@@ -171,7 +171,7 @@ pub(crate) async fn explain(
                 .into_response();
             }
         };
-        let log: Vec<String> = j.log.iter().map(|l| l.text.clone()).collect();
+        let log: Vec<String> = j.log.lines().iter().map(|l| l.text.clone()).collect();
         question(
             &p.plan.name,
             &p.source,

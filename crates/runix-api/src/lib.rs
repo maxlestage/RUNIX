@@ -41,6 +41,7 @@ mod hooks;
 mod idempotency;
 mod install;
 mod invitations;
+mod joblog;
 mod keys;
 mod lab;
 mod levels;
@@ -91,6 +92,7 @@ pub use retention::Retention;
 pub use room::MAKE_ROOM_AFTER;
 pub use system::{SYSTEM_LOG, SystemLog};
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -650,7 +652,7 @@ struct Job {
     /// The name of the agent.
     agent: Option<String>,
     attempts: u32,
-    log: Vec<Line>,
+    log: joblog::Log,
     waiting: Option<String>,
     /// The values of the secrets it was given, masked in the lines it sends.
     masks: Vec<String>,
@@ -676,9 +678,7 @@ struct Job {
     saved: Option<JobRow>,
     /// Lines of the log written to the database.
     saved_lines: usize,
-    /// How much of its log the database keeps compressed (a job that ended is packed),
-    /// and up to which line it was looked at for that.
-    packed: Option<runix_db::Packed>,
+    /// Up to which line of its log the database was asked to pack it (a job that ended is).
     packed_upto: usize,
     /// Since when it waits in the queue (to measure the wait).
     queued_at: Option<std::time::Instant>,
@@ -703,13 +703,6 @@ struct Job {
 }
 
 impl Job {
-    /// Whether its log held a credential (redacted when it arrived).
-    fn leaked(&self) -> bool {
-        self.log
-            .iter()
-            .any(|l| l.stream == Stream::Runix && l.text.starts_with(LEAKED))
-    }
-
     /// A job that starts in the queue, now.
     fn queued() -> Self {
         Job {
@@ -787,7 +780,7 @@ impl Jobs {
     fn leaked(&self) -> bool {
         *self
             .leaked
-            .get_or_init(|| self.list.iter().any(Job::leaked))
+            .get_or_init(|| self.list.iter().any(|job| job.log.leaked()))
     }
 }
 
@@ -1395,7 +1388,9 @@ async fn open_with(
         let id = stored.pipeline.id;
         let mut jobs = Vec::with_capacity(stored.jobs.len());
         for (index, (row, log)) in stored.jobs.into_iter().enumerate() {
-            let packed = stored.packed.get(index).copied().flatten();
+            let packed = stored.packed.get(index).cloned().flatten();
+            let packed_upto = packed.as_ref().map_or(0, |p| p.lines);
+            let log = joblog::Log::stored(packed, log);
             // The values to mask in what a running job still sends.
             let masks = if row.state == JobState::Running {
                 let (job, names, approved) = stored
@@ -1448,8 +1443,7 @@ async fn open_with(
                 agent: row.agent.clone(),
                 attempts: row.attempts,
                 saved_lines: log.len(),
-                packed,
-                packed_upto: packed.map_or(0, |p| p.lines),
+                packed_upto,
                 log,
                 waiting: row.waiting.clone(),
                 masks,
@@ -1523,6 +1517,7 @@ async fn open_with(
             stored: true,
         });
     }
+    read_logs(&inner.pipelines);
     // Before what follows: an end decided there is news.
     let notified = notify::seed(&inner, &config.notify);
     // What a job that ended decides for those that need it, were the server killed before
@@ -1573,6 +1568,26 @@ async fn open_with(
     };
     notify::resume(&server, states);
     Ok(routes(server))
+}
+
+/// Reads, once, what is asked of the logs of the jobs that ended, before anyone waits for
+/// it: on every processor, a server has those of years.
+fn read_logs(pipelines: &[Pipeline]) {
+    let over: Vec<&Job> = pipelines
+        .iter()
+        .flat_map(|p| p.jobs.iter())
+        .filter(|j| j.log.packed().is_some())
+        .collect();
+    let processors = std::thread::available_parallelism().map_or(1, usize::from);
+    std::thread::scope(|scope| {
+        for part in over.chunks(over.len().div_ceil(processors).max(1)) {
+            scope.spawn(move || {
+                for job in part {
+                    job.log.read(job.ended.map(epoch_millis));
+                }
+            });
+        }
+    });
 }
 
 /// How often the state is looked at only to see whether it can be ([`Inner::pulse`]).
@@ -2395,7 +2410,7 @@ impl Server {
                         id: &pipeline.plan.jobs[index].id,
                         row,
                         first: job.saved_lines,
-                        lines: &job.log[job.saved_lines..],
+                        lines: job.log.unwritten(job.saved_lines),
                     }
                 })
                 .collect();
@@ -2457,7 +2472,9 @@ impl Server {
                 {
                     match db.pack_lines(pipeline.id, index).await {
                         Ok(packed) => {
-                            job.packed = packed.or(job.packed);
+                            if let Some(packed) = packed {
+                                job.log.pack(packed, job.ended.map(epoch_millis));
+                            }
                             job.packed_upto = job.log.len();
                         }
                         Err(e) => (failed, whole) = (Some(e), false),
@@ -5135,8 +5152,9 @@ fn follow(
                 };
                 let from = sent.min(j.log.len());
                 sent = j.log.len();
+                let lines = j.log.after(from);
                 (
-                    log_text(&j.log[from..], from, how),
+                    log_text(&lines, from, how),
                     matches!(j.state, JobState::Done(_)),
                 )
             };
@@ -5190,9 +5208,12 @@ async fn log(
         drop(inner);
         return follow(server.clone(), holder, id, job, how);
     }
+    // Nobody waits while it is written out.
+    let log = p.jobs[job].log.clone();
+    drop(inner);
     (
         [(axum::http::header::CONTENT_TYPE, log_type(how))],
-        log_text(&p.jobs[job].log, 0, how),
+        log_text(&log.lines(), 0, how),
     )
         .into_response()
 }
@@ -5225,11 +5246,11 @@ async fn pipeline_log(
 /// whatever job wrote them: each with its job and its number in the log of that job.
 /// A line kept before lines were dated takes the time of the dated line before it in
 /// its job; the jobs keep their order between lines of the same time.
-pub(crate) fn merged(p: &Pipeline) -> Vec<(usize, usize, &Line)> {
+fn merged<'a>(logs: &'a [Cow<'_, [Line]>]) -> Vec<(usize, usize, &'a Line)> {
     let mut lines: Vec<(u64, usize, usize, &Line)> = Vec::new();
-    for (job, j) in p.jobs.iter().enumerate() {
+    for (job, log) in logs.iter().enumerate() {
         let mut last = 0;
-        for (i, line) in j.log.iter().enumerate() {
+        for (i, line) in log.iter().enumerate() {
             last = line.at.unwrap_or(last);
             lines.push((last, job, i + 1, line));
         }
@@ -5244,7 +5265,8 @@ pub(crate) fn merged(p: &Pipeline) -> Vec<(usize, usize, &Line)> {
 /// The log of a pipeline as text: each line of [`merged`] after its job (`build   out |
 /// …`), as [`log_text`] gives the log of a job; as JSON, each entry names its job.
 pub(crate) fn pipeline_text(p: &Pipeline, how: Rendering) -> String {
-    let lines = merged(p);
+    let logs: Vec<Cow<[Line]>> = p.jobs.iter().map(|j| j.log.lines()).collect();
+    let lines = merged(&logs);
     let width = lines
         .iter()
         .map(|(job, _, _)| p.plan.jobs[*job].id.chars().count())
@@ -5311,7 +5333,7 @@ async fn job_diagnosis(
         return refuse(StatusCode::NOT_FOUND, "no such job").into_response();
     };
     let planned = &p.plan.jobs[job];
-    match diagnose::diagnose(planned, &j.state, &j.log, j.usage.as_ref()) {
+    match diagnose::diagnose(planned, &j.state, &j.log.lines(), j.usage.as_ref()) {
         Some(diagnosis) => Json(diagnosis).into_response(),
         None => refuse(
             StatusCode::CONFLICT,

@@ -175,18 +175,67 @@ struct Parts {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stored {
     pub pipeline: PipelineRow,
+    /// Each with the lines of its log that are not packed: those after them.
     pub jobs: Vec<(JobRow, Vec<Line>)>,
-    /// For each job, how much of its log is kept compressed.
+    /// For each job, the first lines of its log, kept compressed.
     pub packed: Vec<Option<Packed>>,
 }
 
+impl Stored {
+    /// The whole log of job `index`.
+    pub fn log(&self, index: usize) -> Result<Vec<Line>, Error> {
+        let mut log = match self.packed.get(index) {
+            Some(Some(packed)) => packed.open()?,
+            _ => Vec::new(),
+        };
+        if let Some((_, lines)) = self.jobs.get(index) {
+            log.extend_from_slice(lines);
+        }
+        Ok(log)
+    }
+}
+
 /// The part of the log of a job kept compressed: its first `lines` lines, `raw` bytes
-/// as JSON lines, `stored` once compressed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// as JSON lines, `data` once compressed.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Packed {
     pub lines: usize,
     pub raw: u64,
-    pub stored: u64,
+    pub data: std::sync::Arc<[u8]>,
+}
+
+impl Packed {
+    /// Lines, packed.
+    pub fn of(lines: &[Line]) -> Result<Packed, Error> {
+        let (raw, data) = compress(lines)?;
+        Ok(Packed {
+            lines: lines.len(),
+            raw,
+            data: data.into(),
+        })
+    }
+
+    /// Its lines.
+    pub fn open(&self) -> Result<Vec<Line>, Error> {
+        decompress(&self.data)
+    }
+
+    /// What it takes.
+    pub fn stored(&self) -> u64 {
+        self.data.len() as u64
+    }
+}
+
+impl std::fmt::Debug for Packed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} lines, {} bytes in {}",
+            self.lines,
+            self.raw,
+            self.stored()
+        )
+    }
 }
 
 /// Lines as JSON lines, compressed with gzip.
@@ -564,16 +613,16 @@ impl Db {
             }
             log.push(line_of(&row)?);
         }
-        let (raw, data) = compress(&log)?;
+        let packed = Packed::of(&log)?;
         sqlx::query(
             "INSERT INTO job_logs (pipeline, index, lines, raw, data) VALUES ($1, $2, $3, $4, $5)
              ON CONFLICT (pipeline, index) DO UPDATE SET lines = $3, raw = $4, data = $5",
         )
         .bind(int(pipeline))
         .bind(int32(index))
-        .bind(int32(log.len()))
-        .bind(int(raw))
-        .bind(&data)
+        .bind(int32(packed.lines))
+        .bind(int(packed.raw))
+        .bind(&packed.data[..])
         .execute(&mut *tx)
         .await?;
         sqlx::query("DELETE FROM job_lines WHERE pipeline = $1 AND index = $2 AND line < $3")
@@ -583,11 +632,7 @@ impl Db {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(Some(Packed {
-            lines: log.len(),
-            raw,
-            stored: data.len() as u64,
-        }))
+        Ok(Some(packed))
     }
 
     /// Sets a secret, sealed; replaces it if it exists (rotation).
@@ -1853,17 +1898,15 @@ impl Db {
                     Vec::new(),
                 ));
             }
-            // What is packed first, then the lines kept one by one after it.
+            // What is packed, as it is, and the lines kept one by one after it.
             let mut packed: Vec<Option<Packed>> = vec![None; out.len()];
             for log in logs {
                 let index = usize::try_from(log.try_get::<i32, _>("index")?).unwrap_or(0);
-                if let Some((_, lines)) = out.get_mut(index) {
-                    let data: Vec<u8> = log.try_get("data")?;
-                    *lines = decompress(&data)?;
-                    packed[index] = Some(Packed {
-                        lines: lines.len(),
+                if let Some(packed) = packed.get_mut(index) {
+                    *packed = Some(Packed {
+                        lines: usize::try_from(log.try_get::<i32, _>("lines")?).unwrap_or(0),
                         raw: u64::try_from(log.try_get::<i64, _>("raw")?).unwrap_or(0),
-                        stored: data.len() as u64,
+                        data: log.try_get::<Vec<u8>, _>("data")?.into(),
                     });
                 }
             }
@@ -1871,7 +1914,7 @@ impl Db {
                 let index = usize::try_from(line.try_get::<i32, _>("index")?).unwrap_or(0);
                 let number = usize::try_from(line.try_get::<i32, _>("line")?).unwrap_or(0);
                 if let Some((_, log)) = out.get_mut(index)
-                    && number >= packed[index].map_or(0, |p| p.lines)
+                    && number >= packed[index].as_ref().map_or(0, |p| p.lines)
                 {
                     log.push(line_of(&line)?);
                 }
