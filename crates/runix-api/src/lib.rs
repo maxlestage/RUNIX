@@ -807,6 +807,18 @@ impl Touched {
 }
 
 impl Jobs {
+    /// As the database has them: those that ended are not looked at until something
+    /// changes them, but for a log left to pack.
+    fn stored(list: Vec<Job>) -> Jobs {
+        let live = |job: &Job| !matches!(job.state, JobState::Done(_)) || job.to_pack();
+        let touched = (0..list.len()).filter(|&i| live(&list[i])).collect();
+        Jobs {
+            list,
+            touched: Touched::These(touched),
+            leaked: Default::default(),
+        }
+    }
+
     /// Those that may have changed since they were written.
     fn touched(&self) -> Vec<usize> {
         match &self.touched {
@@ -1510,7 +1522,8 @@ async fn open_with(
                     // Were it lost, its job would never be given back otherwise.
                     agent.comes_back();
                 }
-                // One that ended is hardly ever touched again: what it was is not looked for.
+                // One that ended is hardly ever touched again ([`Jobs::stored`]), and written if it
+                // is: what it was is not looked for.
                 let saved = (!matches!(row.state, JobState::Done(_)))
                     .then(|| once::Digest::of(&row))
                     .flatten();
@@ -1591,7 +1604,7 @@ async fn open_with(
                 done: jobs.iter().all(|j| matches!(j.state, JobState::Done(_))),
                 created: SystemTime::now(),
                 traced: jobs.iter().all(|j| matches!(j.state, JobState::Done(_))),
-                jobs: jobs.into(),
+                jobs: Jobs::stored(jobs),
                 stored: true,
             });
         }
@@ -3429,6 +3442,8 @@ async fn registered(server: &Shared, headers: &HeaderMap, request: Register) -> 
     } else {
         inner.registered = seq;
         let mut agent = Agent::kept(row);
+        // It has not asked for a job yet: it is about to.
+        agent.asks = Default::default();
         agent.note(format!("registered as {id}: {what}"));
         inner.agents.push(agent);
     }
