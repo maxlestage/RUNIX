@@ -288,6 +288,8 @@ runix kubernetes manifests --image runix:0.1.0 --agents 2 | kubectl apply -f -
 runix simulator run --server http://127.0.0.1:7878 --profile mac-pro --failure-rate 0.1 --seed 7
 runix status --server http://127.0.0.1:7878
 runix alerts --server http://127.0.0.1:7878
+runix advise --server http://127.0.0.1:7878
+runix advise --server http://127.0.0.1:7878 --project acme/app --branch main --json
 runix efficiency --server http://127.0.0.1:7878 --since 7d
 runix efficiency --server http://127.0.0.1:7878 --since 2026-11-01 --rate linux=0.008 --rate macos=0.08
 runix cache --server http://127.0.0.1:7878 --since 7d
@@ -499,6 +501,25 @@ together, the most memory a job held, the largest workspace one left); the runne
 how long each was online (the server keeps the periods, over a restart too) and how
 much of its capacity online its jobs used; then the deliveries: the releases made
 (and published), the deployments (the failed ones) and the rollbacks of each day.
+
+`runix advise` says what would make the pipelines faster, read from the last 100 runs of
+each workflow, what saves the most first (`/advice` in the web interface):
+
+- a job that takes longer than it did, with the commit and the pipeline it began with: a
+  quarter and five seconds more, at the median, from five runs before and three since;
+- a job that waits for another in its `depends_on` for nothing: the other passed at each
+  of its runs (twenty at least), neither of them keeps an artifact, has a secret or waits
+  for a person, and the pipeline would end a tenth and five seconds sooner. RUNIX does
+  not know what a script does: a job may deploy what the other one checks;
+- the cells of a matrix that never failed alone, over twenty runs of which five failed;
+- the dependencies a job downloads at each run, a fifth of its time at least, with the
+  `cache:` that keeps them;
+- the jobs that wait half a minute or more for a machine, by runner.
+
+Too few runs to tell: nothing is said. The jobs of a simulator, and those taken from the
+cache, are not counted. A pipeline that runs says how long it still has to go (`left_ms`,
+in the list and on its page), from what its jobs usually take, as if they found a machine
+at once; not before each of them passed three times.
 
 `runix analytics` reads the pipelines, the releases and the journals of the
 environments of the server and reports, over the period: the pipelines that ended

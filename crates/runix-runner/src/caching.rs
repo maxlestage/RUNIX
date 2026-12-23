@@ -278,6 +278,7 @@ mod tests {
             fork: false,
             paused: false,
             held: false,
+            left_ms: None,
             priority: Default::default(),
             branch: None,
         }

@@ -6,6 +6,7 @@
 //! The server decides which machine gets a job, from the profile the agent detected:
 //! a job for a Mac is only ever handed to a Mac.
 
+pub mod advice;
 pub mod analytics;
 mod awake;
 pub mod caching;

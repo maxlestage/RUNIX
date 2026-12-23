@@ -15,6 +15,7 @@
 //! for now; finer-grained state comes with the scale.
 
 mod access;
+mod advice;
 mod alerts;
 mod artifacts;
 mod assistant;
@@ -1682,6 +1683,8 @@ fn routes(server: Server) -> Router {
         .route("/pipelines/{pipeline}/replay", post(ui::replay))
         .route("/tests", get(ui::tests))
         .route("/analytics", get(ui::analytics))
+        .route(protocol::ADVICE, get(advice::list))
+        .route("/advice", get(advice::page))
         .route("/environments", get(ui::environments))
         .route("/deployments/{id}/{action}", post(ui::deployment_decide))
         .route("/releases", get(ui::releases))
@@ -4546,6 +4549,7 @@ fn view(p: &Pipeline) -> PipelineView {
         priority: p.plan.priority,
         paused: p.paused,
         held: p.held,
+        left_ms: None,
         source: p.source.clone(),
         branch: p.branch.clone(),
         outcome: done.map(|jobs| runix_executor::outcome_of(&p.plan, &jobs)),
@@ -4805,7 +4809,10 @@ async fn pipelines(
         .pipelines
         .iter()
         .filter(|p| who.covers(&p.source.repository))
-        .map(view)
+        .map(|p| PipelineView {
+            left_ms: advice::left(&inner, p),
+            ..view(p)
+        })
         .filter(|v| {
             listed.keeps(
                 &v.source.repository,

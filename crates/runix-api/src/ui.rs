@@ -102,7 +102,13 @@ pub(crate) fn esc(text: &str) -> String {
 }
 
 /// A page, with the headers every page of the interface carries.
-fn page(code: StatusCode, title: &str, refresh: bool, signed_in: bool, body: &str) -> Response {
+pub(crate) fn page(
+    code: StatusCode,
+    title: &str,
+    refresh: bool,
+    signed_in: bool,
+    body: &str,
+) -> Response {
     let mut html = String::from("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">");
     html.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
     if refresh {
@@ -196,7 +202,7 @@ pub(crate) fn end_sessions(inner: &mut Inner, name: &str) {
     inner.sessions.retain(|s| s.who.name != name);
 }
 
-fn to_login() -> Response {
+pub(crate) fn to_login() -> Response {
     Redirect::to("/login").into_response()
 }
 
@@ -358,7 +364,7 @@ fn outcome_badge(outcome: Option<Outcome>) -> (&'static str, &'static str) {
     }
 }
 
-fn badge(out: &mut String, (class, word): (&str, &str)) {
+pub(crate) fn badge(out: &mut String, (class, word): (&str, &str)) {
     let _ = write!(out, "<span class=\"badge {class}\">{word}</span>");
 }
 
@@ -1759,14 +1765,17 @@ pub(crate) async fn pipeline(
     inner.sweep(server.config.offline_after);
     inner.explain();
     server.persist_quietly(&mut inner).await;
-    let Some((v, plan, signed, rebuilt)) = inner.pipelines.iter().find(|p| p.id == id).map(|p| {
-        (
-            view(p),
-            p.plan.clone(),
-            crate::provenance::signed(p),
-            crate::rebuild::of(&inner, p),
-        )
-    }) else {
+    let Some((v, plan, signed, rebuilt, left)) =
+        inner.pipelines.iter().find(|p| p.id == id).map(|p| {
+            (
+                view(p),
+                p.plan.clone(),
+                crate::provenance::signed(p),
+                crate::rebuild::of(&inner, p),
+                crate::advice::left(&inner, p),
+            )
+        })
+    else {
         return not_found("No such pipeline");
     };
     let mut body = String::from("<a class=\"back\" href=\"/\">← Pipelines</a>");
@@ -1779,7 +1788,7 @@ pub(crate) async fn pipeline(
     badge(&mut body, outcome_badge(v.outcome));
     let _ = write!(
         body,
-        "</div><p class=\"sub\">{} @ {}{}</p>{}<h2>Graph</h2>{}<h2>Jobs</h2><ul class=\"list\">",
+        "</div><p class=\"sub\">{} @ {}{}{}</p>{}<h2>Graph</h2>{}<h2>Jobs</h2><ul class=\"list\">",
         esc(&v.source.repository),
         esc(short(&v.source.revision)),
         // Said only when it is not the usual one.
@@ -1788,6 +1797,10 @@ pub(crate) async fn pipeline(
         } else {
             format!(" · {} priority", v.priority)
         },
+        left.map_or(String::new(), |ms| format!(
+            " · about {} left",
+            runix_runner::efficiency::human(ms)
+        )),
         signed.map_or_else(String::new, |origin| format!(
             "<p class=\"sub\">Provenance signed: {}</p>",
             origin.says()
@@ -3211,7 +3224,9 @@ pub(crate) async fn analytics(
     let date = |day: u64| crate::guard::iso8601(day * 86_400)[..10].to_owned();
     let label = |i: usize| date(first + i as u64);
 
-    let mut body = String::from("<a class=\"back\" href=\"/\">← Pipelines</a><h1>Analytics</h1>");
+    let mut body = String::from(
+        "<a class=\"back\" href=\"/\">← Pipelines</a><h1>Analytics</h1><p class=\"sub\"><a href=\"/advice\">What would make them faster</a></p>",
+    );
     let _ = write!(
         body,
         "<p class=\"sub\">The pipelines started from {} to {}, day by day.</p><p class=\"levels\">",

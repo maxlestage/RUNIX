@@ -528,6 +528,27 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// What would make the pipelines of a server faster, read from how the last ones
+    /// went: a job slower since a commit, one that waits for another for nothing, cells
+    /// of a matrix that never fail alone, dependencies downloaded at each run, jobs that
+    /// wait for a machine. What saves the most first.
+    Advise {
+        /// Of this project only (acme/app).
+        #[arg(long)]
+        project: Option<String>,
+        /// From the pipelines of this branch only.
+        #[arg(long)]
+        branch: Option<String>,
+        /// As JSON, the answer of the server as it is (for `jq`).
+        #[arg(long)]
+        json: bool,
+        /// The server, e.g. http://127.0.0.1:7878.
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        /// The token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// How a period went, from what a server keeps: the pipelines that passed, failed
     /// or were cancelled and how long they took (median, 90th percentile), the same job
     /// by job, and the deliveries (releases made and published, deployments, their
@@ -5877,6 +5898,20 @@ fn main() -> ExitCode {
             &since,
             until.as_deref(),
             &rates,
+            json,
+            &paint,
+        ),
+        Command::Advise {
+            project,
+            branch,
+            json,
+            server,
+            token,
+        } => remote::advise(
+            &server,
+            token,
+            project.as_deref(),
+            branch.as_deref(),
             json,
             &paint,
         ),

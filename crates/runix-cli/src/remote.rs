@@ -2465,7 +2465,12 @@ pub fn pipelines(
         let state = match p.outcome {
             None if p.held => paint.wrap("33", "waits for an approval (a fork)"),
             None if p.paused => paint.wrap("33", "paused"),
-            None => "running".to_owned(),
+            None => p.left_ms.map_or("running".to_owned(), |ms| {
+                format!(
+                    "running, about {} left",
+                    runix_runner::efficiency::human(ms)
+                )
+            }),
             Some(Outcome::Passed) => paint.ok("passed"),
             Some(Outcome::Hybrid) => paint.wrap("35", "hybrid"),
             Some(Outcome::Failed) => paint.err("failed"),
@@ -3284,6 +3289,66 @@ pub fn schedules(
         println!("  {}", paint.dim(&format!("next {next} · {last}")));
     }
     ExitCode::SUCCESS
+}
+
+/// `runix advise`.
+pub fn advise(
+    server: &str,
+    token: Option<String>,
+    project: Option<&str>,
+    branch: Option<&str>,
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
+    use runix_runner::advice::{About, Advice};
+    use runix_runner::efficiency::human;
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let query: Vec<String> = [("project", project), ("branch", branch)]
+        .into_iter()
+        .filter_map(|(name, value)| Some(format!("{name}={}", protocol::encode(value?))))
+        .collect();
+    let path = if query.is_empty() {
+        protocol::ADVICE.to_owned()
+    } else {
+        format!("{}?{}", protocol::ADVICE, query.join("&"))
+    };
+    let answer = calls.get(&path);
+    if json {
+        return done(answer.and_then(print_json), paint);
+    }
+    let result = answer.and_then(parse::<Vec<Advice>>).map(|all| {
+        if all.is_empty() {
+            println!(
+                "{} nothing to say {}",
+                paint.ok("✓"),
+                paint.dim("(or too few runs yet to tell)")
+            );
+        }
+        for a in &all {
+            let mark = if a.about == About::Slower {
+                paint.err("▲")
+            } else {
+                paint.wrap("33", "→")
+            };
+            println!(
+                "{mark} {} {} {}",
+                paint.wrap("1", &a.of),
+                a.about.name(),
+                paint.dim(&format!(
+                    "· saves {}{} · {} · {}",
+                    human(a.saves_ms),
+                    if a.machine { " of machine time" } else { "" },
+                    a.repository,
+                    a.workflow
+                ))
+            );
+            println!("    {}", a.seen);
+            println!("    {}", paint.dim(&a.then));
+        }
+    });
+    done(result, paint)
 }
 
 /// Whether one of the alerts not over is critical.

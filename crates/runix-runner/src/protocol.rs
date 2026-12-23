@@ -1962,7 +1962,15 @@ pub struct PipelineView {
     /// `--approve-forks`): paused until someone with `approve` approves it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub held: bool,
+    /// How long it still has to go, in milliseconds, if its jobs take what they usually
+    /// do and find a machine at once; none when there is too little to tell from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_ms: Option<u64>,
 }
+
+/// `GET`: what would make the pipelines faster ([`crate::advice::Advice`]), what saves the
+/// most first; `?project=`, `branch=`.
+pub const ADVICE: &str = "/api/v1/advice";
 
 /// `GET`: the artifacts of every pipeline the token reaches, newest first, answer
 /// `Vec<ArtifactEntry>`; `?project=`, `branch=`, `name=` (of the pipeline), `artifact=`,

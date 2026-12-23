@@ -376,6 +376,9 @@ async fn beyond(
         | protocol::ORGANISATIONS
         | "/"
         | "/analytics"
+        // The advice on their pipelines only.
+        | protocol::ADVICE
+        | "/advice"
         | "/notifications"
         | protocol::NOTIFICATIONS => method == Method::GET || method == Method::HEAD,
         _ => false,
