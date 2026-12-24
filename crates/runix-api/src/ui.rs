@@ -1931,7 +1931,7 @@ pub(crate) async fn replay(
     let Some(who) = session(&server, &mut *server.inner.lock().await, &headers) else {
         return to_login();
     };
-    match crate::replay::start(&server, id, &Default::default(), &who).await {
+    match crate::replay::start(&server, id, &Default::default(), &who, None).await {
         Ok((new, _)) => Redirect::to(&format!("/pipelines/{new}")).into_response(),
         Err(_) => not_found("No such pipeline"),
     }

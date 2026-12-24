@@ -895,6 +895,12 @@ fn a_key_holds_for_every_request_that_changes_something() {
 }
 
 /// The request [`submit_with_key`] sends, as bytes.
+fn body_of(server: &str, key: &str) -> String {
+    let (status, body, replayed) = send_with_key(server, key, PATIENT).unwrap();
+    assert_eq!((status, replayed), (200, true), "{body}");
+    body
+}
+
 fn a_pipeline() -> Vec<u8> {
     serde_json::to_vec(&Submit {
         workflow: "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: echo built\n"
@@ -1019,29 +1025,38 @@ async fn a_request_begun_before_the_server_stopped_is_not_done_again() {
     };
     let db = runix_db::Db::connect(&postgres.url).await.unwrap();
     // What a server killed in the middle of the request left.
-    let mut request = Sha256::new();
-    request.update(format!("POST {}\n", protocol::PIPELINES));
-    request.update(a_pipeline());
+    let begun = |route: &str, body: &[u8]| -> [u8; 32] {
+        let mut request = Sha256::new();
+        request.update(format!("POST {route}\n"));
+        request.update(body);
+        request.finalize().into()
+    };
+    let cancel = "/api/v1/pipelines/1/cancel";
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    db.save_idempotent_answer(&runix_db::IdempotentAnswer {
-        caller: "server".into(),
-        key: "cut-1".into(),
-        request: request.finalize().into(),
-        status: None,
-        content_type: String::new(),
-        body: Vec::new(),
-        object: None,
-        created_at: now,
-    })
-    .await
-    .unwrap();
+    for (key, request) in [
+        ("cut-1", begun(cancel, b"{}")),
+        ("cut-2", begun(protocol::PIPELINES, &a_pipeline())),
+    ] {
+        db.save_idempotent_answer(&runix_db::IdempotentAnswer {
+            caller: "server".into(),
+            key: key.into(),
+            request,
+            status: None,
+            content_type: String::new(),
+            body: Vec::new(),
+            object: None,
+            created_at: now,
+        })
+        .await
+        .unwrap();
+    }
 
     let (address, server) = start_at("127.0.0.1:0", Some(&postgres.url));
     let url = format!("http://{address}");
-    let (status, body, replayed) = send_with_key(&url, "cut-1", PATIENT).unwrap();
+    let (status, body, replayed) = keyed(&url, "post", cancel, "cut-1", serde_json::json!({}));
     assert_eq!((status, replayed), (409, false), "{body}");
     assert!(
         body.contains("begun with the Idempotency-Key `cut-1` before the server stopped")
@@ -1051,9 +1066,9 @@ async fn a_request_begun_before_the_server_stopped_is_not_done_again() {
     assert_eq!(pipelines(&url), 0);
     // Another request with that key is still another request.
     assert_eq!(submit_with_key(&url, "cut-1", Some("other")).0, 422);
-    // Looked at, sent again with a new key: done.
-    let (status, body, _) = send_with_key(&url, "cut-2", PATIENT).unwrap();
-    assert_eq!(status, 200, "{body}");
+    // One that makes a pipeline: none is there with its key, it was not done. It is now.
+    let (status, body, replayed) = send_with_key(&url, "cut-2", PATIENT).unwrap();
+    assert_eq!((status, replayed), (200, false), "{body}");
     assert_eq!(pipelines(&url), 1);
     // A request refused leaves nothing of its key.
     let (status, body, _) = keyed(
@@ -1091,12 +1106,34 @@ async fn a_request_begun_before_the_server_stopped_is_not_done_again() {
         ]
     );
 
-    // The answer given again over a restart still says what it was on.
+    // The answer given again over a restart still says what it was on; so does the one that
+    // was not kept, of a pipeline made as its server was killed, and of a replay of it.
+    let first = body_of(&url, "cut-2");
+    let (status, replay, _) = keyed(
+        &url,
+        "post",
+        &protocol::replay(1),
+        "cut-3",
+        serde_json::json!({}),
+    );
+    assert_eq!(status, 201, "{replay}");
     drop(server);
+    postgres
+        .psql("UPDATE idempotent_answers SET status = NULL, body = '', object = NULL")
+        .unwrap();
     let (address, _server) = start_at("127.0.0.1:0", Some(&postgres.url));
     let url = format!("http://{address}");
-    let (status, _, replayed) = send_with_key(&url, "cut-2", PATIENT).unwrap();
-    assert_eq!((status, replayed), (200, true));
+    let (status, again, replayed) = keyed(
+        &url,
+        "post",
+        &protocol::replay(1),
+        "cut-3",
+        serde_json::json!({}),
+    );
+    assert_eq!((status, &again, replayed), (201, &replay, true));
+    let (status, again, replayed) = send_with_key(&url, "cut-2", PATIENT).unwrap();
+    assert_eq!((status, again, replayed), (200, first, true));
+    assert_eq!(pipelines(&url), 2);
     let last = trail(&url).pop().unwrap();
     assert_eq!(
         last,

@@ -155,7 +155,7 @@ pub(crate) fn make(request: &NewRelease, pipeline: &Pipeline) -> Result<Release,
                 id: planned.id.clone(),
                 result: result(&job.state),
                 agent: job.agent.clone(),
-                tools: job.tools.clone(),
+                tools: job.tools.to_vec(),
                 tests: runix_tests::summary(&job.tests),
             })
             .collect(),

@@ -709,7 +709,10 @@ keeps what the cache of each job decided (reused, from which run and from which
 machine, or what invalidated it), which `runix cache` reports over a period. Then,
 a job goes to the machine where it passed the fastest: the server keeps the last 5
 times of each job (repository, pipeline, job) on each machine, in the database, and
-takes their median. It never waits for such a machine while it is busy; a job no
+takes their median. It never waits for such a machine while it is busy, nor once it
+asks for no job any more: stopped as it waited for one, it is passed over after 3 seconds,
+well before it is taken to be offline (`mac-mini: asks for no job any more (stopped, or
+cut off from the server)`). A job no
 machine has run yet goes to the one that runs the fewest jobs for its capacity. The log
 of the job says why:
 `placed on mac-mini, which holds its cache: its result may be reused`, or `placed on
@@ -739,10 +742,11 @@ answer it gave (`Idempotent-Replayed: true`), refuses the key for another reques
 [the API](api.md); not where a secret is given or taken). `runix pipeline submit`
 sends a key of its own and, when the server cannot be reached, sends the same request
 again after 1 s, then 2 s, with that key. A client that goes away before its answer
-stops nothing: what it asked is done to its end. A server stopped in the middle of a
-request does not know, started again, whether it was done: it answers the same key with
-409 rather than do it twice, and `runix pipeline submit` says so; look at the pipelines,
-and submit it again if it is not there.
+stops nothing: what it asked is done to its end. A server killed as it takes a pipeline
+writes it whole, with that key, or not at all: started again, it answers with the
+pipeline it made, or makes it. For any other request it was stopped in the middle of, it
+does not know whether it was done: it answers the same key with 409 rather than do it
+twice; look at what is there before sending it again with a new key.
 
 What a job run on the machine itself (not in a container) can reach of its agent: it
 runs as the user of the agent, and reads the files that user reads. It is never given

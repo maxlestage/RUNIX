@@ -142,6 +142,7 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
         proposal: None,
         untold_status: false,
         untold_comment: false,
+        asked: Some(("ci".into(), "key-1".into())),
     };
     db.add_pipeline(&pipeline, &[job(JobState::Queued), job(JobState::Queued)])
         .await
@@ -327,6 +328,7 @@ async fn a_backup_of_an_earlier_version_is_restored() {
         proposal: None,
         untold_status: false,
         untold_comment: false,
+        asked: None,
     };
     from.add_pipeline(&pipeline, &[job(JobState::Queued)])
         .await
@@ -353,6 +355,8 @@ async fn a_backup_of_an_earlier_version_is_restored() {
         "proposal",
         "untold_status",
         "untold_comment",
+        "asked_by",
+        "asked_key",
     ] {
         assert!(row.as_object_mut().unwrap().remove(later).is_some());
     }
@@ -1093,6 +1097,7 @@ async fn the_log_of_a_job_that_ended_is_kept_compressed() {
         proposal: None,
         untold_status: false,
         untold_comment: false,
+        asked: None,
     };
     db.add_pipeline(&pipeline, &[job(JobState::Queued)])
         .await
@@ -1235,4 +1240,82 @@ async fn an_idempotency_key_is_kept_begun_then_answered_then_forgotten() {
     assert_eq!(db.idempotent_answers(0).await.unwrap(), [other]);
     db.forget_idempotent_keys("ci", &keys).await.unwrap();
     assert!(db.idempotent_answers(0).await.unwrap().is_empty());
+}
+
+/// Read some at a time, several at once: each pipeline once, in order, with what is its
+/// own, whatever the holes left by those forgotten.
+#[tokio::test]
+async fn pipelines_read_some_at_a_time_are_all_there_in_order() {
+    let Some(postgres) = database() else { return };
+    let db = Db::connect(&postgres.url).await.unwrap();
+    assert!(
+        db.read_pipelines()
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let workflow = runix_workflow::parse(
+        "jobs:\n  a:\n    runner: linux\n    steps:\n      - run: \"true\"\n",
+    )
+    .unwrap();
+    let plan = runix_workflow::plan(&workflow, &Context::default());
+    let mut ids = Vec::new();
+    for id in (1..=1100).filter(|id| id % 7 != 0) {
+        let pipeline = PipelineRow {
+            id,
+            source: Source {
+                repository: format!("https://example.org/{id}.git"),
+                revision: "0123abcd".into(),
+            },
+            plan: plan.clone(),
+            approve: Vec::new(),
+            branch: None,
+            tag: None,
+            replay_of: None,
+            rebuild: None,
+            paused: false,
+            held: false,
+            pull_request: None,
+            fork: false,
+            status_url: None,
+            comments_url: None,
+            workflow: None,
+            proven: None,
+            attested: None,
+            proposal: None,
+            untold_status: false,
+            untold_comment: false,
+            asked: None,
+        };
+        let row = JobRow {
+            agent: Some(format!("machine-{id}")),
+            ..job(JobState::Queued)
+        };
+        db.add_pipeline(&pipeline, &[row]).await.unwrap();
+        ids.push(id);
+    }
+    let mut reading = db.read_pipelines().await.unwrap();
+    let mut read = Vec::new();
+    while let Some(some) = reading.next().await.unwrap() {
+        assert!(some.len() <= 200, "{} at once", some.len());
+        read.extend(some);
+    }
+    assert_eq!(read.iter().map(|s| s.pipeline.id).collect::<Vec<_>>(), ids);
+    for stored in &read {
+        let id = stored.pipeline.id;
+        assert_eq!(
+            stored.pipeline.source.repository,
+            format!("https://example.org/{id}.git")
+        );
+        assert_eq!(stored.jobs.len(), 1);
+        assert_eq!(stored.jobs[0].0.agent, Some(format!("machine-{id}")));
+    }
+    // Left in the middle, nothing of it goes on.
+    let mut left = db.read_pipelines().await.unwrap();
+    assert_eq!(left.next().await.unwrap().unwrap().len(), 200);
+    drop(left);
+    assert_eq!(db.pipelines().await.unwrap(), read);
 }

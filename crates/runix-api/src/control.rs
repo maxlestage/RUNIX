@@ -174,7 +174,7 @@ fn requeue(pipeline: &mut Pipeline, job: usize, first: String, others: &str) {
         j.coverage = None;
         j.usage = None;
         j.cache = None;
-        j.tools.clear();
+        j.tools = Default::default();
         j.log.push(Line::now(
             Stream::Runix,
             if i == job {

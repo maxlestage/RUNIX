@@ -145,6 +145,7 @@ fn scheduler(size: &Size) -> Report {
         .map(|(i, profile)| runix_scheduler::Slot {
             profile,
             online: true,
+            away: false,
             running: i % 3,
             capacity: 4,
             taken: Default::default(),

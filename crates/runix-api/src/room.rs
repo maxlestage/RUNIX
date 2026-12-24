@@ -27,7 +27,7 @@ pub(crate) fn taken(agents: &[Agent], pipelines: &[Pipeline]) -> Vec<Taken> {
     }
     // Those that run: a server keeps the pipelines of years.
     let live = pipelines.iter().filter(|p| !p.done);
-    let plans: HashMap<u64, &Plan> = live.map(|p| (p.id, &p.plan)).collect();
+    let plans: HashMap<u64, &Plan> = live.map(|p| (p.id, &*p.plan)).collect();
     agents
         .iter()
         .map(|a| {
@@ -53,6 +53,7 @@ impl Agent {
         Slot {
             profile: &self.profile,
             online: self.online && !self.stopped && !sidelined,
+            away: self.asks.away(self.last_seen),
             running: self.running.len(),
             capacity: self.capacity,
             taken,

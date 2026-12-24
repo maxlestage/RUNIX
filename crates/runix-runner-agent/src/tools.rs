@@ -149,71 +149,70 @@ pub fn docker() -> Capability {
 
 /// Every capability of the machine, and its iOS simulators.
 pub fn detect(platform: &str) -> (Vec<Capability>, Vec<String>) {
-    let mut found = vec![
-        capability(
-            "git",
-            version("git", &["--version"]),
-            "git is not installed",
-        ),
-        docker(),
-        capability(
-            "cargo",
-            version("cargo", &["--version"]),
-            "cargo is not installed",
-        ),
-        capability(
-            "node",
-            version("node", &["--version"]),
-            "node is not installed",
-        ),
-        capability(
+    const TOOLS: [(&str, &str, &[&str], &str); 9] = [
+        ("git", "git", &["--version"], "git is not installed"),
+        ("cargo", "cargo", &["--version"], "cargo is not installed"),
+        ("node", "node", &["--version"], "node is not installed"),
+        (
             "python",
-            version("python3", &["--version"]),
+            "python3",
+            &["--version"],
             "python3 is not installed",
         ),
-        capability("go", version("go", &["version"]), "go is not installed"),
-        capability(
-            "java",
-            version("java", &["-version"]),
-            "java is not installed",
-        ),
-        capability(
+        ("go", "go", &["version"], "go is not installed"),
+        ("java", "java", &["-version"], "java is not installed"),
+        (
             "rythme",
-            version("rythme", &["--version"]),
+            "rythme",
+            &["--version"],
             "rythme is not installed",
         ),
-        capability(
-            "swift",
-            version("swift", &["--version"]),
-            "swift is not installed",
-        ),
-        capability(
+        ("swift", "swift", &["--version"], "swift is not installed"),
+        (
             "swiftpm",
-            version("swift", &["package", "--version"]),
+            "swift",
+            &["package", "--version"],
             "SwiftPM is not installed",
         ),
     ];
+    // All at once: on a machine that just started, each is read from a cold disk, and the
+    // agent registers when the slowest answered, not after all of them one by one.
+    let mut found: Vec<Capability> = std::thread::scope(|scope| {
+        let docker = scope.spawn(docker);
+        let tools = TOOLS.map(|(name, program, args, missing)| {
+            let looked = scope.spawn(move || version(program, args));
+            (name, looked, missing)
+        });
+        let mut found: Vec<Capability> = tools
+            .into_iter()
+            .map(|(name, looked, missing)| {
+                capability(name, looked.join().unwrap_or_default(), missing)
+            })
+            .collect();
+        if let Ok(docker) = docker.join() {
+            found.insert(1, docker);
+        }
+        found
+    });
     let mut simulators = Vec::new();
     if platform == "macos" {
         let xcode =
             output("xcodebuild", &["-version"]).map(|v| v.lines().collect::<Vec<_>>().join(" · "));
         let has_xcode = xcode.is_some();
-        let sdks = if has_xcode {
-            output("xcodebuild", &["-showsdks"])
-                .map(|t| sdks(&t))
+        let of_xcode = |program: &'static str, args: &'static [&'static str]| {
+            has_xcode
+                .then(|| output(program, args))
+                .flatten()
                 .unwrap_or_default()
-        } else {
-            Vec::new()
         };
-        let devices = if has_xcode {
-            output(
+        let (sdks, devices) = std::thread::scope(|scope| {
+            let listed = scope.spawn(|| of_xcode("xcodebuild", &["-showsdks"]));
+            let devices = of_xcode(
                 "xcrun",
                 &["simctl", "list", "devices", "available", "--json"],
-            )
-            .unwrap_or_default()
-        } else {
-            String::new()
-        };
+            );
+            (sdks(&listed.join().unwrap_or_default()), devices)
+        });
         simulators = ios_simulators(&devices);
         let with_xcode = |what: &str| {
             has_xcode.then(|| format!("{what} with {}", xcode.clone().unwrap_or_default()))

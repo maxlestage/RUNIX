@@ -390,6 +390,7 @@ async fn pushed(server: &Shared, push: Pushed) -> Response {
         );
     };
     let origin = Origin {
+        asked: None,
         status_url: push.status_url,
         fallback: push.default_branch,
         ..Origin::default()
@@ -600,6 +601,7 @@ async fn proposed(server: &Shared, pr: Proposed) -> Response {
     };
     let paths = changes.as_ref().map(crate::changes::Changes::paths);
     let origin = Origin {
+        asked: None,
         pull_request: Some(pr.number),
         fallback: Some(pr.target.clone()),
         fork: pr.fork,
