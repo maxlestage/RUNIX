@@ -195,10 +195,16 @@ target/release/runix-site          # http://localhost:3000 (PORT para cambiarlo)
 Las comprobaciones, las de la CI:
 
 ```sh
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo clippy --lib --target wasm32-unknown-unknown -- -D warnings
-cargo test
+python3 tools/check.py --changed   # los crates cambiados desde origin/dev, y los que los usan
+python3 tools/check.py             # todos
+```
+
+Las herramientas del proyecto están en Python (3.11 o posterior, nada que instalar; Docker para los tests que lo piden), la plataforma en Rust. `check.py` ejecuta el formato, Clippy, todos los tests y `runix validate`, dice lo que esta máquina no puede comprobar, y no cambia nada. Otras dos, con un servidor y un PostgreSQL propios:
+
+```sh
+python3 tools/bench.py             # arranque, memoria y respuestas de un servidor con años de historial
+python3 tools/chaos.py jobs        # servidor y base de datos caídos durante cientos de jobs: ninguno perdido
+python3 tools/chaos.py submit      # servidor caído mientras recibe pipelines: cada uno está una vez
 ```
 
 Donde la máquina no deja a los tests cortar la red de un job con un namespace propio (sin root), los tests de aislamiento lo dicen y se detienen; la CI los vuelve a ejecutar como root con `RUNIX_REQUIRE_ISOLATION=1`, donde un test que se detendría falla.

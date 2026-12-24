@@ -220,10 +220,16 @@ cargo run
 Checks, the ones the CI runs:
 
 ```sh
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo clippy --lib --target wasm32-unknown-unknown -- -D warnings
-cargo test
+python3 tools/check.py --changed   # the crates changed since origin/dev, and those that use them
+python3 tools/check.py             # all of them
+```
+
+The tools of the project are in Python (3.11 or later, nothing to install; Docker for the tests that need it), the platform in Rust. `check.py` runs formatting, Clippy, every test and `runix validate`, says what this machine cannot check, and changes nothing. Two more, on a server and a PostgreSQL of their own:
+
+```sh
+python3 tools/bench.py             # the start, the memory and the answers of a server with years of history
+python3 tools/chaos.py jobs        # server and database killed as hundreds of jobs run: none lost
+python3 tools/chaos.py submit      # server killed as it takes pipelines: each there once
 ```
 
 Where the machine does not let the tests cut the network of a job by a namespace of its own (not as root), the tests of isolation say so and stop; the CI runs them again as root with `RUNIX_REQUIRE_ISOLATION=1`, where a test that would stop fails instead.

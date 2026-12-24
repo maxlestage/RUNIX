@@ -6,3 +6,4 @@
 /.runix/cache
 /.runix/benchmarks
 /runix-data
+__pycache__/
