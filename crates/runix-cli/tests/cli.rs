@@ -6107,9 +6107,10 @@ fn a_job_kept_apart_reaches_nothing_of_its_machine() {
     }
     assert!(!open.contains("kept apart"), "{open}");
     // And what it writes in the temporary folder is left on the machine.
-    let scratch = std::env::temp_dir().join("runix-scratch-of-the-hostile-job.txt");
+    // The one the job names, wherever the tests have theirs.
+    let scratch = Path::new("/tmp/runix-scratch-of-the-hostile-job.txt");
     assert!(scratch.exists());
-    std::fs::remove_file(&scratch).unwrap();
+    std::fs::remove_file(scratch).unwrap();
 
     // Kept apart: none of them, by any way; its own processes only; and it built.
     let apart = match run(2, &["--isolate"]) {
