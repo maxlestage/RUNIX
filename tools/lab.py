@@ -110,7 +110,9 @@ class Lab:
         started = time.monotonic()
         with open(self.folder / "server.log", "a") as log:
             data = ["--data", str(self.folder / "data")]
-            self.server = self.child(["server", "--listen", f"127.0.0.1:{self.port}", *data], stdout=log, stderr=log)
+            # No limit of requests: the wait after a refusal would be measured, not the server.
+            where = ["--listen", f"127.0.0.1:{self.port}", "--rate-limit", "0"]
+            self.server = self.child(["server", *where, *data], stdout=log, stderr=log)
         while True:
             try:
                 self.ask("/health")
@@ -150,16 +152,10 @@ class Lab:
         return subprocess.run(args, env=self.env, cwd=self.app, capture_output=True, text=True, timeout=300)
 
     def ask(self, path: str) -> bytes:
-        """What the server answers; again a little later when it says it is asked too much."""
+        """What the server answers."""
         request = urllib.request.Request(self.url + path, headers={"Authorization": f"Bearer {TOKEN}"})
-        while True:
-            try:
-                with self.http.open(request, timeout=60) as answer:
-                    return answer.read()
-            except urllib.error.HTTPError as refused:
-                if refused.code != 429:
-                    raise
-                time.sleep(0.3)
+        with self.http.open(request, timeout=60) as answer:
+            return answer.read()
 
     def pipeline(self, number: int) -> dict:
         return json.loads(self.ask(f"/api/v1/pipelines/{number}"))
