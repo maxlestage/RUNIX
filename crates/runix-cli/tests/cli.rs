@@ -5703,6 +5703,85 @@ fn a_submit_begun_before_the_server_stopped_says_what_is_not_known() {
     );
 }
 
+/// The pipelines of years: a list longer than what is read of an answer by default. Cut on
+/// the way, it is said, and never shown as if there were none.
+#[test]
+fn a_list_of_years_is_read_whole_or_said_to_be_cut() {
+    use std::io::{BufRead, Write};
+    let dir = folder("years");
+    let one = serde_json::json!({
+        "id": 1,
+        "name": "main",
+        "source": { "repository": "https://github.com/acme/app.git", "revision": "a".repeat(9000) },
+        "branch": "main",
+        "outcome": "Passed",
+        "jobs": [],
+    });
+    let years = serde_json::to_string(&vec![one; 1300]).unwrap();
+    assert!(years.len() > 11 << 20);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let served = std::thread::spawn(move || {
+        let mut asked = Vec::new();
+        // Whole for the first two, half of it for the last two.
+        for sent in [years.len(), years.len(), years.len() / 2, years.len() / 2] {
+            let (socket, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            asked.push(line.clone());
+            while line.len() > 2 {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Total-Count: 1300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                years.len()
+            );
+            reader.get_mut().write_all(head.as_bytes()).unwrap();
+            let _ = reader.get_mut().write_all(&years.as_bytes()[..sent]);
+        }
+        asked
+    });
+    let run = |args: &[&str]| {
+        let out = bin()
+            .args(args)
+            .args(["--server", &server])
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", "a-token-0123456789")
+            .output()
+            .unwrap();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+    let list = ["pipeline", "list"];
+    let report = ["efficiency", "--since", "7d", "--json"];
+    let (code, out, err) = run(&list);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.contains("1300 pipelines"),
+        "{}",
+        &out[out.len() - 200..]
+    );
+    let (code, _, err) = run(&report);
+    assert_eq!(code, Some(0), "{err}");
+    for cut in [&list[..], &report[..]] {
+        let (code, out, err) = run(cut);
+        assert_eq!(code, Some(1), "{out}{err}");
+        assert!(err.contains("the answer of the server was cut"), "{err}");
+    }
+    // A report asks for what it looks at, and no more.
+    let asked = served.join().unwrap();
+    assert!(
+        asked[0].starts_with("GET /api/v1/pipelines HTTP"),
+        "{asked:?}"
+    );
+    assert!(
+        asked[1].starts_with("GET /api/v1/pipelines?since="),
+        "{asked:?}"
+    );
+}
+
 #[test]
 fn the_artifact_store_is_reconciled_with_what_the_database_references() {
     use std::io::BufRead;
@@ -6107,9 +6186,10 @@ fn a_job_kept_apart_reaches_nothing_of_its_machine() {
     }
     assert!(!open.contains("kept apart"), "{open}");
     // And what it writes in the temporary folder is left on the machine.
-    let scratch = std::env::temp_dir().join("runix-scratch-of-the-hostile-job.txt");
+    // The one the job names, wherever the tests have theirs.
+    let scratch = Path::new("/tmp/runix-scratch-of-the-hostile-job.txt");
     assert!(scratch.exists());
-    std::fs::remove_file(&scratch).unwrap();
+    std::fs::remove_file(scratch).unwrap();
 
     // Kept apart: none of them, by any way; its own processes only; and it built.
     let apart = match run(2, &["--isolate"]) {

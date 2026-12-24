@@ -632,11 +632,12 @@ fn a_job_that_never_reached_its_agent_is_given_again_as_soon_as_it_asks() {
 /// is not run a second time unless its `retry` says so.
 #[test]
 fn a_job_its_agent_said_it_has_is_not_run_twice() {
-    let server = start("confirmed", Duration::from_secs(3));
+    let server = start("confirmed", Duration::from_secs(6));
     let quiet = client(&server, "quiet", 1);
-    let waiting = wait(&quiet);
+    // There as it asks: its wait is cut to half of what an agent may say nothing, and a
+    // machine that is slow to submit would be after it.
     let id = submit(&server, &job("a", ""));
-    let given = waiting.job("submitted");
+    let given = quiet.next_within(WAIT).unwrap().expect("submitted");
     quiet.heartbeat(vec![given.task], None).unwrap();
     let other = client(&server, "other", 1);
     let began = Instant::now();

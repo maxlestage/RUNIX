@@ -5056,20 +5056,79 @@ async fn pipelines(
                 p.branch.as_deref(),
                 &p.plan.name,
                 || pages::state(outcome(p), p.paused),
-            )
+            ) && listed.recent(|| over_at(p))
         })
         .collect();
     let (page, headers) = listed.page(protocol::PIPELINES, kept);
+    // The pipelines of years, a lot at a time: nobody waits for all of them.
+    if listed.whole() && page.len() > pages::MOST {
+        let ids = page.iter().map(|p| p.id).collect();
+        drop(inner);
+        let json = [(axum::http::header::CONTENT_TYPE, "application/json")];
+        return (headers, json, by_lots(server, ids)).into_response();
+    }
     // Only those of the page; and nobody waits while they are written out.
-    let page: Vec<PipelineView> = page
-        .into_iter()
-        .map(|p| PipelineView {
-            left_ms: advice::left(&inner, p),
-            ..view(p)
-        })
-        .collect();
+    let page: Vec<PipelineView> = page.into_iter().map(|p| seen(&inner, p)).collect();
     drop(inner);
     (headers, Json(page)).into_response()
+}
+
+/// A pipeline as the lists of the API show it.
+fn seen(inner: &Inner, p: &Pipeline) -> PipelineView {
+    PipelineView {
+        left_ms: advice::left(inner, p),
+        ..view(p)
+    }
+}
+
+/// When the last job of a pipeline ended (milliseconds since 1970); none when one has yet
+/// to end, or none ever ran.
+fn over_at(p: &Pipeline) -> Option<u64> {
+    let ended = p.jobs.iter().filter_map(|j| j.ended).max();
+    ended.filter(|_| p.done).map(epoch_millis)
+}
+
+/// The pipelines `ids` as one JSON list, [`pages::MOST`] at a time: each lot is looked at
+/// under the lock of the server, as it is by then, and written out without it.
+fn by_lots(server: Shared, ids: Vec<u64>) -> axum::body::Body {
+    let lots = futures_util::stream::unfold(
+        (server, ids, Some(0), false),
+        |(server, ids, from, mut begun)| async move {
+            // None once the last lot is given.
+            let from: usize = from?;
+            let to = (from + pages::MOST).min(ids.len());
+            let lot: Vec<PipelineView> = {
+                let inner = server.inner.lock().await;
+                let all = &inner.pipelines;
+                ids[from..to]
+                    .iter()
+                    // In the order of their ids, as they were made.
+                    .filter_map(|id| all.binary_search_by_key(id, |p| p.id).ok())
+                    .map(|at| seen(&inner, &all[at]))
+                    .collect()
+            };
+            let mut text = Vec::new();
+            if from == 0 {
+                text.push(b'[');
+            }
+            for view in &lot {
+                if std::mem::replace(&mut begun, true) {
+                    text.push(b',');
+                }
+                if let Err(e) = serde_json::to_writer(&mut text, view) {
+                    // Cut there: its client does not take it for the whole list.
+                    return Some((Err(std::io::Error::from(e)), (server, ids, None, begun)));
+                }
+            }
+            let next = (to < ids.len()).then_some(to);
+            if next.is_none() {
+                text.push(b']');
+            }
+            let lot = axum::body::Bytes::from(text);
+            Some((Ok(lot), (server, ids, next, begun)))
+        },
+    );
+    axum::body::Body::from_stream(lots)
 }
 
 /// `GET /api/v1/artifacts`: the artifacts of the pipelines the token reaches, the

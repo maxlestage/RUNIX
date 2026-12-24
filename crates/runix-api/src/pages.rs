@@ -1,5 +1,5 @@
 //! Filtering and pagination of a list of the API (spec §18): `GET /api/v1/pipelines`
-//! narrowed by `?project=`, `branch=`, `name=`, `state=` (and `GET /api/v1/artifacts`,
+//! narrowed by `?project=`, `branch=`, `name=`, `state=`, `since=` (and `GET /api/v1/artifacts`,
 //! by `artifact=` too), and cut into pages by
 //! `?page=` and `per_page=`. The number of what the filters keep is said in
 //! `X-Total-Count`, and the pages around in a `Link` header (`first`, `prev`, `next`,
@@ -37,6 +37,8 @@ pub(crate) struct Listed {
     name: Option<String>,
     /// One of [`STATES`].
     state: Option<String>,
+    /// Milliseconds since 1970: not the pipelines that were over before.
+    since: Option<u64>,
     /// The name of an artifact (`GET /api/v1/artifacts`).
     artifact: Option<String>,
     /// From 1.
@@ -94,6 +96,18 @@ impl Listed {
             && self.state.as_deref().is_none_or(|s| s == state())
     }
 
+    /// Whether a pipeline is kept by `?since=`: `over`, when its last job ended if none is
+    /// left to end.
+    pub(crate) fn recent(&self, over: impl FnOnce() -> Option<u64>) -> bool {
+        self.since
+            .is_none_or(|since| over().is_none_or(|over| over >= since))
+    }
+
+    /// Whether the whole list is asked for, not a page of it.
+    pub(crate) fn whole(&self) -> bool {
+        self.page.is_none() && self.per_page.is_none()
+    }
+
     /// Whether an artifact of that name is kept by `?artifact=`.
     pub(crate) fn keeps_artifact(&self, name: &str) -> bool {
         self.artifact.as_deref().is_none_or(|a| a == name)
@@ -104,7 +118,7 @@ impl Listed {
     pub(crate) fn page<T>(&self, path: &str, mut all: Vec<T>) -> (Vec<T>, HeaderMap) {
         let mut headers = HeaderMap::new();
         headers.insert("x-total-count", HeaderValue::from(all.len()));
-        if self.page.is_none() && self.per_page.is_none() {
+        if self.whole() {
             return (all, headers);
         }
         let per_page = self.per_page.unwrap_or(DEFAULT);
@@ -125,6 +139,9 @@ impl Listed {
                 if let Some(v) = value {
                     query.push(format!("{key}={}", encode(v)));
                 }
+            }
+            if let Some(since) = self.since {
+                query.push(format!("since={since}"));
             }
             query.push(format!("page={n}"));
             query.push(format!("per_page={per_page}"));
