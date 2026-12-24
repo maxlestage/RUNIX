@@ -1069,6 +1069,17 @@ fn http() -> ureq::Agent {
         .into()
 }
 
+/// An answer read whole, however long: the pipelines of years are more than the 10 MB
+/// read by default. Cut on the way, it is said, and never taken for an answer.
+fn whole(answer: &mut ureq::http::Response<ureq::Body>) -> Result<String, String> {
+    answer
+        .body_mut()
+        .with_config()
+        .limit(1 << 30)
+        .read_to_string()
+        .map_err(|e| format!("the answer of the server was cut: {e}"))
+}
+
 /// What a server is asked again and again, by who waits for the end of something.
 struct Waiting<'a> {
     server: &'a str,
@@ -1521,7 +1532,7 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
                         r.body_mut().read_to_string().unwrap_or_default()
                     ));
                 }
-                let text = r.body_mut().read_to_string().map_err(|e| e.to_string())?;
+                let text = whole(&mut r)?;
                 let value: serde_json::Value =
                     serde_json::from_str(&text).map_err(|e| e.to_string())?;
                 if json {
@@ -2667,7 +2678,13 @@ fn listed(
         .get("x-total-count")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse().ok());
-    let text = response.body_mut().read_to_string().unwrap_or_default();
+    let text = match whole(&mut response) {
+        Ok(text) => text,
+        Err(why) => {
+            eprintln!("{} {why}", paint.err("✗"));
+            return None;
+        }
+    };
     if !(200..300).contains(&code) {
         eprintln!("{} refused ({code}): {text}", paint.err("✗"));
         return None;
@@ -3879,7 +3896,7 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
         |r: Result<ureq::http::Response<ureq::Body>, ureq::Error>| -> Result<String, String> {
             let mut r = r.map_err(|e| format!("cannot reach {server}: {e}"))?;
             let code = r.status().as_u16();
-            let text = r.body_mut().read_to_string().unwrap_or_default();
+            let text = whole(&mut r)?;
             if (200..300).contains(&code) {
                 Ok(text)
             } else {
@@ -4317,7 +4334,7 @@ impl Calls {
     ) -> Result<String, String> {
         let mut r = r.map_err(|e| format!("cannot reach {}: {e}", self.server))?;
         let code = r.status().as_u16();
-        let text = r.body_mut().read_to_string().unwrap_or_default();
+        let text = whole(&mut r)?;
         if (200..300).contains(&code) {
             Ok(text)
         } else {
@@ -4332,6 +4349,14 @@ impl Calls {
                 .header("Authorization", &self.auth)
                 .call(),
         )
+    }
+
+    /// The pipelines not over before `since` (seconds since 1970): what a report of the
+    /// time after it looks at. A server that does not know `since=` gives them all.
+    fn pipelines_since(&self, since: u64) -> Result<Vec<PipelineView>, String> {
+        let since = since.saturating_mul(1000);
+        self.get(&format!("{}?since={since}", protocol::PIPELINES))
+            .and_then(parse)
     }
 
     /// [`Calls::get`] of what the server takes as long as it needs to answer: it only has
@@ -6872,9 +6897,7 @@ pub fn efficiency(
                 Ok((name.trim().to_owned(), value))
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let pipelines = calls
-            .get(protocol::PIPELINES)
-            .and_then(parse::<Vec<PipelineView>>)?;
+        let pipelines = calls.pipelines_since(since)?;
         let r = report(&pipelines, since * 1000, until * 1000);
         let cost = |busy_ms: u64, runner: &str| {
             rate(&rates, runner).map(|per_minute| busy_ms as f64 / 60_000.0 * per_minute)
@@ -7076,9 +7099,8 @@ pub fn analytics(
                 }
             },
         };
-        let pipelines = calls
-            .get(protocol::PIPELINES)
-            .and_then(parse::<Vec<PipelineView>>)?;
+        let first = against.as_ref().map_or(since, |(s, ..)| since.min(*s));
+        let pipelines = calls.pipelines_since(first)?;
         let releases = calls
             .get(protocol::RELEASES)
             .and_then(parse::<Vec<protocol::Release>>)?;
@@ -7487,9 +7509,7 @@ pub fn cache(
         if until <= since {
             return Err("--until is not after --since".into());
         }
-        let pipelines = calls
-            .get(protocol::PIPELINES)
-            .and_then(parse::<Vec<PipelineView>>)?;
+        let pipelines = calls.pipelines_since(since)?;
         let r = report(&pipelines, since * 1000, until * 1000);
         if json {
             println!("{}", serde_json::to_string(&r).map_err(|e| e.to_string())?);

@@ -1,4 +1,4 @@
-//! `GET /api/v1/pipelines` filtered (`project`, `branch`, `name`, `state`) and cut into
+//! `GET /api/v1/pipelines` filtered (`project`, `branch`, `name`, `state`, `since`) and cut into
 //! pages (`page`, `per_page`), with `X-Total-Count` and a `Link` header, on a real server.
 
 use std::time::Duration;
@@ -9,7 +9,11 @@ use serde_json::{Value, json};
 const OWNER: &str = "pages-owner-token-0123456789";
 
 fn serve() -> String {
-    let data = std::env::temp_dir().join(format!("runix-pages-{}", std::process::id()));
+    serve_as("filtered")
+}
+
+fn serve_as(name: &str) -> String {
+    let data = std::env::temp_dir().join(format!("runix-pages-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data);
     let config = runix_api::Config {
         tokens: vec![OWNER.to_owned()],
@@ -241,4 +245,63 @@ fn the_pipelines_are_filtered_and_cut_into_pages() {
     assert_eq!(mine.ids(), [ids[2]]);
     assert_eq!(mine.total.as_deref(), Some("2"));
     assert!(list(&server, &token, "?project=acme/app").ids().is_empty());
+}
+
+#[test]
+fn the_whole_list_is_every_pipeline_once_and_since_leaves_out_what_was_over() {
+    let server = serve_as("whole");
+    let submit = |n: usize| {
+        let answer = post(
+            &server,
+            OWNER,
+            protocol::PIPELINES,
+            &json!({
+                "workflow": "pipeline:\n  name: ci\n  jobs:\n    build:\n      runner: linux\n      steps: [{ run: 'true' }]\n",
+                "source": { "repository": "https://github.com/acme/app.git", "revision": format!("{n:040x}") },
+            }),
+        );
+        answer["pipeline"].as_u64().unwrap()
+    };
+    // More than two lots, and less than three.
+    let ids: Vec<u64> = (0..230).map(submit).collect();
+    let all = list(&server, OWNER, "");
+    assert_eq!(all.ids(), ids);
+    assert_eq!(all.total.as_deref(), Some("230"));
+    assert_eq!(all.link, None);
+    // As the pages say each of them.
+    let page = list(&server, OWNER, "?per_page=100&page=2");
+    let of = |a: &Answer| serde_json::from_str::<Vec<Value>>(&a.body).unwrap();
+    assert_eq!(of(&all)[100..200], of(&page));
+    // One more than a lot, then a lot exactly.
+    for n in [101, 100] {
+        for id in &list(&server, OWNER, "?state=running").ids()[n..] {
+            post(
+                &server,
+                OWNER,
+                &format!("{}/{id}/cancel", protocol::PIPELINES),
+                &json!({}),
+            );
+        }
+        assert_eq!(list(&server, OWNER, "?state=running").ids(), ids[..n]);
+    }
+
+    // Over before, they are left out; those that still run are there whatever they are asked.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert_eq!(list(&server, OWNER, "?since=0").ids(), ids);
+    let later = now + 3_600_000;
+    let recent = list(&server, OWNER, &format!("?since={later}"));
+    assert_eq!(recent.ids(), ids[..100]);
+    assert_eq!(recent.total.as_deref(), Some("100"));
+    let page = list(&server, OWNER, &format!("?since={later}&per_page=10"));
+    assert_eq!(page.ids(), ids[..10]);
+    let next = format!("since={later}&page=2&per_page=10>; rel=\"next\"");
+    assert!(
+        page.link.as_ref().is_some_and(|l| l.contains(&next)),
+        "{:?}",
+        page.link
+    );
+    assert_eq!(list(&server, OWNER, "?since=yesterday").code, 400);
 }
