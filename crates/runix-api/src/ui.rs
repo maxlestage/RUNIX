@@ -2929,65 +2929,6 @@ pub(crate) async fn job(
     page(StatusCode::OK, &planned.id, running, true, &body)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn text_is_escaped() {
-        assert_eq!(
-            esc("<script>alert('x') & \"y\"</script>"),
-            "&lt;script&gt;alert(&#39;x&#39;) &amp; &quot;y&quot;&lt;/script&gt;"
-        );
-    }
-
-    #[test]
-    fn ansi_colours_become_classes_and_other_sequences_go() {
-        assert_eq!(
-            ansi("\u{1b}[1;31merror\u{1b}[0m: <bad>"),
-            "<span class=\"f1 a-b\">error</span>: &lt;bad&gt;"
-        );
-        // Bright, 256 colours among the first 16, a background, a true colour left out.
-        assert_eq!(
-            ansi(
-                "\u{1b}[92mok\u{1b}[39m \u{1b}[38;5;4mblue\u{1b}[0m \u{1b}[44mbg\u{1b}[49m \u{1b}[38;2;1;2;3mrgb"
-            ),
-            "<span class=\"f10\">ok</span> <span class=\"f4\">blue</span> <span class=\"g4\">bg</span> rgb"
-        );
-        // A cursor move, a title (OSC) and a lone reset are left out.
-        assert_eq!(ansi("\u{1b}[2K\u{1b}]0;title\u{7}done\u{1b}[m"), "done");
-        assert_eq!(
-            plain("\u{1b}[1;31merror\u{1b}[0m \u{1b}]8;;http://x\u{1b}\\link"),
-            "error link"
-        );
-    }
-
-    #[test]
-    fn a_search_is_marked_whatever_its_case() {
-        assert_eq!(
-            marked("Error: an ERROR <here>", "error"),
-            "<mark>Error</mark>: an <mark>ERROR</mark> &lt;here&gt;"
-        );
-        assert_eq!(marked("nothing", "error"), "nothing");
-        assert_eq!(url_encode("a b&c/é"), "a%20b%26c%2F%C3%A9");
-    }
-
-    #[test]
-    fn the_session_cookie_is_found_among_others() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::COOKIE,
-            HeaderValue::from_static("a=1; runix_session=abc; b=2"),
-        );
-        assert_eq!(cookie(&headers), Some("abc"));
-        headers.insert(
-            header::COOKIE,
-            HeaderValue::from_static("runix_sessionx=no"),
-        );
-        assert_eq!(cookie(&headers), None);
-    }
-}
-
 /// `?since=30d`: the period of the analytics, back from now.
 #[derive(serde::Deserialize, Default)]
 pub(crate) struct Period {
@@ -3078,7 +3019,7 @@ impl Day {
 
     fn hit_rate(&self) -> Option<f64> {
         let all = self.hits + self.misses;
-        (all > 0).then(|| self.hits as f64 * 100.0 / all as f64)
+        (all > 0).then_some(self.hits as f64 * 100.0 / all as f64)
     }
 }
 
@@ -3865,4 +3806,63 @@ fn chart(
         esc(ends.0),
         esc(ends.1)
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_is_escaped() {
+        assert_eq!(
+            esc("<script>alert('x') & \"y\"</script>"),
+            "&lt;script&gt;alert(&#39;x&#39;) &amp; &quot;y&quot;&lt;/script&gt;"
+        );
+    }
+
+    #[test]
+    fn ansi_colours_become_classes_and_other_sequences_go() {
+        assert_eq!(
+            ansi("\u{1b}[1;31merror\u{1b}[0m: <bad>"),
+            "<span class=\"f1 a-b\">error</span>: &lt;bad&gt;"
+        );
+        // Bright, 256 colours among the first 16, a background, a true colour left out.
+        assert_eq!(
+            ansi(
+                "\u{1b}[92mok\u{1b}[39m \u{1b}[38;5;4mblue\u{1b}[0m \u{1b}[44mbg\u{1b}[49m \u{1b}[38;2;1;2;3mrgb"
+            ),
+            "<span class=\"f10\">ok</span> <span class=\"f4\">blue</span> <span class=\"g4\">bg</span> rgb"
+        );
+        // A cursor move, a title (OSC) and a lone reset are left out.
+        assert_eq!(ansi("\u{1b}[2K\u{1b}]0;title\u{7}done\u{1b}[m"), "done");
+        assert_eq!(
+            plain("\u{1b}[1;31merror\u{1b}[0m \u{1b}]8;;http://x\u{1b}\\link"),
+            "error link"
+        );
+    }
+
+    #[test]
+    fn a_search_is_marked_whatever_its_case() {
+        assert_eq!(
+            marked("Error: an ERROR <here>", "error"),
+            "<mark>Error</mark>: an <mark>ERROR</mark> &lt;here&gt;"
+        );
+        assert_eq!(marked("nothing", "error"), "nothing");
+        assert_eq!(url_encode("a b&c/é"), "a%20b%26c%2F%C3%A9");
+    }
+
+    #[test]
+    fn the_session_cookie_is_found_among_others() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("a=1; runix_session=abc; b=2"),
+        );
+        assert_eq!(cookie(&headers), Some("abc"));
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("runix_sessionx=no"),
+        );
+        assert_eq!(cookie(&headers), None);
+    }
 }
