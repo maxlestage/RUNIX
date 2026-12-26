@@ -166,6 +166,22 @@ def environment() -> tuple[dict[str, str], list[str]]:
     return env, missing
 
 
+def behind(said: str) -> str | None:
+    """From what `rustup check` said: the version of Rust the CI has and this machine has not."""
+    for line in said.splitlines():
+        if line.startswith("stable") and "update available" in line.lower() and "->" in line:
+            return line.split("->")[1].split()[0]
+    return None
+
+
+def newer_rust() -> str | None:
+    """The same, asked; none too without rustup or without a network."""
+    try:
+        return behind(subprocess.run(["rustup", "check"], cwd=ROOT, capture_output=True, text=True, timeout=15).stdout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
 def main() -> int:
     asked = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     asked.add_argument("--changed", nargs="?", const="origin/dev", metavar="SINCE", help="only what changed since a commit (origin/dev), and what uses it")
@@ -192,6 +208,8 @@ def main() -> int:
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
     env, missing = environment()
+    if chosen and (newer := newer_rust()):
+        missing.append(f"what Rust {newer} refuses, which the CI has (rustup update stable)")
     started = time.monotonic()
     wrong: list[str] = []
 

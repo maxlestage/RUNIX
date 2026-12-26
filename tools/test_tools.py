@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest import mock
 
 from chaos import said
-from check import counted, crowded, order, packages, sweep, touched
+from check import behind, counted, crowded, order, packages, sweep, touched
 from lab import tiny_jobs
 
 
@@ -55,6 +55,13 @@ class Tools(unittest.TestCase):
         for free, told in ((2.1e9, True), (30e9, False)):
             with mock.patch("shutil.disk_usage", return_value=mock.Mock(free=free)):
                 self.assertEqual(crowded(Path("/")) is not None, told)
+
+    def test_a_newer_rust_is_said(self) -> None:
+        old = "nightly-x - Update available : 1.2.0-nightly (a 2026-01-01) -> 1.3.0-nightly (b 2026-02-01)\n"
+        new = "stable-x86_64-unknown-linux-gnu - Update available : 1.100.1 (20ddd0171 2026-11-25) -> 1.101.0 (4fe83d837 2026-12-22)\n"
+        self.assertEqual(behind(old + new), "1.101.0")
+        self.assertEqual(behind(new.replace("Update available :", "update available:")), "1.101.0")
+        self.assertIsNone(behind(old + "stable-x86_64-unknown-linux-gnu - up to date: 1.101.0 (4fe83d837 2026-12-22)\n"))
 
     def test_what_the_tests_left_is_removed(self) -> None:
         left = Path(tempfile.mkdtemp())
