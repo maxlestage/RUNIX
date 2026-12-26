@@ -20,6 +20,7 @@ mod inside;
 pub mod leftovers;
 pub mod pieces;
 mod process;
+pub mod rule;
 
 /// How a command of the agent itself is run.
 pub use process::{End, run_quietly, run_read};
@@ -38,8 +39,10 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use runix_workflow::{Action, Context, Execution, Plan, PlannedJob, RetryReason, Skip, When};
+use runix_workflow::{Action, Context, Execution, Plan, PlannedJob, RetryReason, When};
 use sha2::{Digest, Sha256};
+
+use rule::Fate;
 
 /// Where the runs, their logs and their artifacts are kept, inside the project.
 pub const RUNS_DIR: &str = ".runix/runs";
@@ -447,7 +450,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                 if results[i].is_some() || handed[i] {
                     continue;
                 }
-                let decided = decide(job, &results, plan, options, docker.as_ref());
+                let decided = decide(i, &results, plan, options, docker.as_ref());
                 if let Some(status) = decided {
                     let result = JobResult {
                         id: job.id.clone(),
@@ -513,7 +516,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
             if running >= options.parallel.max(1) {
                 break;
             }
-            if results[i].is_some() || handed[i] || !ready(job, &results, plan) {
+            if results[i].is_some() || handed[i] || fate(plan, i, &results) != Fate::Ready {
                 continue;
             }
             handed[i] = true;
@@ -619,49 +622,24 @@ pub fn history(project: &Path) -> Vec<Report> {
         .collect()
 }
 
-/// Every job it waits for has passed (or is simulated).
-fn ready(job: &PlannedJob, results: &[Option<JobResult>], plan: &Plan) -> bool {
-    job.skip.is_none()
-        && job.needs.iter().all(|&n| {
-            results[n]
-                .as_ref()
-                .is_some_and(|r| r.status.lets_through_as(plan.jobs[n].allow_failure))
-        })
+fn fate(plan: &Plan, i: usize, results: &[Option<JobResult>]) -> Fate {
+    rule::fate(plan, i, |n| results[n].as_ref().map(|r| &r.status))
 }
 
 /// The status of a job that will not run, once that is known.
 fn decide(
-    job: &PlannedJob,
+    i: usize,
     results: &[Option<JobResult>],
     plan: &Plan,
     options: &Options,
     docker: Option<&Result<(), String>>,
 ) -> Option<Status> {
-    match &job.skip {
-        Some(Skip::Condition(condition)) => {
-            return Some(Status::Skipped(format!("if {condition}")));
-        }
-        Some(Skip::Unaffected(why)) => {
-            return Some(Status::Skipped(format!("not affected: {why}")));
-        }
-        Some(Skip::Dependency(other)) => {
-            return Some(Status::Skipped(format!("{other} will not run")));
-        }
-        None => {}
+    match fate(plan, i, results) {
+        Fate::Left(status) => return Some(status),
+        Fate::NotYet => return None,
+        Fate::Ready => {}
     }
-    for &n in &job.needs {
-        match &results[n] {
-            None => return None,
-            Some(r) if r.status.lets_through_as(plan.jobs[n].allow_failure) => {}
-            Some(r) => {
-                let other = &plan.jobs[n].id;
-                return Some(Status::Skipped(match r.status {
-                    Status::WaitingApproval => format!("{other} waits for an approval"),
-                    _ => format!("{other} did not pass"),
-                }));
-            }
-        }
-    }
+    let job = &plan.jobs[i];
     if let Some(previous) = &options.retry
         && let Some(done) = previous.jobs.iter().find(|j| j.id == job.id)
     {

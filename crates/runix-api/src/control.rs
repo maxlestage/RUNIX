@@ -389,3 +389,141 @@ pub(crate) async fn resume(
     })
     .await
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use runix_workflow::{Context, Skip};
+
+    use super::*;
+    use crate::{Inner, ready};
+
+    fn failed() -> Status {
+        Status::Failed {
+            step: 1,
+            code: Some(1),
+        }
+    }
+
+    fn three_jobs() -> Pipeline {
+        let job = |name: &str| format!("  {name}: {{ runner: linux, steps: [checkout] }}\n");
+        let source = format!("jobs:\n{}{}{}", job("a"), job("b"), job("c"));
+        let mut inner = Inner::default();
+        inner.add_pipeline(
+            &runix_workflow::parse(&source).unwrap(),
+            runix_runner::protocol::Source {
+                repository: "https://git.example/app".into(),
+                revision: "0".repeat(40),
+            },
+            &Context::default(),
+            Vec::new(),
+        );
+        inner.pipelines.pop().unwrap()
+    }
+
+    /// Runs what may start until the pipeline is done, each job ending as said.
+    fn go(pipeline: &mut Pipeline, endings: &[Status; 3]) {
+        loop {
+            settle(pipeline);
+            if pipeline.done {
+                return;
+            }
+            let turn = (0..3).find(|&i| ready(pipeline, i));
+            let turn = turn.expect("nobody can go on");
+            pipeline.jobs[turn].state = JobState::Done(endings[turn].clone());
+        }
+    }
+
+    /// The jobs ended the same way; of two jobs that stop a third, either may be named.
+    fn same(one: &JobState, other: &JobState) -> bool {
+        let skipped = |s: &JobState| matches!(s, JobState::Done(Status::Skipped(_)));
+        one == other || skipped(one) && skipped(other)
+    }
+
+    /// Every pipeline of three jobs, each run again or approved where it may be: it ends
+    /// as a new one whose job ended so the first time.
+    #[test]
+    fn a_job_run_again_leaves_the_pipeline_as_a_new_one_would() {
+        let mut kinds = Vec::new();
+        for ending in [
+            Status::Passed,
+            failed(),
+            Status::Unavailable("no machine".into()),
+            Status::WaitingApproval,
+        ] {
+            for (allowed, left) in [(false, false), (true, false), (false, true)] {
+                kinds.push((ending.clone(), allowed, left));
+            }
+        }
+        let template = three_jobs();
+        let look = |needs: usize| {
+            let mut again = 0;
+            let mut start = template.clone();
+            {
+                let needed = |bit: usize, n: usize| (needs >> bit & 1 == 1).then_some(n);
+                let jobs = &mut Arc::make_mut(&mut start.plan).jobs;
+                jobs[1].needs = needed(0, 0).into_iter().collect();
+                jobs[2].needs = needed(1, 0).into_iter().chain(needed(2, 1)).collect();
+            }
+            for case in 0..kinds.len().pow(3) {
+                let n = kinds.len();
+                let of = [case / n / n, case / n % n, case % n].map(|k| &kinds[k]);
+                let endings = of.map(|k| k.0.clone());
+                let mut first = start.clone();
+                for (job, kind) in Arc::make_mut(&mut first.plan).jobs.iter_mut().zip(of) {
+                    job.manual = kind.0 == Status::WaitingApproval;
+                    job.allow_failure = kind.1;
+                    job.skip = kind.2.then(|| Skip::Condition("tag".into()));
+                }
+                let fresh = first.clone();
+                go(&mut first, &endings);
+                for job in 0..3 {
+                    let JobState::Done(before) = first.jobs[job].state.clone() else {
+                        panic!("not done");
+                    };
+                    for now in [Status::Passed, failed()] {
+                        let mut second = first.clone();
+                        let taken = if before == Status::WaitingApproval {
+                            approve_job(&mut second, job)
+                        } else {
+                            retry_job(&mut second, job)
+                        };
+                        assert_eq!(
+                            taken.is_ok(),
+                            !matches!(before, Status::Passed | Status::Skipped(_))
+                        );
+                        if taken.is_err() {
+                            continue;
+                        }
+                        let mut endings = endings.clone();
+                        endings[job] = now;
+                        go(&mut second, &endings);
+                        let mut new = fresh.clone();
+                        new.approve = second.approve.clone();
+                        go(&mut new, &endings);
+                        // The jobs after one whose failure is allowed have run: they stay.
+                        let had = before.lets_through_as(fresh.plan.jobs[job].allow_failure);
+                        for i in (0..3).filter(|&i| !had || i == job) {
+                            assert!(
+                                same(&second.jobs[i].state, &new.jobs[i].state),
+                                "job {i} once {job} runs again, needs {needs}, {of:?}: {:?}, not {:?}",
+                                second.jobs[i].state,
+                                new.jobs[i].state
+                            );
+                        }
+                        again += 1;
+                    }
+                }
+            }
+            again
+        };
+        let again: usize = std::thread::scope(|scope| {
+            let all: Vec<_> = (0..8)
+                .map(|needs| scope.spawn(move || look(needs)))
+                .collect();
+            all.into_iter().map(|one| one.join().unwrap()).sum()
+        });
+        assert!(again > 20_000, "{again}");
+    }
+}
