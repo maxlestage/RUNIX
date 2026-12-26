@@ -114,7 +114,7 @@ impl JobStats {
 
 /// `part` of `whole`, in percent.
 pub fn rate(part: usize, whole: usize) -> Option<f64> {
-    (whole > 0).then(|| part as f64 * 100.0 / whole as f64)
+    (whole > 0).then_some(part as f64 * 100.0 / whole as f64)
 }
 
 /// The `q` quantile of sorted values (nearest rank).

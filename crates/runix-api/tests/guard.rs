@@ -76,15 +76,24 @@ fn trail(server: &str) -> Vec<AuditEntry> {
 #[test]
 fn an_address_that_asks_too_much_waits() {
     let limits = runix_api::Limits {
-        per_second: 5,
+        per_second: 1,
         burst: 5,
         auth_failures: 0,
     };
     let server = start(move || runix_api::router(config("rate", limits)));
-    for _ in 0..5 {
-        assert_eq!(get(&server, protocol::AGENTS, TOKEN).status(), 200);
-    }
-    let refused = get(&server, protocol::AGENTS, TOKEN);
+    // As many as its budget, and what the time spent asking gave back: on a slow machine,
+    // more than the budget alone.
+    let started = std::time::Instant::now();
+    let mut taken = 0;
+    let refused = loop {
+        let answer = get(&server, protocol::AGENTS, TOKEN);
+        if answer.status() != 200 {
+            break answer;
+        }
+        taken += 1;
+        assert!(taken <= 5 + started.elapsed().as_secs(), "{taken} taken");
+    };
+    assert!(taken >= 5, "{taken} taken");
     assert_eq!(refused.status(), 429);
     assert_eq!(refused.headers()["retry-after"], "1");
     std::thread::sleep(Duration::from_millis(1100));

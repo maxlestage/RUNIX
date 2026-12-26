@@ -218,6 +218,70 @@ fn kill(pid: &Path) {
     }
 }
 
+/// A workflow is written by whoever may push to a repository: whatever it says, it is
+/// read or refused, and the server goes on for the others.
+#[test]
+fn no_workflow_stops_the_server() {
+    let server = server("workflows", 30, runix_api::Limits::default());
+    let on = |condition: &str| {
+        format!(
+            "jobs:\n  a:\n    runner: linux\n    if: '{condition}'\n    steps:\n      - checkout\n"
+        )
+    };
+    let chain: String = (0..12_000)
+        .map(|i| match i {
+            11_999 => "  j11999: { runner: linux, steps: [checkout] }\n".to_owned(),
+            _ => format!(
+                "  j{i}: {{ runner: linux, needs: [j{}], steps: [checkout] }}\n",
+                i + 1
+            ),
+        })
+        .collect();
+    for (workflow, taken) in [
+        (on(&format!("{}true", "!".repeat(100_000))), false),
+        (on(&format!("{}true", "!".repeat(900))), false),
+        (
+            on(&format!("{}true{}", "(".repeat(400), ")".repeat(400))),
+            false,
+        ),
+        (on(&vec!["true"; 60_000].join(" && ")), false),
+        (on(&vec!["true"; 400].join(" && ")), true),
+        (format!("jobs:\n{chain}"), true),
+        (
+            format!("jobs: {}{}", "[".repeat(50_000), "]".repeat(50_000)),
+            false,
+        ),
+        (
+            format!("jobs: {}{}", "{a: ".repeat(50_000), "}".repeat(50_000)),
+            false,
+        ),
+    ] {
+        let start: String = workflow.chars().take(80).collect();
+        let answer = http()
+            .post(format!("http://{server}{}", protocol::PIPELINES))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_json(Submit {
+                workflow,
+                source: Source {
+                    repository: "https://git.example/app".into(),
+                    revision: "0".repeat(40),
+                },
+                branch: Some("main".into()),
+                tag: None,
+                event: None,
+                approve: Vec::new(),
+            })
+            .unwrap_or_else(|e| panic!("the server did not answer: {e}\n{start}"));
+        assert_eq!(
+            answer.status().is_success(),
+            taken,
+            "{}: {start}",
+            answer.status()
+        );
+        assert!(!get(server, "/health").is_empty());
+    }
+}
+
 #[test]
 fn what_a_job_writes_never_stops_the_agent_nor_its_other_jobs() {
     let server = server("lines", 30, runix_api::Limits::default());

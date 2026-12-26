@@ -69,9 +69,14 @@ fn tokens(text: &str) -> Result<Vec<Token>, String> {
     Ok(out)
 }
 
+/// The most parentheses one in another: each is a call in the one before, and the licence
+/// a package gives itself must not take the stack of what reads it.
+const MOST_NESTED: usize = 50;
+
 struct Parser {
     tokens: Vec<Token>,
     at: usize,
+    nested: usize,
 }
 
 impl Parser {
@@ -109,7 +114,12 @@ impl Parser {
         match self.tokens.get(self.at).cloned() {
             Some(Token::Open) => {
                 self.at += 1;
+                self.nested += 1;
+                if self.nested > MOST_NESTED {
+                    return Err(format!("more than {MOST_NESTED} `(` one in another"));
+                }
                 let inner = self.or()?;
+                self.nested -= 1;
                 if self.peek() != Some(&Token::Close) {
                     return Err("a `(` without its `)`".into());
                 }
@@ -142,6 +152,7 @@ pub fn parse(text: &str) -> Result<Expr, String> {
     let mut parser = Parser {
         tokens: tokens(text)?,
         at: 0,
+        nested: 0,
     };
     if parser.tokens.is_empty() {
         return Err("an empty licence expression".into());
@@ -464,6 +475,16 @@ mod tests {
 
     fn id(s: &str) -> Expr {
         Expr::License(s.into())
+    }
+
+    #[test]
+    fn a_licence_takes_no_more_of_the_stack_than_a_thread_has() {
+        let deep = |n: usize| format!("{}MIT{}", "(".repeat(n), ")".repeat(n));
+        assert_eq!(parse(&deep(MOST_NESTED)).unwrap(), id("MIT"));
+        for n in [MOST_NESTED + 1, 200_000] {
+            assert!(parse(&deep(n)).unwrap_err().contains("one in another"));
+        }
+        assert!(parse(&vec!["(MIT)"; 200].join(" AND ")).is_ok());
     }
 
     #[test]

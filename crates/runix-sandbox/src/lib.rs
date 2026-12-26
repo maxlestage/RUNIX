@@ -1040,7 +1040,7 @@ fn cpu_of(pid: i32) -> Option<f64> {
     let ticks: f64 = fields.get(11)?.parse::<f64>().ok()? + fields.get(12)?.parse::<f64>().ok()?;
     // SAFETY: sysconf only reads a value of the system.
     let hertz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    (hertz > 0).then(|| ticks / hertz as f64)
+    (hertz > 0).then_some(ticks / hertz as f64)
 }
 
 /// The memory these processes use together, what they share counted once. A process that

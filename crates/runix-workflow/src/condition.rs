@@ -172,9 +172,16 @@ fn tokens(text: &str) -> Result<Vec<Token>, String> {
     Ok(out)
 }
 
+/// The most words and operators of a condition, and the most `!` and parentheses one in
+/// another: each is a call in the one before when it is read, evaluated or dropped, and a
+/// workflow anyone may write must not take the stack of a server that reads it.
+const MOST_TOKENS: usize = 1000;
+const MOST_NESTED: usize = 50;
+
 struct Parser {
     tokens: Vec<Token>,
     at: usize,
+    nested: usize,
 }
 
 impl Parser {
@@ -206,10 +213,26 @@ impl Parser {
         Ok(left)
     }
 
+    /// What `inner` reads, one level deeper.
+    fn deeper(
+        &mut self,
+        inner: fn(&mut Parser) -> Result<Condition, String>,
+    ) -> Result<Condition, String> {
+        self.nested += 1;
+        if self.nested > MOST_NESTED {
+            return Err(format!(
+                "more than {MOST_NESTED} `!` and parentheses one in another"
+            ));
+        }
+        let read = inner(self);
+        self.nested -= 1;
+        read
+    }
+
     fn unary(&mut self) -> Result<Condition, String> {
         if self.peek() == Some(&Token::Not) {
             self.next();
-            return Ok(Condition::Not(Box::new(self.unary()?)));
+            return Ok(Condition::Not(Box::new(self.deeper(Parser::unary)?)));
         }
         self.primary()
     }
@@ -227,7 +250,7 @@ impl Parser {
     fn primary(&mut self) -> Result<Condition, String> {
         match self.next() {
             Some(Token::Open) => {
-                let inner = self.or()?;
+                let inner = self.deeper(Parser::or)?;
                 match self.next() {
                     Some(Token::Close) => Ok(inner),
                     _ => Err("a parenthesis is never closed".to_owned()),
@@ -270,7 +293,16 @@ pub fn parse(text: &str) -> Result<Condition, String> {
     if tokens.is_empty() {
         return Err("the condition is empty".to_owned());
     }
-    let mut parser = Parser { tokens, at: 0 };
+    if tokens.len() > MOST_TOKENS {
+        return Err(format!(
+            "it has more than {MOST_TOKENS} words and operators"
+        ));
+    }
+    let mut parser = Parser {
+        tokens,
+        at: 0,
+        nested: 0,
+    };
     let condition = parser.or()?;
     match parser.next() {
         None => Ok(condition),
@@ -309,6 +341,30 @@ mod tests {
                 .unwrap()
                 .eval(&on("dev", "push"))
         );
+    }
+
+    #[test]
+    fn takes_no_more_of_the_stack_than_a_thread_has() {
+        let nots = |n: usize| format!("{}true", "!".repeat(n));
+        let parentheses = |n: usize| format!("{}true{}", "(".repeat(n), ")".repeat(n));
+        assert!(parse(&nots(MOST_NESTED)).unwrap().eval(&Context::default()));
+        assert!(parse(&parentheses(MOST_NESTED)).is_ok());
+        for deep in [
+            nots(MOST_NESTED + 1),
+            nots(200_000),
+            parentheses(MOST_NESTED + 1),
+        ] {
+            assert!(parse(&deep).unwrap_err().contains("more than"));
+        }
+        // Side by side, they are not one in another.
+        assert!(parse(&vec!["!(true)"; 200].join(" || ")).is_ok());
+        let words = |n: usize| vec!["true"; n].join(" && ");
+        assert!(
+            parse(&words(MOST_TOKENS / 2))
+                .unwrap()
+                .eval(&Context::default())
+        );
+        assert!(parse(&words(100_000)).unwrap_err().contains("more than"));
     }
 
     #[test]

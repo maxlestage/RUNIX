@@ -105,6 +105,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use runix_db::{AgentRow, Db, GroupRow, JobRow, PipelineRow};
+use runix_executor::rule::Fate;
 use runix_executor::{Outcome, Status, Stream};
 use runix_runner::protocol::{
     self, AgentView, Assignment, Finish, Heartbeat, JobState, JobView, Line, PipelineView,
@@ -112,7 +113,7 @@ use runix_runner::protocol::{
 };
 use runix_runner_agent::Profile;
 use runix_scheduler::{Need, Placement, Slot};
-use runix_workflow::{Context, Execution, Plan, RetryReason, Skip};
+use runix_workflow::{Context, Execution, Plan, RetryReason};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
@@ -3166,22 +3167,12 @@ fn settle(pipeline: &mut Pipeline) {
                 continue;
             }
             let planned = &pipeline.plan.jobs[i];
-            let status = match &planned.skip {
-                Some(Skip::Condition(c)) => Some(Status::Skipped(format!("if {c}"))),
-                Some(Skip::Unaffected(why)) => {
-                    Some(Status::Skipped(format!("not affected: {why}")))
+            let status = match fate(pipeline, i) {
+                Fate::Left(status) => Some(status),
+                Fate::Ready if planned.manual && !approved(&pipeline.approve, planned) => {
+                    Some(Status::WaitingApproval)
                 }
-                Some(Skip::Dependency(other)) => {
-                    Some(Status::Skipped(format!("{other} will not run")))
-                }
-                None => match needs(pipeline, i) {
-                    Needs::NotYet => None,
-                    Needs::Blocked(status) => Some(status),
-                    Needs::Met if planned.manual && !approved(&pipeline.approve, planned) => {
-                        Some(Status::WaitingApproval)
-                    }
-                    Needs::Met => None,
-                },
+                Fate::Ready | Fate::NotYet => None,
             };
             if let Some(status) = status {
                 pipeline.jobs[i].state = JobState::Done(status);
@@ -3222,37 +3213,17 @@ fn settle(pipeline: &mut Pipeline) {
         .all(|j| matches!(j.state, JobState::Done(_)));
 }
 
-/// Where the jobs a job depends on are.
-enum Needs {
-    /// Some are still to run.
-    NotYet,
-    /// One will never let it through: it will not run.
-    Blocked(Status),
-    /// All passed.
-    Met,
-}
-
-fn needs(pipeline: &Pipeline, i: usize) -> Needs {
-    let mut all = true;
-    for &n in &pipeline.plan.jobs[i].needs {
-        match &pipeline.jobs[n].state {
-            JobState::Done(s) if s.lets_through_as(pipeline.plan.jobs[n].allow_failure) => {}
-            JobState::Done(s) => {
-                let other = &pipeline.plan.jobs[n].id;
-                return Needs::Blocked(Status::Skipped(match s {
-                    Status::WaitingApproval => format!("{other} waits for an approval"),
-                    _ => format!("{other} did not pass"),
-                }));
-            }
-            _ => all = false,
-        }
-    }
-    if all { Needs::Met } else { Needs::NotYet }
+/// What becomes of job `i`, from how the jobs it needs ended.
+fn fate(pipeline: &Pipeline, i: usize) -> Fate {
+    runix_executor::rule::fate(&pipeline.plan, i, |n| match &pipeline.jobs[n].state {
+        JobState::Done(status) => Some(status),
+        JobState::Queued | JobState::Running => None,
+    })
 }
 
 /// The job may be handed to an agent: queued, and everything it needs has passed.
 fn ready(pipeline: &Pipeline, i: usize) -> bool {
-    pipeline.jobs[i].state == JobState::Queued && matches!(needs(pipeline, i), Needs::Met)
+    pipeline.jobs[i].state == JobState::Queued && fate(pipeline, i) == Fate::Ready
 }
 
 fn secret() -> Result<String, Refusal> {
