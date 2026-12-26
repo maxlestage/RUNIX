@@ -185,6 +185,10 @@ pipeline:
         - run: ./publish.sh
 ```
 
+A condition (`if:`) compares `branch`, `tag` and `event` with a text (`==`, `!=`), and
+joins comparisons with `&&`, `||`, `!` and parentheses: 1,000 words and operators at most,
+and 50 `!` and parentheses one in another.
+
 ### Architectures and pools
 
 ```yaml

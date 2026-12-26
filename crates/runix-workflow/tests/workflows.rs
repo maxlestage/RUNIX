@@ -238,6 +238,40 @@ fn finds_a_cycle_and_names_it() {
     assert!(found[0].contains("a → c → b → a"), "{found:?}");
 }
 
+/// A workflow anyone may write is read by a server for everyone: a long chain of jobs
+/// takes no more of its stack than a short one.
+#[test]
+fn a_long_chain_of_jobs_is_read_on_a_small_stack() {
+    let most = 6000;
+    let chain = |last: &str| {
+        let mut source = "jobs:\n".to_owned();
+        for i in 0..most {
+            let needs = if i + 1 < most {
+                format!("j{}", i + 1)
+            } else {
+                last.to_owned()
+            };
+            source +=
+                &format!("  j{i}: {{ runner: linux, needs: [{needs}], steps: [checkout] }}\n");
+        }
+        source
+    };
+    let (open, closed) = (chain(""), chain("j0"));
+    std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(move || {
+            assert_eq!(parse(&open).unwrap().jobs.len(), most);
+            let found = problems(&closed);
+            assert!(
+                found[0].contains("j0 → j1 → ") && found[0].ends_with("j5999 → j0"),
+                "{found:?}"
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 #[test]
 fn reports_every_problem_at_once() {
     let found = problems(

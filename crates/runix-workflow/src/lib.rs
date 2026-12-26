@@ -875,7 +875,8 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
     }
 }
 
-/// A cycle of dependencies, if there is one: `a → b → a`.
+/// A cycle of dependencies, if there is one: `a → b → a`. The jobs being visited are kept
+/// in a list, not in calls one in another: a chain of jobs may be long.
 fn find_cycle(jobs: &IndexMap<String, Job>) -> Option<Vec<String>> {
     #[derive(Clone, Copy, PartialEq)]
     enum Mark {
@@ -883,49 +884,41 @@ fn find_cycle(jobs: &IndexMap<String, Job>) -> Option<Vec<String>> {
         Open,
         Done,
     }
-    fn visit(
-        at: usize,
-        jobs: &IndexMap<String, Job>,
-        marks: &mut [Mark],
-        path: &mut Vec<usize>,
-    ) -> Option<Vec<String>> {
-        marks[at] = Mark::Open;
-        path.push(at);
-        for dependency in &jobs[at].depends_on {
-            let Some(next) = jobs.get_index_of(dependency) else {
+    let name = |i: usize| jobs.get_index(i).map_or(String::new(), |(n, _)| n.clone());
+    let mut marks = vec![Mark::New; jobs.len()];
+    for start in 0..jobs.len() {
+        if marks[start] != Mark::New {
+            continue;
+        }
+        marks[start] = Mark::Open;
+        // The jobs from `start` to the one visited, and how many of their dependencies
+        // were followed.
+        let mut path = vec![(start, 0)];
+        while let Some((at, followed)) = path.last_mut() {
+            let at = *at;
+            let Some(dependency) = jobs[at].depends_on.get(*followed) else {
+                marks[at] = Mark::Done;
+                path.pop();
                 continue;
             };
-            if next == at {
+            *followed += 1;
+            let Some(next) = jobs.get_index_of(dependency).filter(|&next| next != at) else {
                 continue;
-            }
+            };
             match marks[next] {
                 Mark::Open => {
-                    let from = path.iter().position(|&p| p == next).unwrap_or(0);
-                    let mut cycle: Vec<String> = path[from..]
-                        .iter()
-                        .map(|&i| jobs.get_index(i).unwrap().0.clone())
-                        .collect();
-                    cycle.push(jobs.get_index(next).unwrap().0.clone());
+                    let from = path.iter().position(|&(p, _)| p == next).unwrap_or(0);
+                    let mut cycle: Vec<String> =
+                        path[from..].iter().map(|&(i, _)| name(i)).collect();
+                    cycle.push(name(next));
                     return Some(cycle);
                 }
                 Mark::New => {
-                    if let Some(cycle) = visit(next, jobs, marks, path) {
-                        return Some(cycle);
-                    }
+                    marks[next] = Mark::Open;
+                    path.push((next, 0));
                 }
                 Mark::Done => {}
             }
-        }
-        path.pop();
-        marks[at] = Mark::Done;
-        None
-    }
-    let mut marks = vec![Mark::New; jobs.len()];
-    for start in 0..jobs.len() {
-        if marks[start] == Mark::New
-            && let Some(cycle) = visit(start, jobs, &mut marks, &mut Vec::new())
-        {
-            return Some(cycle);
         }
     }
     None
