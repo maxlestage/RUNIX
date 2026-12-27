@@ -3,6 +3,7 @@
 
     python3 tools/check.py              all of it
     python3 tools/check.py --changed    the crates changed since origin/dev, and those that use them
+    python3 tools/check.py --tests      the tests alone, as a job of the CI does
     python3 tools/check.py --list       what would be checked, and nothing more
 
 The test programs run several at a time, the longest first (their durations are kept in
@@ -36,7 +37,7 @@ READ_BY = {
     "src/": [SITE],
     "tests/": [SITE],
     "public/": [SITE],
-    ".github/": [],
+    ".github/": ["runix-api"],
     "tools/": [],
     ".runix/": [],
     "README.md": [],
@@ -186,6 +187,7 @@ def main() -> int:
     asked = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     asked.add_argument("--changed", nargs="?", const="origin/dev", metavar="SINCE", help="only what changed since a commit (origin/dev), and what uses it")
     asked.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 1) * 3 // 4), help="test programs at a time (%(default)s)")
+    asked.add_argument("--tests", action="store_true", help="the tests alone: no formatting, no Clippy, no pipeline")
     asked.add_argument("--list", action="store_true", help="say what would be checked, and stop")
     asked.add_argument("--without-docker", action="store_true", help="go on without Docker: the tests that need it are not run")
     options = asked.parse_args()
@@ -222,13 +224,15 @@ def main() -> int:
         return code == 0
 
     which = ["--workspace"] if chosen == set(crates) else [w for name in sorted(chosen) for w in ("-p", name)]
-    step("tools", [sys.executable, "-m", "unittest", "discover", "-s", "tools"])
-    step("fmt", ["cargo", "fmt", "--all", "--check"])
     built = True
-    if chosen:
+    if not options.tests:
+        step("tools", [sys.executable, "-m", "unittest", "discover", "-s", "tools"])
+        step("fmt", ["cargo", "fmt", "--all", "--check"])
+    if chosen and not options.tests:
         step("clippy", ["cargo", "clippy", "-q", "--keep-going", *which, "--all-targets", "--", "-D", "warnings"])
         if SITE in chosen:
             step("clippy-wasm", ["cargo", "clippy", "-q", "--lib", "--target", "wasm32-unknown-unknown", "--", "-D", "warnings"])
+    if chosen:
         built = step("build", ["cargo", "test", *which, "--no-run", "--message-format=json"], apart=True)
     if chosen and built and (full := crowded(ROOT) or crowded(Path(tempfile.gettempdir()))):
         wrong.append("disk")
@@ -274,7 +278,7 @@ def main() -> int:
         print(f"{'FAIL' if failed else 'ok  '} tests: {passed} passed, {failed} failed, in {len(programs)} programs ({time.monotonic() - tests:.0f} s)")
         longest = sorted(waiting.values(), key=lambda name: -times[name])[:5]
         print("     the longest: " + ", ".join(f"{name} {times[name]:.0f} s" for name in longest))
-    if built:
+    if built and not options.tests:
         step("pipeline", ["cargo", "run", "-q", "-p", "runix-cli", "--", "validate", ".runix/pipeline.yml"])
 
     for what in missing:

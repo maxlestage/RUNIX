@@ -38,7 +38,8 @@ class Tools(unittest.TestCase):
 
     def test_the_documentation_is_checked_by_those_that_read_it(self) -> None:
         self.assertEqual(touched(["docs/api.md"], CRATES), {"runix-api", "runix-cli", "runix-sdk"})
-        self.assertEqual(touched(["README.md", "tools/check.py", ".github/workflows/ci.yml"], CRATES), set())
+        self.assertEqual(touched(["README.md", "tools/check.py"], CRATES), set())
+        self.assertEqual(touched([".github/workflows/ci.yml"], CRATES), {"runix-api", "runix-cli"})
 
     def test_a_file_nobody_is_known_to_read_has_everything_checked(self) -> None:
         for file in ("Cargo.lock", "Cargo.toml", "new.toml", "crates/runix-new/src/lib.rs"):

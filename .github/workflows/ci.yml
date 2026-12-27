@@ -13,9 +13,12 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  test:
-    name: Test
+  # What needs no test program: said in a few minutes, whatever the tests do.
+  lint:
+    name: Clippy and browser bundle
     runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -31,6 +34,33 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Clippy (browser, WebAssembly)
         run: cargo clippy --lib --target wasm32-unknown-unknown -- -D warnings
+      - name: RUNIX checks its own pipeline
+        run: cargo run -p runix-cli -- validate .runix/pipeline.yml
+      - name: RUNIX checks its own packages (known vulnerabilities, malicious packages)
+        run: cargo run -p runix-cli -- vulns --fail-on critical
+      - name: Browser bundle and static export
+        run: |
+          set -euo pipefail
+          cargo build --lib --target wasm32-unknown-unknown --profile wasm-release
+          version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          mkdir -p "$RUNNER_TEMP/wasm-bindgen"
+          curl -sSfL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${version}/wasm-bindgen-${version}-x86_64-unknown-linux-musl.tar.gz" \
+            | tar -xz --strip-components=1 -C "$RUNNER_TEMP/wasm-bindgen"
+          "$RUNNER_TEMP/wasm-bindgen/wasm-bindgen" --target web --no-typescript \
+            --remove-name-section --remove-producers-section --out-dir pkg \
+            target/wasm32-unknown-unknown/wasm-release/runix_site.wasm
+          BASE_PATH=/RUNIX cargo run -- export dist
+          test -f dist/index.html && test -f dist/fr/index.html && test -f dist/pkg/runix_site_bg.wasm
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: twine, for the tests of the Python package index
         run: pipx install twine
       - name: cosign, which checks the provenance RUNIX signs
@@ -57,8 +87,16 @@ jobs:
           RUNIX_REQUIRE_ARCH: x86_64
           RUNIX_TEST_OSV: "1"
           RUNIX_REQUIRE_VERIFIERS: "1"
-        # All of them, whatever fails first: a run says all that is wrong.
-        run: cargo test --workspace --no-fail-fast
+        # All of them, whatever fails first: a run says all that is wrong. The programs
+        # run several at a time; what each one said is kept in target/check.
+        run: python3 tools/check.py --tests
+      - name: What the tests said
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tests
+          path: target/check/*.txt
+          if-no-files-found: ignore
       # The runner is not root: there, the network of a job cannot be cut by a namespace
       # of its own, and these tests say so and stop. Run again as root, they must run.
       - name: Isolation as root (namespaces, allow-lists, system calls, the network of a fork)
@@ -78,25 +116,8 @@ jobs:
             sudo env "PATH=$PATH" HOME=/root RUNIX_REQUIRE_ISOLATION=1 "$binary" $filter --nocapture --test-threads=2
             echo "::endgroup::"
           done < "$RUNNER_TEMP/isolation-tests"
-      - name: RUNIX checks its own pipeline
-        run: cargo run -p runix-cli -- validate .runix/pipeline.yml
-      - name: RUNIX checks its own packages (known vulnerabilities, malicious packages)
-        run: cargo run -p runix-cli -- vulns --fail-on critical
-      - name: Browser bundle and static export
-        run: |
-          set -euo pipefail
-          cargo build --lib --target wasm32-unknown-unknown --profile wasm-release
-          version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
-          mkdir -p "$RUNNER_TEMP/wasm-bindgen"
-          curl -sSfL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${version}/wasm-bindgen-${version}-x86_64-unknown-linux-musl.tar.gz" \
-            | tar -xz --strip-components=1 -C "$RUNNER_TEMP/wasm-bindgen"
-          "$RUNNER_TEMP/wasm-bindgen/wasm-bindgen" --target web --no-typescript \
-            --remove-name-section --remove-producers-section --out-dir pkg \
-            target/wasm32-unknown-unknown/wasm-release/runix_site.wasm
-          BASE_PATH=/RUNIX cargo run -- export dist
-          test -f dist/index.html && test -f dist/fr/index.html && test -f dist/pkg/runix_site_bg.wasm
 
-  # Only what depends on the architecture: the rest is that of the job above.
+  # Only what depends on the architecture: the rest is that of the jobs above.
   linux-arm64:
     name: Linux ARM64
     runs-on: ubuntu-24.04-arm
@@ -142,6 +163,13 @@ jobs:
   mac-intel:
     name: Mac agent (Intel)
     runs-on: macos-26-intel
+    # A newer push of the branch takes the Macs of this one: they are few, and it holds
+    # all that this one has.
+    concurrency:
+      group: mac-intel-${{ github.event_name }}-${{ github.ref }}
+      cancel-in-progress: true
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -170,12 +198,19 @@ jobs:
         run: cargo test -p runix-cli --test arch -- --nocapture
 
   mac-agent:
-    name: Mac agent (macOS, Xcode)
+    name: Mac agent (macOS)
     runs-on: macos-latest
+    concurrency:
+      group: mac-agent-${{ github.event_name }}-${{ github.ref }}
+      cancel-in-progress: true
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: mac
       - name: Agent tests on a real Mac
         run: cargo test -p runix-runner-agent -- --nocapture
       - name: runix agent status
@@ -192,7 +227,36 @@ jobs:
         run: cargo test -p runix-cli --bin runix service && cargo test -p runix-cli --test install
       - name: A server hands real jobs to the agent of a Mac
         run: cargo test -p runix-api -p runix-runner -- --skip a_mac_agent_runs_xctest_on_a_real_ios_simulator --skip a_mac_agent_tests_every_platform_of_apple
+
+  # The platforms of Apple, shared between two Macs: a Mac of GitHub holds one simulator
+  # at a time. Every job of tests/apple.rs is in one part, and only one: a test reads it.
+  apple:
+    name: Apple platforms (${{ matrix.part }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: iPhone, iPad, TV, Watch
+            id: devices
+            jobs: ios ipados tvos watchos
+          - part: Vision Pro, apps
+            id: apps
+            jobs: visionos ios-app macos-app
+    concurrency:
+      group: apple-${{ matrix.id }}-${{ github.event_name }}-${{ github.ref }}
+      cancel-in-progress: true
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: mac
+          save-if: "false"
       - name: "iOS: XCTest on a real iOS simulator, in a job of the pool mac-ios"
+        if: matrix.id == 'devices'
         timeout-minutes: 30
         env:
           RUNIX_REQUIRE_IOS: "1"
@@ -201,10 +265,11 @@ jobs:
           xcodebuild -version
           xcrun simctl list runtimes
           cargo test -p runix-api --test ios -- --nocapture
-      - name: "Apple: iOS, iPadOS, tvOS, watchOS, visionOS, XCUITest and a macOS app, through the agent"
-        timeout-minutes: 150
+      - name: "Through the agent: ${{ matrix.jobs }}"
+        timeout-minutes: 90
         env:
           RUNIX_REQUIRE_APPLE: all
+          RUNIX_APPLE_JOBS: ${{ matrix.jobs }}
           RUNIX_APPLE_SCREENSHOTS: ${{ runner.temp }}/apple-screenshots
         run: |
           command -v xcbeautify || brew install xcbeautify
@@ -221,7 +286,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: apple-screenshots
+          name: apple-screenshots-${{ matrix.id }}
           path: ${{ runner.temp }}/apple-screenshots
           if-no-files-found: ignore
 
@@ -316,7 +381,7 @@ jobs:
 
   merge:
     name: Merge into master
-    needs: [test, linux-arm64, mac-agent, mac-intel, windows-agent, kubernetes, image]
+    needs: [lint, test, linux-arm64, mac-agent, apple, mac-intel, windows-agent, kubernetes, image]
     if: >-
       github.event_name == 'push' && github.ref_name != 'master' &&
       !startsWith(github.ref_name, 'wip/')
