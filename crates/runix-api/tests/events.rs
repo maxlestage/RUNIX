@@ -144,7 +144,10 @@ fn read(socket: &mut Socket, events: &mut Vec<Event>, mut done: impl FnMut(&[Eve
             Err(tungstenite::Error::Io(e))
                 if matches!(
                     e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    // Interrupted: the machine was suspended meanwhile.
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
                 ) => {}
             Err(e) => panic!("{e}"),
         }
@@ -847,7 +850,10 @@ fn a_stream_ends_with_the_token_it_was_opened_with() {
             Err(tungstenite::Error::Io(e))
                 if matches!(
                     e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    // Interrupted: the machine was suspended meanwhile.
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
                 ) => {}
             Err(e) => panic!("{e}"),
         }
