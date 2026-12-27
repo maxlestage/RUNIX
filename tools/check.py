@@ -167,6 +167,18 @@ def environment() -> tuple[dict[str, str], list[str]]:
     return env, missing
 
 
+def given_by_rustup(env: dict[str, str]) -> dict[str, str]:
+    """What rustup gives to cargo, and cargo to the tests: with another HOME, `rustc` still
+    finds its toolchain. Nothing without rustup."""
+    say = [sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))"]
+    try:
+        active = subprocess.run(["rustup", "show", "active-toolchain"], cwd=ROOT, env=env, check=True, capture_output=True, text=True).stdout.split()[0]
+        said = json.loads(subprocess.run(["rustup", "run", active, *say], cwd=ROOT, env=env, check=True, capture_output=True, text=True).stdout)
+    except (OSError, subprocess.CalledProcessError, IndexError):
+        return {}
+    return {name: said[name] for name in ("RUSTUP_HOME", "CARGO_HOME", "RUSTUP_TOOLCHAIN", "LD_LIBRARY_PATH") if name in said}
+
+
 def behind(said: str) -> str | None:
     """From what `rustup check` said: the version of Rust the CI has and this machine has not."""
     for line in said.splitlines():
@@ -253,6 +265,7 @@ def main() -> int:
         # Short: the path of a socket has 107 characters at most.
         temporary.append(tempfile.mkdtemp(prefix="runix-check-"))
         env["TMPDIR"] = temporary[0]
+        env.update(given_by_rustup(env))
         # Open to all as /tmp is: some jobs of the tests run as another user.
         os.chmod(temporary[0], 0o1777)
         with ThreadPoolExecutor(options.jobs + 1) as pool:
