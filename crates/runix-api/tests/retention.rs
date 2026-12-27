@@ -322,6 +322,36 @@ fn over_its_quota_the_store_drops_the_oldest_first() {
     assert_eq!(lab.download(second.id, "long"), 200);
 }
 
+/// They go a few at a time, for the others not to wait: all of them go all the same.
+#[test]
+fn many_artifacts_expire_in_one_collection() {
+    let lab = Lab::start(
+        "many",
+        runix_api::Retention {
+            keep: Some(Duration::ZERO),
+            quota: None,
+            every: Duration::from_secs(3600),
+            grace: Duration::ZERO,
+            ..runix_api::Retention::default()
+        },
+    );
+    let os = std::env::consts::OS;
+    let mut workflow = format!("jobs:\n  build:\n    runner: {os}\n    steps:\n");
+    for i in 0..40 {
+        workflow += &format!(
+            "      - run: echo {i} > {i}.txt\n      - artifact: {{ name: a{i}, upload: {i}.txt }}\n"
+        );
+    }
+    let run = lab.run(&workflow);
+    assert_eq!(run.jobs[0].artifacts.len(), 40);
+    assert_eq!(lab.blobs(), 40);
+    let done = lab.collect();
+    assert_eq!(done.expired.len(), 40, "{done:?}");
+    assert_eq!(done.deleted_files, 40);
+    assert_eq!(lab.blobs(), 0);
+    assert_eq!(lab.collect(), Collection::default());
+}
+
 /// What a release keeps does not count, and is not taken, though it is the oldest.
 #[test]
 fn over_the_quota_a_release_keeps_its_artifacts() {
