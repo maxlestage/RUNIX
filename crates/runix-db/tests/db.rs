@@ -292,6 +292,125 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
     }
 }
 
+/// The jobs of a pipeline are written together, more of them than one request takes: each
+/// has its own, and those that did not change stay as they were.
+#[tokio::test]
+async fn thousands_of_jobs_are_written_together_each_with_its_own() {
+    let Some(postgres) = database() else { return };
+    let db = Db::connect(&postgres.url).await.unwrap();
+    const JOBS: usize = 2_500;
+    let text: String = (0..JOBS)
+        .map(|i| format!("  j{i}: {{ runner: linux, steps: [checkout] }}\n"))
+        .collect();
+    let workflow = runix_workflow::parse(&format!("jobs:\n{text}")).unwrap();
+    let pipeline = PipelineRow {
+        id: 1,
+        source: Source {
+            repository: "https://example.org/app.git".into(),
+            revision: "0123abcd".into(),
+        },
+        plan: runix_workflow::plan(&workflow, &Context::default()),
+        approve: Vec::new(),
+        branch: None,
+        tag: None,
+        replay_of: None,
+        rebuild: None,
+        paused: false,
+        held: false,
+        pull_request: None,
+        fork: false,
+        status_url: None,
+        comments_url: None,
+        workflow: None,
+        proven: None,
+        attested: None,
+        proposal: None,
+        untold_status: false,
+        untold_comment: false,
+        asked: None,
+    };
+    // What one has another has not, and the other way round.
+    let row = |i: usize, attempts: u32| JobRow {
+        attempts,
+        agent: i.is_multiple_of(2).then(|| format!("agent {i}")),
+        waiting: i
+            .is_multiple_of(3)
+            .then(|| format!("waits, \"{i}\", {{a, b}}")),
+        tools: vec![runix_runner::protocol::Tool {
+            name: "cargo".into(),
+            version: format!("1.{i}"),
+        }],
+        coverage: i
+            .is_multiple_of(5)
+            .then(|| runix_tests::coverage::Coverage {
+                covered: i as u64,
+                lines: JOBS as u64,
+                files: Vec::new(),
+            }),
+        received: i as u64,
+        queued_at: Some(1_764_000_000_000 + i as u64),
+        started_at: i.is_multiple_of(7).then_some(1_764_000_100_000),
+        usage: i.is_multiple_of(11).then_some(runix_executor::Usage {
+            cpu_ms: i as u64,
+            memory: 1,
+            disk: None,
+        }),
+        images: (0..i % 3)
+            .map(|n| runix_executor::UsedImage {
+                name: format!("rust:{n}"),
+                digest: None,
+                locked: false,
+            })
+            .collect(),
+        clean: i.is_multiple_of(2),
+        ..job(match i % 3 {
+            0 => JobState::Queued,
+            1 => JobState::Running,
+            _ => JobState::Done(Status::Passed),
+        })
+    };
+    let mut rows: Vec<JobRow> = (0..JOBS).map(|i| row(i, 0)).collect();
+    db.add_pipeline(&pipeline, &rows).await.unwrap();
+
+    // Of all of them but one in ten: a new state, lines, or both.
+    let mut lines: Vec<Vec<Line>> = vec![Vec::new(); JOBS];
+    let mut written = Vec::new();
+    for i in (0..JOBS).filter(|i| i % 10 != 0) {
+        if i % 4 != 1 {
+            rows[i] = row(JOBS - i, 2);
+        }
+        if i % 4 != 2 {
+            lines[i] = (0..=i % 3)
+                .map(|n| Line {
+                    stream: Stream::Stdout,
+                    text: format!("line {n} of {i}"),
+                    at: None,
+                })
+                .collect();
+        }
+        written.push(i);
+    }
+    let changes: Vec<runix_db::JobChange> = written
+        .iter()
+        .map(|&i| runix_db::JobChange {
+            index: i,
+            id: &pipeline.plan.jobs[i].id,
+            row: (i % 4 != 1).then(|| rows[i].clone()),
+            first: 0,
+            lines: &lines[i],
+        })
+        .collect();
+    // Twice, as after an answer that was lost: the same, once.
+    db.save_jobs(1, &changes).await.unwrap();
+    db.save_jobs(1, &changes).await.unwrap();
+
+    let stored = db.pipelines().await.unwrap();
+    assert_eq!(stored[0].jobs.len(), JOBS);
+    for (i, kept) in stored[0].jobs.iter().enumerate() {
+        assert_eq!((&kept.0, &kept.1), (&rows[i], &lines[i]), "job {i}");
+    }
+}
+
 /// A backup is restored by later versions too, which have columns it does not: they get
 /// what the migration that added them gives to the rows already there.
 #[tokio::test(flavor = "multi_thread")]

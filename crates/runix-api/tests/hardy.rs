@@ -247,6 +247,25 @@ fn no_workflow_stops_the_server() {
         (on(&vec!["true"; 60_000].join(" && ")), false),
         (on(&vec!["true"; 400].join(" && ")), true),
         (format!("jobs:\n{chain}"), true),
+        // Forty axes and an empty one: 2^40 combinations before it is seen.
+        (
+            format!(
+                "jobs:\n  a:\n    runner: linux\n    matrix:\n{}      z: []\n    steps: [checkout]\n",
+                (0..40)
+                    .map(|i| format!("      a{i}: [1, 2]\n"))
+                    .collect::<String>()
+            ),
+            false,
+        ),
+        (
+            format!(
+                "templates:\n{}  t30000: {{ runner: linux }}\njobs:\n  a: {{ extends: t0, steps: [checkout] }}\n",
+                (0..30_000)
+                    .map(|i| format!("  t{i}: {{ extends: t{} }}\n", i + 1))
+                    .collect::<String>()
+            ),
+            false,
+        ),
         (
             format!("jobs: {}{}", "[".repeat(50_000), "]".repeat(50_000)),
             false,

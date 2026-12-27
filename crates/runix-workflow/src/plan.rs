@@ -5,10 +5,10 @@
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
+use crate::Workflow;
 use crate::condition::{self, Context};
 use crate::model::{Execution, Job, Matrix, Resources, RetryReason, Runner, Scalar, Step};
 use crate::units;
-use crate::{Workflow, matrix_references};
 
 /// Why a job will not run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,6 +273,18 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// The jobs, each after those it needs: what one decides is known by the next.
+    pub fn in_order(&self) -> Vec<usize> {
+        let order: Vec<usize> = self.stages.iter().flatten().copied().collect();
+        if order.len() == self.jobs.len() {
+            order
+        } else {
+            (0..self.jobs.len()).collect()
+        }
+    }
+}
+
+impl Plan {
     /// Jobs that will run.
     pub fn runnable(&self) -> usize {
         self.jobs.iter().filter(|j| j.skip.is_none()).count()
@@ -317,6 +329,10 @@ pub fn matches(combination: &IndexMap<String, String>, pattern: &IndexMap<String
 /// Every combination of the values of the axes, in their order.
 fn product(axes: &IndexMap<String, Vec<Scalar>>) -> Vec<IndexMap<String, String>> {
     let mut out = vec![IndexMap::new()];
+    // Known first: not after the combinations of all the axes before it.
+    if axes.values().any(Vec::is_empty) {
+        return Vec::new();
+    }
     for (axis, values) in axes {
         let mut next = Vec::with_capacity(out.len() * values.len());
         for partial in &out {
@@ -333,28 +349,22 @@ fn product(axes: &IndexMap<String, Vec<Scalar>>) -> Vec<IndexMap<String, String>
 
 /// `text` with every `${{ matrix.NAME }}` replaced by its value.
 fn fill(text: &str, values: &IndexMap<String, String>) -> String {
-    let mut out = text.to_owned();
-    for name in matrix_references(text) {
-        let value = values.get(&name).cloned().unwrap_or_default();
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("${{") {
+        let after = &rest[start + 3..];
+        let Some(end) = after.find("}}") else {
+            break;
+        };
+        out.push_str(&rest[..start]);
         // The reference may have spaces inside the braces.
-        let mut rest = out.as_str();
-        let mut filled = String::new();
-        while let Some(start) = rest.find("${{") {
-            let after = &rest[start + 3..];
-            let Some(end) = after.find("}}") else {
-                break;
-            };
-            filled.push_str(&rest[..start]);
-            if after[..end].trim() == format!("matrix.{name}") {
-                filled.push_str(&value);
-            } else {
-                filled.push_str(&rest[start..start + 3 + end + 2]);
-            }
-            rest = &after[end + 2..];
+        match after[..end].trim().strip_prefix("matrix.") {
+            Some(name) => out.push_str(values.get(name.trim()).map_or("", String::as_str)),
+            None => out.push_str(&rest[start..start + 3 + end + 2]),
         }
-        filled.push_str(rest);
-        out = filled;
+        rest = &after[end + 2..];
     }
+    out.push_str(rest);
     out
 }
 
@@ -701,44 +711,55 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
         }
         instances.push(mine);
     }
+    // The jobs each depends on, those whose matrix makes none left out.
+    let depends: Vec<Vec<usize>> = workflow
+        .jobs
+        .values()
+        .map(|job| {
+            job.depends_on
+                .iter()
+                .filter_map(|d| workflow.jobs.get_index_of(d))
+                .filter(|&d| !instances[d].is_empty())
+                .collect()
+        })
+        .collect();
     // A job waits for every instance of the jobs it depends on.
-    for (index, job) in workflow.jobs.values().enumerate() {
-        let needs: Vec<usize> = job
-            .depends_on
+    for (mine, depends) in instances.iter().zip(&depends) {
+        let needs: Vec<usize> = depends
             .iter()
-            .filter_map(|d| workflow.jobs.get_index_of(d))
-            .flat_map(|d| instances[d].iter().copied())
+            .flat_map(|&d| instances[d].iter().copied())
             .collect();
-        for &i in &instances[index] {
+        for &i in mine {
             jobs[i].needs = needs.clone();
         }
     }
-    // Stages, in the order of the graph (the workflow was checked: no cycle).
-    let mut done = vec![false; jobs.len()];
-    let mut remaining = jobs.len();
-    while remaining > 0 {
-        let mut progressed = false;
-        for i in 0..jobs.len() {
-            if done[i] || !jobs[i].needs.iter().all(|&n| done[n]) {
-                continue;
-            }
-            jobs[i].stage = jobs[i]
-                .needs
-                .iter()
-                .map(|&n| jobs[n].stage + 1)
-                .max()
-                .unwrap_or(0);
-            if jobs[i].skip.is_none()
-                && let Some(&blocked) = jobs[i].needs.iter().find(|&&n| jobs[n].skip.is_some())
-            {
-                jobs[i].skip = Some(Skip::Dependency(jobs[blocked].id.clone()));
-            }
-            done[i] = true;
-            remaining -= 1;
-            progressed = true;
+    // Stages, in the order of the graph (the workflow was checked: no cycle). The
+    // instances of a job have the same: each job is seen once, after those it needs.
+    let mut before: Vec<usize> = depends.iter().map(Vec::len).collect();
+    let mut after = vec![Vec::new(); depends.len()];
+    for (job, depends) in depends.iter().enumerate() {
+        for &d in depends {
+            after[d].push(job);
         }
-        if !progressed {
-            break;
+    }
+    let mut free: Vec<usize> = (0..depends.len()).filter(|&j| before[j] == 0).collect();
+    while let Some(job) = free.pop() {
+        let firsts = || depends[job].iter().map(|&d| instances[d][0]);
+        let stage = firsts().map(|n| jobs[n].stage + 1).max().unwrap_or(0);
+        let blocked = firsts()
+            .find(|&n| jobs[n].skip.is_some())
+            .map(|n| Skip::Dependency(jobs[n].id.clone()));
+        for &i in &instances[job] {
+            jobs[i].stage = stage;
+            if jobs[i].skip.is_none() {
+                jobs[i].skip = blocked.clone();
+            }
+        }
+        for &next in &after[job] {
+            before[next] -= 1;
+            if before[next] == 0 {
+                free.push(next);
+            }
         }
     }
     let count = jobs.iter().map(|j| j.stage + 1).max().unwrap_or(0);

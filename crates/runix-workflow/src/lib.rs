@@ -22,6 +22,7 @@ pub mod condition;
 pub mod cron;
 pub mod model;
 mod plan;
+mod size;
 mod templates;
 pub mod trigger;
 pub mod units;
@@ -157,9 +158,13 @@ pub fn parse(source: &str) -> Result<Workflow, Error> {
             IndexMap::new(),
         ),
     };
-    templates::extend(&mut jobs, &document.templates, &mut problems);
+    let mut copied = size::Copied::default();
+    templates::extend(&mut jobs, &document.templates, &mut copied, &mut problems)?;
     // The variables of the workflow go to every job, under those it declares itself.
     for job in jobs.values_mut() {
+        if !copied.fits(&env) {
+            return Err(Error::Invalid(vec![size::too_long()]));
+        }
         let own = std::mem::take(&mut job.env);
         job.env = env.clone();
         job.env.extend(own);
@@ -310,6 +315,23 @@ pub const ACTIONS: [&str; 1] = ["checkout"];
 /// The largest number of jobs one matrix may produce.
 pub const MAX_MATRIX: usize = 256;
 
+/// The most names a matrix may have (its axes, and those of the combinations it includes),
+/// and the most lines in each of its `include`, `exclude` and `allow_failures`.
+pub const MAX_AXES: usize = 64;
+pub const MAX_COMBINATIONS: usize = 1024;
+
+/// The largest number of jobs a workflow may make, every combination of its matrices
+/// counted, those they exclude too.
+pub const MAX_JOBS: usize = 20_000;
+
+/// The largest number of dependencies between them: a matrix of 256 that needs another of
+/// 256 makes 65,536.
+pub const MAX_LINKS: usize = 1_000_000;
+
+/// The most its jobs may hold, in bytes, once each has what its templates, the variables
+/// of the workflow and its matrix give it.
+pub const MAX_TEXT: usize = 64 << 20;
+
 /// The system a job runs on, when its `runner` or its `machine` names one.
 fn target_os(job: &model::Job) -> Option<String> {
     let target = match (&job.runner, &job.machine) {
@@ -334,7 +356,19 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
             problems.push("concurrency: the limit must be at least 1".to_owned());
         }
     }
+    let mut made: usize = 0;
     for (id, job) in &workflow.jobs {
+        // Before anything is made of its matrix, with those of the jobs before it.
+        made = made.saturating_add(match &job.matrix {
+            Some(matrix) => size::combinations(matrix)
+                .saturating_add(matrix.include.len())
+                .clamp(1, MAX_MATRIX),
+            None => 1,
+        });
+        if made > MAX_JOBS {
+            problems.push(format!("the workflow makes more than {MAX_JOBS} jobs"));
+            return;
+        }
         let mut say = |message: String| problems.push(format!("job `{id}`: {message}"));
         for name in &job.secrets {
             let mut chars = name.chars();
@@ -749,15 +783,11 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
             say(format!("if: {e}"));
         }
         // The names a step may use: the axes, and the values of the included combinations.
-        let mut axes: Vec<&String> = Vec::new();
+        let mut axes: HashSet<&String> = HashSet::new();
         if let Some(matrix) = &job.matrix {
             axes.extend(matrix.axes.keys());
             for added in &matrix.include {
-                for key in added.keys() {
-                    if !axes.contains(&key) {
-                        axes.push(key);
-                    }
-                }
+                axes.extend(added.keys());
             }
             if matrix.axes.is_empty() && matrix.include.is_empty() {
                 say("the matrix has no axis".to_owned());
@@ -767,8 +797,19 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                     say(format!("matrix axis `{axis}` has no value"));
                 }
             }
-            let product: usize = matrix.axes.values().map(Vec::len).product();
-            if product > MAX_MATRIX {
+            let product = size::combinations(matrix);
+            let lines = [&matrix.include, &matrix.exclude, &matrix.allow_failures];
+            if axes.len() > MAX_AXES {
+                say(format!(
+                    "the matrix has {} names, more than {MAX_AXES}",
+                    axes.len()
+                ));
+            } else if let Some(many) = lines.iter().find(|l| l.len() > MAX_COMBINATIONS) {
+                say(format!(
+                    "the matrix lists {} combinations to include, exclude or allow to fail, more than {MAX_COMBINATIONS}",
+                    many.len()
+                ));
+            } else if product > MAX_MATRIX {
                 say(format!(
                     "the matrix makes {product} jobs, more than {MAX_MATRIX}"
                 ));
@@ -821,7 +862,7 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                     say(format!(
                         "`matrix.{name}` is used, but the job has no matrix"
                     ));
-                } else if !axes.iter().any(|a| **a == name) {
+                } else if !axes.contains(&name) {
                     say(format!("`matrix.{name}` is not an axis of the matrix"));
                 }
             }
@@ -866,6 +907,10 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
         {
             say("retry: max must be between 1 and 10".to_owned());
         }
+    }
+    // Counted only when nothing else is wrong: every matrix is then a small one.
+    if problems.is_empty() {
+        size::check(&workflow.jobs, problems);
     }
     if let Some(cycle) = find_cycle(&workflow.jobs) {
         problems.push(format!(

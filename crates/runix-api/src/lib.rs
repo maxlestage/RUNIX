@@ -2510,7 +2510,7 @@ impl Server {
             }
             // The jobs that changed, and their lines: all written, or none.
             let touched = pipeline.jobs.touched();
-            let mut digests = Vec::new();
+            let mut digests = std::collections::HashMap::new();
             let rows: Vec<(usize, Option<JobRow>)> = touched
                 .iter()
                 .filter_map(|&index| {
@@ -2519,7 +2519,7 @@ impl Server {
                     let digest = once::Digest::of(&now);
                     let row = (digest.is_none() || job.saved != digest).then_some(now);
                     if row.is_some() {
-                        digests.push((index, digest));
+                        digests.insert(index, digest);
                     }
                     (row.is_some() || job.log.len() > job.saved_lines).then_some((index, row))
                 })
@@ -2584,7 +2584,7 @@ impl Server {
             }
             for index in written {
                 let job = &mut pipeline.jobs.list[index];
-                if let Some(&(_, digest)) = digests.iter().find(|(i, _)| *i == index) {
+                if let Some(&digest) = digests.get(&index) {
                     job.saved = digest;
                 }
                 job.saved_lines = job.log.len();
@@ -2949,10 +2949,11 @@ impl Inner {
                 }
                 continue;
             }
+            let order = pipeline.plan.in_order();
             let mut changed = true;
             while changed {
                 changed = false;
-                for i in 0..pipeline.jobs.len() {
+                for &i in &order {
                     if !ready(pipeline, i) {
                         continue;
                     }
@@ -3159,10 +3160,12 @@ pub(crate) fn approved(approve: &[String], planned: &runix_workflow::PlannedJob)
 
 /// Every job of the pipeline whose fate is known without running it.
 fn settle(pipeline: &mut Pipeline) {
+    // One pass finds them all, and another that there are no more.
+    let order = pipeline.plan.in_order();
     let mut changed = true;
     while changed {
         changed = false;
-        for i in 0..pipeline.jobs.len() {
+        for &i in &order {
             if pipeline.jobs[i].state != JobState::Queued {
                 continue;
             }

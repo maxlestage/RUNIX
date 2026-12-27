@@ -159,6 +159,10 @@ pub struct JobRow {
     pub ended_at: Option<u64>,
 }
 
+/// How many jobs are written by one request to the database: the server waits for the
+/// answer of each, and every request with it.
+const AT_ONCE: usize = 1000;
+
 /// How many pipelines are read from the database at once.
 const TOGETHER: usize = 200;
 
@@ -592,9 +596,16 @@ impl Db {
         .bind(pipeline.asked.as_ref().map(|(_, key)| key))
         .execute(&mut *tx)
         .await?;
-        for (index, job) in jobs.iter().enumerate() {
-            let id = pipeline.plan.jobs.get(index).map_or("", |j| j.id.as_str());
-            upsert_job(&mut *tx, pipeline.id, index, id, job).await?;
+        let jobs: Vec<(usize, &str, &JobRow)> = jobs
+            .iter()
+            .enumerate()
+            .map(|(index, job)| {
+                let id = pipeline.plan.jobs.get(index).map_or("", |j| j.id.as_str());
+                (index, id, job)
+            })
+            .collect();
+        for some in jobs.chunks(AT_ONCE) {
+            upsert_jobs(&mut *tx, pipeline.id, some).await?;
         }
         tx.commit().await
     }
@@ -607,7 +618,7 @@ impl Db {
         id: &str,
         job: &JobRow,
     ) -> Result<(), Error> {
-        upsert_job(&self.pool, pipeline, index, id, job).await
+        upsert_jobs(&self.pool, pipeline, &[(index, id, job)]).await
     }
 
     /// What changed in the jobs of a pipeline, all of it or nothing: a server killed
@@ -621,20 +632,25 @@ impl Db {
                 let Some(row) = &change.row else {
                     return Ok(());
                 };
-                return upsert_job(&self.pool, pipeline, change.index, change.id, row).await;
+                let job = (change.index, change.id, row);
+                return upsert_jobs(&self.pool, pipeline, &[job]).await;
             }
             [change] if change.row.is_none() => {
-                let (first, lines) = (change.first, change.lines);
-                return insert_lines(&self.pool, pipeline, change.index, first, lines).await;
+                let lines = (change.index, change.first, change.lines);
+                return insert_lines(&self.pool, pipeline, &[lines]).await;
             }
             _ => {}
         }
         let mut tx = self.pool.begin().await?;
-        for change in changes {
-            if let Some(row) = &change.row {
-                upsert_job(&mut *tx, pipeline, change.index, change.id, row).await?;
-            }
-            insert_lines(&mut *tx, pipeline, change.index, change.first, change.lines).await?;
+        for some in changes.chunks(AT_ONCE) {
+            let jobs: Vec<(usize, &str, &JobRow)> = some
+                .iter()
+                .filter_map(|c| Some((c.index, c.id, c.row.as_ref()?)))
+                .collect();
+            upsert_jobs(&mut *tx, pipeline, &jobs).await?;
+            let lines: Vec<(usize, usize, &[Line])> =
+                some.iter().map(|c| (c.index, c.first, c.lines)).collect();
+            insert_lines(&mut *tx, pipeline, &lines).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -648,7 +664,7 @@ impl Db {
         first: usize,
         lines: &[Line],
     ) -> Result<(), Error> {
-        insert_lines(&self.pool, pipeline, index, first, lines).await
+        insert_lines(&self.pool, pipeline, &[(index, first, lines)]).await
     }
 
     /// Keeps the log of job `index` compressed, in one piece: its lines written since join
@@ -2120,39 +2136,43 @@ fn millis(value: Option<i64>) -> Option<u64> {
     value.and_then(|v| u64::try_from(v).ok())
 }
 
-/// Lines of the log of a job, numbered from `first`; those there already stay.
+/// Lines of the logs of jobs, each job once: its index, the number of the first of its
+/// lines, and the lines; those there already stay.
 async fn insert_lines<'e, E: Executor<'e, Database = sqlx::Postgres>>(
     executor: E,
     pipeline: u64,
-    index: usize,
-    first: usize,
-    lines: &[Line],
+    of: &[(usize, usize, &[Line])],
 ) -> Result<(), Error> {
-    if lines.is_empty() {
+    let mut chunks = Vec::new();
+    for &(index, first, lines) in of.iter().filter(|(_, _, lines)| !lines.is_empty()) {
+        // A binary file printed has NULs, which no text of the database or of a page shows.
+        let chunk = if lines.iter().any(|l| l.text.contains('\0')) {
+            let mut lines = lines.to_vec();
+            for line in &mut lines {
+                line.text = line.text.replace('\0', "\u{fffd}");
+            }
+            Packed::quickly(&lines)?
+        } else {
+            Packed::quickly(lines)?
+        };
+        chunks.push((index, first, chunk));
+    }
+    if chunks.is_empty() {
         return Ok(());
     }
-    // A binary file printed has NULs, which no text of the database or of a page shows.
-    let chunk = if lines.iter().any(|l| l.text.contains('\0')) {
-        let mut lines = lines.to_vec();
-        for line in &mut lines {
-            line.text = line.text.replace('\0', "\u{fffd}");
-        }
-        Packed::quickly(&lines)?
-    } else {
-        Packed::quickly(lines)?
-    };
     sqlx::query(
         "INSERT INTO job_chunks (pipeline, index, first, lines, raw, data)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         ON CONFLICT (pipeline, index, first) DO UPDATE SET lines = $4, raw = $5, data = $6
-         WHERE job_chunks.lines < $4",
+         SELECT $1, * FROM unnest($2::integer[], $3::integer[], $4::integer[], $5::bigint[], $6::bytea[])
+         ON CONFLICT (pipeline, index, first) DO UPDATE
+         SET lines = excluded.lines, raw = excluded.raw, data = excluded.data
+         WHERE job_chunks.lines < excluded.lines",
     )
     .bind(int(pipeline))
-    .bind(int32(index))
-    .bind(int32(first))
-    .bind(int32(chunk.lines))
-    .bind(int(chunk.raw))
-    .bind(&chunk.data[..])
+    .bind(chunks.iter().map(|c| int32(c.0)).collect::<Vec<_>>())
+    .bind(chunks.iter().map(|c| int32(c.1)).collect::<Vec<_>>())
+    .bind(chunks.iter().map(|c| int32(c.2.lines)).collect::<Vec<_>>())
+    .bind(chunks.iter().map(|c| int(c.2.raw)).collect::<Vec<_>>())
+    .bind(chunks.iter().map(|c| &c.2.data[..]).collect::<Vec<_>>())
     .execute(executor)
     .await?;
     Ok(())
@@ -2209,43 +2229,53 @@ async fn upsert_invitation(
     Ok(())
 }
 
-async fn upsert_job<'e, E: Executor<'e, Database = sqlx::Postgres>>(
+/// The state of jobs of a pipeline, each once: its index, its id in the plan, and its row.
+/// One request, whatever their number.
+async fn upsert_jobs<'e, E: Executor<'e, Database = sqlx::Postgres>>(
     executor: E,
     pipeline: u64,
-    index: usize,
-    id: &str,
-    job: &JobRow,
+    jobs: &[(usize, &str, &JobRow)],
 ) -> Result<(), Error> {
+    if jobs.is_empty() {
+        return Ok(());
+    }
     sqlx::query(
         "INSERT INTO jobs (pipeline, index, job_id, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage, queued_at, started_at, ended_at, cache, usage, toolchains, images, clean)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+         SELECT $1, * FROM unnest(
+           $2::integer[], $3::text[], $4::jsonb[], $5::text[], $6::text[], $7::integer[], $8::text[],
+           $9::jsonb[], $10::jsonb[], $11::jsonb[], $12::bigint[], $13::jsonb[], $14::bigint[],
+           $15::bigint[], $16::bigint[], $17::jsonb[], $18::jsonb[], $19::jsonb[], $20::jsonb[],
+           $21::boolean[])
          ON CONFLICT (pipeline, index) DO UPDATE SET
-           state = $4, agent_id = $5, agent_name = $6, attempts = $7, waiting = $8,
-           artifacts = $9, tools = $10, tests = $11, received = $12, coverage = $13,
-           queued_at = $14, started_at = $15, ended_at = $16, cache = $17, usage = $18,
-           toolchains = $19, images = $20, clean = $21, updated_at = now()",
+           state = excluded.state, agent_id = excluded.agent_id, agent_name = excluded.agent_name,
+           attempts = excluded.attempts, waiting = excluded.waiting, artifacts = excluded.artifacts,
+           tools = excluded.tools, tests = excluded.tests, received = excluded.received,
+           coverage = excluded.coverage, queued_at = excluded.queued_at,
+           started_at = excluded.started_at, ended_at = excluded.ended_at, cache = excluded.cache,
+           usage = excluded.usage, toolchains = excluded.toolchains, images = excluded.images,
+           clean = excluded.clean, updated_at = now()",
     )
     .bind(int(pipeline))
-    .bind(int32(index))
-    .bind(id)
-    .bind(Json(&job.state))
-    .bind(&job.agent_id)
-    .bind(&job.agent)
-    .bind(int32(job.attempts))
-    .bind(&job.waiting)
-    .bind(Json(&job.artifacts))
-    .bind(Json(&job.tools))
-    .bind(Json(&job.tests))
-    .bind(int(job.received))
-    .bind(job.coverage.as_ref().map(Json))
-    .bind(job.queued_at.map(int))
-    .bind(job.started_at.map(int))
-    .bind(job.ended_at.map(int))
-    .bind(job.cache.as_ref().map(Json))
-    .bind(job.usage.as_ref().map(Json))
-    .bind((!job.toolchains.is_empty()).then_some(Json(&job.toolchains)))
-    .bind((!job.images.is_empty()).then_some(Json(&job.images)))
-    .bind(job.clean)
+    .bind(jobs.iter().map(|(index, _, _)| int32(*index)).collect::<Vec<_>>())
+    .bind(jobs.iter().map(|(_, id, _)| *id).collect::<Vec<_>>())
+    .bind(jobs.iter().map(|(_, _, j)| Json(&j.state)).collect::<Vec<_>>())
+    .bind(jobs.iter().map(|(_, _, j)| j.agent_id.as_deref()).collect::<Vec<_>>())
+    .bind(jobs.iter().map(|(_, _, j)| j.agent.as_deref()).collect::<Vec<_>>())
+    .bind(jobs.iter().map(|(_, _, j)| int32(j.attempts)).collect::<Vec<_>>())
+    .bind(jobs.iter().map(|(_, _, j)| j.waiting.as_deref()).collect::<Vec<_>>())
+    .bind(jobs.iter().map(|(_, _, j)| Json(&j.artifacts)).collect::<Vec<_>>())
+    .bind(jobs.iter().map(|(_, _, j)| Json(&j.tools)).collect::<Vec<_>>())
+    .bind(jobs.iter().map(|(_, _, j)| Json(&j.tests)).collect::<Vec<_>>())
+    .bind(jobs.iter().map(|(_, _, j)| int(j.received)).collect::<Vec<_>>())
+    .bind(jobs.iter().map(|(_, _, j)| j.coverage.as_ref().map(Json)).collect::<Vec<_>>())
+    .bind(jobs.iter().map(|(_, _, j)| j.queued_at.map(int)).collect::<Vec<_>>())
+    .bind(jobs.iter().map(|(_, _, j)| j.started_at.map(int)).collect::<Vec<_>>())
+    .bind(jobs.iter().map(|(_, _, j)| j.ended_at.map(int)).collect::<Vec<_>>())
+    .bind(jobs.iter().map(|(_, _, j)| j.cache.as_ref().map(Json)).collect::<Vec<_>>())
+    .bind(jobs.iter().map(|(_, _, j)| j.usage.as_ref().map(Json)).collect::<Vec<_>>())
+    .bind(jobs.iter().map(|(_, _, j)| (!j.toolchains.is_empty()).then_some(Json(&j.toolchains))).collect::<Vec<_>>())
+    .bind(jobs.iter().map(|(_, _, j)| (!j.images.is_empty()).then_some(Json(&j.images))).collect::<Vec<_>>())
+    .bind(jobs.iter().map(|(_, _, j)| j.clean).collect::<Vec<_>>())
     .execute(executor)
     .await?;
     Ok(())
