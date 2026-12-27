@@ -8,7 +8,7 @@
 //! at each collection; and what is kept of the address of each action (all of it, a
 //! network, or nothing) is set by the server.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Weak;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -16,6 +16,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
+use runix_artifacts::{Files, StoredArtifact};
 use runix_executor::Stream;
 use runix_runner::protocol::{Collection, Line};
 use runix_workflow::Action;
@@ -92,44 +93,90 @@ pub(crate) fn expiry(
         .map(|seconds| kept_at.saturating_add(seconds))
 }
 
-/// One collection: what expired, then the files nothing references.
+/// The artifacts of the releases, kept with them: pipeline, job, name.
+fn held(inner: &crate::Inner) -> HashSet<(u64, usize, String)> {
+    let assets = inner.releases.iter().flat_map(|r| {
+        let own = r.assets.iter().filter(|a| a.attached.is_none());
+        own.map(|a| (r.provenance.pipeline, a.job, a.artifact.clone()))
+    });
+    assets.collect()
+}
+
+/// The files of the releases, by their SHA-256.
+fn released(inner: &crate::Inner) -> HashSet<String> {
+    let files = inner.releases.iter().flat_map(|r| {
+        let list = r.dependencies.iter().filter_map(|d| d.list.clone());
+        r.assets.iter().map(|a| a.sha256.clone()).chain(list)
+    });
+    files.collect()
+}
+
+/// An artifact, as the quota looks at it.
+struct Kept {
+    pipeline: u64,
+    job: usize,
+    name: String,
+    /// When it was received (seconds since 1970).
+    at: u64,
+    files: Files,
+    /// By a release: the quota does not take it.
+    held: bool,
+}
+
+/// Those to drop for the store to be under `quota`, the oldest first. A file is kept once,
+/// however many artifacts have it, and goes with the last of them; those of the releases
+/// do not count.
+fn over(kept: &[Kept], released: &HashSet<String>, quota: u64) -> Vec<usize> {
+    let mut files: HashMap<&str, (u64, usize)> = HashMap::new();
+    for f in kept.iter().flat_map(|a| &a.files) {
+        let file = files.entry(&f.sha256).or_insert((f.size, 0));
+        *file = (f.size, file.1 + 1);
+    }
+    files.retain(|sha256, _| !released.contains(*sha256));
+    let mut used: u64 = files.values().map(|(size, _)| size).sum();
+    let mut oldest: Vec<usize> = (0..kept.len()).filter(|&i| !kept[i].held).collect();
+    oldest.sort_by_key(|&i| kept[i].at);
+    let mut dropped = Vec::new();
+    for i in oldest {
+        if used <= quota {
+            break;
+        }
+        for f in &kept[i].files {
+            if let Some((size, times)) = files.get_mut(f.sha256.as_str()) {
+                *times -= 1;
+                if *times == 0 {
+                    used -= *size;
+                }
+            }
+        }
+        dropped.push(i);
+    }
+    dropped
+}
+
+/// One collection: what expired, then the files nothing references. The files of years of
+/// artifacts are gone through without the lock of the server: nobody waits for it.
 pub(crate) async fn collect(server: &Server) -> Collection {
     let retention = server.config.retention;
     let at = now();
     let mut expired = Vec::new();
-    let written;
-    let mut live: HashSet<String> = {
+    let mut expire = |pipeline: &mut crate::Pipeline, job: usize, index: usize, why: &str| {
+        let artifact = pipeline.jobs[job].artifacts.remove(index);
+        pipeline.jobs[job].log.push(Line::now(
+            Stream::Runix,
+            format!("artifact {} {why}: its files are deleted", artifact.name),
+        ));
+        expired.push(format!(
+            "#{} {}/{}",
+            pipeline.id, pipeline.plan.jobs[job].id, artifact.name
+        ));
+    };
+    let quota = {
         let mut guard = server.inner.lock().await;
         let inner = &mut *guard;
-        // The artifacts of the releases, and their files, are kept with them.
-        let held: HashSet<(u64, usize, String)> = inner
-            .releases
-            .iter()
-            .flat_map(|r| {
-                r.assets
-                    .iter()
-                    .filter(|a| a.attached.is_none())
-                    .map(|a| (r.provenance.pipeline, a.job, a.artifact.clone()))
-            })
-            .collect();
-        let released: HashSet<String> = inner
-            .releases
-            .iter()
-            .flat_map(|r| {
-                let list = r.dependencies.iter().filter_map(|d| d.list.clone());
-                r.assets.iter().map(|a| a.sha256.clone()).chain(list)
-            })
-            .collect();
-        let mut expire = |pipeline: &mut crate::Pipeline, job: usize, index: usize, why: &str| {
-            let artifact = pipeline.jobs[job].artifacts.remove(index);
-            pipeline.jobs[job].log.push(Line::now(
-                Stream::Runix,
-                format!("artifact {} {why}: its files are deleted", artifact.name),
-            ));
-            expired.push(format!(
-                "#{} {}/{}",
-                pipeline.id, pipeline.plan.jobs[job].id, artifact.name
-            ));
+        let held = held(inner);
+        let of_release = |id: u64, job: usize, name: &str| {
+            !held.is_empty() && held.contains(&(id, job, name.to_owned()))
         };
         // Expired by date. An artifact kept before retention existed starts now.
         for pipeline in &mut inner.pipelines {
@@ -145,7 +192,7 @@ pub(crate) async fn collect(server: &Server) -> Collection {
                     }
                     let artifact = &pipeline.jobs[job].artifacts[index];
                     let due = artifact.expires_at.is_some_and(|e| e <= at);
-                    if due && !held.contains(&(pipeline.id, job, artifact.name.clone())) {
+                    if due && !of_release(pipeline.id, job, &artifact.name) {
                         expire(pipeline, job, index, "expired");
                     } else {
                         index += 1;
@@ -153,60 +200,75 @@ pub(crate) async fn collect(server: &Server) -> Collection {
                 }
             }
         }
-        // Over the quota: the oldest first.
-        if let Some(quota) = retention.quota {
-            loop {
-                let mut sizes: std::collections::HashMap<&str, u64> = Default::default();
-                let mut oldest: Option<(u64, u64, usize, usize)> = None;
-                for (p, pipeline) in inner.pipelines.iter().enumerate() {
-                    for (j, job) in pipeline.jobs.iter().enumerate() {
-                        for a in &job.artifacts {
-                            for f in &a.files {
-                                sizes.insert(&f.sha256, f.size);
-                            }
-                            let kept = a.kept_at.unwrap_or(at);
-                            if !held.contains(&(pipeline.id, j, a.name.clone()))
-                                && oldest.is_none_or(|(k, ..)| kept < k)
-                            {
-                                oldest = Some((kept, p as u64, j, 0));
-                            }
-                        }
-                    }
+        retention.quota.map(|quota| {
+            let mut kept = Vec::new();
+            for p in &inner.pipelines {
+                for (job, j) in p.jobs.iter().enumerate() {
+                    kept.extend(j.artifacts.iter().map(|a| Kept {
+                        pipeline: p.id,
+                        job,
+                        name: a.name.clone(),
+                        at: a.kept_at.unwrap_or(at),
+                        files: a.files.clone(),
+                        held: of_release(p.id, job, &a.name),
+                    }));
                 }
-                let used: u64 = sizes
-                    .iter()
-                    .filter(|(sha, _)| !released.contains(**sha))
-                    .map(|(_, size)| size)
-                    .sum();
-                let Some((kept, p, j, _)) = oldest else { break };
-                if used <= quota {
-                    break;
-                }
-                let pipeline = &mut inner.pipelines[p as usize];
-                let index = pipeline.jobs[j]
-                    .artifacts
-                    .iter()
-                    .position(|a| a.kept_at.unwrap_or(at) == kept)
-                    .expect("found above");
+            }
+            (quota, kept, released(inner))
+        })
+    };
+    // Over the quota: the oldest first.
+    let over = match quota {
+        Some((quota, mut kept, released)) => tokio::task::spawn_blocking(move || {
+            let dropped = over(&kept, &released, quota);
+            let named = dropped.into_iter().map(|i| {
+                let name = std::mem::take(&mut kept[i].name);
+                (kept[i].pipeline, kept[i].job, name, kept[i].at)
+            });
+            named.collect()
+        })
+        .await
+        .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let (written, mut live, lists) = {
+        let mut guard = server.inner.lock().await;
+        let inner = &mut *guard;
+        // A release may have taken one of them meanwhile.
+        let held = if over.is_empty() {
+            HashSet::new()
+        } else {
+            held(inner)
+        };
+        for (id, job, name, kept_at) in over {
+            let found = inner.pipelines.binary_search_by_key(&id, |p| p.id);
+            let Some(pipeline) = found.ok().map(|p| &mut inner.pipelines[p]) else {
+                continue;
+            };
+            let artifacts = pipeline.jobs.get(job).map(|j| &j.artifacts);
+            let index = artifacts.and_then(|all| {
+                let same =
+                    |a: &StoredArtifact| a.name == name && a.kept_at.unwrap_or(at) == kept_at;
+                all.iter().position(same)
+            });
+            if let Some(index) = index
+                && !held.contains(&(id, job, name))
+            {
                 expire(
                     pipeline,
-                    j,
+                    job,
                     index,
                     "expired to keep the store under its quota",
                 );
             }
         }
         server.persist(inner).await;
+        let artifacts = inner.pipelines.iter().flat_map(|p| p.jobs.iter());
+        let lists: Vec<Files> = artifacts
+            .flat_map(|j| j.artifacts.iter().map(|a| a.files.clone()))
+            .collect();
         // Not written: the database still says these files are used.
-        written = !inner.unwritten;
-        inner
-            .pipelines
-            .iter()
-            .flat_map(|p| p.jobs.iter())
-            .flat_map(|j| j.artifacts.iter())
-            .flat_map(|a| a.files.iter().map(|f| f.sha256.clone()))
-            .chain(released)
-            .collect()
+        (!inner.unwritten, released(inner), lists)
     };
     // The folders the jobs keep. Their lists may be in the bucket: not on this thread.
     let folders = server.folders.clone();
@@ -227,6 +289,12 @@ pub(crate) async fn collect(server: &Server) -> Collection {
     let retired = server.retired.clone();
     let grace = retention.grace;
     let (deleted_files, freed_bytes) = tokio::task::spawn_blocking(move || {
+        for f in lists.iter().flatten() {
+            if !live.contains(&f.sha256) {
+                live.insert(f.sha256.clone());
+            }
+        }
+        drop(lists);
         let (mut files, mut bytes) = store.abandoned(grace);
         let recent = SystemTime::now() - grace;
         let all = if collects {
@@ -295,6 +363,51 @@ pub(crate) async fn collect_now(State(server): State<Shared>, headers: HeaderMap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn kept(at: u64, held: bool, files: &[(&str, u64)]) -> Kept {
+        let file = |(sha256, size): &(&str, u64)| runix_artifacts::StoredFile {
+            path: "file".into(),
+            sha256: (*sha256).to_owned(),
+            size: *size,
+            hashes: Default::default(),
+            executable: None,
+        };
+        Kept {
+            pipeline: 1,
+            job: 0,
+            name: String::new(),
+            at,
+            files: files.iter().map(file).collect(),
+            held,
+        }
+    }
+
+    #[test]
+    fn the_quota_takes_the_oldest_and_counts_a_file_once() {
+        let none = HashSet::new();
+        // `b` goes with the last artifact that has it.
+        let all = [
+            kept(30, false, &[("c", 10), ("b", 100)]),
+            kept(10, false, &[("a", 10), ("b", 100)]),
+            kept(20, false, &[("b", 100)]),
+            kept(5, true, &[("d", 40)]),
+        ];
+        assert!(over(&all, &none, 160).is_empty());
+        assert_eq!(over(&all, &none, 150), [1]);
+        assert_eq!(over(&all, &none, 149), [1, 2, 0]);
+        // What a release holds stays, even over the quota; its files do not count.
+        assert_eq!(over(&all, &none, 0), [1, 2, 0]);
+        let released = HashSet::from(["b".to_owned(), "d".to_owned()]);
+        assert!(over(&all, &released, 20).is_empty());
+        assert_eq!(over(&all, &released, 19), [1]);
+        // Kept in the same second: in the order they are, and never the one held.
+        let same = [
+            kept(7, true, &[("a", 10)]),
+            kept(7, false, &[("b", 10)]),
+            kept(7, false, &[("c", 10)]),
+        ];
+        assert_eq!(over(&same, &none, 20), [1]);
+    }
 
     #[test]
     fn an_artifact_expires_as_its_step_says_or_with_the_retention() {

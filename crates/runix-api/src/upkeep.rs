@@ -148,21 +148,25 @@ pub(crate) fn used(server: &Server) -> BTreeMap<String, Used> {
     let store = &server.store;
     let sha256 = |s: &str| Recorded::Sha256(s.to_owned());
     let mut packages: Vec<(String, Recorded, Option<u64>, String)> = Vec::new();
-    let (images, metadata) = {
+    let (images, metadata, artifacts) = {
         let inner = server.inner.blocking_lock();
-        for pipeline in &inner.pipelines {
-            for (job, planned) in pipeline.jobs.iter().zip(&pipeline.plan.jobs) {
-                for artifact in &job.artifacts {
-                    for file in artifact.files.iter().filter(|f| valid(&f.sha256)) {
-                        let by = format!(
-                            "#{} {}/{}: {}",
-                            pipeline.id, planned.id, artifact.name, file.path
-                        );
-                        add(store.object(&file.sha256, Some(file.size)), by, false);
-                    }
-                }
-            }
-        }
+        // Their files, of all the pipelines kept, are gone through once nobody waits.
+        let artifacts: Vec<(String, runix_artifacts::Files)> = inner
+            .pipelines
+            .iter()
+            .flat_map(|p| {
+                p.jobs
+                    .iter()
+                    .zip(&p.plan.jobs)
+                    .map(move |(j, l)| (p.id, j, l))
+            })
+            .flat_map(|(id, job, planned)| {
+                let by = move |name: &str| format!("#{id} {}/{name}", planned.id);
+                job.artifacts
+                    .iter()
+                    .map(move |a| (by(&a.name), a.files.clone()))
+            })
+            .collect();
         for release in &inner.releases {
             for asset in release.assets.iter().filter(|a| valid(&a.sha256)) {
                 let by = format!(
@@ -237,8 +241,14 @@ pub(crate) fn used(server: &Server) -> BTreeMap<String, Used> {
                 format!("maven {}", f.path),
             ));
         }
-        (inner.images.clone(), metadata)
+        (inner.images.clone(), metadata, artifacts)
     };
+    for (by, files) in artifacts {
+        for file in files.iter().filter(|f| valid(&f.sha256)) {
+            let by = format!("{by}: {}", file.path);
+            add(store.object(&file.sha256, Some(file.size)), by, false);
+        }
+    }
     for image in &images {
         let by = format!("container image {}@{}", image.repository, image.digest);
         let manifest = std::iter::once((&image.digest, Some(image.size)));
@@ -400,6 +410,14 @@ pub(crate) fn lost(server: &Server) -> BTreeMap<String, LostFile> {
     };
     lost.retain(|key, _| now.contains_key(key));
     lost
+}
+
+/// How many [`lost`] says, without a copy of what is known of each.
+pub(crate) fn how_many_lost(server: &Server) -> usize {
+    let copies = server.store.copies();
+    server.upkeep.lock().map_or(0, |known| {
+        known.lost.keys().filter(|key| copies.is_lost(key)).count()
+    })
 }
 
 /// Why something is wrong with the files kept, for the alerts.

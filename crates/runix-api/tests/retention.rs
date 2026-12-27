@@ -322,6 +322,75 @@ fn over_its_quota_the_store_drops_the_oldest_first() {
     assert_eq!(lab.download(second.id, "long"), 200);
 }
 
+/// What a release keeps does not count, and is not taken, though it is the oldest.
+#[test]
+fn over_the_quota_a_release_keeps_its_artifacts() {
+    let lab = Lab::start(
+        "released",
+        runix_api::Retention {
+            keep: None,
+            // Every artifact here is 48 bytes: room for one, besides those of the release.
+            quota: Some(50),
+            every: Duration::from_secs(3600),
+            grace: Duration::ZERO,
+            ..runix_api::Retention::default()
+        },
+    );
+    let released = lab.run(&two_artifacts());
+    let (code, body) = lab.post(
+        protocol::RELEASES,
+        &NewRelease {
+            version: "1.0.0".into(),
+            pipeline: released.id,
+            notes: None,
+            simulated: false,
+        },
+    );
+    assert_eq!(code, 201, "{body}");
+    assert_eq!(lab.collect(), Collection::default());
+    let other = lab.run(&two_artifacts());
+    let done = lab.collect();
+    assert_eq!(done.expired.len(), 1, "{done:?}");
+    assert!(done.expired[0].starts_with(&format!("#{} build/", other.id)));
+    assert_eq!((done.deleted_files, lab.blobs()), (1, 3));
+    for name in ["short", "long"] {
+        assert_eq!(lab.download(released.id, name), 200);
+    }
+    assert_eq!(lab.collect(), Collection::default());
+}
+
+/// The whole list, of more artifacts than a page holds, is that of the pages, filters
+/// included.
+#[test]
+fn the_whole_list_of_artifacts_is_that_of_its_pages() {
+    let lab = Lab::start("whole", runix_api::Retention::default());
+    let os = std::env::consts::OS;
+    let steps: String = (0..60)
+        .map(|n| format!("      - artifact: {{ upload: s, name: a{n} }}\n"))
+        .collect();
+    let workflow = format!(
+        "jobs:\n  one:\n    runner: {os}\n    steps:\n      - run: mkdir s && echo 1 > s/file\n{steps}  two:\n    runner: {os}\n    steps:\n      - run: mkdir s && echo 2 > s/file\n      - artifact: {{ upload: s, name: a7 }}\n"
+    );
+    let runs = [lab.run(&workflow).id, lab.run(&workflow).id];
+    let list = |query: &str| -> Vec<serde_json::Value> {
+        let (code, body) = lab.get(&format!("{}{query}", protocol::ARTIFACTS));
+        assert_eq!(code, 200, "{body}");
+        serde_json::from_str(&body).unwrap()
+    };
+    let whole = list("");
+    assert_eq!(whole.len(), 122);
+    let mut pages = list("?per_page=100");
+    pages.extend(list("?per_page=100&page=2"));
+    assert_eq!(whole, pages);
+    // The newest pipeline first, its jobs in their order.
+    assert_eq!(whole[0]["pipeline"], runs[1]);
+    assert_eq!(whole[60]["job_id"], "two");
+    assert_eq!(whole[61]["pipeline"], runs[0]);
+    let named = list("?artifact=a7");
+    assert_eq!(named.len(), 4);
+    assert!(named.iter().all(|e| e["artifact"]["name"] == "a7"));
+}
+
 #[test]
 fn a_file_just_received_is_never_deleted() {
     let lab = Lab::start("grace", runix_api::Retention::default());

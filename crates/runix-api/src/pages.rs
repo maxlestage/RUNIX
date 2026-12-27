@@ -28,7 +28,7 @@ pub(crate) const STATES: [&str; 7] = [
     "cancelled",
 ];
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub(crate) struct Listed {
     /// `owner/name`, as `runix project list` says it.
     project: Option<String>,

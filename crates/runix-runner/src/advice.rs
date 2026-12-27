@@ -4,7 +4,7 @@
 //! run, jobs that wait for a machine. Each piece of advice says what it was read from and
 //! what it would save; nothing is said without enough runs to tell.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -16,7 +16,7 @@ pub struct Ran {
     pub id: String,
     /// The job of the workflow it is a cell of.
     pub job: String,
-    /// The jobs it waits for, by their place in the run.
+    /// The jobs it waits for, by their place in the run; read in the last run alone.
     pub needs: Vec<usize>,
     /// Passed, failed (or out of time); none for anything else (left out, cancelled,
     /// reused from the cache, simulated).
@@ -136,6 +136,93 @@ pub fn tool(command: &str) -> Option<&'static str> {
     .map(|(name, _)| name)
 }
 
+/// How long the jobs of a run take together, each as long as `usual` says and none waiting
+/// for a machine; and what is saved of it when one job no longer waits for another (the
+/// job, then the other), where anything is.
+fn order(jobs: &[Ran], usual: &[u64]) -> (u64, HashMap<(usize, usize), u64>) {
+    let none = (0, HashMap::new());
+    // The jobs that wait for each, and an order in which each comes after those it needs.
+    let mut after: Vec<Vec<usize>> = vec![Vec::new(); jobs.len()];
+    let mut waits = vec![0usize; jobs.len()];
+    for (i, job) in jobs.iter().enumerate() {
+        for &n in job.needs.iter().filter(|&&n| n < jobs.len()) {
+            after[n].push(i);
+            waits[i] += 1;
+        }
+    }
+    let mut line: Vec<usize> = (0..jobs.len()).filter(|&i| waits[i] == 0).collect();
+    let mut at = 0;
+    while let Some(&n) = line.get(at) {
+        at += 1;
+        for &i in &after[n] {
+            waits[i] -= 1;
+            if waits[i] == 0 {
+                line.push(i);
+            }
+        }
+    }
+    // A plan has no circle.
+    if line.len() < jobs.len() {
+        return none;
+    }
+    let mut place = vec![0; jobs.len()];
+    for (at, &i) in line.iter().enumerate() {
+        place[i] = at;
+    }
+    // The longest way to the end of each job, and from its start to the end of all.
+    let (mut to, mut from) = (vec![0u64; jobs.len()], vec![0u64; jobs.len()]);
+    for &i in &line {
+        to[i] += usual[i];
+        for &next in &after[i] {
+            to[next] = to[next].max(to[i]);
+        }
+    }
+    for &i in line.iter().rev() {
+        let rest = after[i].iter().map(|&next| from[next]).max();
+        from[i] = usual[i] + rest.unwrap_or(0);
+    }
+    let whole = to.iter().copied().max().unwrap_or(0);
+    let start = (0..jobs.len()).find(|&i| from[i] == whole && to[i] == usual[i]);
+    let Some(start) = start else {
+        return none;
+    };
+    // One of the longest ways: what is not on it saves nothing, that way stays.
+    let mut way: HashMap<usize, usize> = HashMap::new();
+    let mut here = start;
+    while let Some(&next) = after[here]
+        .iter()
+        .find(|&&next| from[next] > 0 && from[next] == from[here] - usual[here])
+    {
+        way.insert(here, next);
+        here = next;
+    }
+    // Cut the line after a job: a way is all before the cut, all after it, or crosses it
+    // once. The longest of those without the link from that job is what is left.
+    let mut behind = vec![0u64; line.len() + 1];
+    for (at, &i) in line.iter().enumerate().rev() {
+        behind[at] = behind[at + 1].max(from[i]);
+    }
+    let mut before = 0;
+    let mut across: BinaryHeap<(u64, usize, usize)> = BinaryHeap::new();
+    let mut saved = HashMap::new();
+    for (at, &i) in line.iter().enumerate() {
+        before = before.max(to[i]);
+        across.extend(after[i].iter().map(|&next| (to[i] + from[next], i, next)));
+        let Some(&next) = way.get(&i) else { continue };
+        while let Some(&(_, n, to)) = across.peek()
+            && (place[to] <= at || (n, to) == (i, next))
+        {
+            across.pop();
+        }
+        let other = across.peek().map_or(0, |(long, ..)| *long);
+        let left = before.max(behind[at + 1]).max(other);
+        if left < whole {
+            saved.insert((next, i), whole - left);
+        }
+    }
+    (whole, saved)
+}
+
 /// What the runs of a workflow of a project say, the oldest first; the advice that saves
 /// the most first.
 pub fn advise(repository: &str, workflow: &str, runs: &[Run]) -> Vec<Advice> {
@@ -156,12 +243,18 @@ pub fn advise(repository: &str, workflow: &str, runs: &[Run]) -> Vec<Advice> {
     let Some(last) = runs.last() else {
         return Vec::new();
     };
+    // Where each job is in each run: a workflow may have thousands of them.
+    let places: Vec<HashMap<&str, &Ran>> = runs
+        .iter()
+        .map(|r| r.jobs.iter().rev().map(|j| (j.id.as_str(), j)).collect())
+        .collect();
     // The jobs as the last run has them: nothing is said of those it has no more.
     let mut usual: Vec<u64> = Vec::new();
     for job in &last.jobs {
         let went: Vec<(&Run, &Ran)> = runs
             .iter()
-            .filter_map(|r| Some((r, r.jobs.iter().find(|j| j.id == job.id)?)))
+            .zip(&places)
+            .filter_map(|(r, jobs)| Some((r, *jobs.get(job.id.as_str())?)))
             .collect();
         let passed: Vec<(&Run, u64)> = went
             .iter()
@@ -247,47 +340,21 @@ pub fn advise(repository: &str, workflow: &str, runs: &[Run]) -> Vec<Advice> {
     }
 
     // A job that waits for one that never failed, and takes nothing from it.
-    let wall = |skip: Option<(usize, usize)>| -> u64 {
-        let mut finish = vec![0u64; last.jobs.len()];
-        // Each needs only jobs of the stages before: as many passes as there are jobs at
-        // the most, and one more that changes nothing.
-        for _ in 0..=last.jobs.len() {
-            let mut changed = false;
-            for (i, job) in last.jobs.iter().enumerate() {
-                let start = job
-                    .needs
-                    .iter()
-                    .filter(|n| skip != Some((i, **n)))
-                    .filter_map(|n| finish.get(*n))
-                    .max()
-                    .copied()
-                    .unwrap_or(0);
-                if finish[i] != start + usual[i] {
-                    finish[i] = start + usual[i];
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        finish.into_iter().max().unwrap_or(0)
-    };
-    let whole = wall(None);
+    let (whole, saved) = order(&last.jobs, &usual);
     for (i, job) in last.jobs.iter().enumerate().filter(|(_, j)| !j.acts) {
         for &n in &job.needs {
             let Some(needed) = last.jobs.get(n).filter(|j| !j.acts) else {
                 continue;
             };
-            let results: Vec<bool> = runs
-                .iter()
-                .filter_map(|r| r.jobs.iter().find(|j| j.id == needed.id)?.passed)
-                .collect();
-            if results.len() < NEVER || results.contains(&false) {
+            let saves = saved.get(&(i, n)).copied().unwrap_or(0);
+            if saves < WORTH || saves * 10 < whole {
                 continue;
             }
-            let saves = whole.saturating_sub(wall(Some((i, n))));
-            if saves < WORTH || saves * 10 < whole {
+            let results: Vec<bool> = places
+                .iter()
+                .filter_map(|jobs| jobs.get(needed.id.as_str())?.passed)
+                .collect();
+            if results.len() < NEVER || results.contains(&false) {
                 continue;
             }
             say(
@@ -311,25 +378,22 @@ pub fn advise(repository: &str, workflow: &str, runs: &[Run]) -> Vec<Advice> {
     }
 
     // The cells of a matrix without which every failure is still seen.
-    let groups: BTreeSet<&str> = last.jobs.iter().map(|j| j.job.as_str()).collect();
-    for group in groups {
-        let mut cells: Vec<(usize, &Ran)> = last
-            .jobs
-            .iter()
-            .enumerate()
-            .filter(|(_, j)| j.job == group)
-            .collect();
+    let mut groups: BTreeMap<&str, Vec<(usize, &Ran)>> = BTreeMap::new();
+    for (i, job) in last.jobs.iter().enumerate() {
+        groups.entry(&job.job).or_default().push((i, job));
+    }
+    for (group, mut cells) in groups {
         if cells.len() < 3 || cells.iter().any(|(_, c)| c.acts) {
             continue;
         }
         // The failures, by the cells that saw each; only the runs in which all ran.
-        let seen: Vec<BTreeSet<&str>> = runs
+        let seen: Vec<BTreeSet<&str>> = places
             .iter()
-            .filter_map(|r| {
+            .filter_map(|jobs| {
                 cells
                     .iter()
                     .map(|(_, c)| {
-                        let ran = r.jobs.iter().find(|j| j.id == c.id)?;
+                        let ran = jobs.get(c.id.as_str())?;
                         Some((c.id.as_str(), ran.passed?))
                     })
                     .collect::<Option<Vec<_>>>()
@@ -411,6 +475,58 @@ mod tests {
     use super::*;
 
     const S: u64 = 1000;
+
+    /// The same as leaving out each link in turn, and going through all the jobs again.
+    #[test]
+    fn what_a_link_costs_is_what_the_run_takes_without_it() {
+        let mut seed = 7u64;
+        let mut draw = |most: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % most
+        };
+        let mut saving = 0;
+        for _ in 0..2_000 {
+            let count = 1 + draw(9) as usize;
+            // The jobs, in an order that is not that of what they need.
+            let mut names: Vec<usize> = (0..count).collect();
+            for i in 0..count {
+                names.swap(i, draw(count as u64) as usize);
+            }
+            let mut jobs = vec![Ran::default(); count];
+            for i in 0..count {
+                for n in 0..i {
+                    if draw(3) == 0 {
+                        jobs[names[i]].needs.push(names[n]);
+                    }
+                }
+            }
+            let usual: Vec<u64> = (0..count).map(|_| draw(5)).collect();
+            let without = |link: Option<(usize, usize)>| {
+                let mut ends = vec![0; count];
+                for &i in &names {
+                    let needs = jobs[i].needs.iter().filter(|&&n| link != Some((i, n)));
+                    ends[i] = usual[i] + needs.map(|&n| ends[n]).max().unwrap_or(0);
+                }
+                ends.into_iter().max().unwrap_or(0)
+            };
+            let (whole, saved) = order(&jobs, &usual);
+            assert_eq!(whole, without(None));
+            for (i, job) in jobs.iter().enumerate() {
+                for &n in &job.needs {
+                    let saves = whole - without(Some((i, n)));
+                    assert_eq!(
+                        saved.get(&(i, n)).copied().unwrap_or(0),
+                        saves,
+                        "{i} without {n}: {jobs:?} {usual:?}"
+                    );
+                    saving += usize::from(saves > 0);
+                }
+            }
+        }
+        assert!(saving > 1_000, "{saving}");
+    }
 
     fn ran(id: &str, seconds: u64) -> Ran {
         Ran {

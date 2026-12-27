@@ -345,9 +345,11 @@ pub(crate) fn accept(
         .into_iter()
         .map(|mut artifact| {
             // Its other hashes are those the server computed, never what the agent says.
-            for file in &mut artifact.files {
-                file.hashes = looked.hashes.get(&file.sha256).cloned().unwrap_or_default();
-            }
+            let hashed = artifact.files.iter().map(|file| StoredFile {
+                hashes: looked.hashes.get(&file.sha256).cloned().unwrap_or_default(),
+                ..file.clone()
+            });
+            artifact.files = hashed.collect();
             if !wanted.is_empty() {
                 let labels: Vec<&str> = wanted.iter().map(|h| h.label()).collect();
                 let without = artifact

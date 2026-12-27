@@ -22,11 +22,13 @@ mod bucket;
 pub mod bundle;
 mod copies;
 pub mod diff;
+mod files;
 mod hashes;
 mod mirror;
 pub mod transfer;
 pub use bucket::{Bucket, Usage};
 pub use copies::{Copies, Examined, FOLDER, Lost, Object, Pace, PlaceView, Recorded, Verdict};
+pub use files::Files;
 pub use hashes::{Hash, digests};
 pub use mirror::Mirror;
 
@@ -51,7 +53,7 @@ pub struct StoredFile {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredArtifact {
     pub name: String,
-    pub files: Vec<StoredFile>,
+    pub files: Files,
     /// When the server received it (seconds since 1970).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_at: Option<u64>,

@@ -1,7 +1,7 @@
 //! What would make the pipelines faster, read from those the server keeps (see
 //! [`runix_runner::advice`]); and how long a pipeline that runs still has to go.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::time::SystemTime;
 
@@ -29,8 +29,9 @@ pub(crate) struct Asked {
     branch: Option<String>,
 }
 
-/// How a pipeline went.
-fn run(p: &Pipeline, simulated: &dyn Fn(&str) -> bool) -> Run {
+/// How a pipeline went; the jobs each of its jobs needs in the last one alone, where they
+/// are read: a matrix that waits for another has them by thousands.
+fn run(p: &Pipeline, simulated: &HashSet<String>, last: bool) -> Run {
     let view = crate::view(p);
     let jobs = p.jobs.iter().zip(&p.plan.jobs).zip(&view.jobs);
     Run {
@@ -40,7 +41,10 @@ fn run(p: &Pipeline, simulated: &dyn Fn(&str) -> bool) -> Run {
             .map(|((job, planned), seen)| {
                 let reused = job.cache.as_ref().is_some_and(|c| c.reused.is_some());
                 let real = planned.execution == Execution::Real
-                    && !job.agent.as_deref().is_some_and(simulated);
+                    && !job
+                        .agent
+                        .as_deref()
+                        .is_some_and(|name| simulated.contains(name));
                 let ended = job.ended.map(crate::epoch_millis);
                 let caches = planned.cache.is_some() || planned.folders.is_some();
                 let mut downloads = BTreeMap::new();
@@ -54,7 +58,11 @@ fn run(p: &Pipeline, simulated: &dyn Fn(&str) -> bool) -> Run {
                 Ran {
                     id: planned.id.clone(),
                     job: planned.job.clone(),
-                    needs: planned.needs.clone(),
+                    needs: if last {
+                        planned.needs.clone()
+                    } else {
+                        Vec::new()
+                    },
                     passed: match &job.state {
                         JobState::Done(Status::Passed) if real && !reused => Some(true),
                         JobState::Done(Status::Failed { .. } | Status::TimedOut { .. }) if real => {
@@ -93,43 +101,60 @@ fn run(p: &Pipeline, simulated: &dyn Fn(&str) -> bool) -> Run {
     }
 }
 
-/// The advice on the pipelines `who` sees, what saves the most first.
-fn given(inner: &Inner, who: &runix_auth::Identity, asked: &Asked) -> Vec<Advice> {
-    let mut workflows: BTreeMap<(&str, &str), Vec<&Pipeline>> = BTreeMap::new();
-    for p in inner.pipelines.iter().rev() {
-        let repository = p.source.repository.as_str();
-        if !p.done
-            || p.alone()
-            || !who.covers(repository)
-            || asked.project.as_ref().is_some_and(|project| {
-                !runix_auth::covers(std::slice::from_ref(project), repository)
+/// The advice on the pipelines `who` sees, what saves the most first. The pipelines are
+/// read one at a time, and what they say is looked for once all are: nobody waits for it.
+async fn given(server: &Shared, who: &runix_auth::Identity, asked: &Asked) -> Vec<Advice> {
+    let (workflows, simulated) = {
+        let inner = server.inner.lock().await;
+        let mut workflows: BTreeMap<(&str, &str), Vec<u64>> = BTreeMap::new();
+        for p in inner.pipelines.iter().rev() {
+            let repository = p.source.repository.as_str();
+            if !p.done
+                || p.alone()
+                || !who.covers(repository)
+                || asked.project.as_ref().is_some_and(|project| {
+                    !runix_auth::covers(std::slice::from_ref(project), repository)
+                })
+                || asked
+                    .branch
+                    .as_ref()
+                    .is_some_and(|b| p.branch.as_ref() != Some(b))
+            {
+                continue;
+            }
+            let runs = workflows.entry((repository, &p.plan.name)).or_default();
+            if runs.len() < RUNS {
+                runs.push(p.id);
+            }
+        }
+        let workflows: Vec<(String, String, Vec<u64>)> = workflows
+            .into_iter()
+            .map(|((repository, name), ids)| {
+                (runix_auth::project_of(repository), name.to_owned(), ids)
             })
-            || asked
-                .branch
-                .as_ref()
-                .is_some_and(|b| p.branch.as_ref() != Some(b))
-        {
-            continue;
-        }
-        let runs = workflows.entry((repository, &p.plan.name)).or_default();
-        if runs.len() < RUNS {
-            runs.push(p);
-        }
-    }
-    let simulated = |name: &str| {
-        inner
+            .collect();
+        let simulated: HashSet<String> = inner
             .agents
             .iter()
-            .any(|a| a.name == name && crate::is_simulated(a))
+            .filter(|a| crate::is_simulated(a))
+            .map(|a| a.name.clone())
+            .collect();
+        (workflows, simulated)
     };
-    let mut all: Vec<Advice> = workflows
-        .into_iter()
-        .flat_map(|((repository, name), mut pipelines)| {
-            pipelines.reverse();
-            let runs: Vec<Run> = pipelines.iter().map(|p| run(p, &simulated)).collect();
-            advise(&runix_auth::project_of(repository), name, &runs)
-        })
-        .collect();
+    let mut all: Vec<Advice> = Vec::new();
+    for (project, name, ids) in workflows {
+        let mut runs = Vec::with_capacity(ids.len());
+        // The newest first.
+        for id in ids {
+            let inner = server.inner.lock().await;
+            if let Ok(at) = inner.pipelines.binary_search_by_key(&id, |p| p.id) {
+                runs.push(run(&inner.pipelines[at], &simulated, runs.is_empty()));
+            }
+        }
+        runs.reverse();
+        let said = tokio::task::spawn_blocking(move || advise(&project, &name, &runs)).await;
+        all.extend(said.unwrap_or_default());
+    }
     all.sort_by_key(|a| std::cmp::Reverse(a.saves_ms));
     all
 }
@@ -144,8 +169,7 @@ pub(crate) async fn list(
         Ok(who) => who,
         Err(refusal) => return refusal.into_response(),
     };
-    let inner = server.inner.lock().await;
-    Json(given(&inner, &who, &asked)).into_response()
+    Json(given(&server, &who, &asked).await).into_response()
 }
 
 /// `GET /advice`: the same, as a page.
@@ -158,8 +182,8 @@ pub(crate) async fn page(
     let Some(who) = ui::session(&server, &mut inner, &headers) else {
         return ui::to_login();
     };
-    let all = given(&inner, &who, &asked);
     drop(inner);
+    let all = given(&server, &who, &asked).await;
     let mut body = String::from(
         "<a class=\"back\" href=\"/analytics\">← Analytics</a><h1>Advice</h1><p class=\"sub\">What would make the pipelines faster, read from how the last ones of each workflow went.</p>",
     );
