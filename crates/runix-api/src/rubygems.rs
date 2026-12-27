@@ -175,7 +175,8 @@ pub(crate) async fn push(
     let Some(who) = crate::bearer(&headers).and_then(|t| server.identity(&t)) else {
         return unauthorized();
     };
-    let gem = match rubygems::inspect(&bytes, &who.name, now()) {
+    let (sent, by) = (bytes.clone(), who.name.clone());
+    let gem = match crate::aside(move || rubygems::inspect(&sent, &by, now())).await {
         Ok(g) => g,
         Err(e) => return error(StatusCode::UNPROCESSABLE_ENTITY, e),
     };

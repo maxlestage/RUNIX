@@ -4,7 +4,7 @@
 //! known flaw. What belongs to the project itself (its workspace, a folder of it) is no
 //! third-party package.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::Value;
 
@@ -667,8 +667,8 @@ pub fn go_mod(text: &str, sum: Option<&str>) -> Result<Vec<Component>, String> {
     let mut block: Option<String> = None;
     let mut required: Vec<(String, String)> = Vec::new();
     // What is replaced (at a version, or all of them), and by what: a folder has no version.
-    type Replaced = (String, Option<String>, String, Option<String>);
-    let mut replaced: Vec<Replaced> = Vec::new();
+    // The last word on a module is the one.
+    let mut replaced: HashMap<(String, Option<String>), (String, Option<String>)> = HashMap::new();
     for (n, line) in text.lines().enumerate() {
         let line = line.split("//").next().unwrap_or_default();
         let mut words: Vec<&str> = line
@@ -700,28 +700,27 @@ pub fn go_mod(text: &str, sum: Option<&str>) -> Result<Vec<Component>, String> {
             "replace" => {
                 let at = words.iter().position(|w| *w == "=>").ok_or_else(wrong)?;
                 let owned = |w: Option<&&str>| w.map(|w| (*w).to_owned());
-                replaced.push((
-                    owned(words.first().filter(|_| at > 0)).ok_or_else(wrong)?,
-                    owned(words[1..at].first()),
-                    owned(words.get(at + 1)).ok_or_else(wrong)?,
-                    owned(words.get(at + 2)),
-                ));
+                let module = owned(words.first().filter(|_| at > 0)).ok_or_else(wrong)?;
+                let by = owned(words.get(at + 1)).ok_or_else(wrong)?;
+                replaced.insert(
+                    (module, owned(words[1..at].first())),
+                    (by, owned(words.get(at + 2))),
+                );
             }
             _ => {}
         }
     }
     let mut out = Vec::new();
     for (module, version) in required {
-        let by = replaced
-            .iter()
-            .filter(|(m, v, ..)| *m == module && v.as_ref().is_none_or(|v| *v == version))
-            // That of the very version is the one.
-            .max_by_key(|(_, v, ..)| v.is_some());
+        // That of the very version, before that of them all.
+        let at_all = (module.clone(), None);
+        let at_this = (module, Some(version));
+        let by = replaced.get(&at_this).or_else(|| replaced.get(&at_all));
         let (name, version) = match by {
             // A folder of the project, or beside it.
-            Some((_, _, _, None)) => continue,
-            Some((_, _, name, Some(version))) => (name.clone(), version.clone()),
-            None => (module, version),
+            Some((_, None)) => continue,
+            Some((name, Some(version))) => (name.clone(), version.clone()),
+            None => (at_all.0, at_this.1.unwrap_or_default()),
         };
         out.push(Component {
             ecosystem: "golang",

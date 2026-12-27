@@ -4936,6 +4936,15 @@ fn ready_at(p: &Pipeline, i: usize) -> Option<SystemTime> {
         .try_fold(p.jobs[i].queued?, |at, ended| Some(at.max(ended?)))
 }
 
+/// What takes a while and waits for nothing (an archive to read), done on a thread of its
+/// own: those of the server answer the others meanwhile.
+async fn aside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(done) => done,
+        Err(e) => std::panic::resume_unwind(e.into_panic()),
+    }
+}
+
 fn view(p: &Pipeline) -> PipelineView {
     PipelineView {
         id: p.id,

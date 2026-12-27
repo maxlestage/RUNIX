@@ -9,7 +9,7 @@
 //!   longer pick it) and unyanked.
 
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::ops::ControlFlow;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -186,27 +186,13 @@ pub fn split(body: &[u8]) -> Result<(NewCrate, &[u8]), String> {
 /// `{name}-{version}/`, with its `Cargo.toml`.
 fn check_archive(name: &str, version: &str, file: &[u8]) -> Result<(), String> {
     let prefix = format!("{name}-{version}");
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
     let mut manifest = false;
-    let mut unpacked = 0u64;
-    let entries = archive
-        .entries()
-        .map_err(|e| format!("the crate file is not a gzipped tar: {e}"))?;
-    for entry in entries {
-        let mut entry = entry.map_err(|e| format!("the crate file is not a gzipped tar: {e}"))?;
-        let path = entry
-            .path()
-            .map_err(|e| format!("a path of the crate file: {e}"))?
-            .into_owned();
+    crate::unpacked::each(file, "the crate file", |path, _| {
         let mut parts = path.components();
         let top = parts
             .next()
             .map(|c| c.as_os_str().to_string_lossy().into_owned());
-        if top.as_deref() != Some(&prefix)
-            || path
-                .components()
-                .any(|c| !matches!(c, std::path::Component::Normal(_)))
-        {
+        if top.as_deref() != Some(&prefix) || !crate::unpacked::inside(path) {
             return Err(format!(
                 "the crate file holds {}: everything is under {prefix}/",
                 path.display()
@@ -215,19 +201,8 @@ fn check_archive(name: &str, version: &str, file: &[u8]) -> Result<(), String> {
         if parts.as_path() == std::path::Path::new("Cargo.toml") {
             manifest = true;
         }
-        // Read through, so that a bomb is caught: 512 MiB unpacked at most.
-        let mut sink = [0u8; 8192];
-        loop {
-            let n = entry.read(&mut sink).map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
-            unpacked += n as u64;
-            if unpacked > 512 * 1024 * 1024 {
-                return Err("the crate file unpacks to more than 512 MiB".into());
-            }
-        }
-    }
+        Ok(ControlFlow::Continue(()))
+    })?;
     if !manifest {
         return Err(format!("the crate file has no {prefix}/Cargo.toml"));
     }

@@ -8,7 +8,9 @@
 //!
 //! A script ignores a rule with a comment that names it: `# runix:allow script-pipe-shell`.
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::Value;
@@ -121,7 +123,8 @@ fn local(host: &str) -> bool {
 /// What is wrong in a script, its lines counted from `first` (the line of a `run:` in
 /// its workflow), `place` saying where it is.
 pub fn script_findings(file: &str, text: &str, first: usize, place: &str) -> Vec<Finding> {
-    let rules = Rules::new();
+    static RULES: LazyLock<Rules> = LazyLock::new(Rules::new);
+    let rules = &*RULES;
     let allow = allowed(text);
     let nounset = commands(text)
         .iter()
@@ -213,13 +216,31 @@ fn is_script(name: &str, text: &str) -> bool {
     )
 }
 
+/// How many `run:` of a job a step is looked for among, when those before it were not
+/// found where they are written (in a string with escapes, say).
+const FARTHEST: usize = 1000;
+
 /// The `run:` steps of a workflow: (job, step, line of the `run:`, script).
 pub fn steps(text: &str) -> Vec<(String, usize, usize, String)> {
     let Ok(workflow) = serde_saphyr::from_str::<Value>(text) else {
         return Vec::new();
     };
     let lines: Vec<&str> = text.lines().collect();
-    let mut used: Vec<usize> = Vec::new();
+    // Where each name is first given, in something: that of a job, among them.
+    let mut names: HashMap<&str, usize> = HashMap::new();
+    for (n, line) in lines.iter().enumerate() {
+        let t = line.trim_start();
+        if t.len() < line.len() {
+            let named = [t.strip_suffix(':'), t.split_once(": ").map(|(k, _)| k)];
+            for name in named.into_iter().flatten() {
+                names.entry(name).or_insert(n);
+            }
+        }
+    }
+    // The lines with a `run:` not taken yet.
+    let mut runs: BTreeSet<usize> = (0..lines.len())
+        .filter(|&l| lines[l].contains("run:"))
+        .collect();
     let mut out = Vec::new();
     // At the top, or in `pipeline:`.
     let Some(jobs) = workflow["jobs"]
@@ -233,14 +254,7 @@ pub fn steps(text: &str) -> Vec<(String, usize, usize, String)> {
             continue;
         };
         // Its steps are after its name (the jobs are read in the order of their names).
-        let key = format!("{job}:");
-        let start = lines
-            .iter()
-            .position(|l| {
-                let t = l.trim_start();
-                t.len() < l.len() && (t == key || t.starts_with(&format!("{key} ")))
-            })
-            .unwrap_or_default();
+        let start = names.get(job.as_str()).copied().unwrap_or_default();
         for (i, step) in list.iter().enumerate() {
             let Some(script) = step["run"].as_str() else {
                 continue;
@@ -248,15 +262,15 @@ pub fn steps(text: &str) -> Vec<(String, usize, usize, String)> {
             // The `run:` that holds it: the first of its job not taken yet whose line,
             // or the next, has the first line of the script.
             let head = script.lines().next().unwrap_or_default().trim();
-            let at = (start..lines.len())
+            let at = runs
+                .range(start..)
+                .take(FARTHEST)
+                .copied()
                 .find(|&l| {
-                    !used.contains(&l)
-                        && lines[l].contains("run:")
-                        && (lines[l].contains(head)
-                            || lines.get(l + 1).is_some_and(|n| n.contains(head)))
+                    lines[l].contains(head) || lines.get(l + 1).is_some_and(|n| n.contains(head))
                 })
                 .unwrap_or(start);
-            used.push(at);
+            runs.remove(&at);
             // A block (`run: |`) starts on the line after.
             let first = if lines.get(at).is_some_and(|l| l.contains(head)) {
                 at + 1
@@ -286,10 +300,11 @@ pub fn scan(root: &Path) -> Scan {
             || relative.starts_with(".github/workflows"))
             && (name.ends_with(".yml") || name.ends_with(".yaml"));
         if workflow {
+            // The rules the workflow allows hold for its steps.
+            let allow = allow_comment(&text);
             for (job, step, first, script) in steps(&text) {
                 out.steps += 1;
-                // The rules the workflow allows hold for its steps.
-                let script = format!("{script}\n{}", allow_comment(&text));
+                let script = format!("{script}\n{allow}");
                 out.findings.extend(script_findings(
                     &file,
                     &script,

@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::ops::ControlFlow;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -151,20 +152,18 @@ pub fn inspect(file: &FileName, bytes: &[u8]) -> Result<Metadata, String> {
             Ok(metadata(&read_limited(entry)?))
         }
         Kind::Sdist => {
-            let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
             let top = format!("{}-{}", file.name, file.version);
-            let entries = archive
-                .entries()
-                .map_err(|e| format!("the source distribution is not a gzipped tar: {e}"))?;
-            for entry in entries {
-                let entry = entry.map_err(|e| format!("the source distribution: {e}"))?;
-                let path = entry
-                    .path()
-                    .map_err(|e| format!("a path of the source distribution: {e}"))?
-                    .into_owned();
-                if path == std::path::Path::new(&top).join("PKG-INFO") {
-                    return Ok(metadata(&read_limited(entry)?));
+            let wanted = std::path::Path::new(&top).join("PKG-INFO");
+            let mut found = None;
+            crate::unpacked::each(bytes, "the source distribution", |path, entry| {
+                if path != wanted {
+                    return Ok(ControlFlow::Continue(()));
                 }
+                found = Some(metadata(&read_limited(entry)?));
+                Ok(ControlFlow::Break(()))
+            })?;
+            if let Some(found) = found {
+                return Ok(found);
             }
             Err(format!("the source distribution has no {top}/PKG-INFO"))
         }

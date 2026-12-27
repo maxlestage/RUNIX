@@ -100,7 +100,7 @@ pub(crate) async fn any(
                 None => error(StatusCode::NOT_FOUND, format!("no package {name} here")),
             }
         }
-        ("PUT", Route::Package(name)) => publish(&server, &who.name, &name, &body).await,
+        ("PUT", Route::Package(name)) => publish(&server, &who.name, &name, body).await,
         ("GET", Route::Tarball(name, file)) => {
             // The integrity it was published with: what the file is checked against.
             let known = server.inner.lock().await.npm.iter().find_map(|p| {
@@ -164,8 +164,10 @@ pub(crate) async fn any(
     }
 }
 
-async fn publish(server: &Shared, by: &str, name: &str, body: &[u8]) -> Response {
-    let accepted = match npm::accept(name, body) {
+async fn publish(server: &Shared, by: &str, name: &str, body: axum::body::Bytes) -> Response {
+    // Its archive is gone through, whatever it unpacks to: aside.
+    let of = name.to_owned();
+    let accepted = match crate::aside(move || npm::accept(&of, &body)).await {
         Ok(a) => a,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };

@@ -200,7 +200,10 @@ pub(crate) async fn upload(
     let Some((filename, bytes)) = content else {
         return error(StatusCode::BAD_REQUEST, "the form has no file (content)");
     };
-    let stored = match pypi::accept(&fields, &filename, &bytes, &who.name, now()) {
+    // Its archive is gone through, whatever it unpacks to: aside.
+    let (sent, by) = (bytes.clone(), who.name.clone());
+    let checked = move || pypi::accept(&fields, &filename, &sent, &by, now());
+    let stored = match crate::aside(checked).await {
         Ok(s) => s,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };

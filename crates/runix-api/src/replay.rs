@@ -230,15 +230,25 @@ pub(crate) fn compare_job(
 }
 
 /// A replay against its original, its artifacts that differ read from `store`.
-pub(crate) fn comparison(
-    original: &Pipeline,
-    replay: &Pipeline,
-    store: &runix_artifacts::Store,
-) -> Comparison {
+///
+/// Two files of many megabytes, archives maybe, take a while to compare: done aside, not
+/// while the state is locked; one comparison at a time, for the memory it takes; and no
+/// more of them than [`MOST_READ`] at once. Those left are said to differ, not where.
+pub(crate) async fn comparison(pair: Pair, server: &crate::Server) -> Comparison {
+    let store = server.store.clone();
+    crate::aside(move || explained_all(&pair, &store)).await
+}
+
+/// The most read from the store to say where the files of a replay differ.
+const MOST_READ: u64 = 256 << 20;
+
+fn explained_all(pair: &Pair, store: &runix_artifacts::Store) -> Comparison {
     // Two files differ the same way each time a page is shown: read once.
     type Known = std::collections::HashMap<(String, String), Option<Difference>>;
     static KNOWN: std::sync::Mutex<Option<Known>> = std::sync::Mutex::new(None);
-    compare(original, replay, &|a, b| {
+    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let left = std::cell::Cell::new(MOST_READ);
+    pair.compared(&|a, b| {
         let pair = (a.to_owned(), b.to_owned());
         let known = |f: &mut dyn FnMut(&mut Known) -> Option<Option<Difference>>| {
             let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
@@ -247,6 +257,11 @@ pub(crate) fn comparison(
         if let Some(found) = known(&mut |k| k.get(&pair).cloned()) {
             return found;
         }
+        let size = |sha: &str| store.size(sha).unwrap_or(0);
+        if size(a).max(size(b)) <= runix_artifacts::diff::LIMIT {
+            left.set(left.get().checked_sub(size(a) + size(b))?);
+        }
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
         let found = explained(store, a, b);
         // A file that could not be read may be there next time.
         if found.is_some() {
@@ -268,45 +283,77 @@ pub(crate) fn compare(
     replay: &Pipeline,
     explain: &dyn Fn(&str, &str) -> Option<Difference>,
 ) -> Comparison {
-    let (a, b) = (view(original), view(replay));
-    // One job of it alone, or all of them in their order.
-    let first = replay.rebuild.as_ref().and_then(|r| r.job).unwrap_or(0);
-    let jobs: Vec<JobComparison> = a
-        .jobs
-        .iter()
-        .zip(&original.plan.jobs)
-        .skip(first)
-        .zip(&b.jobs)
-        .map(|((x, planned), y)| {
-            let mut job = compare_job(x, y, explain);
-            if planned.reproducible
-                && matches!(job.verdict, Verdict::Identical | Verdict::Different)
-                && !(x.clean && y.clean)
-            {
-                job.verdict = Verdict::NotComparable;
-                job.differences.push(
+    Pair::of(original, replay).compared(explain)
+}
+
+/// A replay and its original, taken from the state to be compared outside of its lock.
+pub(crate) struct Pair {
+    original: crate::PipelineView,
+    replay: crate::PipelineView,
+    /// Which jobs of the original are to be reproducible.
+    reproducible: Vec<bool>,
+    /// The first job of the original the replay has.
+    first: usize,
+}
+
+impl Pair {
+    pub(crate) fn of(original: &Pipeline, replay: &Pipeline) -> Pair {
+        Pair {
+            original: view(original),
+            replay: view(replay),
+            reproducible: original.plan.jobs.iter().map(|j| j.reproducible).collect(),
+            // One job of it alone, or all of them in their order.
+            first: replay.rebuild.as_ref().and_then(|r| r.job).unwrap_or(0),
+        }
+    }
+
+    /// The replay `id` and its original, both known.
+    pub(crate) fn find(inner: &crate::Inner, id: u64) -> Option<Pair> {
+        let replay = inner.pipelines.iter().find(|p| p.id == id)?;
+        let original = replay.replay_of?;
+        let original = inner.pipelines.iter().find(|p| p.id == original)?;
+        Some(Pair::of(original, replay))
+    }
+
+    fn compared(&self, explain: &dyn Fn(&str, &str) -> Option<Difference>) -> Comparison {
+        let (a, b) = (&self.original, &self.replay);
+        let jobs: Vec<JobComparison> = a
+            .jobs
+            .iter()
+            .zip(&self.reproducible)
+            .skip(self.first)
+            .zip(&b.jobs)
+            .map(|((x, reproducible), y)| {
+                let mut job = compare_job(x, y, explain);
+                if *reproducible
+                    && matches!(job.verdict, Verdict::Identical | Verdict::Different)
+                    && !(x.clean && y.clean)
+                {
+                    job.verdict = Verdict::NotComparable;
+                    job.differences.push(
                     "not both built from nothing: an agent does not know `reproducible:`, update it"
                         .into(),
                 );
-            }
-            job
-        })
-        .collect();
-    let any = |verdict: Verdict| jobs.iter().any(|j| j.verdict == verdict);
-    let reproducible = if any(Verdict::Pending) {
-        None
-    } else if any(Verdict::Different) {
-        Some(false)
-    } else if any(Verdict::NotComparable) {
-        None
-    } else {
-        any(Verdict::Identical).then_some(true)
-    };
-    Comparison {
-        pipeline: replay.id,
-        original: original.id,
-        reproducible,
-        jobs,
+                }
+                job
+            })
+            .collect();
+        let any = |verdict: Verdict| jobs.iter().any(|j| j.verdict == verdict);
+        let reproducible = if any(Verdict::Pending) {
+            None
+        } else if any(Verdict::Different) {
+            Some(false)
+        } else if any(Verdict::NotComparable) {
+            None
+        } else {
+            any(Verdict::Identical).then_some(true)
+        };
+        Comparison {
+            pipeline: b.id,
+            original: a.id,
+            reproducible,
+            jobs,
+        }
     }
 }
 
@@ -506,17 +553,17 @@ pub(crate) async fn compared(
     if let Err(refusal) = server.user(&headers) {
         return refusal.into_response();
     }
-    let inner = server.inner.lock().await;
-    let Some(replay) = inner.pipelines.iter().find(|p| p.id == id) else {
-        return refuse(StatusCode::NOT_FOUND, "no such pipeline").into_response();
+    let pair = {
+        let inner = server.inner.lock().await;
+        if !inner.pipelines.iter().any(|p| p.id == id) {
+            return refuse(StatusCode::NOT_FOUND, "no such pipeline").into_response();
+        }
+        Pair::find(&inner, id)
     };
-    let Some(original) = replay
-        .replay_of
-        .and_then(|o| inner.pipelines.iter().find(|p| p.id == o))
-    else {
+    let Some(pair) = pair else {
         return refuse(StatusCode::BAD_REQUEST, "this pipeline is not a replay").into_response();
     };
-    Json(comparison(original, replay, &server.store)).into_response()
+    Json(comparison(pair, &server).await).into_response()
 }
 
 #[cfg(test)]

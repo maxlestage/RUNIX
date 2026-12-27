@@ -13,17 +13,44 @@ pub const LIMIT: u64 = 16 << 20;
 /// The longest a line is quoted.
 const QUOTED: usize = 60;
 
+/// The most read from an archive, all its entries together; half of it from one it holds.
+const UNPACKED: u64 = LIMIT * 4;
+
+/// How many archives, each in the one before, are looked into.
+const DEEPEST: u32 = 3;
+
 /// Where `before` and `after` differ, in a line; none when they do not.
 pub fn explain(before: &[u8], after: &[u8]) -> Option<String> {
+    explain_in(before, after, 0)
+}
+
+type Archives = (BTreeMap<String, Entry>, BTreeMap<String, Entry>);
+
+/// The two as archives, if they are; `inside` how many others.
+fn archives(before: &[u8], after: &[u8], inside: u32) -> Option<Archives> {
+    if inside >= DEEPEST {
+        return None;
+    }
+    let most = UNPACKED >> inside;
+    Some((entries(before, most)?, entries(after, most)?))
+}
+
+/// [`explain`], for two files `inside` as many archives.
+fn explain_in(before: &[u8], after: &[u8], inside: u32) -> Option<String> {
     if before == after {
         return None;
     }
-    if let (Some(a), Some(b)) = (entries(before), entries(after)) {
-        return Some(archive(&a, &b));
-    }
+    Some(match archives(before, after, inside) {
+        Some((a, b)) => archive(&a, &b, inside),
+        None => plainly(before, after),
+    })
+}
+
+/// As a text, or as bytes.
+fn plainly(before: &[u8], after: &[u8]) -> String {
     match (text(before), text(after)) {
-        (Some(a), Some(b)) => Some(lines(a, b)),
-        _ => Some(bytes(before, after)),
+        (Some(a), Some(b)) => lines(a, b),
+        _ => bytes(before, after),
     }
 }
 
@@ -37,9 +64,16 @@ pub struct Difference {
 
 /// [`explain`], with the causes.
 pub fn difference(before: &[u8], after: &[u8]) -> Option<Difference> {
-    let said = explain(before, after)?;
+    if before == after {
+        return None;
+    }
+    let archives = archives(before, after, 0);
+    let said = match &archives {
+        Some((a, b)) => archive(a, b, 0),
+        None => plainly(before, after),
+    };
     let mut causes = Vec::new();
-    if let (Some(a), Some(b)) = (entries(before), entries(after)) {
+    if let Some((a, b)) = archives {
         if a.iter()
             .any(|(name, x)| b.get(name).is_some_and(|y| x.mtime != y.mtime))
         {
@@ -80,19 +114,17 @@ fn texts(bytes: &[u8]) -> std::collections::BTreeSet<&str> {
 /// What only one of two files says that names where or when it was built.
 fn written(a: &[u8], b: &[u8]) -> Vec<String> {
     let (ta, tb) = (texts(a), texts(b));
-    let own = |x: &std::collections::BTreeSet<&str>, y: &std::collections::BTreeSet<&str>| {
-        x.difference(y).map(|t| (*t).to_owned()).collect::<Vec<_>>()
-    };
-    let (only_a, only_b) = (own(&ta, &tb), own(&tb, &ta));
+    let only_a: Vec<&str> = ta.difference(&tb).copied().collect();
+    let only_b: Vec<&str> = tb.difference(&ta).copied().collect();
     let mut causes = Vec::new();
-    let path = |texts: &[String]| texts.iter().find_map(|t| folder(t));
+    let path = |texts: &[&str]| texts.iter().find_map(|t| folder(t));
     // In both: a folder that one alone names says nothing of where it was built.
     if let (Some(x), Some(y)) = (path(&only_a), path(&only_b)) {
         causes.push(format!(
             "it names the folder it was built in (`{x}`, `{y}`): Rust `--remap-path-prefix`, Go `-trimpath`, C and C++ `-ffile-prefix-map=$PWD=.`"
         ));
     }
-    let date = |texts: &[String]| texts.iter().find_map(|t| dated(t));
+    let date = |texts: &[&str]| texts.iter().find_map(|t| dated(t));
     if let (Some(x), Some(y)) = (date(&only_a), date(&only_b))
         && x != y
     {
@@ -166,7 +198,8 @@ fn dated(text: &str) -> Option<String> {
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ];
         if MONTHS.iter().any(|m| text[at..].starts_with(m)) {
-            let rest = &text[at..];
+            // Enough for a date: what follows may be megabytes without a space.
+            let rest = &text[at..text.floor_char_boundary(at + 2 * QUOTED)];
             // `Dec 22 2026 10:01:02`, `Dec 22 10:01:02 UTC 2026`.
             let words: Vec<&str> = rest.split(' ').filter(|w| !w.is_empty()).take(5).collect();
             let day = words
@@ -239,6 +272,11 @@ fn bytes(a: &[u8], b: &[u8]) -> String {
     }
 }
 
+/// The name of an entry, as long as it is worth being said.
+fn called(name: &str) -> &str {
+    &name[..name.floor_char_boundary(4 * QUOTED)]
+}
+
 /// What an entry of an archive holds, and what is said of it.
 #[derive(PartialEq, Eq)]
 struct Entry {
@@ -247,28 +285,24 @@ struct Entry {
     mode: Option<u32>,
 }
 
-/// The entries of a tar (gzipped or not) or zip archive, if it is one.
-fn entries(bytes: &[u8]) -> Option<BTreeMap<String, Entry>> {
+/// The entries of a tar (gzipped or not) or zip archive, if it is one, and if they hold
+/// `most` bytes together at most.
+fn entries(bytes: &[u8], most: u64) -> Option<BTreeMap<String, Entry>> {
     if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
-        return zip(bytes);
+        return zip(bytes, most);
     }
     if bytes.starts_with(&[0x1f, 0x8b]) {
-        let mut plain = Vec::new();
-        flate2::read::GzDecoder::new(bytes)
-            .take(LIMIT * 4)
-            .read_to_end(&mut plain)
-            .ok()?;
-        return tar(&plain);
+        return tar(flate2::read::GzDecoder::new(bytes).take(most));
     }
     // A tar: `ustar` at 257.
     if bytes.get(257..262) == Some(b"ustar") {
-        return tar(bytes);
+        return tar(bytes.take(most));
     }
     None
 }
 
-fn tar(bytes: &[u8]) -> Option<BTreeMap<String, Entry>> {
-    let mut archive = tar::Archive::new(bytes);
+fn tar(from: impl Read) -> Option<BTreeMap<String, Entry>> {
+    let mut archive = tar::Archive::new(from);
     let mut out = BTreeMap::new();
     for entry in archive.entries().ok()? {
         let mut entry = entry.ok()?;
@@ -276,7 +310,7 @@ fn tar(bytes: &[u8]) -> Option<BTreeMap<String, Entry>> {
         let mtime = entry.header().mtime().ok();
         let mode = entry.header().mode().ok();
         let mut content = Vec::new();
-        entry.by_ref().take(LIMIT).read_to_end(&mut content).ok()?;
+        entry.read_to_end(&mut content).ok()?;
         out.insert(
             path,
             Entry {
@@ -289,8 +323,9 @@ fn tar(bytes: &[u8]) -> Option<BTreeMap<String, Entry>> {
     Some(out)
 }
 
-fn zip(bytes: &[u8]) -> Option<BTreeMap<String, Entry>> {
+fn zip(bytes: &[u8], most: u64) -> Option<BTreeMap<String, Entry>> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
+    let mut left = most;
     let mut out = BTreeMap::new();
     for i in 0..archive.len() {
         let mut file = archive.by_index(i).ok()?;
@@ -306,7 +341,11 @@ fn zip(bytes: &[u8]) -> Option<BTreeMap<String, Entry>> {
         });
         let mode = file.unix_mode();
         let mut content = Vec::new();
-        file.by_ref().take(LIMIT).read_to_end(&mut content).ok()?;
+        file.by_ref()
+            .take(left + 1)
+            .read_to_end(&mut content)
+            .ok()?;
+        left = left.checked_sub(content.len() as u64)?;
         out.insert(
             path,
             Entry {
@@ -319,10 +358,10 @@ fn zip(bytes: &[u8]) -> Option<BTreeMap<String, Entry>> {
     Some(out)
 }
 
-fn archive(a: &BTreeMap<String, Entry>, b: &BTreeMap<String, Entry>) -> String {
+fn archive(a: &BTreeMap<String, Entry>, b: &BTreeMap<String, Entry>, inside: u32) -> String {
     let mut said = Vec::new();
     let list = |names: Vec<&String>| -> String {
-        let shown: Vec<&str> = names.iter().take(3).map(|s| s.as_str()).collect();
+        let shown: Vec<&str> = names.iter().take(3).map(|s| called(s)).collect();
         match names.len() {
             n if n > 3 => format!("{} and {} more", shown.join(", "), n - 3),
             _ => shown.join(", "),
@@ -338,9 +377,9 @@ fn archive(a: &BTreeMap<String, Entry>, b: &BTreeMap<String, Entry>) -> String {
     for (name, x, y) in both {
         if x.content != y.content {
             if detail.is_none()
-                && let Some(why) = explain(&x.content, &y.content)
+                && let Some(why) = explain_in(&x.content, &y.content, inside + 1)
             {
-                detail = Some(format!("{name}: {why}"));
+                detail = Some(format!("{}: {why}", called(name)));
             }
             changed.push(name);
         } else if x.mtime != y.mtime {
@@ -529,6 +568,86 @@ mod tests {
         assert_eq!(
             explain(&zipped(b"<p>v1</p>\n"), &zipped(b"<p>v2</p>\n")).unwrap(),
             "archive: 1 of 1 entries changed (site/index.html); site/index.html: line 1 of 1: `<p>v1</p>` → `<p>v2</p>` (the only line that differs)"
+        );
+    }
+
+    fn gz(plain: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        out.write_all(plain).unwrap();
+        out.finish().unwrap()
+    }
+
+    fn holding(name: &str, content: &[u8]) -> Vec<u8> {
+        let mut out = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(content.len() as u64);
+        header.set_mode(0o644);
+        out.append_data(&mut header, name, content).unwrap();
+        gz(&out.into_inner().unwrap())
+    }
+
+    #[test]
+    fn archives_in_archives_are_looked_into_up_to_a_depth() {
+        let nested = |text: &str, times: usize| {
+            (0..times).fold(text.as_bytes().to_vec(), |held, _| holding("in", &held))
+        };
+        let two = explain(&nested("a", 3), &nested("b", 3)).unwrap();
+        assert!(two.ends_with("in: line 1 of 1: `a` → `b` (the only line that differs)"));
+        // An archive can hold itself: there is always one more inside.
+        let deep = explain(&nested("a", 200), &nested("b", 200)).unwrap();
+        assert_eq!(
+            deep.matches("archive: ").count(),
+            DEEPEST as usize,
+            "{deep}"
+        );
+        assert!(deep.contains("first differs at byte"), "{deep}");
+    }
+
+    #[test]
+    fn an_archive_that_unpacks_to_much_is_compared_as_it_is() {
+        // Each entry is within what is read of a file, not all of them.
+        let zeros = vec![0; LIMIT as usize];
+        let bomb = |last: &[u8]| {
+            use std::io::Write;
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let how = zip::write::SimpleFileOptions::default();
+            for i in 0..5 {
+                zip.start_file(format!("{i}"), how).unwrap();
+                zip.write_all(&zeros).unwrap();
+            }
+            zip.start_file("last", how).unwrap();
+            zip.write_all(last).unwrap();
+            zip.finish().unwrap().into_inner()
+        };
+        let said = explain(&bomb(b"a"), &bomb(b"b")).unwrap();
+        assert!(said.contains("first differs at byte"), "{said}");
+        let tar = |last: u8| {
+            let mut plain = vec![last; 5 * LIMIT as usize];
+            plain[0] = b'x';
+            holding("data", &plain)
+        };
+        let said = explain(&tar(0), &tar(1)).unwrap();
+        assert!(!said.contains("archive"), "{said}");
+    }
+
+    #[test]
+    fn the_name_of_an_entry_is_not_said_whole_when_it_is_endless() {
+        let name = "é".repeat(100_000);
+        let said = explain(&holding(&name, b"a"), &holding(&name, b"b")).unwrap();
+        assert!(said.len() < 2_000, "{}", said.len());
+    }
+
+    #[test]
+    fn a_text_that_looks_like_dates_everywhere_is_read_once() {
+        let started = std::time::Instant::now();
+        let of = |last: &str| format!("{}{last}", "Jan".repeat(1 << 20));
+        let found = difference(of("a").as_bytes(), of("b").as_bytes()).unwrap();
+        assert_eq!(found.causes, Vec::<String>::new());
+        assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+        assert_eq!(
+            dated("built Dec 22 10:01:02 UTC 2026 here").unwrap(),
+            "Dec 22 10:01:02 UTC 2026"
         );
     }
 }

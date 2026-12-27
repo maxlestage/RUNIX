@@ -7,7 +7,7 @@
 //! ([`outdated`]); and the dynamic analysis of a running
 //! application ([`dast`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -161,6 +161,11 @@ pub fn cargo_lock(text: &str) -> Result<Vec<Component>, String> {
     Ok(out)
 }
 
+/// What is installed for a folder is in this one, in it.
+const INSTALLED: &str = "/node_modules/";
+/// The longest path of a system (Windows, where they are asked for).
+const LONGEST_PATH: usize = 32_767;
+
 /// The packages of an npm `package-lock.json` (lockfile version 2 or 3).
 pub fn npm_lock(text: &str) -> Result<Vec<Component>, String> {
     let lock: Value = serde_json::from_str(text).map_err(|e| format!("package-lock.json: {e}"))?;
@@ -169,6 +174,12 @@ pub fn npm_lock(text: &str) -> Result<Vec<Component>, String> {
             "package-lock.json: no `packages` (lockfile version 2 or later is read)".into(),
         );
     };
+    if let Some(path) = packages.keys().find(|p| p.len() > LONGEST_PATH) {
+        return Err(format!(
+            "package-lock.json: a path of {} characters: no system holds one beyond {LONGEST_PATH}",
+            path.len()
+        ));
+    }
     // Its own name, when it is installed under another (`"fast": "npm:lodash@4"`).
     let name_of = |path: &str, p: &Value| -> Option<String> {
         let (_, folder) = path.rsplit_once("node_modules/")?;
@@ -181,22 +192,28 @@ pub fn npm_lock(text: &str) -> Result<Vec<Component>, String> {
             Some((path.as_str(), purl))
         })
         .collect();
-    // Node's resolution: the closest node_modules up the tree.
-    let resolve = |from: &str, dep: &str| -> Option<String> {
-        let mut base = from.to_owned();
+    // What each `node_modules` holds, by the folder it is in.
+    let mut held: HashMap<&str, HashMap<&str, &str>> = HashMap::new();
+    for (path, purl) in &known {
+        let at = match path.rfind(INSTALLED) {
+            Some(i) => Some((&path[..i], &path[i + INSTALLED.len()..])),
+            None => path.strip_prefix(&INSTALLED[1..]).map(|name| ("", name)),
+        };
+        if let Some((folder, name)) = at {
+            held.entry(folder).or_default().insert(name, purl);
+        }
+    }
+    // Node's resolution: the closest node_modules up the tree. Those above a package are
+    // looked for once, not for each of its dependencies.
+    let above = |path: &str| -> Vec<&HashMap<&str, &str>> {
+        let mut found = Vec::new();
+        let mut folder = path;
         loop {
-            let candidate = if base.is_empty() {
-                format!("node_modules/{dep}")
-            } else {
-                format!("{base}/node_modules/{dep}")
-            };
-            if let Some(purl) = known.get(candidate.as_str()) {
-                return Some(purl.clone());
-            }
-            match base.rfind("/node_modules/") {
-                Some(i) => base.truncate(i),
-                None if !base.is_empty() => base.clear(),
-                None => return None,
+            found.extend(held.get(folder));
+            match folder.rfind(INSTALLED) {
+                Some(i) => folder = &folder[..i],
+                None if !folder.is_empty() => folder = "",
+                None => return found,
             }
         }
     };
@@ -210,12 +227,14 @@ pub fn npm_lock(text: &str) -> Result<Vec<Component>, String> {
             continue;
         };
         let hash = p["integrity"].as_str().and_then(integrity);
+        let above = above(path);
         let mut depends_on: Vec<String> =
             ["dependencies", "optionalDependencies", "peerDependencies"]
                 .iter()
                 .filter_map(|k| p[*k].as_object())
                 .flat_map(|deps| deps.keys())
-                .filter_map(|dep| resolve(path, dep))
+                .filter_map(|dep| above.iter().find_map(|held| held.get(dep.as_str())))
+                .map(|purl| (*purl).to_owned())
                 .collect();
         depends_on.sort();
         depends_on.dedup();
