@@ -74,7 +74,6 @@ fn the_doctor_says_what_is_wrong_and_what_is_right() {
         "✓ runix ",
         "GB free where the jobs run",
         "✓ git version",
-        &format!("✓ {server} answers in"),
         "✓ its clock agrees with this one",
         "✓ the token is accepted",
         &format!("✓ the same version, {}", env!("CARGO_PKG_VERSION")),
@@ -84,6 +83,11 @@ fn the_doctor_says_what_is_wrong_and_what_is_right() {
     ] {
         assert!(out.contains(said), "{said}:\n{out}");
     }
+    // How long the server took, and a warning when that is long: this machine may be busy.
+    let (before, after) = out.split_once(&format!(" {server} answers in ")).unwrap();
+    let took: u64 = after.split(' ').next().unwrap().parse().unwrap();
+    let mark = if took > 500 { "!" } else { "✓" };
+    assert!(before.ends_with(mark), "{out}");
 
     // Another token: refused, and the doctor fails.
     let (ok, out) = doctor(&here, "not-the-token-0123456789", &["--server", &server]);
