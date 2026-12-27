@@ -176,8 +176,10 @@ fn a_job_built_on_two_machines_gives_the_same_files_or_says_why_not() {
     }
 
     let id = place.submit(&yaml, &commit, json!({ "branch": "main" }));
-    let view = twice(&place, id);
+    // A job that failed is not built again: said at once, not waited for.
+    let view = place.ended(id);
     assert_eq!(view["outcome"], "Passed", "{view:#}");
+    let view = twice(&place, id);
     for (i, (name, _, cause)) in JOBS.iter().enumerate() {
         let job = &view["jobs"][i];
         let again = &job["rebuilt"];

@@ -212,25 +212,29 @@ pub fn advise(repository: &str, workflow: &str, runs: &[Run]) -> Vec<Advice> {
 
         // Its dependencies, downloaded at each run.
         if !job.caches {
-            let mut tools: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+            // With the time of the whole job in the same runs: a part of that one, and not
+            // of the runs that downloaded nothing.
+            let mut tools: BTreeMap<&str, (Vec<u64>, Vec<u64>)> = BTreeMap::new();
             for (_, j) in went
                 .iter()
                 .filter(|(_, j)| j.passed == Some(true) && !j.caches)
             {
                 for (tool, ms) in &j.downloads {
-                    tools.entry(tool).or_default().push(*ms);
+                    let (times, wholes) = tools.entry(tool).or_default();
+                    times.push(*ms);
+                    wholes.push(j.ms);
                 }
             }
-            for (tool, times) in tools {
-                let ms = median(&times);
-                if times.len() >= SINCE && ms >= WORTH && ms * 5 >= recent {
+            for (tool, (times, wholes)) in tools {
+                let (ms, whole) = (median(&times), median(&wholes));
+                if times.len() >= SINCE && ms >= WORTH && ms * 5 >= whole {
                     say(
                         About::Cache,
                         &job.id,
                         format!(
                             "it downloads its dependencies again at each run: {} of its {} ({} runs)",
                             human(ms),
-                            human(recent),
+                            human(whole),
                             times.len()
                         ),
                         format!("`cache: {tool}` keeps them from one run to the next"),
@@ -593,5 +597,22 @@ mod tests {
         );
         assert!(said[1].then.contains("`cache: npm`"));
         assert!(advise("a", "m", &runs(true, 5)).is_empty());
+    }
+
+    #[test]
+    fn a_download_is_a_part_of_the_runs_that_did_it() {
+        // Five quick runs without any, then six that spend nearly all their time on it.
+        let runs: Vec<Run> = (1..=11)
+            .map(|n| {
+                let mut job = ran("web", if n <= 5 { 1 } else { n });
+                if n > 5 {
+                    job.downloads = BTreeMap::from([("npm", job.ms - 100)]);
+                }
+                run(n, vec![job])
+            })
+            .collect();
+        let said = advise("a", "m", &runs);
+        let cache = said.iter().find(|a| a.about == About::Cache).unwrap();
+        assert!(cache.seen.ends_with(": 8s of its 9s (6 runs)"), "{cache:?}");
     }
 }

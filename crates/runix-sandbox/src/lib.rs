@@ -865,8 +865,13 @@ impl Watch {
                         // What processes share (the pages of the same programs) is in the
                         // resident memory of each: held against them only once it is
                         // counted once.
-                        let over_memory =
-                            memory.is_some_and(|limit| resident > limit && own(&found) > limit);
+                        // Read twice before anything is stopped: when several end during a
+                        // reading, those read last hold the share of those read first.
+                        let over_memory = memory.is_some_and(|limit| {
+                            resident > limit
+                                && own(&found) > limit
+                                && own(&members(&groups)) > limit
+                        });
                         let crowd = found.len() as u64 > processes;
                         if over_memory || crowd {
                             let mut alive: Vec<i32> = found.iter().map(|m| m.group).collect();
@@ -1052,17 +1057,34 @@ fn own(found: &[Member]) -> u64 {
         .sum()
 }
 
-/// Its proportional share: a page several processes map is divided between them.
+/// Its proportional share: a page several processes map is divided between them. Where it
+/// may not be read, the resident memory it has now: none once it has ended.
 #[cfg(target_os = "linux")]
 fn own_memory(pid: i32) -> Option<u64> {
-    let text = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
-    let kilobytes = text.lines().find_map(|l| l.strip_prefix("Pss:"))?;
-    let kilobytes: u64 = kilobytes.trim().strip_suffix("kB")?.trim().parse().ok()?;
-    Some(kilobytes * 1024)
+    let share = || -> Option<u64> {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
+        let kilobytes = text.lines().find_map(|l| l.strip_prefix("Pss:"))?;
+        let kilobytes: u64 = kilobytes.trim().strip_suffix("kB")?.trim().parse().ok()?;
+        Some(kilobytes * 1024)
+    };
+    share().or_else(
+        || match std::fs::read_to_string(format!("/proc/{pid}/statm")) {
+            Ok(pages) => {
+                let pages: u64 = pages.split_whitespace().nth(1)?.parse().ok()?;
+                // SAFETY: sysconf only reads a value of the system.
+                let size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+                Some(pages * size)
+            }
+            // Ended, and its parent has collected it: before the file is opened, or read.
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => Some(0),
+            Err(_) => None,
+        },
+    )
 }
 
 /// Its physical footprint, as the system holds it against a process: the pages of the
-/// libraries every process maps are not in it, those it has compressed are.
+/// libraries every process maps are not in it, those it has compressed are. None once it
+/// has ended.
 #[cfg(target_os = "macos")]
 fn own_memory(pid: i32) -> Option<u64> {
     // SAFETY: a structure of integers, that the call fills when it answers 0.
@@ -1073,6 +1095,9 @@ fn own_memory(pid: i32) -> Option<u64> {
             libc::RUSAGE_INFO_V0,
             std::ptr::from_mut(&mut usage).cast(),
         );
+        if read != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return Some(0);
+        }
         (read == 0).then_some(usage.ri_phys_footprint)
     }
 }
@@ -2584,6 +2609,33 @@ mod tests {
     fn the_memory_of_a_process_is_read() {
         let me = i32::try_from(std::process::id()).unwrap();
         assert!(own_memory(me).is_some_and(|m| m > 100_000), "nothing read");
+    }
+
+    /// It was there when they were listed, and ended before its memory was read: it holds
+    /// nothing, whether its parent has collected it or not.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_process_that_has_just_ended_holds_no_memory() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let listed = Member {
+            pid: i32::try_from(child.id()).unwrap(),
+            group: 0,
+            resident: 40_000_000,
+            cpu: 0.0,
+        };
+        assert!(own(&[listed]) > 0, "it runs");
+        child.kill().unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while own(&[listed]) > 0 {
+            assert!(
+                std::time::Instant::now() < until,
+                "{} bytes",
+                own(&[listed])
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child.wait().unwrap();
+        assert_eq!(own(&[listed]), 0);
     }
 
     /// A process that takes 40 MB and forks eight that share them all: 360 MB of resident

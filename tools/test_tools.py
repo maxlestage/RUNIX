@@ -1,12 +1,14 @@
 """The tools themselves: python3 -m unittest discover -s tools"""
 
+import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from chaos import said
-from check import behind, counted, crowded, order, packages, sweep, touched
+from check import behind, counted, crowded, given_by_rustup, order, packages, sweep, touched
 from lab import tiny_jobs
 
 
@@ -38,7 +40,8 @@ class Tools(unittest.TestCase):
 
     def test_the_documentation_is_checked_by_those_that_read_it(self) -> None:
         self.assertEqual(touched(["docs/api.md"], CRATES), {"runix-api", "runix-cli", "runix-sdk"})
-        self.assertEqual(touched(["README.md", "tools/check.py", ".github/workflows/ci.yml"], CRATES), set())
+        self.assertEqual(touched(["README.md", "tools/check.py"], CRATES), set())
+        self.assertEqual(touched([".github/workflows/ci.yml"], CRATES), {"runix-api", "runix-cli"})
 
     def test_a_file_nobody_is_known_to_read_has_everything_checked(self) -> None:
         for file in ("Cargo.lock", "Cargo.toml", "new.toml", "crates/runix-new/src/lib.rs"):
@@ -55,6 +58,15 @@ class Tools(unittest.TestCase):
         for free, told in ((2.1e9, True), (30e9, False)):
             with mock.patch("shutil.disk_usage", return_value=mock.Mock(free=free)):
                 self.assertEqual(crowded(Path("/")) is not None, told)
+
+    def test_the_tests_find_rust_with_another_home(self) -> None:
+        env = {name: value for name, value in os.environ.items() if name not in ("RUSTUP_HOME", "RUSTUP_TOOLCHAIN")}
+        if shutil.which("rustup"):
+            given = given_by_rustup(env)
+            self.assertTrue(Path(given["RUSTUP_HOME"], "toolchains").is_dir(), given)
+            self.assertIn("RUSTUP_TOOLCHAIN", given)
+        with mock.patch("subprocess.run", side_effect=FileNotFoundError):
+            self.assertEqual(given_by_rustup(env), {})
 
     def test_a_newer_rust_is_said(self) -> None:
         old = "nightly-x - Update available : 1.2.0-nightly (a 2026-01-01) -> 1.3.0-nightly (b 2026-02-01)\n"

@@ -14,7 +14,8 @@
 //!
 //! Without Xcode, a simulator, xcbeautify or XcodeGen the test says so and stops, unless
 //! `RUNIX_REQUIRE_APPLE` is set (as in the CI): then it fails; set to `all`, every
-//! platform must have a simulator.
+//! platform must have a simulator. `RUNIX_APPLE_JOBS` names the jobs to run, when several
+//! Macs share them.
 
 // Off a Mac only the pipeline is checked: what runs it is for a Mac.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
@@ -391,19 +392,35 @@ const PLATFORMS: [(&str, &str, &str, &str, &str); 5] = [
     ),
 ];
 
-/// The pipeline, for a Mac that joined the pools `has` says: its text and its jobs.
-fn workflow(has: &dyn Fn(&str) -> bool) -> (String, Vec<&'static str>) {
+/// The jobs of the apps: on the iPhone and the iPad, then on the Mac.
+const APPS: [&str; 2] = ["ios-app", "macos-app"];
+
+/// The jobs `RUNIX_APPLE_JOBS` names, between spaces; all of them when it names none.
+fn asked(names: &str) -> Vec<&'static str> {
+    let all = PLATFORMS.map(|p| p.0).into_iter().chain(APPS);
+    let names: Vec<&str> = names.split_whitespace().collect();
+    if names.is_empty() {
+        return all.collect();
+    }
+    let jobs: Vec<_> = all.filter(|id| names.contains(id)).collect();
+    assert_eq!(jobs.len(), names.len(), "RUNIX_APPLE_JOBS: {names:?}");
+    jobs
+}
+
+/// The pipeline, for a Mac that joined the pools `has` says: its text and its jobs,
+/// among those asked.
+fn workflow(has: &dyn Fn(&str) -> bool, asked: &[&str]) -> (String, Vec<&'static str>) {
     let mut workflow = String::from("jobs:\n");
     let mut expected_jobs = Vec::new();
     for (id, pool, section, device, expected) in PLATFORMS {
-        if has(pool) {
+        if has(pool) && asked.contains(&id) {
             workflow.push_str(&platform_job(id, pool, section, device, expected));
             expected_jobs.push(id);
         }
     }
     let iphone = pick("iOS", "iPhone");
     let ipad = pick("iOS", "iPad");
-    workflow.push_str(&format!(
+    let ios_app = format!(
         r#"  ios-app:
     machine: {{ os: macos, pool: mac-ios }}
     timeout: 45m
@@ -441,10 +458,12 @@ fn workflow(has: &dyn Fn(&str) -> bool) -> (String, Vec<&'static str>) {
           xcrun simctl shutdown "$IPAD"
       - tests: reports/junit.xml
       - artifact: {{ upload: screenshots, name: screenshots-ios-app }}
-  macos-app:
-    machine: {{ os: macos, pool: mac-native }}
+"#
+    );
+    let macos_app = r#"  macos-app:
+    machine: { os: macos, pool: mac-native }
     timeout: 30m
-    retry: {{ max: 1, on: [runner_lost] }}
+    retry: { max: 1, on: [runner_lost] }
     steps:
       - checkout
       - run: |
@@ -466,16 +485,21 @@ fn workflow(has: &dyn Fn(&str) -> bool) -> (String, Vec<&'static str>) {
           kill "$PID"
           test -s screenshots/macos-app.png
       - tests: reports/junit.xml
-      - artifact: {{ upload: screenshots, name: screenshots-macos-app }}
-"#
-    ));
-    expected_jobs.extend(["ios-app", "macos-app"]);
+      - artifact: { upload: screenshots, name: screenshots-macos-app }
+"#;
+    for (id, text) in APPS.into_iter().zip([ios_app.as_str(), macos_app]) {
+        if asked.contains(&id) {
+            workflow.push_str(text);
+            expected_jobs.push(id);
+        }
+    }
     (workflow, expected_jobs)
 }
 
 #[test]
 fn the_pipeline_of_the_platforms_of_apple_is_valid() {
-    let (text, jobs) = workflow(&|_| true);
+    let all = asked("");
+    let (text, jobs) = workflow(&|_| true, &all);
     let parsed = runix_workflow::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
     let plan = runix_workflow::plan(&parsed, &Default::default());
     let ids: Vec<&str> = plan.jobs.iter().map(|j| j.id.as_str()).collect();
@@ -484,8 +508,27 @@ fn the_pipeline_of_the_platforms_of_apple_is_valid() {
         assert!(ids.contains(id), "{id}: {ids:?}");
     }
     // A Mac with only iOS: the iPhone, the iPad and the two apps.
-    let (_, jobs) = workflow(&|pool| pool == "mac-ios");
+    let (_, jobs) = workflow(&|pool| pool == "mac-ios", &all);
     assert_eq!(jobs, ["ios", "ipados", "ios-app", "macos-app"]);
+}
+
+#[test]
+fn the_macs_of_the_ci_share_every_job_of_apple() {
+    let ci = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/ci.yml");
+    let ci = std::fs::read_to_string(ci).unwrap();
+    let mut shared = Vec::new();
+    for names in ci.lines().filter_map(|l| l.trim().strip_prefix("jobs: ")) {
+        let part = asked(names);
+        let (text, jobs) = workflow(&|_| true, &part);
+        runix_workflow::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        assert_eq!(jobs, part);
+        shared.extend(part);
+    }
+    // Each of them once: none forgotten, none run twice.
+    shared.sort_unstable();
+    let mut all = asked("");
+    all.sort_unstable();
+    assert_eq!(shared, all);
 }
 
 #[cfg(target_os = "macos")]
@@ -512,9 +555,10 @@ fn a_mac_agent_tests_every_platform_of_apple() {
     // The jobs: each platform whose pool this Mac joined, the app on the iPhone and the
     // iPad, the app on the Mac.
     let has = |pool: &str| profile.pools.iter().any(|p| p == pool);
+    let asked = asked(&std::env::var("RUNIX_APPLE_JOBS").unwrap_or_default());
     let missing: Vec<&str> = PLATFORMS
         .iter()
-        .filter(|p| !has(p.1))
+        .filter(|p| asked.contains(&p.0) && !has(p.1))
         .map(|p| p.4)
         .collect();
     if !missing.is_empty() {
@@ -525,7 +569,7 @@ fn a_mac_agent_tests_every_platform_of_apple() {
         );
         println!("not tested, no simulator here: {missing:?}");
     }
-    let (workflow, expected_jobs) = workflow(&|pool| has(pool));
+    let (workflow, expected_jobs) = workflow(&|pool| has(pool), &asked);
     println!("{workflow}");
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -706,8 +750,13 @@ fn a_mac_agent_tests_every_platform_of_apple() {
             .find(|j| j.id == job)
             .is_some_and(|j| j.tests.iter().any(|t| t.name == test))
     };
-    assert!(named("ios-app", "testTappingAddCounts"));
-    assert!(named("macos-app", "testCounts"));
-    assert!(named("ios", "testRunsWhereTheJobSaid"));
+    for id in &expected_jobs {
+        let test = match *id {
+            "ios-app" => "testTappingAddCounts",
+            "macos-app" => "testCounts",
+            _ => "testRunsWhereTheJobSaid",
+        };
+        assert!(named(id, test), "{id}: {test}");
+    }
     let _ = std::fs::remove_dir_all(repo);
 }

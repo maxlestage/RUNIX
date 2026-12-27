@@ -70,6 +70,7 @@ fn start_with(name: &str, policy: runix_api::Policy) -> String {
 
 /// A test the system here does not allow says so and stops; unless
 /// `RUNIX_REQUIRE_ISOLATION` is set (in CI, as root), where it must run, and fails.
+#[cfg(target_os = "linux")]
 fn skip(why: &str) {
     assert!(
         std::env::var_os("RUNIX_REQUIRE_ISOLATION").is_none(),

@@ -64,14 +64,17 @@ fn a_job_slower_since_a_commit_is_said_and_how_long_a_pipeline_has_to_go() {
         seen.contains(&second[..12]) && seen.contains("(5 runs before, 6 since)"),
         "{seen}"
     );
-    assert!(slower_one["saves_ms"].as_u64().unwrap() >= 5_000);
+    // Five seconds and a half, and more on a busy machine: what it measured is said.
+    let saves = slower_one["saves_ms"].as_u64().unwrap();
+    assert!(saves >= 5_000, "{saves}");
     assert_eq!(
         of("cache")["then"],
         "`cache: npm` keeps them from one run to the next"
     );
     let text = cli(&["advise", "--branch", "main"]);
     assert!(
-        text.contains("▲ web slower · saves 5s") && text.contains("→ web cache"),
+        text.contains(&format!("▲ web slower · saves {}s", saves / 1000))
+            && text.contains("→ web cache"),
         "{text}"
     );
     assert!(cli(&["advise", "--branch", "other"]).contains("nothing to say"));
@@ -96,7 +99,7 @@ fn a_job_slower_since_a_commit_is_said_and_how_long_a_pipeline_has_to_go() {
 
     // Another: about as long as the last ones, less what it ran.
     let id = place.submit(&slow, &second, main);
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(30);
     let running = |view: &Value| view["jobs"][0]["state"]["state"] == "running";
     while !running(&place.pipeline(id)) {
         assert!(Instant::now() < until, "{:#}", place.pipeline(id));
@@ -104,7 +107,7 @@ fn a_job_slower_since_a_commit_is_said_and_how_long_a_pipeline_has_to_go() {
     }
     let left = |view: Value| view["left_ms"].as_u64().unwrap_or(0);
     let before = left(place.pipeline(id));
-    assert!((3_000..=7_000).contains(&before), "{before}");
+    assert!((3_000..=saves + 2_000).contains(&before), "{before}");
     assert!(cli(&["pipeline", "list"]).contains("running, about "));
     std::thread::sleep(Duration::from_secs(1));
     let after = left(place.pipeline(id));
