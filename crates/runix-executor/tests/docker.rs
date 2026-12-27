@@ -34,6 +34,16 @@ fn docker_runs() -> bool {
     }
 }
 
+/// [`IMAGE`] is on this machine: a job that has little time spends none of it downloading
+/// the image, which takes what the network takes.
+fn image_is_here() {
+    let pulled = Command::new("docker")
+        .args(["pull", "--quiet", IMAGE])
+        .output()
+        .unwrap();
+    assert!(pulled.status.success(), "{pulled:?}");
+}
+
 fn project(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("runix-docker-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -154,6 +164,7 @@ fn a_container_that_writes_beyond_its_disk_is_stopped() {
     if !docker_runs() {
         return;
     }
+    image_is_here();
     let dir = project("disk");
     let started = Instant::now();
     let (report, lines) = go(
@@ -199,6 +210,7 @@ fn a_failing_or_endless_step_ends_the_job_and_its_container() {
     if !docker_runs() {
         return;
     }
+    image_is_here();
     let dir = project("end");
     let started = Instant::now();
     let (report, lines) = go(
