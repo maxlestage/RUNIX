@@ -30,7 +30,7 @@ use runix_runner::protocol::{JobState, Release, ReleaseState, Source};
 use runix_workflow::Context;
 
 use crate::keys::Judged;
-use crate::{Inner, Refusal, Shared, refuse, view};
+use crate::{Inner, Refusal, Shared, refuse};
 
 fn now() -> u64 {
     std::time::SystemTime::now()
@@ -411,8 +411,9 @@ pub(crate) fn progress(inner: &mut Inner) {
         else {
             continue;
         };
-        let v = view(p);
-        let Some(outcome) = v.outcome else { continue };
+        let Some(outcome) = crate::outcome(p) else {
+            continue;
+        };
         let e2e = (d.kind == Kind::Preview).then(|| e2e(p)).flatten();
         // Failing end-to-end tests do not undo the preview they tested: it is there.
         let outcome = if e2e.as_ref().is_some_and(|e| !e.passed) {

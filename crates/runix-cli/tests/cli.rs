@@ -4486,7 +4486,15 @@ fn runix_updates_itself_from_its_server_and_comes_back_if_the_new_one_does_not_r
     // A copy of runix, which updates itself.
     let installed = dir.join("bin").join("runix");
     std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
-    let fresh = || std::fs::copy(env!("CARGO_BIN_EXE_runix"), &installed).unwrap();
+    // By a process of its own: a program that another test starts meanwhile would hold the
+    // copy open for writing, and what is written does not run.
+    let fresh = || {
+        let copied = Command::new("cp")
+            .arg(env!("CARGO_BIN_EXE_runix"))
+            .arg(&installed)
+            .status();
+        assert!(copied.unwrap().success());
+    };
     fresh();
     let run = |program: &Path, args: &[&str]| {
         let out = Command::new(program)

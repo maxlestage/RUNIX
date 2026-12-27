@@ -223,7 +223,8 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
                 path: "build/report.txt".into(),
                 sha256: "ab".repeat(32),
                 size: 42,
-            }],
+            }]
+            .into(),
             kept_at: None,
             expires_at: None,
             leaks: Vec::new(),

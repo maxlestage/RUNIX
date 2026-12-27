@@ -95,7 +95,7 @@ pub use room::MAKE_ROOM_AFTER;
 pub use system::{SYSTEM_LOG, SystemLog};
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
@@ -790,8 +790,21 @@ fn from_millis(millis: u64) -> SystemTime {
 struct Jobs {
     list: Vec<Job>,
     touched: Touched,
-    /// Whether a log holds a credential (redacted): looked for once, until they change.
-    leaked: std::sync::OnceLock<bool>,
+    known: Known,
+}
+
+/// What was read of the jobs of a pipeline: looked for once, until one of them changes. The
+/// pipelines of years, which change no more, are not gone through at each request.
+#[derive(Clone, Default)]
+struct Known {
+    /// Whether a log holds a credential (redacted).
+    leaked: OnceLock<bool>,
+    /// How the pipeline ended.
+    outcome: OnceLock<Option<Outcome>>,
+    /// How long it took.
+    took: OnceLock<Option<std::time::Duration>>,
+    /// What the metrics count of it.
+    tally: OnceLock<Arc<observe::Tally>>,
 }
 
 /// The jobs to look at when the state is written.
@@ -816,7 +829,7 @@ impl Jobs {
         Jobs {
             list,
             touched: Touched::These(touched),
-            leaked: Default::default(),
+            known: Known::default(),
         }
     }
 
@@ -840,6 +853,7 @@ impl Jobs {
 
     fn leaked(&self) -> bool {
         *self
+            .known
             .leaked
             .get_or_init(|| self.list.iter().any(|job| job.log.leaked()))
     }
@@ -856,7 +870,7 @@ impl From<Vec<Job>> for Jobs {
         Jobs {
             list,
             touched: Touched::All,
-            leaked: Default::default(),
+            known: Known::default(),
         }
     }
 }
@@ -872,7 +886,7 @@ impl std::ops::Deref for Jobs {
 impl std::ops::DerefMut for Jobs {
     fn deref_mut(&mut self) -> &mut [Job] {
         self.touched = Touched::All;
-        self.leaked.take();
+        self.known = Known::default();
         &mut self.list
     }
 }
@@ -890,7 +904,7 @@ impl std::ops::IndexMut<usize> for Jobs {
         if let Touched::These(some) = &mut self.touched {
             some.insert(job);
         }
-        self.leaked.take();
+        self.known = Known::default();
         &mut self.list[job]
     }
 }
@@ -4895,6 +4909,10 @@ impl Inner {
 
 /// How a pipeline ended; none while it runs.
 fn outcome(p: &Pipeline) -> Option<Outcome> {
+    *p.jobs.known.outcome.get_or_init(|| ended(p))
+}
+
+fn ended(p: &Pipeline) -> Option<Outcome> {
     let done = |job: &Job| matches!(job.state, JobState::Done(_));
     if !p.jobs.iter().all(done) {
         return None;
@@ -5039,7 +5057,12 @@ async fn pipelines(
         let ids = page.iter().map(|p| p.id).collect();
         drop(inner);
         let json = [(axum::http::header::CONTENT_TYPE, "application/json")];
-        return (headers, json, by_lots(server, ids)).into_response();
+        return (
+            headers,
+            json,
+            by_lots(server, ids, |inner, p| [seen(inner, p)]),
+        )
+            .into_response();
     }
     // Only those of the page; and nobody waits while they are written out.
     let page: Vec<PipelineView> = page.into_iter().map(|p| seen(&inner, p)).collect();
@@ -5062,44 +5085,52 @@ fn over_at(p: &Pipeline) -> Option<u64> {
     ended.filter(|_| p.done).map(epoch_millis)
 }
 
-/// The pipelines `ids` as one JSON list, [`pages::MOST`] at a time: each lot is looked at
-/// under the lock of the server, as it is by then, and written out without it.
-fn by_lots(server: Shared, ids: Vec<u64>) -> axum::body::Body {
+/// What `of` says of each of the pipelines `ids`, as one JSON list, [`pages::MOST`]
+/// pipelines at a time: each lot is looked at under the lock of the server, as it is by
+/// then, and written out without it.
+fn by_lots<S, T>(server: Shared, ids: Vec<u64>, of: S) -> axum::body::Body
+where
+    S: Fn(&Inner, &Pipeline) -> T + Clone + Send + 'static,
+    T: IntoIterator<Item: serde::Serialize + Send> + Send,
+{
     let lots = futures_util::stream::unfold(
         (server, ids, Some(0), false),
-        |(server, ids, from, mut begun)| async move {
-            // None once the last lot is given.
-            let from: usize = from?;
-            let to = (from + pages::MOST).min(ids.len());
-            let lot: Vec<PipelineView> = {
-                let inner = server.inner.lock().await;
-                let all = &inner.pipelines;
-                ids[from..to]
-                    .iter()
-                    // In the order of their ids, as they were made.
-                    .filter_map(|id| all.binary_search_by_key(id, |p| p.id).ok())
-                    .map(|at| seen(&inner, &all[at]))
-                    .collect()
-            };
-            let mut text = Vec::new();
-            if from == 0 {
-                text.push(b'[');
-            }
-            for view in &lot {
-                if std::mem::replace(&mut begun, true) {
-                    text.push(b',');
+        move |(server, ids, from, mut begun)| {
+            let of = of.clone();
+            async move {
+                // None once the last lot is given.
+                let from: usize = from?;
+                let to = (from + pages::MOST).min(ids.len());
+                let lot: Vec<T> = {
+                    let inner = server.inner.lock().await;
+                    let all = &inner.pipelines;
+                    ids[from..to]
+                        .iter()
+                        // In the order of their ids, as they were made.
+                        .filter_map(|id| all.binary_search_by_key(id, |p| p.id).ok())
+                        .map(|at| of(&inner, &all[at]))
+                        .collect()
+                };
+                let mut text = Vec::new();
+                if from == 0 {
+                    text.push(b'[');
                 }
-                if let Err(e) = serde_json::to_writer(&mut text, view) {
-                    // Cut there: its client does not take it for the whole list.
-                    return Some((Err(std::io::Error::from(e)), (server, ids, None, begun)));
+                for view in lot.into_iter().flatten() {
+                    if std::mem::replace(&mut begun, true) {
+                        text.push(b',');
+                    }
+                    if let Err(e) = serde_json::to_writer(&mut text, &view) {
+                        // Cut there: its client does not take it for the whole list.
+                        return Some((Err(std::io::Error::from(e)), (server, ids, None, begun)));
+                    }
                 }
+                let next = (to < ids.len()).then_some(to);
+                if next.is_none() {
+                    text.push(b']');
+                }
+                let lot = axum::body::Bytes::from(text);
+                Some((Ok(lot), (server, ids, next, begun)))
             }
-            let next = (to < ids.len()).then_some(to);
-            if next.is_none() {
-                text.push(b']');
-            }
-            let lot = axum::body::Bytes::from(text);
-            Some((Ok(lot), (server, ids, next, begun)))
         },
     );
     axum::body::Body::from_stream(lots)
@@ -5139,21 +5170,45 @@ async fn artifacts(
         }
     }
     let (page, headers) = listed.page(protocol::ARTIFACTS, kept);
+    // Those of years, a lot of pipelines at a time: nobody waits for all of them.
+    if listed.whole() && page.len() > pages::MOST {
+        let mut ids: Vec<u64> = page.iter().map(|(p, ..)| p.id).collect();
+        ids.dedup();
+        drop(inner);
+        let json = [(axum::http::header::CONTENT_TYPE, "application/json")];
+        let of = move |_: &Inner, p: &Pipeline| -> Vec<protocol::ArtifactEntry> {
+            let jobs = p.jobs.iter().enumerate();
+            jobs.flat_map(|(index, job)| job.artifacts.iter().map(move |a| (index, a)))
+                .filter(|(_, a)| listed.keeps_artifact(&a.name))
+                .map(|(index, a)| entry(p, index, a))
+                .collect()
+        };
+        return (headers, json, by_lots(server, ids, of)).into_response();
+    }
     let page: Vec<protocol::ArtifactEntry> = page
         .into_iter()
-        .map(|(p, index, artifact)| protocol::ArtifactEntry {
-            pipeline: p.id,
-            pipeline_name: p.plan.name.clone(),
-            job: index,
-            job_id: p.plan.jobs[index].id.clone(),
-            repository: p.source.repository.clone(),
-            commit: p.source.revision.clone(),
-            branch: p.branch.clone(),
-            artifact: artifact.clone(),
-        })
+        .map(|(p, index, artifact)| entry(p, index, artifact))
         .collect();
     drop(inner);
     (headers, Json(page)).into_response()
+}
+
+/// An artifact of the job `index` of a pipeline, with where it comes from.
+fn entry(
+    p: &Pipeline,
+    index: usize,
+    artifact: &runix_artifacts::StoredArtifact,
+) -> protocol::ArtifactEntry {
+    protocol::ArtifactEntry {
+        pipeline: p.id,
+        pipeline_name: p.plan.name.clone(),
+        job: index,
+        job_id: p.plan.jobs[index].id.clone(),
+        repository: p.source.repository.clone(),
+        commit: p.source.revision.clone(),
+        branch: p.branch.clone(),
+        artifact: artifact.clone(),
+    }
 }
 
 /// What the newest version of an artifact is looked for in.
@@ -5196,16 +5251,7 @@ async fn newest(
                 continue;
             }
             if let Some(artifact) = job.artifacts.iter().find(|a| a.name == name) {
-                return Ok(protocol::ArtifactEntry {
-                    pipeline: p.id,
-                    pipeline_name: p.plan.name.clone(),
-                    job: index,
-                    job_id: id.clone(),
-                    repository: p.source.repository.clone(),
-                    commit: p.source.revision.clone(),
-                    branch: p.branch.clone(),
-                    artifact: artifact.clone(),
-                });
+                return Ok(entry(p, index, artifact));
             }
         }
     }

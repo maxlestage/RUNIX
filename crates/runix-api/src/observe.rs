@@ -88,19 +88,75 @@ const RUN_BUCKETS: [f64; 11] = [
     1.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0, 3600.0,
 ];
 
-/// A histogram of `values` (seconds), over [`RUN_BUCKETS`].
-fn spread(out: &mut String, name: &str, labels: &str, values: &[f64]) {
-    for bound in RUN_BUCKETS {
-        let n = values.iter().filter(|v| **v <= bound).count();
-        let _ = writeln!(out, "{name}_bucket{{{labels},le=\"{bound}\"}} {n}");
+/// A histogram of lengths of time, over [`RUN_BUCKETS`].
+#[derive(Clone, Copy, Default)]
+struct Spread {
+    /// How many are under each bound.
+    under: [u64; RUN_BUCKETS.len()],
+    count: u64,
+    seconds: f64,
+}
+
+impl Spread {
+    fn add(&mut self, seconds: f64) {
+        for (under, bound) in self.under.iter_mut().zip(RUN_BUCKETS) {
+            *under += u64::from(seconds <= bound);
+        }
+        self.count += 1;
+        self.seconds += seconds;
     }
-    let _ = writeln!(
-        out,
-        "{name}_bucket{{{labels},le=\"+Inf\"}} {}",
-        values.len()
-    );
-    let _ = writeln!(out, "{name}_sum{{{labels}}} {}", values.iter().sum::<f64>());
-    let _ = writeln!(out, "{name}_count{{{labels}}} {}", values.len());
+
+    fn merge(&mut self, other: &Spread) {
+        for (under, more) in self.under.iter_mut().zip(other.under) {
+            *under += more;
+        }
+        self.count += other.count;
+        self.seconds += other.seconds;
+    }
+
+    fn write(&self, out: &mut String, name: &str, labels: &str) {
+        for (bound, n) in RUN_BUCKETS.iter().zip(self.under) {
+            let _ = writeln!(out, "{name}_bucket{{{labels},le=\"{bound}\"}} {n}");
+        }
+        let _ = writeln!(out, "{name}_bucket{{{labels},le=\"+Inf\"}} {}", self.count);
+        let _ = writeln!(out, "{name}_sum{{{labels}}} {}", self.seconds);
+        let _ = writeln!(out, "{name}_count{{{labels}}} {}", self.count);
+    }
+}
+
+/// What the metrics count of the jobs of a pipeline.
+#[derive(Default)]
+pub(crate) struct Tally {
+    /// How many are in each state.
+    states: BTreeMap<&'static str, u64>,
+    /// How long those that ended ran, by result and execution.
+    ran: BTreeMap<(&'static str, &'static str), Spread>,
+    cache: CacheCount,
+}
+
+/// The tally of the jobs of `p`, counted once until one of them changes.
+fn tally(p: &crate::Pipeline) -> &Tally {
+    p.jobs.known.tally.get_or_init(|| {
+        let mut t = Tally::default();
+        for (j, planned) in p.jobs.iter().zip(&p.plan.jobs) {
+            let state = state_name(&j.state);
+            *t.states.entry(state).or_default() += 1;
+            if let (JobState::Done(_), Some(started), Some(ended)) = (&j.state, j.started, j.ended)
+                && let Ok(d) = ended.duration_since(started)
+            {
+                let execution = match planned.execution {
+                    runix_workflow::Execution::Simulated => "simulated",
+                    _ => "real",
+                };
+                let ran = t.ran.entry((state, execution)).or_default();
+                ran.add(d.as_secs_f64());
+            }
+            if let Some(note) = &j.cache {
+                t.cache.add(note);
+            }
+        }
+        std::sync::Arc::new(t)
+    })
 }
 
 /// What is counted as it happens.
@@ -139,21 +195,30 @@ struct CacheCount {
     saved_ms: u64,
 }
 
+impl CacheCount {
+    /// One more job, and what its cache decided.
+    fn add(&mut self, note: &runix_cache::Note) {
+        if note.reused.is_some() {
+            self.reused += 1;
+            self.saved_ms += note.saved_ms;
+            self.shared += u64::from(note.shared);
+        } else if note.miss.is_some() {
+            self.missed += 1;
+        }
+    }
+
+    fn merge(&mut self, other: &CacheCount) {
+        self.reused += other.reused;
+        self.shared += other.shared;
+        self.missed += other.missed;
+        self.saved_ms += other.saved_ms;
+    }
+}
+
 fn cache_count(inner: &crate::Inner) -> CacheCount {
     let mut c = CacheCount::default();
     for p in &inner.pipelines {
-        for j in &p.jobs {
-            let Some(note) = &j.cache else { continue };
-            if note.reused.is_some() {
-                c.reused += 1;
-                c.saved_ms += note.saved_ms;
-                if note.shared {
-                    c.shared += 1;
-                }
-            } else if note.miss.is_some() {
-                c.missed += 1;
-            }
-        }
+        c.merge(&tally(p).cache);
     }
     c
 }
@@ -257,9 +322,11 @@ fn metric(out: &mut String, name: &str, kind: &str, help: &str) {
 
 /// How long a pipeline took: from the queueing of its first job to the end of its last.
 pub(crate) fn took_time(p: &crate::Pipeline) -> Option<Duration> {
-    let first = p.jobs.iter().filter_map(|j| j.queued).min()?;
-    let last = p.jobs.iter().filter_map(|j| j.ended).max()?;
-    last.duration_since(first).ok()
+    *p.jobs.known.took.get_or_init(|| {
+        let first = p.jobs.iter().filter_map(|j| j.queued).min()?;
+        let last = p.jobs.iter().filter_map(|j| j.ended).max()?;
+        last.duration_since(first).ok()
+    })
 }
 
 pub(crate) fn state_name(state: &JobState) -> &'static str {
@@ -476,23 +543,15 @@ pub(crate) async fn measured(server: &crate::Server) -> String {
         // How long the jobs ran, by result and execution, and the pipelines took, from
         // the queueing of their first job to the end of their last, by outcome: from
         // the times kept with each job, so a restart loses none.
-        let mut ran: BTreeMap<(&str, &str), Vec<f64>> = BTreeMap::new();
-        let mut took: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
+        let mut ran: BTreeMap<(&str, &str), Spread> = BTreeMap::new();
+        let mut took: BTreeMap<&str, Spread> = BTreeMap::new();
         for p in &inner.pipelines {
-            for (j, planned) in p.jobs.iter().zip(&p.plan.jobs) {
-                *jobs.entry(state_name(&j.state)).or_default() += 1;
-                if let (JobState::Done(_), Some(started), Some(ended)) =
-                    (&j.state, j.started, j.ended)
-                    && let Ok(d) = ended.duration_since(started)
-                {
-                    let execution = match planned.execution {
-                        runix_workflow::Execution::Simulated => "simulated",
-                        _ => "real",
-                    };
-                    ran.entry((state_name(&j.state), execution))
-                        .or_default()
-                        .push(d.as_secs_f64());
-                }
+            let tally = tally(p);
+            for (state, n) in &tally.states {
+                *jobs.entry(state).or_default() += n;
+            }
+            for (of, spread) in &tally.ran {
+                ran.entry(*of).or_default().merge(spread);
             }
             let outcome = match crate::outcome(p) {
                 None => "running",
@@ -506,7 +565,7 @@ pub(crate) async fn measured(server: &crate::Server) -> String {
             if !["running", "waiting"].contains(&outcome)
                 && let Some(d) = took_time(p)
             {
-                took.entry(outcome).or_default().push(d.as_secs_f64());
+                took.entry(outcome).or_default().add(d.as_secs_f64());
             }
         }
         metric(
@@ -515,12 +574,11 @@ pub(crate) async fn measured(server: &crate::Server) -> String {
             "histogram",
             "How long the jobs kept ran on their machine, by result and execution.",
         );
-        for ((result, execution), values) in &ran {
-            spread(
+        for ((result, execution), spread) in &ran {
+            spread.write(
                 &mut out,
                 "runix_job_duration_seconds",
                 &format!("result=\"{result}\",execution=\"{execution}\""),
-                values,
             );
         }
         metric(
@@ -529,12 +587,11 @@ pub(crate) async fn measured(server: &crate::Server) -> String {
             "histogram",
             "How long the pipelines kept took, from the queueing of their first job to the end of their last, by outcome.",
         );
-        for (outcome, values) in &took {
-            spread(
+        for (outcome, spread) in &took {
+            spread.write(
                 &mut out,
                 "runix_pipeline_duration_seconds",
                 &format!("outcome=\"{outcome}\""),
-                values,
             );
         }
         metric(
@@ -901,12 +958,12 @@ fn storage_metrics(out: &mut String, server: &crate::Server) {
         "gauge",
         "Files the server uses of which no sound copy is left.",
     );
-    let lost = crate::upkeep::lost(server).len();
+    let lost = crate::upkeep::how_many_lost(server);
     let _ = writeln!(out, "runix_store_files_lost {lost}");
     if server.config.retention.store_check.is_none() {
         return;
     }
-    let Ok(known) = server.upkeep.lock().map(|k| k.clone()) else {
+    let Ok(known) = server.upkeep.lock() else {
         return;
     };
     metric(
