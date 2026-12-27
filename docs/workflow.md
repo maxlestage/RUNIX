@@ -125,7 +125,8 @@ by name, the job's first. Of several templates, the last named wins over the one
 a template may extend others. A job that says `machine` does not take the `runner` of its
 template, nor the other way round; a list left empty counts as not said. `runix pipeline
 inspect` shows the jobs as they will run; a name that is no template, or templates that
-extend each other in a circle, are refused by `runix validate`.
+extend each other in a circle, or more than 50 of them one from the next, are refused by
+`runix validate`.
 
 ## Jobs
 
@@ -247,7 +248,14 @@ Every combination of the values of the axes is a job, named after its values
   depend on them still run.
 
 A value of these lists that names no axis, or matches no combination, is refused by
-`runix validate`; so is a matrix of more than 256 jobs.
+`runix validate`; so is a matrix of more than 256 jobs, of more than 64 names, or whose
+`include`, `exclude` or `allow_failures` has more than 1,024 lines.
+
+A workflow makes 20,000 jobs at most, every combination of its matrices counted (those
+they exclude too), with 1,000,000 dependencies at most between them: a matrix of 256 jobs
+that needs another of 256 makes 65,536, and a job of its own between the two, 512. With
+what they take from the templates, the variables of the workflow and their matrices, its
+jobs hold 64 MB at most.
 
 ```yaml
 jobs:

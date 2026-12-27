@@ -1653,6 +1653,7 @@ fn now_ms() -> u64 {
 /// state by its colour and in words, how long it ran (or runs), and a link to it. A job
 /// allowed to fail is dashed; a running one pulses.
 fn graph(id: u64, v: &PipelineView, plan: &runix_workflow::Plan) -> String {
+    const MOST_ARROWS: usize = 5_000;
     const W: usize = 184;
     const H: usize = 52;
     const GAP_X: usize = 56;
@@ -1674,7 +1675,14 @@ fn graph(id: u64, v: &PipelineView, plan: &runix_workflow::Plan) -> String {
     // The arrows: to the next column, a curve; past a column, under the jobs of the
     // columns it passes, not through them.
     let mut edges = String::new();
-    for (job, planned) in plan.jobs.iter().enumerate() {
+    // Beyond some thousands nobody follows them, and a browser stops at them.
+    let links: usize = plan.jobs.iter().map(|j| j.needs.len()).sum();
+    let drawn = if links <= MOST_ARROWS {
+        &plan.jobs[..]
+    } else {
+        &[]
+    };
+    for (job, planned) in drawn.iter().enumerate() {
         let (x2, y2) = place[job];
         for &need in &planned.needs {
             let (Some(&(x1, y1)), Some(from)) = (place.get(need), plan.jobs.get(need)) else {
@@ -1745,6 +1753,12 @@ fn graph(id: u64, v: &PipelineView, plan: &runix_workflow::Plan) -> String {
         );
     }
     svg.push_str("</svg></div>");
+    if links > MOST_ARROWS {
+        let _ = write!(
+            svg,
+            "<p class=\"sub\">The {links} dependencies between these jobs are too many to be drawn.</p>"
+        );
+    }
     svg
 }
 

@@ -814,3 +814,210 @@ fn a_step_that_lacks_a_key_is_told_how_it_is_written() {
     );
     assert_eq!(found.len(), 2, "{found:#?}");
 }
+
+/// A small file that asks for more than a machine holds is refused at once, and says why.
+#[test]
+fn a_workflow_beyond_the_limits_is_refused_before_it_is_made() {
+    let job = "    runner: linux\n    steps: [checkout]\n";
+    let cells = (0..256)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let axes = |count: usize, values: &str| -> String {
+        (0..count)
+            .map(|i| format!("      a{i}: {values}\n"))
+            .collect()
+    };
+    let long = "x".repeat(900_000);
+    let many =
+        |count: usize, one: &dyn Fn(usize) -> String| -> String { (0..count).map(one).collect() };
+    let matrices = |count: usize, needs: &dyn Fn(usize) -> String| {
+        let jobs = many(count, &|i| {
+            format!(
+                "  j{i}:\n    needs: [{}]\n    matrix: {{ v: [{cells}] }}\n{job}",
+                needs(i)
+            )
+        });
+        format!("jobs:\n{jobs}")
+    };
+    let extending = |template: &str, count: usize| {
+        let jobs = many(count, &|i| format!("  b{i}: {{ extends: t }}\n"));
+        format!("templates:\n  t: {{ {template} }}\njobs:\n{jobs}")
+    };
+    let holds = "hold more than 64 MB";
+    for (what, text, why) in [
+        (
+            "an empty axis after forty",
+            format!(
+                "jobs:\n  a:\n    matrix:\n{}      z: []\n{job}",
+                axes(40, "[1, 2]")
+            ),
+            "matrix axis `z` has no value",
+        ),
+        (
+            "more combinations than can be counted",
+            format!("jobs:\n  a:\n    matrix:\n{}{job}", axes(64, "[1, 2]")),
+            "jobs, more than 256",
+        ),
+        (
+            "axes",
+            format!("jobs:\n  a:\n    matrix:\n{}{job}", axes(20_000, "[1]")),
+            "the matrix has 20000 names, more than 64",
+        ),
+        (
+            "included combinations",
+            format!(
+                "jobs:\n  a:\n    matrix:\n      include:\n{}{job}",
+                many(20_000, &|i| format!("        - {{ v: {i} }}\n"))
+            ),
+            "the matrix lists 20000 combinations",
+        ),
+        (
+            "a long text in each job of a matrix",
+            format!(
+                "jobs:\n  a:\n    matrix: {{ v: [{cells}] }}\n    env: {{ A: '{long}' }}\n{job}"
+            ),
+            holds,
+        ),
+        (
+            "a long value in many places",
+            format!(
+                "jobs:\n  a:\n    runner: linux\n    matrix: {{ v: ['{long}'] }}\n    steps: [{{ run: '{}' }}]\n",
+                "${{ matrix.v }} ".repeat(50_000)
+            ),
+            holds,
+        ),
+        (
+            "the variables of the workflow in each job",
+            format!(
+                "env: {{ A: '{long}' }}\njobs:\n{}",
+                many(1_000, &|i| format!(
+                    "  j{i}: {{ runner: linux, steps: [checkout] }}\n"
+                ))
+            ),
+            holds,
+        ),
+        (
+            "a long template in each job",
+            extending(
+                &format!("runner: linux, steps: [{{ run: '{long}' }}]"),
+                1_000,
+            ),
+            holds,
+        ),
+        (
+            "a matrix in each job, from a template",
+            extending(
+                &format!("runner: linux, steps: [checkout], matrix: {{ v: [{cells}] }}"),
+                100,
+            ),
+            "the workflow makes more than 20000 jobs",
+        ),
+        (
+            "templates one from the next",
+            format!(
+                "templates:\n{}  t30000: {{ runner: linux }}\njobs:\n  a: {{ extends: t0, steps: [checkout] }}\n",
+                many(30_000, &|i| format!("  t{i}: {{ extends: t{} }}\n", i + 1))
+            ),
+            "more than 50 templates that extend one another",
+        ),
+        (
+            "matrices",
+            matrices(79, &|_| String::new()),
+            "the workflow makes more than 20000 jobs",
+        ),
+        (
+            "matrices one after the other",
+            matrices(17, &|i| {
+                if i == 0 {
+                    String::new()
+                } else {
+                    format!("j{}", i - 1)
+                }
+            }),
+            "1048576 dependencies, more than 1000000",
+        ),
+    ] {
+        match runix_workflow::parse(&text) {
+            Err(e) => assert!(
+                e.to_string().contains(why),
+                "{what}: {}",
+                &e.to_string()[..200.min(e.to_string().len())]
+            ),
+            Ok(_) => panic!("{what}: taken"),
+        }
+    }
+
+    // At the limits, it is made: every job, each after those it needs.
+    let text = matrices(16, &|i| {
+        if i == 0 {
+            String::new()
+        } else {
+            format!("j{}", i - 1)
+        }
+    });
+    let plan = runix_workflow::plan(&runix_workflow::parse(&text).unwrap(), &Default::default());
+    assert_eq!((plan.jobs.len(), plan.stages.len()), (4_096, 16));
+    let plan = runix_workflow::plan(
+        &runix_workflow::parse(&matrices(78, &|_| String::new())).unwrap(),
+        &Default::default(),
+    );
+    assert_eq!((plan.jobs.len(), plan.stages.len()), (19_968, 1));
+}
+
+/// The order of the file does not matter: the same stages, and the same jobs left out.
+#[test]
+fn a_plan_does_not_depend_on_the_order_of_the_jobs() {
+    let one = |id: usize, needs: &[usize], extra: &str| {
+        let needs: Vec<String> = needs.iter().map(|n| format!("j{n}")).collect();
+        format!(
+            "  j{id}: {{ runner: linux, steps: [checkout], needs: [{}]{extra} }}\n",
+            needs.join(", ")
+        )
+    };
+    let jobs = [
+        one(0, &[], ""),
+        one(1, &[0], ", matrix: { v: [a, b] }"),
+        one(2, &[0], ", if: 'false'"),
+        one(3, &[1], ""),
+        one(4, &[1, 2], ""),
+        one(5, &[3, 4], ", matrix: { v: [a, b, c] }"),
+        one(6, &[3], ""),
+    ];
+    let seen = |order: &mut dyn Iterator<Item = &String>| {
+        let text: String = std::iter::once("jobs:\n")
+            .chain(order.map(String::as_str))
+            .collect();
+        let plan =
+            runix_workflow::plan(&runix_workflow::parse(&text).unwrap(), &Default::default());
+        let order = plan.in_order();
+        assert_eq!(order.len(), plan.jobs.len());
+        for (at, &i) in order.iter().enumerate() {
+            assert!(plan.jobs[i].needs.iter().all(|n| order[..at].contains(n)));
+        }
+        let mut jobs: Vec<String> = plan
+            .jobs
+            .iter()
+            .map(|j| format!("{} {} {:?} {}", j.id, j.stage, j.skip, j.needs.len()))
+            .collect();
+        jobs.sort();
+        jobs
+    };
+    let written = seen(&mut jobs.iter());
+    assert_eq!(written, seen(&mut jobs.iter().rev()));
+    assert_eq!(
+        written,
+        [
+            "j0 0 None 0",
+            "j1 (a) 1 None 1",
+            "j1 (b) 1 None 1",
+            "j2 1 Some(Condition(\"false\")) 1",
+            "j3 2 None 2",
+            "j4 2 Some(Dependency(\"j2\")) 3",
+            "j5 (a) 3 Some(Dependency(\"j4\")) 2",
+            "j5 (b) 3 Some(Dependency(\"j4\")) 2",
+            "j5 (c) 3 Some(Dependency(\"j4\")) 2",
+            "j6 3 None 1",
+        ]
+    );
+}

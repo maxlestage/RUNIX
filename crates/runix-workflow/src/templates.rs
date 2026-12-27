@@ -20,25 +20,36 @@
 use indexmap::IndexMap;
 
 use crate::model::Job;
+use crate::{Error, size};
 
 type Jobs = IndexMap<String, Job>;
 
-/// Gives each job what it takes from its templates.
-pub(crate) fn extend(jobs: &mut Jobs, templates: &Jobs, problems: &mut Vec<String>) {
+/// The most templates that extend each other, one from the next.
+const MOST_NESTED: usize = 50;
+
+/// Gives each job what it takes from its templates; an error when that is more than a
+/// workflow may hold.
+pub(crate) fn extend(
+    jobs: &mut Jobs,
+    templates: &Jobs,
+    copied: &mut size::Copied,
+    problems: &mut Vec<String>,
+) -> Result<(), Error> {
     let mut whole = Jobs::new();
     for name in templates.keys() {
         let mut way = Vec::new();
-        template(name, templates, &mut whole, &mut way, problems);
+        template(name, templates, &mut whole, &mut way, copied, problems)?;
     }
     for (id, job) in jobs {
         for name in std::mem::take(&mut job.extends).into_iter().rev() {
             match whole.get(&name) {
-                Some(template) => under(job, template),
+                Some(template) => under(job, template, copied)?,
                 None if templates.contains_key(&name) => {}
                 None => problems.push(format!("job `{id}`: {}", unknown(&name, templates))),
             }
         }
     }
+    Ok(())
 }
 
 fn unknown(name: &str, templates: &Jobs) -> String {
@@ -59,13 +70,14 @@ fn template(
     templates: &Jobs,
     whole: &mut Jobs,
     way: &mut Vec<String>,
+    copied: &mut size::Copied,
     problems: &mut Vec<String>,
-) {
+) -> Result<(), Error> {
     if whole.contains_key(name) {
-        return;
+        return Ok(());
     }
     let Some(written) = templates.get(name) else {
-        return;
+        return Ok(());
     };
     if let Some(at) = way.iter().position(|w| w == name) {
         let mut round = way[at..].to_vec();
@@ -77,7 +89,12 @@ fn template(
                 round.join(" → ")
             ));
         }
-        return;
+        return Ok(());
+    }
+    if way.len() >= MOST_NESTED {
+        return Err(Error::Invalid(vec![format!(
+            "template `{name}`: more than {MOST_NESTED} templates that extend one another"
+        )]));
     }
     way.push(name.to_owned());
     let mut job = written.clone();
@@ -89,17 +106,21 @@ fn template(
             ));
             continue;
         }
-        template(&parent, templates, whole, way, problems);
+        template(&parent, templates, whole, way, copied, problems)?;
         if let Some(parent) = whole.get(&parent) {
-            under(&mut job, parent);
+            under(&mut job, parent, copied)?;
         }
     }
     way.pop();
     whole.insert(name.to_owned(), job);
+    Ok(())
 }
 
 /// Fills in what `job` does not say with what `template` says.
-fn under(job: &mut Job, template: &Job) {
+fn under(job: &mut Job, template: &Job, copied: &mut size::Copied) -> Result<(), Error> {
+    if !copied.fits(template) {
+        return Err(Error::Invalid(vec![size::too_long()]));
+    }
     // Every field is named: a new one is not forgotten here.
     let Job {
         extends: _,
@@ -161,6 +182,7 @@ fn under(job: &mut Job, template: &Job) {
     option(&mut job.shell, shell);
     list(&mut job.packages, packages);
     map(&mut job.services, services);
+    Ok(())
 }
 
 #[cfg(test)]
