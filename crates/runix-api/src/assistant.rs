@@ -204,7 +204,7 @@ pub(crate) fn question(
         source.repository, source.revision, planned.id, planned.target
     );
     text.push_str(&if start == 0 {
-        format!("Its log ({} lines):\n", log.len())
+        format!("Its log ({}):\n", crate::plural(log.len(), "line"))
     } else {
         format!(
             "The last {} lines of its log (of {}):\n",

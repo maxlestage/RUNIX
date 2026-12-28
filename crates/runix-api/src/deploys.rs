@@ -880,8 +880,7 @@ pub(crate) fn preview_comment(forge: &crate::Forge, d: &Deployment) -> String {
 fn e2e_line(e: &E2e) -> String {
     let mut about = match e.tests {
         0 => Vec::new(),
-        1 => vec!["1 test".to_owned()],
-        n => vec![format!("{n} tests")],
+        n => vec![crate::plural(n as usize, "test")],
     };
     about.extend(e.code.map(|c| format!("exit code {c}")));
     let about = if about.is_empty() {

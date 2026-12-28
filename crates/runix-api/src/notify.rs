@@ -179,8 +179,8 @@ fn events(
                 .collect();
             let text = if jobs.is_empty() {
                 format!(
-                    "{} jobs, at {}",
-                    p.jobs.len(),
+                    "{}, at {}",
+                    crate::plural(p.jobs.len(), "job"),
                     &p.source.revision[..p.source.revision.len().min(12)]
                 )
             } else {
@@ -702,8 +702,8 @@ fn digests(server: &Server, inner: &Inner) {
             count(Outcome::Cancelled),
         );
         let mut text = format!(
-            "{} pipelines: {passed} passed, {failed} failed, {cancelled} cancelled",
-            finished.len()
+            "{}: {passed} passed, {failed} failed, {cancelled} cancelled",
+            crate::plural(finished.len(), "pipeline")
         );
         let failures: Vec<String> = finished
             .iter()
@@ -740,7 +740,10 @@ fn digests(server: &Server, inner: &Inner) {
             .filter(|j| j.state == JobState::Done(Status::WaitingApproval))
             .count();
         if waiting > 0 {
-            text.push_str(&format!("\nwaiting for an approval now: {waiting} jobs"));
+            text.push_str(&format!(
+                "\nwaiting for an approval now: {}",
+                crate::plural(waiting, "job")
+            ));
         }
         let period_name = channel.digest.clone().unwrap_or_default();
         server.notifier.send_to(

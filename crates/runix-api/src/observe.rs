@@ -1448,7 +1448,14 @@ pub(crate) async fn evaluate(server: &crate::Server) -> Vec<Alert> {
         alerts.push(Alert {
             name: "no-agent-online".into(),
             severity: "critical".into(),
-            summary: format!("{queued} jobs wait and no agent is online"),
+            summary: format!(
+                "{} and no agent is online",
+                if queued == 1 {
+                    "1 job waits".to_owned()
+                } else {
+                    format!("{queued} jobs wait")
+                }
+            ),
         });
     }
     let stuck: Vec<String> = inner
@@ -1472,8 +1479,8 @@ pub(crate) async fn evaluate(server: &crate::Server) -> Vec<Alert> {
             name: "jobs-without-machine".into(),
             severity: "warning".into(),
             summary: format!(
-                "{} jobs no online machine can run: {}",
-                stuck.len(),
+                "{} no online machine can run: {}",
+                crate::plural(stuck.len(), "job"),
                 stuck.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
             ),
         });
@@ -1515,8 +1522,8 @@ pub(crate) async fn evaluate(server: &crate::Server) -> Vec<Alert> {
             name: "secrets-in-artifacts".into(),
             severity: "warning".into(),
             summary: format!(
-                "{} artifacts hold a credential (to revoke): {}",
-                in_artifacts.len(),
+                "{} with a credential in (to revoke): {}",
+                crate::plural(in_artifacts.len(), "artifact"),
                 in_artifacts
                     .iter()
                     .take(5)
@@ -1531,8 +1538,8 @@ pub(crate) async fn evaluate(server: &crate::Server) -> Vec<Alert> {
             name: "secrets-in-logs".into(),
             severity: "warning".into(),
             summary: format!(
-                "{} jobs printed a credential (redacted, but to revoke): {}",
-                leaked.len(),
+                "{} printed a credential (redacted, but to revoke): {}",
+                crate::plural(leaked.len(), "job"),
                 leaked
                     .iter()
                     .take(5)

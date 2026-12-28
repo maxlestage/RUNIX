@@ -6,6 +6,7 @@
 //! One signs in with a token of the server; the session is a random secret in an
 //! `HttpOnly`, `SameSite=Strict` cookie, of which the server keeps only the SHA-256.
 
+use crate::plural;
 use std::fmt::Write;
 use std::time::{Duration, Instant};
 
@@ -122,11 +123,6 @@ form.logs{display:grid;gap:10px;margin:8px 0 0}@media (min-width:720px){form.log
 "#;
 
 const ICON: &str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2306090b'/%3E%3Cpath d='M9 23V9h8a4 4 0 0 1 0 8h-8m8 0 6 6' stroke='%2300ff9d' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E";
-
-/// So many of them: `1 line`, `2 lines`.
-fn plural(n: usize, one: &str) -> String {
-    format!("{n} {one}{}", if n == 1 { "" } else { "s" })
-}
 
 /// Text made safe for HTML.
 pub(crate) fn esc(text: &str) -> String {

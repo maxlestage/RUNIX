@@ -186,8 +186,8 @@ pub(crate) fn make(request: &NewRelease, pipeline: &Pipeline) -> Result<Release,
         }
         if !assets.is_empty() {
             notes.push_str(&format!(
-                "\n\n{} files, checksums in SHA256SUMS.",
-                assets.len()
+                "\n\n{}, checksums in SHA256SUMS.",
+                crate::plural(assets.len(), "file")
             ));
         }
         notes
@@ -1011,16 +1011,21 @@ fn trace(server: &crate::Server, held: Held) -> Lineage {
                     // More, for a release of before: the packages within others were not
                     // counted then.
                     Some(read) if read.packages.len() >= sbom.packages => LinkCheck::Holds,
-                    Some(read) => {
-                        LinkCheck::Broken(format!("it now lists {} packages", read.packages.len()))
-                    }
+                    Some(read) => LinkCheck::Broken(format!(
+                        "it now lists {}",
+                        crate::plural(read.packages.len(), "package")
+                    )),
                     None => LinkCheck::Broken("it can no longer be read".into()),
                 },
             };
             link(
                 "sbom",
                 sbom.file.clone(),
-                format!("{} · {} packages", sbom.format, sbom.packages),
+                format!(
+                    "{} · {}",
+                    sbom.format,
+                    crate::plural(sbom.packages, "package")
+                ),
                 check,
             )
         }

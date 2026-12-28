@@ -1,6 +1,7 @@
 //! `runix server`, `runix agent run` and `runix pipeline submit`: a RUNIX server, the
 //! agents of the machines, and the pipelines sent to it.
 
+use crate::plural;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
@@ -1389,10 +1390,10 @@ fn send(
         }
     };
     println!(
-        "{} pipeline #{} {done} · {} jobs",
+        "{} pipeline #{} {done} · {}",
         paint.ok("✓"),
         submitted.pipeline,
-        submitted.jobs
+        plural(submitted.jobs, "job")
     );
     if !wait {
         return ExitCode::SUCCESS;
@@ -1806,10 +1807,10 @@ pub fn replay(
         }
     };
     println!(
-        "{} pipeline #{} replays #{id} · {} jobs",
+        "{} pipeline #{} replays #{id} · {}",
         paint.ok("✓"),
         submitted.pipeline,
-        submitted.jobs
+        plural(submitted.jobs, "job")
     );
     if !wait {
         return ExitCode::SUCCESS;
@@ -2092,10 +2093,10 @@ pub fn explain(
     match result {
         Ok(answer) => {
             println!(
-                "{} {job} of pipeline #{pipeline}, as {} explains it from {} lines of its log:\n",
+                "{} {job} of pipeline #{pipeline}, as {} explains it from {} of its log:\n",
                 paint.ok("✓"),
                 answer.model,
-                answer.lines
+                plural(answer.lines, "line")
             );
             println!("{}", answer.explanation);
             ExitCode::SUCCESS
@@ -2402,7 +2403,7 @@ pub fn history(
         );
         return ExitCode::SUCCESS;
     }
-    println!("{job}: {} runs", runs.len());
+    println!("{job}: {}", plural(runs.len(), "run"));
     for run in &runs {
         let mut line = format!("  #{:<6} {:<10}", run.pipeline, state_word(&run.state));
         if let (Some(started), Some(ended)) = (run.started_at, run.ended_at) {
@@ -3310,7 +3311,6 @@ pub fn check_store(
 }
 
 fn say_store(checked: &protocol::StoreCheck, paint: &Paint) {
-    use crate::plural;
     let copies = |n: usize| match n {
         1 => "1 copy".to_owned(),
         n => format!("{n} copies"),
@@ -3925,11 +3925,11 @@ fn simulate(server: &str, token: &str, request: &Submit, json: bool, paint: &Pai
         println!("{}", serde_json::to_string(&s).unwrap_or_default());
     } else {
         println!(
-            "{} {} · {} · {} stages · nothing runs",
+            "{} {} · {} · {} · nothing runs",
             paint.wrap("35", "◇"),
             paint.wrap("1", &format!("simulation of {}", s.name)),
-            crate::plural(s.jobs.len(), "job"),
-            s.stages
+            plural(s.jobs.len(), "job"),
+            plural(s.stages, "stage")
         );
         let width = s
             .jobs
@@ -4415,11 +4415,11 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
             );
             match &release.sbom {
                 Some(sbom) => println!(
-                    "{} SBOM {} ({}, {} packages), signed with it",
+                    "{} SBOM {} ({}, {}), signed with it",
                     paint.ok("✓"),
                     sbom.file,
                     sbom.format,
-                    sbom.packages
+                    plural(sbom.packages, "package")
                 ),
                 None => println!("{} no SBOM", paint.dim("·")),
             }

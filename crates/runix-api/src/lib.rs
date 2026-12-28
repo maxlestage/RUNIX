@@ -127,6 +127,11 @@ use runix_workflow::{Context, Execution, Plan, RetryReason};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
+/// So many of them: `1 line`, `2 lines`.
+pub(crate) fn plural(n: usize, one: &str) -> String {
+    format!("{n} {one}{}", if n == 1 { "" } else { "s" })
+}
+
 /// How the server works.
 #[derive(Clone, Debug)]
 pub struct Config {
