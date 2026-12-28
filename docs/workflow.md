@@ -51,6 +51,9 @@ pipeline:
         - run: cargo build --release
 ```
 
+`version: 1` is the format of the file, and `project:` says to who reads it what it is
+about: a RUNIX server names a project by its repository (`acme/api`).
+
 Triggers: `push` (branches, tags, paths), `branch_created`, `branch_deleted`,
 `pull_request` and `merge_request` (`true` or a filter on the target branch and the paths),
 `tag`, `release`, `manual`, `webhook`, `cron`. A push or a pull request received by the server's Git webhook (see

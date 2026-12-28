@@ -471,6 +471,70 @@ fn over(deadline: Option<Instant>, output: &Output) -> bool {
     output.cancelled() || deadline.is_some_and(|d| Instant::now() >= d)
 }
 
+/// Whether a variable of a job may be given to the `docker` command under its own name.
+/// That command runs on the machine, as the agent: `DOCKER_HOST` would send it to
+/// another Docker, `LD_PRELOAD` run a library of the job in it, `HOME` give it other
+/// credentials. Only those it does not read are, and those a shell would not let be set.
+fn unread(name: &str) -> bool {
+    const SET_BY_SHELLS: [&str; 11] = [
+        "BASHOPTS",
+        "BASH_VERSINFO",
+        "EUID",
+        "IFS",
+        "LANG",
+        "LINENO",
+        "OPTIND",
+        "PPID",
+        "RANDOM",
+        "SHELLOPTS",
+        "UID",
+    ];
+    let ours = name.starts_with("RUNIX") && !name.starts_with(runix_sandbox::GIVEN);
+    ours || name.starts_with("LC_") || SET_BY_SHELLS.contains(&name)
+}
+
+/// Runs a `docker` command that gives a container `env`: read as a file (its standard
+/// input), so that the command neither takes one for itself ([`unread`]) nor has the
+/// values among its arguments, which any user of the machine can list. A value of
+/// several lines, or too long, that such a file cannot hold, is there all the same; so are all of
+/// them on Windows, which has no such file.
+pub(crate) fn with_env(
+    mut command: Command,
+    env: impl Iterator<Item = (String, String)>,
+    then: &[&str],
+) -> std::io::Result<std::process::Output> {
+    /// Docker reads no longer line.
+    const LINE: usize = 32 * 1024;
+    let mut file = String::new();
+    for (key, value) in env {
+        if cfg!(unix) && !value.contains(['\n', '\r']) && value.len() < LINE {
+            file += &format!("{key}={value}\n");
+        } else {
+            command.arg("--env").arg(format!("{key}={value}"));
+        }
+    }
+    if file.is_empty() {
+        return command.args(then).stdin(Stdio::null()).output();
+    }
+    let mut child = command
+        .args(["--env-file", "/dev/stdin"])
+        .args(then)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let wrote = child
+        .stdin
+        .take()
+        .map(|mut to| to.write_all(file.as_bytes()));
+    let output = child.wait_with_output()?;
+    // Closed before it read all: it says why itself.
+    match wrote {
+        Some(Err(e)) if output.status.success() => Err(e),
+        _ => Ok(output),
+    }
+}
+
 pub(crate) fn docker() -> Command {
     let mut command = Command::new("docker");
     command.stdin(Stdio::null());
@@ -1215,18 +1279,32 @@ impl Container {
             exec.arg("--interactive");
         }
         // The names only: the values go through the environment of the docker
-        // command, never its arguments (which any user of the machine can list).
+        // command, never its arguments (which any user of the machine can list); under
+        // names it does not read, given back in the container.
         let proxy = self
             .egress
             .lock()
             .ok()
             .and_then(|p| p.as_ref().map(runix_sandbox::egress::Proxy::env))
             .unwrap_or_default();
+        let mut back = String::new();
         for (key, value) in env.iter().chain(&proxy) {
-            exec.arg("--env").arg(key);
-            exec.env(key, value);
+            let name = if unread(key) {
+                key.clone()
+            } else {
+                let given = format!("{}{key}", runix_sandbox::GIVEN);
+                back += &format!("export {key}=\"${given}\"; unset {given}; ");
+                given
+            };
+            exec.arg("--env").arg(&name);
+            exec.env(&name, value);
         }
-        exec.args([&self.name, shell, "-c", command]);
+        if back.is_empty() {
+            exec.args([&self.name, shell, "-c", command]);
+        } else {
+            back += "exec \"$0\" -c \"$1\"";
+            exec.args([&self.name, "sh", "-c", &back, shell, command]);
+        }
         let end = match input {
             Some(input) => process::run_command_fed(exec, deadline, output, input),
             None => process::run_command(exec, deadline, output),

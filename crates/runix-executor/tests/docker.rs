@@ -369,6 +369,64 @@ fn the_variables_of_a_job_reach_its_container() {
     assert_eq!(leftover_containers("vars"), "");
 }
 
+/// The `docker` command runs on the machine, as the agent: a variable of a workflow it
+/// reads (`DOCKER_HOST` sends it to another Docker, `LD_PRELOAD` runs a library in it) is
+/// for the container alone.
+#[test]
+fn the_variables_of_a_job_or_a_service_are_not_read_by_the_docker_command() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = project("not-ours");
+    let (report, lines) = go(
+        &dir,
+        r#"
+jobs:
+  build:
+    runner: linux
+    container: { image: "alpine:3", volumes: { shared: /shared } }
+    env:
+      DOCKER_HOST: tcp://127.0.0.1:1
+      LD_PRELOAD: /not/there.so
+      HOME: /not/there
+      UID: "1234"
+      SEVERAL: "one\n'two' \"three\" $HOME `id`\n"
+      EMPTY: ""
+    services:
+      db:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: secret
+          DOCKER_HOST: tcp://127.0.0.1:2
+          SEVERAL: "one\ntwo"
+          SPACED: "  # a = b  "
+          EMPTY: ""
+        volumes: { shared: /shared }
+        ready: env > /shared/said
+    steps:
+      - run: echo "[$DOCKER_HOST] [$LD_PRELOAD] [$HOME] [$UID] [$EMPTY] [$SEVERAL]"
+      - run: grep -A1 -E '^(DOCKER_HOST|SEVERAL|SPACED|EMPTY)=' /shared/said | sed 's/$/|/'
+      - run: env | grep -c GIVEN || true
+"#,
+    );
+    assert_eq!(report.outcome, Outcome::Passed, "{lines:#?}");
+    let said = lines.join("\n");
+    // Those of a job, quotes and lines as they are.
+    let job = "[tcp://127.0.0.1:1] [/not/there.so] [/not/there] [1234] [] [one\n'two' \"three\" $HOME `id`\n]";
+    assert!(said.contains(job), "{said}");
+    for own in [
+        "DOCKER_HOST=tcp://127.0.0.1:2|",
+        "SEVERAL=one|\ntwo|",
+        "SPACED=  # a = b  |",
+        "EMPTY=|",
+    ] {
+        assert!(said.contains(own), "{own}: {said}");
+    }
+    // Under their own names only.
+    assert!(lines.iter().any(|l| l == "0"), "{said}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn a_container_reaches_neither_another_job_nor_what_root_does() {
     if !docker_runs() {

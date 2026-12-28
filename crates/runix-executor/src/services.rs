@@ -148,19 +148,13 @@ impl Services {
             .args(["--network-alias", &service.name])
             .args(volumes.options(&service.volumes))
             .args(docker::hosts(&self.hosts));
-        // The names only: the values go through the environment of the docker command,
-        // never its arguments (which any user of the machine can list).
-        for (key, value) in &service.env {
-            run.arg("--env").arg(key);
-            run.env(key, value);
-        }
         if !in_container {
             for port in &service.ports {
                 run.arg("--publish").arg(format!("127.0.0.1::{port}"));
             }
         }
-        run.arg(&service.image).stdin(Stdio::null());
-        let started = run.output().map_err(|e| e.to_string())?;
+        let env = service.env.iter().map(|(k, v)| (k.clone(), v.clone()));
+        let started = docker::with_env(run, env, &[&service.image]).map_err(|e| e.to_string())?;
         if !started.status.success() {
             return Err(format!(
                 "service {}: cannot start {}: {}",
