@@ -96,6 +96,13 @@ const TRIES: usize = 3;
 /// The longest wish for a workflow, in bytes.
 const WISH: usize = 8 << 10;
 
+/// The most facts a summary is made from, in bytes: a pipeline may have thousands of jobs,
+/// and a model reads only so much.
+const FACTS: usize = 32 << 10;
+
+/// The jobs that failed, and those with a cache, that are told of one by one.
+const TOLD: usize = 20;
+
 /// The runs of a workflow looked at to tell a job that keeps failing.
 const RUNS: usize = 20;
 
@@ -430,6 +437,7 @@ pub(crate) async fn pipeline_summed(
 /// The answer to facts, with the bytes of them that were sent.
 async fn summed(assistant: Assistant, instructions: &str, facts: &str) -> Result<Summary, Refusal> {
     let model = assistant.model.clone();
+    let facts = &cut(facts);
     let said = vec![
         ("system", instructions.to_owned()),
         ("user", facts.to_owned()),
@@ -439,6 +447,16 @@ async fn summed(assistant: Assistant, instructions: &str, facts: &str) -> Result
         model,
         sent: facts.to_owned(),
     })
+}
+
+/// The start of facts that are too long, whole lines of it, and that they are cut.
+fn cut(facts: &str) -> String {
+    if facts.len() <= FACTS {
+        return facts.to_owned();
+    }
+    let start = &facts[..facts.floor_char_boundary(FACTS)];
+    let start = start.rsplit_once('\n').map_or(start, |(lines, _)| lines);
+    format!("{start}\n\n(The facts are cut here: there are more than were sent.)\n")
 }
 
 /// The values of the secrets that any job of a pipeline was given.
@@ -471,14 +489,15 @@ fn pipeline_facts(pipelines: &[Pipeline], p: &Pipeline) -> String {
     if let Some(on) = p.branch.as_ref().or(p.tag.as_ref()) {
         let _ = writeln!(out, "Branch or tag: {on}");
     }
-    // The comment of its pull request, without the mark that finds it again.
-    let said = crate::forge::comment_of(
-        &crate::Forge::default(),
-        p,
-        crate::forge::base_of(pipelines, p),
-    );
-    out.push_str(said.split_once('\n').map_or("", |(_, rest)| rest));
-    for (job, planned) in p.jobs.iter().zip(&p.plan.jobs) {
+    // What failed first: the rest may be cut. The server waits meanwhile: not for the
+    // thousands of jobs of a matrix that all failed for the same reason.
+    let ended_badly = p.jobs.iter().zip(&p.plan.jobs).filter(|(job, _)| {
+        !matches!(
+            job.state,
+            JobState::Done(Status::Passed | Status::Skipped(_) | Status::WaitingApproval)
+        )
+    });
+    for (job, planned) in ended_badly.take(TOLD) {
         if let Some(d) =
             crate::diagnose::diagnose(planned, &job.state, &job.log.lines(), job.usage.as_ref())
         {
@@ -497,6 +516,17 @@ fn pipeline_facts(pipelines: &[Pipeline], p: &Pipeline) -> String {
             }
             out.push('\n');
         }
+    }
+    // The comment of its pull request, without the mark that finds it again.
+    let said = crate::forge::comment_of(
+        &crate::Forge::default(),
+        p,
+        crate::forge::base_of(pipelines, p),
+    );
+    out.push_str(said.split_once('\n').map_or("", |(_, rest)| rest));
+    let cached = p.jobs.iter().zip(&p.plan.jobs);
+    let cached = cached.filter(|(job, _)| job.cache.is_some());
+    for (job, planned) in cached.take(TOLD) {
         if let Some(cache) = &job.cache {
             match (cache.reused, &cache.miss) {
                 (Some(run), _) => {
@@ -817,6 +847,17 @@ mod tests {
         let (text, sent) = question("main", &source, &plan.jobs[0], &status, &log, &[], None);
         assert_eq!(sent, 10);
         assert!(text.contains("Its log (10 lines)") && text.contains("line 1 "));
+    }
+
+    #[test]
+    fn facts_too_long_are_cut_between_two_lines_and_say_so() {
+        assert_eq!(cut("short\n"), "short\n");
+        let long: String = (0..9000).map(|i| format!("- é job {i}\n")).collect();
+        let sent = cut(&long);
+        assert!(sent.len() <= FACTS + 100, "{}", sent.len());
+        let (lines, told) = sent.split_once("\n\n").unwrap();
+        assert!(long.starts_with(&format!("{lines}\n")));
+        assert!(told.contains("cut here"));
     }
 
     #[test]
