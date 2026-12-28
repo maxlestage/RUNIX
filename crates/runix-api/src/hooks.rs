@@ -525,10 +525,15 @@ async fn begin(server: &Shared, delivery: Option<&Delivery>, push: Pushed) -> Re
             serde_json::json!({ "ignored": "the branch or tag was deleted" }),
         );
     }
-    // `[skip ci]` and its kin in the message of the commit pushed: no pipeline, and why.
+    let queued = (push.reference.strip_prefix("refs/heads/"))
+        .and_then(runix_workflow::trigger::queued_for)
+        .map(str::to_owned);
+    // `[skip ci]` and its kin in the message of the commit pushed: no pipeline, and why. A
+    // merge queue would wait for its check in vain.
     if let Some(why) = push
         .message
         .as_deref()
+        .filter(|_| queued.is_none())
         .and_then(runix_workflow::trigger::skipped_by)
     {
         tracing::info!(
@@ -552,7 +557,20 @@ async fn begin(server: &Shared, delivery: Option<&Delivery>, push: Pushed) -> Re
     // What changed is known for an ordinary push to a branch; for a new branch, a forced
     // push or a tag, it is not, and every job runs.
     let mut changed: Option<Vec<String>> = None;
-    let (event, context) = if let Some(branch) = push.reference.strip_prefix("refs/heads/") {
+    let branch = push.reference.strip_prefix("refs/heads/");
+    let (event, context) = if let (Some(branch), Some(target)) = (branch, &queued) {
+        (
+            GitEvent::MergeGroup {
+                branch: branch.to_owned(),
+                target: target.clone(),
+            },
+            Context {
+                branch: Some(branch.to_owned()),
+                tag: None,
+                event: Some("merge_group".into()),
+            },
+        )
+    } else if let Some(branch) = branch {
         let mut paths: Vec<String> = Vec::new();
         for commit in &push.commits {
             for path in commit
@@ -620,7 +638,7 @@ async fn begin(server: &Shared, delivery: Option<&Delivery>, push: Pushed) -> Re
     let origin = Origin {
         asked: delivery.map(|d| Arc::new(d.name(&push.reference))),
         status_url: push.status_url,
-        fallback: push.default_branch,
+        fallback: queued.or(push.default_branch),
         ..Origin::default()
     };
     let source = Source {

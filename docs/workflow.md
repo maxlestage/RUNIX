@@ -61,6 +61,13 @@ since): the server fetches both sides, from the fork too, and compares the head 
 the commit they share. When Git cannot tell (no commit shared, a repository out of
 reach), every path counts.
 
+The merge queue of GitHub merges pull requests on a branch of its own
+(`gh-readonly-queue/main/pr-7-…`), and for good once the required checks of that commit
+passed. The push of such a branch starts the pipelines a pull request into the same
+branch does (or those whose `push:` takes that branch), whatever the paths it changes and
+its message say: the queue waits for their checks. Their event is `merge_group` (`if:
+event != "merge_group"` for a job that has nothing to do there).
+
 A push whose last commit says so in its message starts no pipeline, as in Travis CI:
 `[skip ci]`, `[ci skip]`, `[no ci]`, `[skip runix]` or `[runix skip]` anywhere in it
 (in any case), or a line `skip-checks: true`. The webhook of GitHub, Gitea, GitLab or
@@ -650,7 +657,8 @@ Every job of an agent also has `RUNIX_COMMIT`, the commit it runs at.
 
 The steps of a job run in `sh`, unless it names its shell with `shell:`. On Windows,
 a job that names none runs them in PowerShell, as GitHub Actions does: PowerShell 7
-(`pwsh`) when the machine has it, else Windows PowerShell, which every Windows has.
+(`pwsh`) when the machine has it, else Windows PowerShell, which every Windows has (with
+its own modules, whichever PowerShell started the agent).
 
 | Shell | How a step runs |
 |---|---|

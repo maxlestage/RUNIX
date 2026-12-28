@@ -207,7 +207,8 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   time (`"received": "before"`). GitHub, Gitea and Forgejo name their deliveries
   (`X-GitHub-Delivery`), GitLab too (`webhook-id`, or `Idempotency-Key`, from 17.4);
   Bitbucket counts its attempts (`X-Attempt-Number`), told apart by what they hold. To run
-  a commit once more, replay its pipeline (`runix pipeline replay`).
+  a commit once more, replay its pipeline (`runix pipeline replay`). The merge queue of
+  GitHub needs its `push` events and nothing else: see [workflows](workflow.md).
 - **Pushes made while the server was stopped**: a forge does not always deliver later what
   it could not (GitHub never does). With a database, the server keeps where the branches
   and the tags of a repository were when its webhook last told of a push; when it starts,

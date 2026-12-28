@@ -32,6 +32,13 @@ pub enum GitEvent {
         /// The paths it changes; none when they are not known (every path counts then).
         paths: Option<Vec<String>>,
     },
+    /// Pull requests of GitHub's merge queue, merged together on a branch of its own: it
+    /// merges them once the checks of that commit passed.
+    MergeGroup {
+        branch: String,
+        /// The branch they would merge into.
+        target: String,
+    },
     /// A schedule of `cron:` that came due, for the head of a branch.
     Cron {
         branch: String,
@@ -45,9 +52,19 @@ impl GitEvent {
             GitEvent::Push { .. } => "push",
             GitEvent::Tag { .. } => "tag",
             GitEvent::PullRequest { .. } => "pull_request",
+            GitEvent::MergeGroup { .. } => "merge_group",
             GitEvent::Cron { .. } => "cron",
         }
     }
+}
+
+/// The branch a merge queue of GitHub merges into, from the name of one of its own:
+/// `gh-readonly-queue/main/pr-104-79a1…`.
+pub fn queued_for(branch: &str) -> Option<&str> {
+    let (target, _) = branch
+        .strip_prefix("gh-readonly-queue/")?
+        .rsplit_once("/pr-")?;
+    (!target.is_empty()).then_some(target)
 }
 
 pub(crate) fn glob(pattern: &str) -> Result<GlobMatcher, String> {
@@ -156,7 +173,7 @@ mod skip {
 pub fn starts(trigger: Option<&Trigger>, event: &GitEvent) -> Result<(), String> {
     let Some(trigger) = trigger else {
         return match event {
-            GitEvent::Push { .. } | GitEvent::Tag { .. } => Ok(()),
+            GitEvent::Push { .. } | GitEvent::Tag { .. } | GitEvent::MergeGroup { .. } => Ok(()),
             GitEvent::PullRequest { .. } => {
                 Err("the workflow has no trigger: pull requests do not start it".into())
             }
@@ -216,6 +233,17 @@ pub fn starts(trigger: Option<&Trigger>, event: &GitEvent) -> Result<(), String>
                 )),
                 _ => Err("the trigger has no `pull_request:`".into()),
             }
+        }
+        // Whatever its paths: nothing is merged that was not tested whole.
+        GitEvent::MergeGroup { branch, target } => {
+            let request = GitEvent::PullRequest {
+                target: target.clone(),
+                paths: None,
+            };
+            starts(Some(trigger), &request).or_else(|why| match &trigger.push {
+                Some(push) if any(&push.branches, branch) => Ok(()),
+                _ => Err(why),
+            })
         }
         GitEvent::Cron { .. } if trigger.cron.is_empty() => {
             Err("the trigger has no `cron:`".into())
@@ -320,6 +348,34 @@ mod tests {
             paths: None,
         };
         assert!(starts(Some(&t), &unknown).is_ok());
+    }
+
+    #[test]
+    fn a_merge_queue_runs_what_a_pull_request_does() {
+        let of = |branch: &str| queued_for(branch).map(str::to_owned);
+        let name = "gh-readonly-queue/release/2.1/pr-104-79a1c0";
+        assert_eq!(of(name).as_deref(), Some("release/2.1"));
+        for other in [
+            "main",
+            "gh-readonly-queue/main",
+            "gh-readonly-queue//pr-1",
+            "x/pr-1",
+        ] {
+            assert_eq!(of(other), None);
+        }
+        let group = |target: &str| GitEvent::MergeGroup {
+            branch: format!("gh-readonly-queue/{target}/pr-1-79a1c0"),
+            target: target.into(),
+        };
+        let t = trigger("    pull_request:\n      branches: [main]\n      paths: ['src/**']");
+        assert!(starts(Some(&t), &group("main")).is_ok());
+        assert!(starts(Some(&t), &group("dev")).is_err());
+        // Its pushes, when the trigger takes those of every branch.
+        let t = trigger("    push:\n      branches: [main]");
+        assert!(starts(Some(&t), &group("main")).is_err());
+        let t = trigger("    push:\n      branches: ['**']\n      paths: ['src/**']");
+        assert!(starts(Some(&t), &group("main")).is_ok());
+        assert!(starts(None, &group("main")).is_ok());
     }
 
     #[test]

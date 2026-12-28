@@ -532,6 +532,58 @@ fn a_pull_request_runs_only_what_its_changes_touch() {
     assert!(answer["affected"]["all"].is_string(), "{answer}");
 }
 
+/// GitHub merges the pull requests of its queue on a branch of its own, and waits for the
+/// checks of that commit before it merges them for good.
+#[test]
+fn a_merge_queue_is_given_its_checks() {
+    let server = start(Some(SECRET));
+    let repo = Repo::new("queue");
+    let os = std::env::consts::OS;
+    repo.commit(&[
+        ("src/lib.txt", "one\n"),
+        (
+            ".runix/pipeline.yml",
+            &format!(
+                "pipeline:\n  trigger:\n    push:\n      branches: [main]\n    pull_request:\n      branches: [main]\n      paths: [\"src/**\"]\n  jobs:\n    test:\n      runner: {os}\n      steps:\n        - run: 'true'\n    title:\n      runner: {os}\n      if: event == \"pull_request\"\n      steps:\n        - run: 'true'\n"
+            ),
+        ),
+    ]);
+    let queued = |target: &str, message: &str| {
+        let name = format!("gh-readonly-queue/{target}/pr-7-79a1c0");
+        repo.git(&["checkout", "--quiet", "-B", &name, "main"]);
+        let merged = repo.commit(&[("README.md", message)]);
+        let mut body = push(
+            &repo,
+            &format!("refs/heads/{name}"),
+            &merged,
+            &["README.md"],
+        );
+        body["head_commit"] = serde_json::json!({ "id": merged, "message": message });
+        body["created"] = true.into();
+        let (code, answer) = hook(&server, "push", &body, SECRET);
+        repo.git(&["checkout", "--quiet", "main"]);
+        (code, answer, name, merged)
+    };
+    // Whatever changed, and whatever its message says: its check is waited for.
+    let (code, answer, name, merged) = queued("main", "Merge pull request #7 [skip ci]");
+    assert_eq!(code, 201, "{answer}");
+    let v = view(&server, answer["pipeline"].as_u64().unwrap());
+    assert_eq!(v.branch.as_deref(), Some(name.as_str()));
+    assert_eq!(v.source.revision, merged);
+    assert_eq!(v.jobs[0].state, JobState::Queued);
+    assert!(
+        matches!(v.jobs[1].state, JobState::Done(Status::Skipped(_))),
+        "{v:?}"
+    );
+    // That of a branch whose pull requests start nothing.
+    let (code, answer, ..) = queued("dev", "Merge pull request #7");
+    assert_eq!(code, 200, "{answer}");
+    assert_eq!(
+        answer["skipped"],
+        "a pull request into `dev` does not start this pipeline"
+    );
+}
+
 /// Sends a webhook with those headers more; the status and the JSON answer.
 fn told(
     server: &str,
