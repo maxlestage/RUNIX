@@ -1,15 +1,19 @@
-//! Conditions of jobs (`if:`): comparisons of `branch`, `tag` and `event` with text,
+//! Conditions of jobs (`if:`): comparisons of `branch`, `tag`, `event` and `parameters.NAME` with text,
 //! combined with `&&`, `||`, `!` and parentheses. A condition is checked when the
 //! workflow is read, so a typo never waits for a pipeline to fail.
 
 use std::fmt;
 
+use indexmap::IndexMap;
+
 /// What a condition can test.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Variable {
     Branch,
     Tag,
     Event,
+    /// `parameters.NAME`.
+    Parameter(String),
 }
 
 impl Variable {
@@ -18,7 +22,9 @@ impl Variable {
             "branch" => Some(Variable::Branch),
             "tag" => Some(Variable::Tag),
             "event" => Some(Variable::Event),
-            _ => None,
+            _ => name
+                .strip_prefix(crate::parameters::PREFIX)
+                .map(|name| Variable::Parameter(name.to_owned())),
         }
     }
 }
@@ -32,12 +38,19 @@ pub struct Context {
     pub event: Option<String>,
 }
 
-impl Context {
-    fn get(&self, variable: Variable) -> Option<&str> {
+/// What a condition is read in: what the pipeline was started for, and its parameters.
+struct Values<'a> {
+    context: &'a Context,
+    parameters: &'a IndexMap<String, String>,
+}
+
+impl Values<'_> {
+    fn get(&self, variable: &Variable) -> Option<&str> {
         match variable {
-            Variable::Branch => self.branch.as_deref(),
-            Variable::Tag => self.tag.as_deref(),
-            Variable::Event => self.event.as_deref(),
+            Variable::Parameter(name) => self.parameters.get(name).map(String::as_str),
+            Variable::Branch => self.context.branch.as_deref(),
+            Variable::Tag => self.context.tag.as_deref(),
+            Variable::Event => self.context.event.as_deref(),
         }
     }
 }
@@ -53,7 +66,7 @@ pub enum Operand {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Condition {
     Bool(bool),
-    /// True when the variable has a value.
+    /// True when the variable has a value; a parameter, neither empty nor `false`.
     Set(Variable),
     Equal(Operand, Operand),
     NotEqual(Operand, Operand),
@@ -63,19 +76,56 @@ pub enum Condition {
 }
 
 impl Condition {
-    pub fn eval(&self, context: &Context) -> bool {
-        let value = |operand: &Operand| match operand {
-            Operand::Variable(v) => context.get(*v).map(str::to_owned),
-            Operand::Text(t) => Some(t.clone()),
-        };
+    pub fn eval(&self, context: &Context, parameters: &IndexMap<String, String>) -> bool {
+        self.holds(&Values {
+            context,
+            parameters,
+        })
+    }
+
+    /// The parameters it tests.
+    pub fn parameters(&self) -> Vec<&str> {
+        fn of(operand: &Operand) -> Option<&str> {
+            match operand {
+                Operand::Variable(v) => name(v),
+                Operand::Text(_) => None,
+            }
+        }
+        fn name(variable: &Variable) -> Option<&str> {
+            match variable {
+                Variable::Parameter(name) => Some(name),
+                _ => None,
+            }
+        }
+        match self {
+            Condition::Bool(_) => Vec::new(),
+            Condition::Set(v) => name(v).into_iter().collect(),
+            Condition::Equal(a, b) | Condition::NotEqual(a, b) => {
+                [of(a), of(b)].into_iter().flatten().collect()
+            }
+            Condition::Not(c) => c.parameters(),
+            Condition::And(a, b) | Condition::Or(a, b) => [a.parameters(), b.parameters()].concat(),
+        }
+    }
+
+    fn holds(&self, values: &Values<'_>) -> bool {
+        fn value<'a>(values: &'a Values<'_>, operand: &'a Operand) -> Option<&'a str> {
+            match operand {
+                Operand::Variable(v) => values.get(v),
+                Operand::Text(t) => Some(t),
+            }
+        }
         match self {
             Condition::Bool(b) => *b,
-            Condition::Set(v) => context.get(*v).is_some(),
-            Condition::Equal(a, b) => value(a) == value(b),
-            Condition::NotEqual(a, b) => value(a) != value(b),
-            Condition::Not(c) => !c.eval(context),
-            Condition::And(a, b) => a.eval(context) && b.eval(context),
-            Condition::Or(a, b) => a.eval(context) || b.eval(context),
+            Condition::Set(v @ Variable::Parameter(_)) => {
+                values.get(v).is_some_and(|v| !matches!(v, "" | "false"))
+            }
+            Condition::Set(v) => values.get(v).is_some(),
+            Condition::Equal(a, b) => value(values, a) == value(values, b),
+            Condition::NotEqual(a, b) => value(values, a) != value(values, b),
+            Condition::Not(c) => !c.holds(values),
+            Condition::And(a, b) => a.holds(values) && b.holds(values),
+            Condition::Or(a, b) => a.holds(values) || b.holds(values),
         }
     }
 }
@@ -157,7 +207,7 @@ fn tokens(text: &str) -> Result<Vec<Token>, String> {
             c if c.is_ascii_alphabetic() || c == '_' => {
                 let mut s = String::new();
                 while let Some(&ch) = chars.peek() {
-                    if ch.is_ascii_alphanumeric() || ch == '_' {
+                    if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
                         s.push(ch);
                         chars.next();
                     } else {
@@ -242,7 +292,9 @@ impl Parser {
             Token::Text(t) => Ok(Operand::Text(t)),
             Token::Ident(name) => Variable::parse(&name)
                 .map(Operand::Variable)
-                .ok_or_else(|| format!("unknown variable `{name}`: use branch, tag or event")),
+                .ok_or_else(|| {
+                    format!("unknown variable `{name}`: use branch, tag, event or parameters.NAME")
+                }),
             other => Err(format!("expected a variable or a text, found `{other}`")),
         }
     }
@@ -325,21 +377,25 @@ mod tests {
     #[test]
     fn evaluates_comparisons_and_operators() {
         let main = parse(r#"branch == "main""#).unwrap();
-        assert!(main.eval(&on("main", "push")));
-        assert!(!main.eval(&on("dev", "push")));
+        assert!(main.eval(&on("main", "push"), &IndexMap::new()));
+        assert!(!main.eval(&on("dev", "push"), &IndexMap::new()));
         let c = parse(r#"branch == 'main' && !(event == "pull_request") || tag"#).unwrap();
-        assert!(c.eval(&on("main", "push")));
-        assert!(!c.eval(&on("main", "pull_request")));
+        assert!(c.eval(&on("main", "push"), &IndexMap::new()));
+        assert!(!c.eval(&on("main", "pull_request"), &IndexMap::new()));
         let tagged = Context {
             tag: Some("v1.0.0".into()),
             ..Context::default()
         };
-        assert!(c.eval(&tagged));
-        assert!(parse("true").unwrap().eval(&Context::default()));
+        assert!(c.eval(&tagged, &IndexMap::new()));
+        assert!(
+            parse("true")
+                .unwrap()
+                .eval(&Context::default(), &IndexMap::new())
+        );
         assert!(
             parse(r#"branch != "main""#)
                 .unwrap()
-                .eval(&on("dev", "push"))
+                .eval(&on("dev", "push"), &IndexMap::new())
         );
     }
 
@@ -347,7 +403,11 @@ mod tests {
     fn takes_no_more_of_the_stack_than_a_thread_has() {
         let nots = |n: usize| format!("{}true", "!".repeat(n));
         let parentheses = |n: usize| format!("{}true{}", "(".repeat(n), ")".repeat(n));
-        assert!(parse(&nots(MOST_NESTED)).unwrap().eval(&Context::default()));
+        assert!(
+            parse(&nots(MOST_NESTED))
+                .unwrap()
+                .eval(&Context::default(), &IndexMap::new())
+        );
         assert!(parse(&parentheses(MOST_NESTED)).is_ok());
         for deep in [
             nots(MOST_NESTED + 1),
@@ -362,7 +422,7 @@ mod tests {
         assert!(
             parse(&words(MOST_TOKENS / 2))
                 .unwrap()
-                .eval(&Context::default())
+                .eval(&Context::default(), &IndexMap::new())
         );
         assert!(parse(&words(100_000)).unwrap_err().contains("more than"));
     }

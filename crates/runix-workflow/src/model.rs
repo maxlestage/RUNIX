@@ -34,6 +34,9 @@ pub struct Document {
     /// The pipeline ends once its jobs that must pass are done (with `jobs:` at the top).
     #[serde(default)]
     pub fast_finish: Option<bool>,
+    /// Values given when a pipeline is started ([`crate::parameters`]).
+    #[serde(default)]
+    pub parameters: IndexMap<String, Option<crate::parameters::Written>>,
     /// Variables given to the steps of every job (with `jobs:` at the top).
     #[serde(default)]
     pub env: IndexMap<String, Scalar>,
@@ -59,6 +62,9 @@ pub struct PipelineSection {
     /// Variables given to the steps of every job.
     #[serde(default)]
     pub env: IndexMap<String, Scalar>,
+    /// Values given when it is started ([`crate::parameters`]).
+    #[serde(default)]
+    pub parameters: IndexMap<String, Option<crate::parameters::Written>>,
     #[serde(default)]
     pub jobs: IndexMap<String, Job>,
 }
@@ -320,6 +326,13 @@ impl Container {
         match self {
             Container::Image(image) => image,
             Container::Spec(spec) => &spec.image,
+        }
+    }
+
+    pub(crate) fn image_mut(&mut self) -> &mut String {
+        match self {
+            Container::Image(image) => image,
+            Container::Spec(spec) => &mut spec.image,
         }
     }
 }

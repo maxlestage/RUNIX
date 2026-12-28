@@ -225,6 +225,9 @@ pub struct Report {
     pub branch: Option<String>,
     pub tag: Option<String>,
     pub event: Option<String>,
+    /// Its parameters, and their values.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub parameters: std::collections::BTreeMap<String, String>,
     /// When it started, in seconds since 1970.
     pub started_at: u64,
     /// The run this one retries.
@@ -579,6 +582,9 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
         branch: options.context.branch.clone(),
         tag: options.context.tag.clone(),
         event: options.context.event.clone(),
+        parameters: (plan.parameters.iter())
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect(),
         started_at,
         retry_of: options.retry.as_ref().map(|r| r.run),
         commit: options.commit.clone(),

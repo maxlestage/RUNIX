@@ -339,6 +339,7 @@ pub(crate) fn document(source: &str) -> Result<Document, Error> {
             templates: shared,
             fast_finish,
             env,
+            parameters,
             include: _,
         } = included;
         let more = [
@@ -347,6 +348,7 @@ pub(crate) fn document(source: &str) -> Result<Document, Error> {
             ("pipeline", pipeline.is_some()),
             ("fast_finish", fast_finish.is_some()),
             ("env", !env.is_empty()),
+            ("parameters", !parameters.is_empty()),
         ];
         for (key, _) in more.iter().filter(|(_, there)| *there) {
             problems.push(format!(

@@ -147,6 +147,7 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
         // server, and has it work: more than reading.
         "/api/v1/pipelines/{pipeline}/jobs/{job}/explain" => Run,
         protocol::PIPELINES
+        | protocol::START
         | "/api/v1/pipelines/{pipeline}/replay"
         | "/api/v1/pipelines/{pipeline}/cancel"
         | "/api/v1/pipelines/{pipeline}/pause"

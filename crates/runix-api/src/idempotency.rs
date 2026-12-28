@@ -99,7 +99,7 @@ fn makes(method: &Method, route: &str, path: &str) -> Option<Makes> {
         return None;
     }
     match route {
-        protocol::PIPELINES => Some(Makes::Pipeline(StatusCode::OK)),
+        protocol::PIPELINES | protocol::START => Some(Makes::Pipeline(StatusCode::OK)),
         "/api/v1/pipelines/{pipeline}/replay" | "/api/v1/pipelines/{pipeline}/jobs/{job}/debug" => {
             Some(Makes::Pipeline(StatusCode::CREATED))
         }

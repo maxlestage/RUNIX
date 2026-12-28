@@ -186,6 +186,7 @@ fn submit(server: &str) -> u64 {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap();
     answer.body_mut().read_json::<Submitted>().unwrap().pipeline

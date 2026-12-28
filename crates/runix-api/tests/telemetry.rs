@@ -219,6 +219,7 @@ fn the_trace_of_a_pipeline_reaches_a_real_collector() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap()
         .body_mut()

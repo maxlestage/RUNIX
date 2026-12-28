@@ -210,6 +210,7 @@ fn a_lease_is_revoked_by_the_next_server() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap()
         .body_mut()

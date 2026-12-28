@@ -68,6 +68,12 @@ branch does (or those whose `push:` takes that branch), whatever the paths it ch
 its message say: the queue waits for their checks. Their event is `merge_group` (`if:
 event != "merge_group"` for a job that has nothing to do there).
 
+`manual: true` lets somebody start it at a branch or a tag (`runix pipeline start`, or
+`POST /api/v1/pipelines/start`), `webhook: true` another system, with the secret of the
+webhooks (see [operations](operations.md)): both with the values of its
+[parameters](#parameters), and the events `manual` and `webhook`. A workflow without
+`trigger:` is started by hand too, not by another system.
+
 `release: true` starts the pipeline when a release is published at the forge (GitHub,
 Gitea, Forgejo, GitLab), at the commit of its tag, with the event `release` and that tag
 (`if: event == "release"`); a draft, or a release changed or removed, starts nothing. The
@@ -213,7 +219,7 @@ repository: a change of a shared file in another one starts nothing.
 | `container` | An image (`rust:1`, or `{ image: rust:1 }`): the steps run in a new Linux container, destroyed afterwards; of the architecture the job names, if it names one |
 | `shell` | The shell its steps run in: `sh` (by default), `bash`, `pwsh`, `powershell` or `cmd` (below) |
 | `depends_on` (or `needs`) | The jobs that must pass first; the jobs form a DAG, run in stages |
-| `if` | A condition on `branch`, `tag` and `event`, with `==`, `!=`, `&&`, `\|\|`, `!` and parentheses |
+| `if` | A condition on `branch`, `tag`, `event` and the [parameters](#parameters) (`parameters.NAME`), with `==`, `!=`, `&&`, `\|\|`, `!` and parentheses |
 | `manual` | Waits for an approval: given in advance (`--approve NAME` or `--approve all`), or, on a server, once it waits (`runix job approve PIPELINE JOB`, the button of its page in the web interface, or the API), with the `approve` permission; it then runs, and so do the jobs left out because it waited |
 | `matrix` | One job per combination of the values of its axes; `${{ matrix.NAME }}` in the steps; `exclude`, `include` and `allow_failures`: the combinations removed, added and allowed to fail (below) |
 | `allow_failure` | `true`: its failure does not fail the pipeline, nor stop the jobs that depend on it; it is shown as allowed to fail |
@@ -567,6 +573,57 @@ first in it), and a name that is also one of the job's `secrets`. The variables 
 its steps on the machine and in its container; a change of one of them is a change of
 the job, whose cached result is then not reused. The page of the job on a server lists
 them, with the names of its secrets (never their values).
+
+### Parameters
+
+`parameters:`, at the top of the file (or under `pipeline:`), declares what whoever starts
+the pipeline may give it:
+
+```yaml
+parameters:
+  target:
+    description: Where it goes
+    options: [staging, production]
+    default: staging
+  dry_run: true
+  version: { description: The version to publish }
+
+pipeline:
+  trigger: { manual: true, webhook: true }
+  jobs:
+    publish:
+      runner: linux
+      if: parameters.target == "production" && !parameters.dry_run
+      env: { REGISTRY: "https://${{ parameters.target }}.example.org" }
+      steps:
+        - checkout
+        - run: ./publish.sh "$RUNIX_PARAMETER_VERSION"
+```
+
+A parameter is its default alone (`dry_run: true`), or `type` (`text`, `number`,
+`boolean`; that of its default otherwise), `default`, `options` (the only values it may
+have) and `description`. One without a default has to be given: it is refused, when the
+workflow is read, in one that something starts with nobody to give it (`push`,
+`pull_request`, `tag`, `release`, `cron`); those take the defaults of the others.
+
+- **In a step**, its variable: `RUNIX_PARAMETER_VERSION` for `version`.
+- **In an `if:`**, `parameters.target`, compared as `branch` is; alone, it holds when it is
+  neither empty nor `false`.
+- **In what a job declares**, `${{ parameters.target }}`, where `${{ matrix.NAME }}` may
+  be: its runner, its image, its variables, its artifacts. Never in a command, whose shell
+  would read what somebody gave as a part of it: `runix validate` refuses it, and names the
+  variable.
+
+```sh
+runix pipeline run --parameter version=1.2.0 --parameter dry_run=false
+runix pipeline start --repository https://git.example.org/acme/app.git --ref main --parameter version=1.2.0 --server http://127.0.0.1:7878 --wait
+```
+
+`runix pipeline start` runs the workflow the repository has at a branch or a tag (its
+default branch otherwise), on a server; `runix pipeline submit` and `simulate` take
+`--parameter` too. A value has at most 4096 bytes, and no line break. A retry and a replay
+have the same values. They are not secrets: the page of the pipeline shows them, and the
+[provenance](provenance.md) of what it built holds them; a secret goes in `secrets:`.
 
 ### Toolchains
 

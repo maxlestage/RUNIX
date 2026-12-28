@@ -142,6 +142,7 @@ fn a_replay_installs_the_toolchains_at_the_versions_of_the_original() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap()
         .body_mut()

@@ -161,6 +161,7 @@ fn submit(server: SocketAddr, source: Source, workflow: &str) -> u64 {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap();
     let text = answer.body_mut().read_to_string().unwrap();
@@ -289,6 +290,7 @@ fn no_workflow_stops_the_server() {
                 tag: None,
                 event: None,
                 approve: Vec::new(),
+                parameters: Default::default(),
             })
             .unwrap_or_else(|e| panic!("the server did not answer: {e}\n{start}"));
         assert_eq!(

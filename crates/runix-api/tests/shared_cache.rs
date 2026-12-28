@@ -152,6 +152,7 @@ fn run(server: &str, source: &Source) -> (JobState, String, String) {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap();
     let body = r.body_mut().read_to_string().unwrap();

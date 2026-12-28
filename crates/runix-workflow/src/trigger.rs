@@ -6,6 +6,8 @@
 //!   `tags:` of `push:` match.
 //! - A pull request starts it when `pull_request:` (or `merge_request:`) is on, or its
 //!   filter matches the target branch.
+//! - Somebody starts it when `manual:` is on, or when it has no `trigger:`; another system,
+//!   when `webhook:` is on.
 //! - A release published at the forge starts it when `release:` is on.
 //! - A workflow without `trigger:` runs for every push and every tag.
 //!
@@ -44,6 +46,10 @@ pub enum GitEvent {
     Release {
         tag: String,
     },
+    /// Somebody who starts it at a branch or a tag.
+    Manual,
+    /// Another system that starts it, with the secret of the webhooks.
+    Webhook,
     /// A schedule of `cron:` that came due, for the head of a branch.
     Cron {
         branch: String,
@@ -59,6 +65,8 @@ impl GitEvent {
             GitEvent::PullRequest { .. } => "pull_request",
             GitEvent::MergeGroup { .. } => "merge_group",
             GitEvent::Release { .. } => "release",
+            GitEvent::Manual => "manual",
+            GitEvent::Webhook => "webhook",
             GitEvent::Cron { .. } => "cron",
         }
     }
@@ -186,6 +194,10 @@ pub fn starts(trigger: Option<&Trigger>, event: &GitEvent) -> Result<(), String>
             GitEvent::Release { .. } => {
                 Err("the workflow has no trigger: releases do not start it".into())
             }
+            GitEvent::Manual => Ok(()),
+            GitEvent::Webhook => {
+                Err("the workflow has no trigger: no other system starts it".into())
+            }
             GitEvent::Cron { .. } => Err("the workflow has no trigger: no `cron:`".into()),
         };
     };
@@ -224,6 +236,12 @@ pub fn starts(trigger: Option<&Trigger>, event: &GitEvent) -> Result<(), String>
                 Err(format!("tag `{tag}` does not start this pipeline"))
             }
         }
+        GitEvent::Manual => (trigger.manual == Some(true))
+            .then_some(())
+            .ok_or_else(|| "the trigger has no `manual: true`: nobody starts it by hand".into()),
+        GitEvent::Webhook => (trigger.webhook == Some(true))
+            .then_some(())
+            .ok_or_else(|| "the trigger has no `webhook: true`: no other system starts it".into()),
         GitEvent::Release { tag } => {
             (trigger.release == Some(true))
                 .then_some(())

@@ -99,6 +99,7 @@ fn submit(server: &str, workflow: &str, source: &Source) -> u64 {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap()
         .body_mut()
@@ -651,6 +652,7 @@ fn submit_with_key(server: &str, key: &str, branch: Option<&str>) -> (u16, Strin
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap();
     let replayed = answer
@@ -913,6 +915,7 @@ fn a_pipeline() -> Vec<u8> {
         tag: None,
         event: None,
         approve: Vec::new(),
+        parameters: Default::default(),
     })
     .unwrap()
 }

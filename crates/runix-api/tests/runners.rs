@@ -145,6 +145,7 @@ fn submit(server: &str, repository: &str) -> u64 {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap()
         .body_mut()
@@ -391,6 +392,7 @@ fn a_job_its_agent_no_longer_runs_is_given_back() {
                 tag: None,
                 event: None,
                 approve: Vec::new(),
+                parameters: Default::default(),
             })
             .unwrap()
             .body_mut()

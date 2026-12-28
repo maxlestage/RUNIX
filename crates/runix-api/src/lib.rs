@@ -81,6 +81,7 @@ mod teams;
 pub use assistant::{Assistant, LINES as ASSISTANT_LINES};
 mod secrets;
 mod simulate;
+mod starts;
 mod structured;
 mod system;
 mod telemetry;
@@ -1026,6 +1027,8 @@ pub(crate) struct Origin {
     pub(crate) changes: Option<crate::changes::Changes>,
     /// The request it is made for, when it has an `Idempotency-Key`.
     pub(crate) asked: Option<Arc<idempotency::Name>>,
+    /// The values its parameters were given.
+    pub(crate) parameters: std::collections::BTreeMap<String, String>,
 }
 
 impl Pipeline {
@@ -1830,6 +1833,7 @@ fn routes(server: Server) -> Router {
         .route(protocol::LATEST_ARTIFACT, get(latest_artifact))
         .route(protocol::LATEST_ARTIFACT_FILE, get(latest_artifact_file))
         .route(protocol::SIMULATE, post(simulate::simulate))
+        .route(protocol::START, post(starts::start))
         .route("/api/v1/pipelines/{pipeline}", get(pipeline))
         .route("/api/v1/pipelines/{pipeline}/replay", post(replay::replay))
         .route("/api/v1/pipelines/{pipeline}/cancel", post(control::cancel))
@@ -4721,11 +4725,16 @@ async fn submit(
     {
         return refusal.into_response();
     }
-    let workflow = match runix_workflow::parse(&request.workflow) {
+    let read = runix_workflow::parse(&request.workflow)
+        .map_err(|e| e.problems())
+        .and_then(|mut workflow| {
+            runix_workflow::parameters::give(&mut workflow, &request.parameters)?;
+            Ok(workflow)
+        });
+    let workflow = match read {
         Ok(w) => w,
-        Err(e) => {
-            return refuse(StatusCode::UNPROCESSABLE_ENTITY, e.problems().join("\n"))
-                .into_response();
+        Err(problems) => {
+            return refuse(StatusCode::UNPROCESSABLE_ENTITY, problems.join("\n")).into_response();
         }
     };
     let context = Context {
@@ -5021,6 +5030,9 @@ fn view(p: &Pipeline) -> PipelineView {
         paused: p.paused,
         held: p.held,
         left_ms: None,
+        parameters: (p.plan.parameters.iter())
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect(),
         source: p.source.clone(),
         branch: p.branch.clone(),
         outcome: outcome(p),

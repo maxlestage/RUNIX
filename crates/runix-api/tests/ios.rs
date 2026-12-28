@@ -211,6 +211,7 @@ fn a_mac_agent_runs_xctest_on_a_real_ios_simulator() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap()
         .body_mut()

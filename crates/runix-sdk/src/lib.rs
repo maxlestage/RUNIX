@@ -122,6 +122,7 @@ impl Pipeline {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
     }
 

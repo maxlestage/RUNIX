@@ -151,6 +151,7 @@ fn artifacts_go_from_the_agent_to_the_server_and_back() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap();
     let id = response
@@ -629,6 +630,7 @@ fn about_to_end(server: &str, files: Vec<(String, String)>) -> (u64, impl FnOnce
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap()
         .body_mut()
@@ -801,6 +803,7 @@ fn a_failed_job_keeps_what_tells_why() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap()
         .body_mut()
@@ -946,6 +949,7 @@ fn artifacts_travel_compressed_when_they_shrink() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap()
         .body_mut()
@@ -1102,6 +1106,7 @@ fn the_newest_version_of_an_artifact_has_a_stable_address() {
                 tag: None,
                 event: None,
                 approve: Vec::new(),
+                parameters: Default::default(),
             })
             .unwrap()
             .body_mut()

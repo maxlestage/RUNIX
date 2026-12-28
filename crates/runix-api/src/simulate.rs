@@ -38,11 +38,16 @@ pub(crate) async fn simulate(
             return refusal.into_response();
         }
     }
-    let workflow = match runix_workflow::parse(&request.workflow) {
+    let read = runix_workflow::parse(&request.workflow)
+        .map_err(|e| e.problems())
+        .and_then(|mut workflow| {
+            runix_workflow::parameters::give(&mut workflow, &request.parameters)?;
+            Ok(workflow)
+        });
+    let workflow = match read {
         Ok(w) => w,
-        Err(e) => {
-            return refuse(StatusCode::UNPROCESSABLE_ENTITY, e.problems().join("\n"))
-                .into_response();
+        Err(problems) => {
+            return refuse(StatusCode::UNPROCESSABLE_ENTITY, problems.join("\n")).into_response();
         }
     };
     let context = Context {

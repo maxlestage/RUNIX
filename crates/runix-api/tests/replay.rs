@@ -133,6 +133,7 @@ fn a_replay_runs_the_same_commit_and_says_what_differs() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap()
         .body_mut()

@@ -172,6 +172,7 @@ fn a_standby_node_takes_over_when_the_leader_dies() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap()
         .body_mut()

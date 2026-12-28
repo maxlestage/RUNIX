@@ -162,6 +162,7 @@ fn failed_pipeline(server: &str) -> u64 {
             tag: None,
             event: Some("push".into()),
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap();
     let id = response

@@ -211,6 +211,18 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   GitHub needs its `push` events and nothing else: see [workflows](workflow.md). For
   `release: true`, tick the releases among the events the forge tells (`Releases`, the
   *Releases events* of GitLab; Bitbucket has none).
+- **Another system starts a pipeline** (`webhook: true` in the trigger of its workflow):
+  the same address and the same secret, with `X-Runix-Event: start` and a JSON body: the
+  repository, the branch or the tag (`ref`; the default branch otherwise) and the values
+  of the [parameters](workflow.md#parameters). `X-Runix-Delivery` names the request: sent
+  again with the same one, it gets the pipeline it started, and no other. A person, or a
+  script with a token of its own, uses `runix pipeline start`.
+
+  ```sh
+  body='{"repository":"https://git.example.org/acme/app.git","ref":"main","parameters":{"version":"1.2.0"}}'
+  signature=$(printf %s "$body" | openssl dgst -sha256 -hmac "$RUNIX_WEBHOOK_SECRET" -r | cut -d' ' -f1)
+  curl --data "$body" -H 'Content-Type: application/json' -H 'X-Runix-Event: start' -H 'X-Runix-Delivery: order-4711' -H "X-Hub-Signature-256: sha256=$signature" https://ci.example.org/api/v1/hooks/git
+  ```
 - **Pushes made while the server was stopped**: a forge does not always deliver later what
   it could not (GitHub never does). With a database, the server keeps where the branches
   and the tags of a repository were when its webhook last told of a push; when it starts,

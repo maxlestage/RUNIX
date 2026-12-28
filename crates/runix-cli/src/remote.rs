@@ -1042,6 +1042,7 @@ pub struct SubmitOptions {
     pub branch: Option<String>,
     pub tag: Option<String>,
     pub event: String,
+    pub parameters: Vec<(String, String)>,
     pub approve: Vec<String>,
     pub wait: bool,
     /// Simulated only (as JSON or not): nothing is submitted.
@@ -1218,17 +1219,78 @@ pub fn submit(options: SubmitOptions, paint: &Paint) -> ExitCode {
         tag: options.tag,
         event: Some(options.event),
         approve: options.approve,
+        parameters: options.parameters.into_iter().collect(),
     };
     if let Some(json) = options.simulate {
         return simulate(&server, &token, &request, json, paint);
     }
+    let done = "submitted";
+    send(
+        &server,
+        &token,
+        protocol::PIPELINES,
+        &request,
+        done,
+        options.wait,
+        paint,
+    )
+}
+
+/// `runix pipeline start`.
+pub fn start(
+    server: &str,
+    token: Option<String>,
+    repository: Option<String>,
+    reference: Option<String>,
+    parameters: std::collections::BTreeMap<String, String>,
+    wait: bool,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(token) = self::token(token, Some(server), paint) else {
+        return ExitCode::FAILURE;
+    };
+    let origin = || git(&["remote", "get-url", "origin"]);
+    let Some(repository) = repository.or_else(origin) else {
+        eprintln!(
+            "{} not in a Git repository with an `origin`: pass --repository",
+            paint.err("✗")
+        );
+        return ExitCode::FAILURE;
+    };
+    let request = protocol::Start {
+        repository,
+        reference,
+        parameters,
+    };
+    let server = server.trim_end_matches('/');
+    send(
+        server,
+        &token,
+        protocol::START,
+        &request,
+        "started",
+        wait,
+        paint,
+    )
+}
+
+/// Asks a server for a pipeline, then follows it if asked to.
+fn send(
+    server: &str,
+    token: &str,
+    path: &str,
+    request: &impl serde::Serialize,
+    done: &str,
+    wait: bool,
+    paint: &Paint,
+) -> ExitCode {
     // A key of its own: sent again after a network error, the request gets the pipeline
     // it made, never a second one.
     let key = runix_cache::sha256(
         format!(
             "{}:{}:{:?}",
             std::process::id(),
-            serde_json::to_string(&request).unwrap_or_default(),
+            serde_json::to_string(request).unwrap_or_default(),
             std::time::SystemTime::now()
         )
         .as_bytes(),
@@ -1237,10 +1299,10 @@ pub fn submit(options: SubmitOptions, paint: &Paint) -> ExitCode {
     let response = loop {
         tries += 1;
         let response = http()
-            .post(format!("{server}{}", protocol::PIPELINES))
+            .post(format!("{server}{}", path))
             .header("Authorization", format!("Bearer {token}"))
             .header("Idempotency-Key", &key)
-            .send_json(&request);
+            .send_json(request);
         match response {
             Err(e) if tries < SUBMIT_TRIES => {
                 println!(
@@ -1281,15 +1343,15 @@ pub fn submit(options: SubmitOptions, paint: &Paint) -> ExitCode {
         }
     };
     println!(
-        "{} pipeline #{} submitted · {} jobs",
+        "{} pipeline #{} {done} · {} jobs",
         paint.ok("✓"),
         submitted.pipeline,
         submitted.jobs
     );
-    if !options.wait {
+    if !wait {
         return ExitCode::SUCCESS;
     }
-    follow(&server, &token, submitted.pipeline, paint)
+    follow(server, token, submitted.pipeline, paint)
 }
 
 /// How many times `runix pipeline submit` sends its request when the server cannot be

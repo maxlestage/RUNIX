@@ -145,6 +145,7 @@ fn a_windows_agent_runs_the_windows_jobs_in_powershell_and_cmd() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap()
         .body_mut()

@@ -600,6 +600,7 @@ mod tests {
             paused: false,
             held: false,
             left_ms: None,
+            parameters: Default::default(),
             priority: Default::default(),
         }
     }

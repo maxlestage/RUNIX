@@ -290,6 +290,7 @@ fn api(size: &Size) -> Report {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         });
     let mut failures = u64::from(submitted.is_err());
     let next = Arc::new(AtomicUsize::new(0));
@@ -373,6 +374,7 @@ fn pipeline(size: &Size, name: &str) -> Report {
                 tag: None,
                 event: None,
                 approve: Vec::new(),
+                parameters: Default::default(),
             })
             .is_ok_and(|r| r.status() == 200);
         if !ok {

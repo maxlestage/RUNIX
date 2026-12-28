@@ -22,6 +22,7 @@ pub mod condition;
 pub mod cron;
 pub mod include;
 pub mod model;
+pub mod parameters;
 mod plan;
 mod size;
 mod templates;
@@ -59,6 +60,8 @@ pub struct Workflow {
     /// It ends once its jobs that must pass are done: those allowed to fail that still
     /// run are cancelled.
     pub fast_finish: bool,
+    /// What whoever starts it may give, and their values ([`parameters::give`]).
+    pub parameters: IndexMap<String, parameters::Parameter>,
     pub jobs: IndexMap<String, Job>,
 }
 
@@ -112,6 +115,7 @@ pub fn parse(source: &str) -> Result<Workflow, Error> {
     };
     let top_fast_finish = document.fast_finish;
     let top_env = document.env;
+    let mut written = document.parameters;
     let (name, trigger, concurrency, priority, fast_finish, env, mut jobs) = match (
         document.pipeline,
         document.jobs,
@@ -121,25 +125,36 @@ pub fn parse(source: &str) -> Result<Workflow, Error> {
                 "jobs are declared twice: under `pipeline:` and at the top of the file".into(),
             ]));
         }
-        (Some(pipeline), None) => (
-            pipeline.name.or(document.name),
-            pipeline.trigger,
-            pipeline.concurrency,
-            pipeline.priority.unwrap_or_default(),
-            pipeline.fast_finish.or(top_fast_finish).unwrap_or(false),
-            if pipeline.env.is_empty() {
-                top_env
-            } else {
-                if !top_env.is_empty() {
+        (Some(mut pipeline), None) => {
+            if !pipeline.parameters.is_empty() {
+                if !written.is_empty() {
                     problems.push(
+                        "parameters are declared twice: under `pipeline:` and at the top of the file"
+                            .into(),
+                    );
+                }
+                written = std::mem::take(&mut pipeline.parameters);
+            }
+            (
+                pipeline.name.or(document.name),
+                pipeline.trigger,
+                pipeline.concurrency,
+                pipeline.priority.unwrap_or_default(),
+                pipeline.fast_finish.or(top_fast_finish).unwrap_or(false),
+                if pipeline.env.is_empty() {
+                    top_env
+                } else {
+                    if !top_env.is_empty() {
+                        problems.push(
                             "variables are declared twice: under `pipeline:` and at the top of the file"
                                 .into(),
                         );
-                }
-                pipeline.env
-            },
-            pipeline.jobs,
-        ),
+                    }
+                    pipeline.env
+                },
+                pipeline.jobs,
+            )
+        }
         (None, Some(jobs)) => (
             document.name,
             None,
@@ -170,6 +185,7 @@ pub fn parse(source: &str) -> Result<Workflow, Error> {
         job.env = env.clone();
         job.env.extend(own);
     }
+    let parameters = parameters::read(written, trigger.as_ref(), &mut problems);
     let workflow = Workflow {
         version,
         project: document.project,
@@ -178,6 +194,7 @@ pub fn parse(source: &str) -> Result<Workflow, Error> {
         concurrency,
         priority,
         fast_finish,
+        parameters,
         jobs,
     };
     check(&workflow, &mut problems);
@@ -193,6 +210,11 @@ pub fn parse(source: &str) -> Result<Workflow, Error> {
 
 /// Every `${{ matrix.NAME }}` of a text.
 pub(crate) fn matrix_references(text: &str) -> Vec<String> {
+    references(text, "matrix.")
+}
+
+/// Every NAME of the `${{ PREFIX.NAME }}` of a text.
+pub(crate) fn references(text: &str, prefix: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut rest = text;
     while let Some(start) = rest.find("${{") {
@@ -201,7 +223,7 @@ pub(crate) fn matrix_references(text: &str) -> Vec<String> {
             break;
         };
         let inner = after[..end].trim();
-        if let Some(name) = inner.strip_prefix("matrix.") {
+        if let Some(name) = inner.strip_prefix(prefix) {
             found.push(name.trim().to_owned());
         }
         rest = &after[end + 2..];
@@ -209,7 +231,7 @@ pub(crate) fn matrix_references(text: &str) -> Vec<String> {
     found
 }
 
-/// The texts of a job where `${{ matrix.* }}` may appear.
+/// The texts of a job where `${{ matrix.* }}` and `${{ parameters.* }}` may appear.
 pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
     let mut texts = Vec::new();
     match &job.runner {
@@ -778,10 +800,20 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                 ));
             }
         }
-        if let Some(condition) = &job.condition
-            && let Err(e) = condition::parse(condition)
-        {
-            say(format!("if: {e}"));
+        if let Some(condition) = &job.condition {
+            match condition::parse(condition) {
+                Ok(read) => {
+                    for name in read.parameters() {
+                        if !workflow.parameters.contains_key(name) {
+                            say(format!(
+                                "if: {}",
+                                parameters::unknown(name, &workflow.parameters)
+                            ));
+                        }
+                    }
+                }
+                Err(e) => say(format!("if: {e}")),
+            }
         }
         // The names a step may use: the axes, and the values of the included combinations.
         let mut axes: HashSet<&String> = HashSet::new();
@@ -857,6 +889,7 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                 }
             }
         }
+        parameters::check(job, &workflow.parameters, &mut say);
         for text in job_texts(job) {
             for name in matrix_references(text) {
                 if job.matrix.is_none() {

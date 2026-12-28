@@ -90,6 +90,7 @@
     "POST /api/v1/lab/faults": "token",
     "POST /api/v1/pipelines": "token",
     "POST /api/v1/pipelines/simulate": "token",
+    "POST /api/v1/pipelines/start": "token",
     "POST /api/v1/pipelines/{pipeline}/approve": "token",
     "POST /api/v1/pipelines/{pipeline}/cancel": "token",
     "POST /api/v1/pipelines/{pipeline}/jobs/{job}/approve": "token",

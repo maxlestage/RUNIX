@@ -3194,6 +3194,9 @@ enum PipelineCommand {
         /// What started it (by default: manual).
         #[arg(long, default_value = "manual")]
         event: String,
+        /// The value of a parameter of the workflow: NAME=VALUE. Repeatable.
+        #[arg(long = "parameter", short = 'p', value_name = "NAME=VALUE", value_parser = parameter)]
+        parameters: Vec<(String, String)>,
         /// Approve a manual job in advance (its name, or `all`). Repeatable.
         #[arg(long)]
         approve: Vec<String>,
@@ -3239,12 +3242,38 @@ enum PipelineCommand {
         /// What started it.
         #[arg(long, default_value = "manual")]
         event: String,
+        /// The value of a parameter of the workflow: NAME=VALUE. Repeatable.
+        #[arg(long = "parameter", short = 'p', value_name = "NAME=VALUE", value_parser = parameter)]
+        parameters: Vec<(String, String)>,
         /// Approve a manual job in advance (its name, or `all`). Repeatable.
         #[arg(long)]
         approve: Vec<String>,
         /// Follow the pipeline until it ends. Exit code: 0 passed (or hybrid), 1 failed,
         /// 3 waiting for an approval, 4 the server no longer answers (asked for 5 minutes):
         /// how it ends is not known here.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Start the workflow a repository has at a branch or a tag, on a RUNIX server, with the
+    /// values of its parameters: nothing of this folder is sent. Its `trigger:`, when it has
+    /// one, says `manual: true`. The event is `manual`.
+    Start {
+        /// The Git repository, as `git clone` takes it (by default, the `origin` of this one).
+        #[arg(long)]
+        repository: Option<String>,
+        /// The branch or the tag (by default, the default branch of the repository).
+        #[arg(long = "ref", value_name = "BRANCH_OR_TAG")]
+        reference: Option<String>,
+        /// The value of a parameter of the workflow: NAME=VALUE. Repeatable.
+        #[arg(long = "parameter", short = 'p', value_name = "NAME=VALUE", value_parser = parameter)]
+        parameters: Vec<(String, String)>,
+        /// The server, e.g. http://127.0.0.1:7878.
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        /// The token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+        /// Follow the pipeline until it ends, with the exit codes of `submit --wait`.
         #[arg(long)]
         wait: bool,
     },
@@ -3278,6 +3307,9 @@ enum PipelineCommand {
         /// What would start it.
         #[arg(long, default_value = "manual")]
         event: String,
+        /// The value of a parameter of the workflow: NAME=VALUE. Repeatable.
+        #[arg(long = "parameter", short = 'p', value_name = "NAME=VALUE", value_parser = parameter)]
+        parameters: Vec<(String, String)>,
         /// Approve a manual job in advance (its name, or `all`). Repeatable.
         #[arg(long)]
         approve: Vec<String>,
@@ -3484,6 +3516,27 @@ fn load_with_source(file: &Path, paint: &Paint) -> Result<(Workflow, String), Ex
         for problem in problems {
             eprintln!("  - {problem}");
         }
+        ExitCode::FAILURE
+    })
+}
+
+/// `--parameter NAME=VALUE`.
+fn parameter(text: &str) -> Result<(String, String), String> {
+    let (name, value) = text.split_once('=').ok_or("NAME=VALUE is expected")?;
+    Ok((name.trim().to_owned(), value.to_owned()))
+}
+
+/// Gives the workflow the values of its parameters, or says what is wrong with them.
+fn give(
+    workflow: &mut Workflow,
+    values: std::collections::BTreeMap<String, String>,
+    paint: &Paint,
+) -> Result<(), ExitCode> {
+    runix_workflow::parameters::give(workflow, &values).map_err(|problems| {
+        for problem in problems {
+            eprintln!("{} {problem}", paint.err("✗"));
+        }
+        eprintln!("  give it with --parameter NAME=VALUE");
         ExitCode::FAILURE
     })
 }
@@ -5280,6 +5333,7 @@ fn main() -> ExitCode {
                     branch,
                     tag,
                     event,
+                    parameters,
                     approve,
                     jobs,
                     keep,
@@ -5287,9 +5341,12 @@ fn main() -> ExitCode {
                     peers,
                 },
         } => {
-            let Ok((workflow, source)) = load_with_source(&file, &paint) else {
+            let Ok((mut workflow, source)) = load_with_source(&file, &paint) else {
                 return ExitCode::FAILURE;
             };
+            if let Err(code) = give(&mut workflow, parameters.into_iter().collect(), &paint) {
+                return code;
+            }
             let peers = match peers.as_deref().map(read_peers).transpose() {
                 Ok(peers) => peers.unwrap_or_default(),
                 Err(e) => {
@@ -5392,9 +5449,12 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             let file = previous.dir.join(runix_executor::WORKFLOW_FILE);
-            let Ok((workflow, source)) = load_with_source(&file, &paint) else {
+            let Ok((mut workflow, source)) = load_with_source(&file, &paint) else {
                 return ExitCode::FAILURE;
             };
+            if let Err(code) = give(&mut workflow, previous.parameters.clone(), &paint) {
+                return code;
+            }
             let start = Start {
                 source,
                 context: Context {
@@ -6545,6 +6605,7 @@ fn main() -> ExitCode {
                     branch,
                     tag,
                     event,
+                    parameters,
                     approve,
                     wait,
                 },
@@ -6558,10 +6619,30 @@ fn main() -> ExitCode {
                 branch,
                 tag,
                 event,
+                parameters,
                 approve,
                 wait,
                 simulate: None,
             },
+            &paint,
+        ),
+        Command::Pipeline {
+            command:
+                PipelineCommand::Start {
+                    repository,
+                    reference,
+                    parameters,
+                    server,
+                    token,
+                    wait,
+                },
+        } => remote::start(
+            &server,
+            token,
+            repository,
+            reference,
+            parameters.into_iter().collect(),
+            wait,
             &paint,
         ),
         Command::Pipeline {
@@ -6575,6 +6656,7 @@ fn main() -> ExitCode {
                     branch,
                     tag,
                     event,
+                    parameters,
                     approve,
                     json,
                 },
@@ -6588,6 +6670,7 @@ fn main() -> ExitCode {
                 branch,
                 tag,
                 event,
+                parameters,
                 approve,
                 wait: false,
                 simulate: Some(json),

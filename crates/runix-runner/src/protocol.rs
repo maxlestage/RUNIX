@@ -8,6 +8,8 @@
 //! SHA-256). The requests of people and tools (submit a pipeline, read it) carry a
 //! token of the server.
 
+use std::collections::BTreeMap;
+
 pub use runix_artifacts::{StoredArtifact, StoredFile};
 use runix_executor::{JobResult, Outcome, Status, Stream};
 use runix_runner_agent::Profile;
@@ -32,6 +34,9 @@ pub const PIPELINES: &str = "/api/v1/pipelines";
 /// `POST`: a pipeline simulated before it runs, on the server as it is now. Body
 /// [`Submit`], answer [`Simulation`]; nothing is queued, nothing runs.
 pub const SIMULATE: &str = "/api/v1/pipelines/simulate";
+/// `POST` [`Start`]: starts the workflow of a repository, whose `trigger:` says
+/// `manual: true`, with the event `manual`; answer [`Submitted`].
+pub const START: &str = "/api/v1/pipelines/start";
 
 /// A pipeline simulated before it runs: its plan, where each job would go among the
 /// machines of the server, how long it usually takes there, what would stop it, and
@@ -654,6 +659,33 @@ pub struct Submit {
     /// Jobs approved in advance (`manual: true`), by name or id; `all` approves them all.
     #[serde(default)]
     pub approve: Vec<String>,
+    /// The values of its `parameters:`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(deserialize_with = "given")]
+    pub parameters: BTreeMap<String, String>,
+}
+
+/// `POST /api/v1/pipelines/start`: the workflow a repository has, as it is there.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Start {
+    /// As `git clone` takes it.
+    pub repository: String,
+    /// The branch or the tag it runs at (`main`, `v1.0.0`, or whole:
+    /// `refs/tags/v1.0.0`); its default branch when none is named.
+    #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(deserialize_with = "given")]
+    pub parameters: BTreeMap<String, String>,
+}
+
+/// The values of parameters: `true` and `3` are written as well as `"true"` and `"3"`.
+fn given<'de, D: serde::Deserializer<'de>>(from: D) -> Result<BTreeMap<String, String>, D::Error> {
+    let values = BTreeMap::<String, runix_workflow::model::Scalar>::deserialize(from)?;
+    Ok((values.into_iter())
+        .map(|(name, value)| (name, value.to_string()))
+        .collect())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1980,6 +2012,9 @@ pub struct PipelineView {
     /// do and find a machine at once; none when there is too little to tell from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_ms: Option<u64>,
+    /// Its parameters, and their values.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parameters: BTreeMap<String, String>,
 }
 
 /// `GET`: what would make the pipelines faster ([`crate::advice::Advice`]), what saves the

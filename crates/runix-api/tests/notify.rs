@@ -120,6 +120,7 @@ fn each_channel_gets_what_it_asked_for_in_its_format() {
                 tag: None,
                 event: None,
                 approve: Vec::new(),
+                parameters: Default::default(),
             })
             .unwrap()
             .body_mut()
@@ -435,6 +436,7 @@ fn a_webhook_of_ones_own_is_signed_and_sent_again_until_it_is_taken() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap();
     let tries = |channel: &str| -> Vec<(HeaderMap, Bytes)> {

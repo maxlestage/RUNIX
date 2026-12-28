@@ -648,6 +648,9 @@ fn statement(server: &crate::Server, p: &Pipeline, origin: Origin) -> Option<sls
                     },
                     event: proven.event.clone().unwrap_or_else(|| "manual".into()),
                     approved: p.approve.clone(),
+                    parameters: (p.plan.parameters.iter())
+                        .map(|(name, value)| (name.clone(), value.clone()))
+                        .collect(),
                 },
                 internal_parameters: slsa::Internal {
                     jobs,

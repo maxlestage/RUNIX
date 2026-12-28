@@ -187,6 +187,7 @@ fn a_release_is_traced_from_its_commit_to_where_it_runs() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         },
     );
     assert_eq!(code, 200, "{body}");

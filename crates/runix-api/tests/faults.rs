@@ -115,6 +115,7 @@ fn submit(server: &str, workflow: &str, source: &Source) -> u64 {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap()
         .body_mut()

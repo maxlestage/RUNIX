@@ -117,6 +117,7 @@ fn a_pipeline_is_simulated_on_the_server_before_it_runs() {
         tag: None,
         event: Some("push".into()),
         approve: Vec::new(),
+        parameters: Default::default(),
     };
     let built = format!(
         "jobs:\n  build:\n    runner: {os}\n    steps:\n      - run: sleep 0.3\n  test:\n    runner: {os}\n    needs: [build]\n    steps:\n      - run: sleep 0.2\n"
@@ -331,6 +332,7 @@ fn a_simulation_leaves_out_the_machines_the_server_would() {
                 tag: None,
                 event: None,
                 approve: Vec::new(),
+                parameters: Default::default(),
             },
         );
         assert_eq!(code, 200, "{body}");

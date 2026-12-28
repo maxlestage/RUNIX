@@ -149,6 +149,7 @@ fn submit_workflow(server: &str, repository: &str, workflow: &str) -> u64 {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap()
         .body_mut()

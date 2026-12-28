@@ -307,6 +307,7 @@ fn a_release_is_published_only_as_the_policies_say() {
                     tag: None,
                     event: None,
                     approve: Vec::new(),
+                    parameters: Default::default(),
                 })
                 .unwrap(),
             ),

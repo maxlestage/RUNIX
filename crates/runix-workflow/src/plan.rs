@@ -271,6 +271,9 @@ pub struct Plan {
     /// run are cancelled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fast_finish: bool,
+    /// Its parameters, and their values.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub parameters: IndexMap<String, String>,
     pub jobs: Vec<PlannedJob>,
     /// Indexes of the jobs of each stage.
     pub stages: Vec<Vec<usize>>,
@@ -353,6 +356,11 @@ fn product(axes: &IndexMap<String, Vec<Scalar>>) -> Vec<IndexMap<String, String>
 
 /// `text` with every `${{ matrix.NAME }}` replaced by its value.
 fn fill(text: &str, values: &IndexMap<String, String>) -> String {
+    replace(text, "matrix.", values)
+}
+
+/// `text` with every `${{ PREFIX.NAME }}` replaced by its value.
+pub(crate) fn replace(text: &str, prefix: &str, values: &IndexMap<String, String>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find("${{") {
@@ -362,7 +370,7 @@ fn fill(text: &str, values: &IndexMap<String, String>) -> String {
         };
         out.push_str(&rest[..start]);
         // The reference may have spaces inside the braces.
-        match after[..end].trim().strip_prefix("matrix.") {
+        match after[..end].trim().strip_prefix(prefix) {
             Some(name) => out.push_str(values.get(name.trim()).map_or("", String::as_str)),
             None => out.push_str(&rest[start..start + 3 + end + 2]),
         }
@@ -579,7 +587,10 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
     // Every job of the workflow becomes one or more jobs of the plan.
     let mut instances: Vec<Vec<usize>> = Vec::with_capacity(workflow.jobs.len());
     let mut jobs: Vec<PlannedJob> = Vec::new();
+    let parameters = crate::parameters::values(workflow);
     for (name, job) in &workflow.jobs {
+        let filled = (!parameters.is_empty()).then(|| crate::parameters::filled(job, &parameters));
+        let job = filled.as_ref().unwrap_or(job);
         let mut mine = Vec::new();
         let combos = job
             .matrix
@@ -601,7 +612,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
             let (target, execution) = target(job, &values);
             let skip = job.condition.as_ref().and_then(|text| {
                 let condition = condition::parse(text).ok()?;
-                (!condition.eval(context)).then(|| Skip::Condition(text.clone()))
+                (!condition.eval(context, &parameters)).then(|| Skip::Condition(text.clone()))
             });
             mine.push(jobs.len());
             jobs.push(PlannedJob {
@@ -776,6 +787,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
         priority: workflow.priority,
         concurrency: workflow.concurrency.clone(),
         fast_finish: workflow.fast_finish,
+        parameters,
         jobs,
         stages,
     }

@@ -61,6 +61,7 @@ fn submit(server: &str, repository: &str, head: &str, jobs: &str) -> u64 {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap()
         .body_mut()

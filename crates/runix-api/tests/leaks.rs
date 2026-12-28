@@ -95,6 +95,7 @@ fn a_credential_printed_by_a_job_is_redacted_and_raised() {
                 tag: None,
                 event: None,
                 approve: Vec::new(),
+                parameters: Default::default(),
             })
             .unwrap()
             .body_mut()

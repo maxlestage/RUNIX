@@ -185,6 +185,7 @@ fn a_server_moves_to_another_database_and_carries_on() {
                 tag: None,
                 event: None,
                 approve: Vec::new(),
+                parameters: Default::default(),
             })
             .unwrap()
             .body_mut()

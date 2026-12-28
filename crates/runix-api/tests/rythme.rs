@@ -133,6 +133,7 @@ fn submit(server: &str, repo: &Path, workflow: String) -> u64 {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap()
         .body_mut()

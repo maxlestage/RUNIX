@@ -777,6 +777,173 @@ fn a_workflow_has_the_files_it_includes() {
     assert_eq!(pipelines(&server), before);
 }
 
+/// Started by hand and by another system, at a branch or a tag, with its parameters.
+#[test]
+fn a_pipeline_is_started_with_its_parameters() {
+    let server = start(Some(SECRET));
+    let os = std::env::consts::OS;
+    let repo = Repo::new("start");
+    let workflow = |trigger: &str| {
+        format!(
+            "parameters:\n  target: {{ options: [staging, production], default: staging }}\n  dry_run: true\n  version: {{ description: The version to publish }}\npipeline:\n  name: ship\n  trigger: {{ {trigger} }}\n  jobs:\n    ship:\n      runner: {os}\n      if: event != \"push\" && !parameters.dry_run\n      env: {{ WHERE: \"${{{{ parameters.target }}}}\" }}\n      steps: [{{ run: 'true' }}]\n"
+        )
+    };
+    let tagged = repo.commit(&[(
+        ".runix/pipeline.yml",
+        &workflow("manual: true, webhook: true"),
+    )]);
+    repo.git(&["tag", "-a", "v1", "-m", "one"]);
+    let head = repo.commit(&[("README.md", "later\n")]);
+    let post = |path: &str, token: &str, key: &str, body: &serde_json::Value| {
+        let mut response = http()
+            .post(format!("{server}{path}"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Idempotency-Key", key)
+            .send_json(body)
+            .unwrap();
+        let text = response.body_mut().read_to_string().unwrap();
+        let said = serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text));
+        (response.status().as_u16(), said)
+    };
+    let asked = |reference: Option<&str>, parameters: serde_json::Value| {
+        let mut body = serde_json::json!({ "repository": repo.path(), "parameters": parameters });
+        if let Some(reference) = reference {
+            body["ref"] = reference.into();
+        }
+        body
+    };
+    let start = |key: &str, body: &serde_json::Value| post(protocol::START, TOKEN, key, body);
+
+    // At its default branch, then at a tag: asked again with the same key, the same one.
+    let all = serde_json::json!({ "version": "1.2", "dry_run": false, "target": "production" });
+    let (code, said) = start("one", &asked(None, all.clone()));
+    assert_eq!((code, said["jobs"].as_u64()), (200, Some(1)), "{said}");
+    let id = said["pipeline"].as_u64().unwrap();
+    let v = view(&server, id);
+    assert_eq!(
+        (v.source.revision.as_str(), v.branch.as_deref()),
+        (head.as_str(), Some("main"))
+    );
+    assert_eq!(v.jobs[0].state, JobState::Queued);
+    assert_eq!(v.parameters["target"], "production");
+    assert_eq!(v.parameters["dry_run"], "false");
+    let (_, again) = start("one", &asked(None, all));
+    assert_eq!(again["pipeline"].as_u64(), Some(id));
+    let (code, said) = start(
+        "two",
+        &asked(Some("v1"), serde_json::json!({ "version": "1.2" })),
+    );
+    assert_eq!(code, 200, "{said}");
+    let v = view(&server, said["pipeline"].as_u64().unwrap());
+    assert_eq!(
+        (v.source.revision.as_str(), v.branch),
+        (tagged.as_str(), None)
+    );
+    // `dry_run`, by default.
+    assert!(
+        matches!(v.jobs[0].state, JobState::Done(Status::Skipped(_))),
+        "{:?}",
+        v.jobs[0]
+    );
+    let made = pipelines(&server);
+
+    // What is wrong is said, and starts nothing.
+    for (reference, parameters, why) in [
+        (
+            None,
+            serde_json::json!({}),
+            "parameter `version` (The version to publish) has no value, and no default",
+        ),
+        (
+            None,
+            serde_json::json!({ "version": "1", "target": "prod" }),
+            "it is one of staging, production, not `prod`",
+        ),
+        (
+            None,
+            serde_json::json!({ "version": "1", "dryrun": true }),
+            "`dryrun` is not a parameter (target, dry_run, version)",
+        ),
+        (
+            Some("gone"),
+            serde_json::json!({ "version": "1" }),
+            "no branch and no tag gone in ",
+        ),
+        (
+            Some("--upload-pack=x"),
+            serde_json::json!({ "version": "1" }),
+            "no branch and no tag ",
+        ),
+    ] {
+        let (code, said) = start("wrong", &asked(reference, parameters));
+        assert_eq!(code, 422, "{said}");
+        assert!(said.to_string().contains(why), "{said}");
+    }
+    let (code, said) = post(
+        protocol::START,
+        "not-a-token",
+        "x",
+        &asked(None, serde_json::json!({ "version": "1" })),
+    );
+    assert_eq!(code, 401, "{said}");
+
+    // Another system, with the secret of the webhooks: once for each name of a delivery.
+    let system = |id: &str| {
+        [("X-Runix-Event", "start"), ("X-Runix-Delivery", id)].map(|(a, b)| (a, b.to_owned()))
+    };
+    let send = |id: &str, body: &serde_json::Value| {
+        let headers = system(id);
+        let headers = headers.each_ref().map(|(a, b)| (*a, b.as_str()));
+        told(&server, &headers, body)
+    };
+    let body = asked(
+        Some("refs/heads/main"),
+        serde_json::json!({ "version": "2" }),
+    );
+    let (code, said) = send("s-1", &body);
+    assert_eq!(code, 201, "{said}");
+    let id = said["pipeline"].as_u64();
+    let (code, said) = send("s-1", &body);
+    assert_eq!((code, said["pipeline"].as_u64()), (200, id), "{said}");
+    let mut unsigned = http()
+        .post(format!("{server}/api/v1/hooks/git"))
+        .header("X-Runix-Event", "start")
+        .header(
+            "X-Hub-Signature-256",
+            sign("another", &serde_json::to_vec(&body).unwrap()),
+        )
+        .send(&serde_json::to_vec(&body).unwrap()[..])
+        .unwrap();
+    assert_eq!(
+        unsigned.status(),
+        401,
+        "{:?}",
+        unsigned.body_mut().read_to_string()
+    );
+    assert_eq!(pipelines(&server), made + 1);
+
+    // One whose trigger names neither.
+    let commit = repo.commit(&[(".runix/pipeline.yml", &workflow("manual: false"))]);
+    let body = asked(None, serde_json::json!({ "version": "2" }));
+    let (code, said) = start("three", &body);
+    assert_eq!(code, 422, "{said}");
+    assert!(
+        said.to_string()
+            .contains("the trigger has no `manual: true`"),
+        "{said}"
+    );
+    let (code, said) = send("s-2", &body);
+    assert_eq!(
+        (code, said["skipped"].as_str()),
+        (
+            200,
+            Some("the trigger has no `webhook: true`: no other system starts it")
+        ),
+        "{commit}"
+    );
+    assert_eq!(pipelines(&server), made + 1);
+}
+
 /// Sends a webhook with those headers more; the status and the JSON answer.
 fn told(
     server: &str,

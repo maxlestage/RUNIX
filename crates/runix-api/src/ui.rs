@@ -1867,7 +1867,7 @@ pub(crate) async fn pipeline(
     badge(&mut body, outcome_badge(v.outcome));
     let _ = write!(
         body,
-        "</div><p class=\"sub\">{} @ {}{}{}</p>{}<h2>Graph</h2>{}<h2>Jobs</h2><ul class=\"list\">",
+        "</div><p class=\"sub\">{} @ {}{}{}</p>{}{}<h2>Graph</h2>{}<h2>Jobs</h2><ul class=\"list\">",
         esc(&v.source.repository),
         esc(short(&v.source.revision)),
         // Said only when it is not the usual one.
@@ -1880,6 +1880,14 @@ pub(crate) async fn pipeline(
             " · about {} left",
             runix_runner::efficiency::human(ms)
         )),
+        if v.parameters.is_empty() {
+            String::new()
+        } else {
+            let list: Vec<String> = (v.parameters.iter())
+                .map(|(name, value)| format!("{} = {}", esc(name), esc(value)))
+                .collect();
+            format!("<p class=\"sub\">With {}</p>", list.join(" · "))
+        },
         signed.map_or_else(String::new, |origin| format!(
             "<p class=\"sub\">Provenance signed: {}</p>",
             origin.says()

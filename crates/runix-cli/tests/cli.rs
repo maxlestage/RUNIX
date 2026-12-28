@@ -5642,6 +5642,46 @@ fn a_workflow_runs_with_the_files_it_includes() {
     );
 }
 
+/// Given to the steps, never read by their shell; a retry has the same.
+#[cfg(unix)]
+#[test]
+fn a_run_has_the_values_of_its_parameters() {
+    let dir = folder("parameters");
+    std::fs::create_dir_all(dir.join(".runix")).unwrap();
+    let os = std::env::consts::OS;
+    std::fs::write(
+        dir.join(".runix/pipeline.yml"),
+        format!(
+            "parameters:\n  who:\n  loud: false\njobs:\n  say:\n    runner: {os}\n    env: {{ TO: \"for ${{{{ parameters.who }}}}\" }}\n    steps:\n      - run: echo \"said $RUNIX_PARAMETER_WHO, $TO\"\n      - run: test -f {}/there\n  shout:\n    runner: {os}\n    if: parameters.loud\n    steps: [{{ run: 'true' }}]\n",
+            dir.display()
+        ),
+    )
+    .unwrap();
+    let out = runix(&dir, &["pipeline", "run"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains("parameter `who` has no value, and no default"),
+        "{}",
+        text(&out.stderr)
+    );
+    let who = "who=$(id); `id`";
+    let out = runix(&dir, &["pipeline", "run", "--parameter", who]);
+    let said = text(&out.stdout);
+    assert!(
+        said.contains("said $(id); `id`, for $(id); `id`"),
+        "{said}{}",
+        text(&out.stderr)
+    );
+    assert!(said.contains("shout skipped"), "{said}");
+    // The second step failed: what it wants is there now, and the parameters are kept.
+    assert!(!out.status.success());
+    std::fs::write(dir.join("there"), "").unwrap();
+    let out = runix(&dir, &["pipeline", "retry"]);
+    let said = text(&out.stdout);
+    assert!(out.status.success(), "{said}{}", text(&out.stderr));
+    assert!(said.contains("said $(id); `id`"), "{said}");
+}
+
 #[test]
 fn a_submit_that_cannot_reach_its_server_is_sent_again_with_the_same_key() {
     let dir = folder("submit-again");

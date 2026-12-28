@@ -73,6 +73,7 @@ fn submit(server: &str) -> u64 {
             tag: None,
             event: Some("push".into()),
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap();
     assert_eq!(response.status(), 200);
@@ -268,6 +269,7 @@ fn submit_workflow(server: &str, workflow: &str) -> u64 {
             tag: None,
             event: Some("push".into()),
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap();
     assert_eq!(response.status(), 200);

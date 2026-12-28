@@ -599,6 +599,7 @@ forgets those of its projects only.
 ```sh
 runix pipeline submit --server http://127.0.0.1:7878 --wait
 runix pipeline submit ci/pipeline.yml --server http://127.0.0.1:7878 --branch main --event push --approve all
+runix pipeline start --repository https://git.example.org/acme/app.git --ref v1.2.0 --parameter target=production --server http://127.0.0.1:7878
 runix pipeline simulate --server http://127.0.0.1:7878
 runix pipeline simulate ci/pipeline.yml --server http://127.0.0.1:7878 --branch main --event push --json
 runix pipeline replay 12 --server http://127.0.0.1:7878 --wait

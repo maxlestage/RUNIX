@@ -145,6 +145,8 @@ pub(crate) async fn git(State(server): State<Shared>, headers: HeaderMap, body: 
         "gitlab"
     } else if headers.contains_key("x-event-key") {
         "bitbucket"
+    } else if headers.contains_key("x-runix-event") {
+        "system"
     } else if headers.contains_key("x-gitea-event") {
         "gitea"
     } else {
@@ -170,6 +172,8 @@ struct Delivery {
 impl Delivery {
     /// The names they are kept under. No token has such a name.
     const FORGES: [&str; 3] = ["(github)", "(gitlab)", "(bitbucket)"];
+    /// Another system, that asks for a pipeline.
+    const SYSTEM: &str = "(system)";
 
     fn of(headers: &HeaderMap, body: &[u8]) -> Option<Delivery> {
         let get = |name: &str| {
@@ -188,6 +192,8 @@ impl Delivery {
                 runix_artifacts::sha256_of_bytes(body),
                 again,
             )
+        } else if headers.contains_key("x-runix-event") {
+            (Self::SYSTEM, get("x-runix-delivery")?, true)
         } else {
             let id = get("x-github-delivery").or_else(|| get("x-gitea-delivery"))?;
             (Self::FORGES[0], id, true)
@@ -313,7 +319,8 @@ async fn deliver(server: &Shared, headers: HeaderMap, body: Bytes) -> Response {
         return refuse(StatusCode::UNAUTHORIZED, "invalid signature").into_response();
     }
     let event = headers
-        .get("x-github-event")
+        .get("x-runix-event")
+        .or_else(|| headers.get("x-github-event"))
         .or_else(|| headers.get("x-gitea-event"))
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
@@ -324,6 +331,7 @@ async fn deliver(server: &Shared, headers: HeaderMap, body: Bytes) -> Response {
         "push" => push(&server, &body, delivery).await,
         "pull_request" => pull_request(&server, &body, delivery).await,
         "release" => release(&server, &body, delivery).await,
+        "start" if headers.contains_key("x-runix-event") => system(&server, &body, delivery).await,
         other => answer(
             StatusCode::OK,
             serde_json::json!({ "ignored": format!("`{other}` events are not handled yet") }),
@@ -943,6 +951,7 @@ async fn propose(server: &Shared, delivery: Option<&Delivery>, pr: Proposed) -> 
         changes,
         // Read at the commit, by `start`.
         proven: None,
+        parameters: Default::default(),
     };
     let context = Context {
         branch: Some(pr.head_reference.clone()),
@@ -1277,6 +1286,25 @@ async fn gitlab_push(server: &Shared, body: &[u8], delivery: Option<&Delivery>) 
     .await
 }
 
+/// Another system asks for a pipeline, with the secret of the webhooks.
+async fn system(server: &Shared, body: &[u8], delivery: Option<&Delivery>) -> Response {
+    let asked: runix_runner::protocol::Start = match serde_json::from_slice(body) {
+        Ok(asked) => asked,
+        Err(e) => {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                format!("not a pipeline to start ({{ repository, ref, parameters }}): {e}"),
+            )
+            .into_response();
+        }
+    };
+    if let Some(response) = received(server, delivery, "", None).await {
+        return response;
+    }
+    let name = delivery.map(|d| Arc::new(d.name("")));
+    crate::starts::of(server, asked, GitEvent::Webhook, name).await
+}
+
 /// A release of the forge, as GitHub, Gitea and Forgejo tell it.
 #[derive(Deserialize)]
 struct ReleaseEvent {
@@ -1601,7 +1629,7 @@ pub(crate) async fn start(
         let workflow = runix_workflow::parse(&text).map_err(|e| e.problems())?;
         Ok((text, workflow))
     });
-    let (text, workflow) = match read {
+    let (text, mut workflow) = match read {
         Ok(read) => read,
         Err(problems) => {
             return refuse(StatusCode::UNPROCESSABLE_ENTITY, problems.join("\n")).into_response();
@@ -1621,6 +1649,9 @@ pub(crate) async fn start(
     }
     if let Err(reason) = runix_workflow::starts(workflow.trigger.as_ref(), &event) {
         return answer(StatusCode::OK, serde_json::json!({ "skipped": reason }));
+    }
+    if let Err(problems) = runix_workflow::parameters::give(&mut workflow, &origin.parameters) {
+        return refuse(StatusCode::UNPROCESSABLE_ENTITY, problems.join("\n")).into_response();
     }
     // Monorepo: only the jobs whose packages the change touches (conservatively).
     let affected = match &graph {

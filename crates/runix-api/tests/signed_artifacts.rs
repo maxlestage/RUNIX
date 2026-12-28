@@ -221,6 +221,7 @@ fn only_artifacts_whose_signature_holds_are_served_and_released() {
                     tag: None,
                     event: None,
                     approve: Vec::new(),
+                    parameters: Default::default(),
                 })
                 .unwrap(),
             ),

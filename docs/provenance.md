@@ -85,7 +85,8 @@ Google Cloud Build sign without a key: they do not check this one.
   when two have the same name). The files kept by a job that failed though it was allowed
   to, and those a person attached to a release, are not there.
 - `externalParameters`: `source` (`repository`, and `ref` once verified), `workflow`
-  (`path`, `sha256`, `origin`), `event`, `approved` (the manual jobs a person approved).
+  (`path`, `sha256`, `origin`), `event`, `approved` (the manual jobs a person approved),
+  `parameters` (the values of the parameters of the workflow, when it has some).
 - `internalParameters`: `jobs` (`id`, `result`, `tools`, and `federated` for a job in which
   files of another RUNIX entered), `declared`, `replay_of` for a replay, and
   `reported_by_agent`: the fields the machine reports by itself, that the server cannot
