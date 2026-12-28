@@ -1090,11 +1090,10 @@ pub(crate) async fn tests(
     headers: HeaderMap,
     axum::extract::Query(filter): axum::extract::Query<crate::tests::Filter>,
 ) -> Response {
-    let mut inner = server.inner.lock().await;
-    if !signed_in(&server, &mut inner, &headers) {
+    if !signed_in(&server, &mut *server.inner.lock().await, &headers) {
         return to_login();
     }
-    let report = crate::tests::report(&inner, &filter, 8);
+    let report = crate::tests::report(&server, &filter, 8).await;
     let value = |v: &Option<String>| esc(v.as_deref().unwrap_or(""));
     let mut body = format!(
         "<h1>Tests</h1><p class=\"sub\">The memory of the tests of the pipelines: flaky tests passed and failed on the same commit.</p><form class=\"filters\" method=\"get\" action=\"/tests\"><label>Branch<input name=\"branch\" value=\"{}\"></label><label>Runner<input name=\"runner\" value=\"{}\"></label><label>Platform<input name=\"platform\" value=\"{}\"></label><button>Filter</button></form>",
