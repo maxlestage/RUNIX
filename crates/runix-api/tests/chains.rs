@@ -307,9 +307,15 @@ fn the_end_of_a_pipeline_starts_the_ones_that_wait_for_it() {
         "acme/alarm",
         &workflow("alarm", &after(", when: failed")),
     );
-    // What another owner does is not told to this one (`var`, as the address of a
-    // folder is read).
-    let elsewhere = PathBuf::from(format!("/var{}", base.display()));
+    // What another owner does is not told to this one: the owner of a folder is the first
+    // one of its address (`tmp` on Linux; `var` on a Mac, whose temporary folder is there).
+    let owner = |dir: &Path| dir.iter().nth(1).map(|name| name.to_owned());
+    let elsewhere = ["/var/tmp", "/tmp"]
+        .map(Path::new)
+        .into_iter()
+        .find(|dir| owner(dir) != owner(&base))
+        .unwrap()
+        .join(base.file_name().unwrap());
     let _ = std::fs::remove_dir_all(&elsewhere);
     let spy = Repo::new(
         &elsewhere,
