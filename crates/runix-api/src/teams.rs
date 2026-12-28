@@ -36,9 +36,8 @@ fn members(server: &Shared, team: &str) -> Vec<String> {
 
 /// Their web sessions end: they would keep the role the team had.
 async fn sign_out(server: &Shared, members: &[String]) {
-    let mut inner = server.inner.lock().await;
     for name in members {
-        crate::ui::end_sessions(&mut inner, name);
+        crate::ui::end_sessions(server, name).await;
     }
 }
 

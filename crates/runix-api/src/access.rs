@@ -674,7 +674,7 @@ pub(crate) async fn withdraw(
     {
         token.info.revoked_at = info.0.revoked_at;
     }
-    crate::ui::end_sessions(&mut *server.inner.lock().await, name);
+    crate::ui::end_sessions(server, name).await;
     Ok(info.0)
 }
 

@@ -27,11 +27,48 @@ const COOKIE: &str = "runix_session";
 pub(crate) struct Session {
     secret: [u8; 32],
     until: Instant,
-    /// The SHA-256 of the token it was opened with: it ends with it. None when it was
-    /// opened with an identity provider.
-    token: Option<[u8; 32]>,
+    opened: Opened,
     /// Who opened it.
     who: runix_auth::Identity,
+}
+
+/// What a session was opened with: it ends with it.
+#[derive(Clone, Copy)]
+pub(crate) enum Opened {
+    /// A token, by its SHA-256.
+    Token([u8; 32]),
+    /// An identity provider, by the SHA-256 of its settings ([`provider`]).
+    Provider([u8; 32]),
+}
+
+/// The settings of an identity provider: a server started with others (someone no longer
+/// allowed, another role) does not keep the sessions opened with those.
+pub(crate) fn provider(settings: &impl std::fmt::Debug) -> [u8; 32] {
+    hash(&format!("{settings:?}"))
+}
+
+/// The sessions the database has that this server takes.
+pub(crate) fn kept(config: &crate::Config, stored: Vec<runix_db::WebSession>) -> Vec<Session> {
+    let providers = [
+        config.oidc.as_ref().map(provider),
+        config.github.as_ref().map(provider),
+    ];
+    (stored.into_iter())
+        .filter_map(|s| {
+            let with = <[u8; 32]>::try_from(s.opened_with).ok()?;
+            Some(Session {
+                secret: s.secret.try_into().ok()?,
+                until: Instant::now() + s.left,
+                opened: match s.provider {
+                    true if providers.contains(&Some(with)) => Opened::Provider(with),
+                    true => return None,
+                    // Asked for at each request ([`session`]).
+                    false => Opened::Token(with),
+                },
+                who: s.who,
+            })
+        })
+        .collect()
 }
 
 const CSS: &str = r#":root{--bg:#06090b;--panel:#0e1418;--line:#1a252c;--fg:#e8f1f2;--muted:#93a4ae;--dim:#7a8c96;--green:#00ff9d;--teal:#19e3d2;--amber:#ffc24b;--red:#ff5468;--blue:#5aa9ff;--violet:#b48cff;--orange:#ff9d5c;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color-scheme:dark}
@@ -187,7 +224,7 @@ pub(crate) fn session(
         .sessions
         .iter()
         .position(|s| same(&s.secret, &given))?;
-    let Some(token) = &inner.sessions[at].token else {
+    let Opened::Token(token) = &inner.sessions[at].opened else {
         return Some(inner.sessions[at].who.clone());
     };
     let who = server.holder(token);
@@ -197,9 +234,14 @@ pub(crate) fn session(
     who
 }
 
-/// The sessions opened with a token that was revoked end.
-pub(crate) fn end_sessions(inner: &mut Inner, name: &str) {
-    inner.sessions.retain(|s| s.who.name != name);
+/// The sessions opened with a token that was revoked, or whose team changed, end.
+pub(crate) async fn end_sessions(server: &crate::Server, name: &str) {
+    (server.inner.lock().await.sessions).retain(|s| s.who.name != name);
+    if let Some(db) = &server.db
+        && let Err(e) = db.end_web_sessions_of(name).await
+    {
+        tracing::warn!("the web sessions of {name} are still in the database: {e}");
+    }
 }
 
 pub(crate) fn to_login() -> Response {
@@ -238,7 +280,7 @@ pub(crate) struct Login {
     token: String,
 }
 
-/// A session opened for `who` (with `token`, by its SHA-256, if it was with one), its
+/// A session opened for `who`, its
 /// cookie set on the way to the overview. Come back from an identity provider
 /// (`from_elsewhere`), on a page that goes on by itself rather than a redirection: the
 /// navigation began on another site, and the cookie (`SameSite=Strict`) is sent only from
@@ -247,7 +289,7 @@ pub(crate) async fn open_session(
     server: &Shared,
     headers: &HeaderMap,
     who: runix_auth::Identity,
-    token: Option<[u8; 32]>,
+    opened: Opened,
     from_elsewhere: bool,
 ) -> Response {
     let name = who.name.clone();
@@ -258,10 +300,24 @@ pub(crate) async fn open_session(
             "No randomness on this server.",
         );
     };
+    if let Some(db) = &server.db {
+        let (Opened::Token(with) | Opened::Provider(with)) = opened;
+        let session = runix_db::WebSession {
+            secret: hash(&value).to_vec(),
+            who: who.clone(),
+            opened_with: with.to_vec(),
+            provider: matches!(opened, Opened::Provider(_)),
+            left: SESSION,
+        };
+        // Not kept, it is open all the same: until this server stops.
+        if let Err(e) = db.save_web_session(&session).await {
+            tracing::warn!("a web session of {name} is not kept: {e}");
+        }
+    }
     server.inner.lock().await.sessions.push(Session {
         secret: hash(&value),
         until: Instant::now() + SESSION,
-        token,
+        opened,
         who,
     });
     // Secure when the server is reached over HTTPS through a proxy.
@@ -313,7 +369,14 @@ pub(crate) async fn login(
             .insert(crate::guard::Tried(hash(&form.token)));
         return refused;
     };
-    open_session(&server, &headers, who, Some(hash(&form.token)), false).await
+    open_session(
+        &server,
+        &headers,
+        who,
+        Opened::Token(hash(&form.token)),
+        false,
+    )
+    .await
 }
 
 pub(crate) async fn logout(State(server): State<Shared>, headers: HeaderMap) -> Response {
@@ -325,6 +388,11 @@ pub(crate) async fn logout(State(server): State<Shared>, headers: HeaderMap) -> 
             .await
             .sessions
             .retain(|s| !same(&s.secret, &given));
+        if let Some(db) = &server.db
+            && let Err(e) = db.end_web_session(&given).await
+        {
+            tracing::warn!("a web session that ended is still in the database: {e}");
+        }
     }
     let mut response = Redirect::to("/login").into_response();
     response.headers_mut().insert(

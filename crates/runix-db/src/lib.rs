@@ -519,6 +519,20 @@ pub fn away(error: &Error) -> bool {
     }
 }
 
+/// A session of the web interface.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebSession {
+    /// The SHA-256 of its cookie.
+    pub secret: Vec<u8>,
+    pub who: runix_auth::Identity,
+    /// The SHA-256 of the token it was opened with, or of the settings of the identity
+    /// provider.
+    pub opened_with: Vec<u8>,
+    pub provider: bool,
+    /// How long it still lasts.
+    pub left: std::time::Duration,
+}
+
 /// A repository whose Git webhook tells what happens in it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hooked {
@@ -2158,6 +2172,67 @@ impl Db {
         rows.into_iter()
             .map(|row| Ok((row.try_get("reference")?, row.try_get("hash")?)))
             .collect()
+    }
+
+    /// Keeps a session of the web interface; those whose time is up go.
+    pub async fn save_web_session(&self, session: &WebSession) -> Result<(), Error> {
+        sqlx::query("DELETE FROM web_sessions WHERE until <= now()")
+            .execute(&self.pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO web_sessions (secret, who, opened_with, provider, until)
+             VALUES ($1, $2, $3, $4, now() + $5 * interval '1 second')",
+        )
+        .bind(session.secret.as_slice())
+        .bind(Json(&session.who))
+        .bind(session.opened_with.as_slice())
+        .bind(session.provider)
+        .bind(session.left.as_secs_f64())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The sessions of the web interface that are open.
+    pub async fn web_sessions(&self) -> Result<Vec<WebSession>, Error> {
+        let rows = sqlx::query(
+            "SELECT secret, who, opened_with, provider,
+                    EXTRACT(EPOCH FROM until - now())::FLOAT8 AS remaining
+             FROM web_sessions WHERE until > now()",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                let Json(who) = row.try_get("who")?;
+                let left: f64 = row.try_get("remaining")?;
+                Ok(WebSession {
+                    secret: row.try_get("secret")?,
+                    who,
+                    opened_with: row.try_get("opened_with")?,
+                    provider: row.try_get("provider")?,
+                    left: std::time::Duration::try_from_secs_f64(left).unwrap_or_default(),
+                })
+            })
+            .collect()
+    }
+
+    /// A session of the web interface ends.
+    pub async fn end_web_session(&self, secret: &[u8]) -> Result<(), Error> {
+        sqlx::query("DELETE FROM web_sessions WHERE secret = $1")
+            .bind(secret)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The sessions of the web interface a token opened end, by its name.
+    pub async fn end_web_sessions_of(&self, name: &str) -> Result<(), Error> {
+        sqlx::query("DELETE FROM web_sessions WHERE who->>'name' = $1")
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     /// Every secret, sealed.

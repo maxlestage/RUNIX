@@ -1497,6 +1497,7 @@ async fn open_with(
             jobs.map(|j| usize::try_from(j).unwrap_or(usize::MAX)),
         );
     }
+    inner.sessions = ui::kept(&config, db.web_sessions().await?);
     let mut invited = Vec::new();
     for (info, stored) in db.invitations().await? {
         if let Ok(hash) = <[u8; 32]>::try_from(stored.as_slice()) {

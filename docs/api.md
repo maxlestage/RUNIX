@@ -4,7 +4,9 @@ The server speaks JSON over HTTP. A person or a tool sends a token of the server
 (`Authorization: Bearer TOKEN`); an agent registers with that token, then sends the
 secret the server gave it. The web interface signs in with the token, or with an
 identity provider (OpenID Connect), and keeps a session in an `HttpOnly`,
-`SameSite=Strict` cookie; it ends with the token it was opened with. On its pages, the
+`SameSite=Strict` cookie; it ends with the token it was opened with, or after 12 hours, and a server that starts
+again on its database keeps it (one opened with an identity provider, as long as the
+settings of that provider are the same). On its pages, the
 session counts first: an `Authorization` header the browser sends for a proxy in front of
 the server changes nothing.
 
