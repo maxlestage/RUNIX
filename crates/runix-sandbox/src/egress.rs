@@ -11,7 +11,9 @@
 //!
 //! An entry of a list is a host (`github.com`, an address), or `*.` and a domain for the
 //! hosts under it (`*.crates.io`: `static.crates.io`, not `crates.io`). A host in the
-//! deny-list is refused even when the allow-list names it. Each host refused is said, once.
+//! deny-list is refused even when the allow-list names it. With a port (`github.com:443`,
+//! `*.example.org:443`, `[fd00::5]:5432`), an entry names the host at that port only.
+//! Each host refused is said, once.
 //!
 //! Nor does it reach the inside: an address of a private network, of the loopback of the
 //! agent, link-local (the metadata of a cloud, `169.254.169.254`), and the like, even when
@@ -44,6 +46,8 @@ pub struct Hosts {
 pub enum Refusal {
     /// The allow-list does not name it.
     NotAllowed,
+    /// The allow-list names it, at other ports than this one.
+    Port(u16),
     /// The deny-list names it.
     Denied,
     /// It is inside (this address), and the agent does not let its jobs reach it.
@@ -99,6 +103,22 @@ fn normal(host: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// What an entry of a list names: a host, and its port when it says one.
+fn entry(text: &str) -> (String, Option<u16>) {
+    let text = text.trim();
+    // An address of IPv6 is written in brackets when it has a port.
+    let split = match text.rsplit_once(':') {
+        Some((host, port)) if host.ends_with(']') || !host.contains(':') => {
+            port.parse().ok().map(|port| (host, port))
+        }
+        _ => None,
+    };
+    match split {
+        Some((host, port)) => (normal(host), Some(port)),
+        None => (normal(text), None),
+    }
+}
+
 /// Whether `pattern` names `host` (both normal).
 fn names(pattern: &str, host: &str) -> bool {
     match pattern.strip_prefix("*.") {
@@ -110,15 +130,26 @@ fn names(pattern: &str, host: &str) -> bool {
 }
 
 impl Hosts {
-    /// Whether the job may reach `host`, and if not, why.
-    pub fn check(&self, host: &str) -> Result<(), Refusal> {
+    /// Whether the job may reach `host` at `port`, and if not, why.
+    pub fn check(&self, host: &str, port: u16) -> Result<(), Refusal> {
         let host = normal(host);
-        if self.deny.iter().any(|p| names(&normal(p), &host)) {
+        // The ports of the entries of a list that name it.
+        let ports = |list: &[String]| -> Vec<Option<u16>> {
+            (list.iter().map(|p| entry(p)))
+                .filter(|(pattern, _)| names(pattern, &host))
+                .map(|(_, port)| port)
+                .collect()
+        };
+        let named = |ports: &[Option<u16>]| ports.iter().any(|p| p.is_none_or(|p| p == port));
+        let allowed = ports(&self.allow);
+        if named(&ports(&self.deny)) {
             Err(Refusal::Denied)
-        } else if self.allow.iter().any(|p| names(&normal(p), &host)) {
+        } else if named(&allowed) {
             Ok(())
-        } else {
+        } else if allowed.is_empty() {
             Err(Refusal::NotAllowed)
+        } else {
+            Err(Refusal::Port(port))
         }
     }
 
@@ -249,6 +280,9 @@ impl Proxy {
                 Refusal::NotAllowed => {
                     format!("sandbox: network: {host} refused (not in its allow-list)")
                 }
+                Refusal::Port(port) => format!(
+                    "sandbox: network: {host}:{port} refused (its allow-list names other ports of it)"
+                ),
                 Refusal::Denied => format!("sandbox: network: {host} refused (in its deny-list)"),
                 Refusal::Internal(ip) => {
                     format!("sandbox: network: {host} refused (an address inside, {ip})")
@@ -560,8 +594,14 @@ fn refuse(
     why: Refusal,
 ) -> io::Result<()> {
     let host = normal(host);
+    // One line a host, and one for each port refused of a host otherwise allowed.
+    let same = |a: Refusal, b: Refusal| match (a, b) {
+        (Refusal::Port(a), Refusal::Port(b)) => a == b,
+        (Refusal::Port(_), _) | (_, Refusal::Port(_)) => false,
+        _ => true,
+    };
     if let Ok(mut r) = refused.lock()
-        && !r.iter().any(|(h, _)| *h == host)
+        && !r.iter().any(|(h, w)| *h == host && same(*w, why))
     {
         r.push((host.clone(), why));
     }
@@ -569,6 +609,9 @@ fn refuse(
         Refusal::NotAllowed => {
             format!("RUNIX: {host} is not in the allow-list of this job (network: restricted)\n")
         }
+        Refusal::Port(port) => format!(
+            "RUNIX: the port {port} of {host} is not in the allow-list of this job, which names others of it (network: restricted)\n"
+        ),
         Refusal::Denied => {
             format!("RUNIX: {host} is in the deny-list of this job (network: restricted)\n")
         }
@@ -616,7 +659,7 @@ fn serve_one(
             "RUNIX: no host in the request\n",
         );
     };
-    if let Err(why) = hosts.check(&host) {
+    if let Err(why) = hosts.check(&host, port) {
         return refuse(&mut client, refused, &host, why);
     }
     let direct = if connect_method {
@@ -877,24 +920,56 @@ mod tests {
             &["github.com", "*.crates.io", "10.0.0.7"],
             &["gist.github.com"],
         );
-        assert_eq!(h.check("github.com"), Ok(()));
-        assert_eq!(h.check("GitHub.com."), Ok(()));
-        assert_eq!(h.check("static.crates.io"), Ok(()));
-        assert_eq!(h.check("a.b.crates.io"), Ok(()));
-        assert_eq!(h.check("10.0.0.7"), Ok(()));
-        assert_eq!(h.check("crates.io"), Err(Refusal::NotAllowed));
-        assert_eq!(h.check("evilcrates.io"), Err(Refusal::NotAllowed));
-        assert_eq!(h.check("api.github.com"), Err(Refusal::NotAllowed));
-        assert_eq!(h.check("github.com.evil.example"), Err(Refusal::NotAllowed));
-
-        let h = hosts(&["*.github.com"], &["gist.github.com"]);
-        assert_eq!(h.check("api.github.com"), Ok(()));
-        assert_eq!(h.check("gist.github.com"), Err(Refusal::Denied));
-        assert_eq!(h.describe(), "*.github.com (not gist.github.com)");
+        assert_eq!(h.check("github.com", 443), Ok(()));
+        assert_eq!(h.check("GitHub.com.", 443), Ok(()));
+        assert_eq!(h.check("static.crates.io", 443), Ok(()));
+        assert_eq!(h.check("a.b.crates.io", 443), Ok(()));
+        assert_eq!(h.check("10.0.0.7", 443), Ok(()));
+        assert_eq!(h.check("crates.io", 443), Err(Refusal::NotAllowed));
+        assert_eq!(h.check("evilcrates.io", 443), Err(Refusal::NotAllowed));
+        assert_eq!(h.check("api.github.com", 443), Err(Refusal::NotAllowed));
         assert_eq!(
-            hosts(&[], &[]).check("github.com"),
+            h.check("github.com.evil.example", 443),
             Err(Refusal::NotAllowed)
         );
+
+        let h = hosts(&["*.github.com"], &["gist.github.com"]);
+        assert_eq!(h.check("api.github.com", 443), Ok(()));
+        assert_eq!(h.check("gist.github.com", 443), Err(Refusal::Denied));
+        assert_eq!(h.describe(), "*.github.com (not gist.github.com)");
+        assert_eq!(
+            hosts(&[], &[]).check("github.com", 443),
+            Err(Refusal::NotAllowed)
+        );
+    }
+
+    #[test]
+    fn an_entry_may_name_one_port_only() {
+        let h = hosts(
+            &[
+                "github.com:443",
+                "*.example.org:8443",
+                "api.example.org",
+                "[2001:db8::7]:5432",
+                "2001:db8::8",
+                "192.0.2.7:22",
+            ],
+            &["old.example.org:8443", "api.example.org:25"],
+        );
+        assert_eq!(h.check("GitHub.com", 443), Ok(()));
+        assert_eq!(h.check("github.com", 22), Err(Refusal::Port(22)));
+        assert_eq!(h.check("a.example.org", 8443), Ok(()));
+        assert_eq!(h.check("a.example.org", 443), Err(Refusal::Port(443)));
+        assert_eq!(h.check("old.example.org", 8443), Err(Refusal::Denied));
+        // Any port but the one denied.
+        assert_eq!(h.check("api.example.org", 80), Ok(()));
+        assert_eq!(h.check("api.example.org", 25), Err(Refusal::Denied));
+        assert_eq!(h.check("2001:db8::7", 5432), Ok(()));
+        assert_eq!(h.check("2001:db8::7", 80), Err(Refusal::Port(80)));
+        assert_eq!(h.check("2001:db8::8", 80), Ok(()));
+        assert_eq!(h.check("192.0.2.7", 22), Ok(()));
+        assert_eq!(h.check("192.0.2.7", 23), Err(Refusal::Port(23)));
+        assert_eq!(h.check("example.com", 443), Err(Refusal::NotAllowed));
     }
 
     #[test]

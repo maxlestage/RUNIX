@@ -512,7 +512,7 @@ fn only_the_hosts_it_may_reach_through_its_proxy() {
             no_network: true,
             hosts: Some(runix_sandbox::egress::Hosts {
                 allow: vec![
-                    address.clone(),
+                    format!("{address}:{port}"),
                     "github.com".into(),
                     "localhost".into(),
                     "169.254.169.254".into(),
@@ -535,7 +535,7 @@ fn only_the_hosts_it_may_reach_through_its_proxy() {
     }
     assert!(
         report.contains(&format!(
-            "network only through its proxy, to {address}, github.com, localhost, 169.254.169.254 (not gist.github.com); inside, only {address} ({})",
+            "network only through its proxy, to {address}:{port}, github.com, localhost, 169.254.169.254 (not gist.github.com); inside, only {address} ({})",
             FENCE.1
         )),
         "{report}"
@@ -569,6 +569,19 @@ fn only_the_hosts_it_may_reach_through_its_proxy() {
         &format!("curl -sS --max-time 5 --noproxy '*' {url}"),
     );
     assert_ne!(code, Some(0));
+    // Another port of it is refused.
+    let (code, body, _) = run_fenced(
+        &sandbox,
+        &format!("curl -s --max-time 20 -w ' %{{http_code}}' http://{address}:81/"),
+    );
+    assert_eq!(code, Some(0));
+    assert!(
+        body.ends_with(" 403")
+            && body.contains(&format!(
+                "the port 81 of {address} is not in the allow-list"
+            )),
+        "{body}"
+    );
     // Another host is refused, in plain HTTP and in a tunnel; a denied one too.
     let (code, body, _) = run_fenced(
         &sandbox,
@@ -614,6 +627,9 @@ fn only_the_hosts_it_may_reach_through_its_proxy() {
     assert_eq!(
         said,
         [
+            &format!(
+                "sandbox: network: {address}:81 refused (its allow-list names other ports of it)"
+            ),
             "sandbox: network: example.com refused (not in its allow-list)",
             "sandbox: network: example.org refused (not in its allow-list)",
             "sandbox: network: gist.github.com refused (in its deny-list)",

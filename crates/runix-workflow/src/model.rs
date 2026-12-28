@@ -617,7 +617,8 @@ pub struct Resources {
 
 /// The hosts a job whose network is `restricted` may reach (`allow`), and those it may
 /// not even so (`deny`): each a host (`github.com`), an address, or `*.` and a domain
-/// (`*.crates.io`, the hosts under it).
+/// (`*.crates.io`, the hosts under it), and `:` and a port for that one only
+/// (`github.com:443`, `[2001:db8::7]:5432`).
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hosts {
@@ -629,11 +630,26 @@ pub struct Hosts {
 
 impl Hosts {
     /// Whether `pattern` is what a list may hold: a host, an address, or `*.` and a
-    /// domain.
+    /// domain, with a port or without.
     pub fn valid(pattern: &str) -> Result<(), String> {
-        let host = pattern.strip_prefix("*.").unwrap_or(pattern);
-        if host.parse::<std::net::IpAddr>().is_ok() {
-            return if host.len() == pattern.len() {
+        let bare = pattern.parse::<std::net::Ipv6Addr>().is_ok();
+        let named = match pattern.rsplit_once(':') {
+            Some((named, port)) if !bare => {
+                if !matches!(port.parse::<u16>(), Ok(1..)) || port.starts_with('+') {
+                    return Err(format!(
+                        "`{pattern}`: a port is a number from 1 to 65535 (`github.com:443`), and an address of IPv6 is in brackets before it (`[2001:db8::7]:443`)"
+                    ));
+                }
+                match named.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
+                    Some(v6) if v6.parse::<std::net::Ipv6Addr>().is_ok() => return Ok(()),
+                    _ => named,
+                }
+            }
+            _ => pattern,
+        };
+        let host = named.strip_prefix("*.").unwrap_or(named);
+        if host.parse::<std::net::Ipv4Addr>().is_ok() || bare {
+            return if host.len() == named.len() {
                 Ok(())
             } else {
                 Err(format!("`{pattern}`: an address has no hosts under it"))
@@ -648,7 +664,7 @@ impl Hosts {
         };
         if host.is_empty() || host.len() > 253 || !host.split('.').all(label) {
             return Err(format!(
-                "`{pattern}` is not a host (`github.com`), an address, nor `*.` and a domain (`*.crates.io`)"
+                "`{pattern}` is not a host (`github.com`), an address, nor `*.` and a domain (`*.crates.io`), with a port or without"
             ));
         }
         Ok(())

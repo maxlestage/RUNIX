@@ -929,15 +929,16 @@ jobs:
     resources:
       network: restricted
       hosts:
-        allow: [github.com, "*.crates.io", 10.0.0.7]
+        allow: [github.com, "*.crates.io:443", 10.0.0.7]
         deny: [gist.github.com]
     steps:
       - run: cargo fetch
 ```
 
 An entry is a host, an address, or `*.` and a domain for the hosts under it
-(`*.crates.io` names `static.crates.io`, not `crates.io`). A host in `deny` is refused
-even when `allow` names it. Without `allow`, `restricted` is no network at all.
+(`*.crates.io` names `static.crates.io`, not `crates.io`). With a port, it names that one
+only: `github.com:443`, `[2001:db8::7]:5432`; without, every port. A host in `deny` is
+refused even when `allow` names it (with a port, at that one only). Without `allow`, `restricted` is no network at all.
 
 A job with `network: none` or `restricted` cannot have [`services`](#services): they are
 reached through a network, and its own is cut. Such a workflow is refused when it is
@@ -958,6 +959,7 @@ name that resolves elsewhere a moment later does not get round it. Through the a
 own proxy, which resolves the names again, a name that resolves here only inside is
 refused, and one that does not resolve here is left to that proxy. A host refused answers `403`, and the log of the job says it once
 (`sandbox: network: example.com refused (not in its allow-list)`,
+`sandbox: network: github.com:22 refused (its allow-list names other ports of it)`,
 `sandbox: network: 169.254.169.254 refused (an address inside, 169.254.169.254)`). A program that does
 not use the proxy reaches nothing. When the agent itself goes through a proxy
 (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` in its environment), what the job may reach goes

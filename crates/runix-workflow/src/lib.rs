@@ -1165,6 +1165,38 @@ mod services {
     }
 
     #[test]
+    fn a_host_may_be_named_with_its_port() {
+        use crate::model::Hosts;
+        for good in [
+            "github.com",
+            "github.com:443",
+            "*.crates.io:443",
+            "10.0.0.7:5432",
+            "2001:db8::7",
+            "[2001:db8::7]:5432",
+        ] {
+            assert_eq!(Hosts::valid(good), Ok(()), "{good}");
+        }
+        for (bad, why) in [
+            ("github.com:", "a port is"),
+            ("github.com:0", "a port is"),
+            ("github.com:+80", "a port is"),
+            ("github.com:65536", "a port is"),
+            ("github.com:https", "a port is"),
+            ("https://github.com", "a port is"),
+            (":443", "is not a host"),
+            ("a:b:443", "is not a host"),
+            ("2001:db8::zz:443", "is not a host"),
+            ("[github.com]:443", "is not a host"),
+            ("*.10.0.0.7:22", "no hosts under it"),
+            ("*.2001:db8::7", "is not a host"),
+        ] {
+            let said = Hosts::valid(bad).unwrap_err();
+            assert!(said.contains(why), "{bad}: {said}");
+        }
+    }
+
+    #[test]
     fn a_job_cut_from_the_network_has_no_services() {
         let said = "job `test`: services: a job with `network: ";
         for container in ["", "    container: alpine:3\n"] {
