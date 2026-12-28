@@ -95,6 +95,7 @@ mod turns;
 mod ui;
 mod upkeep;
 mod waits;
+mod writepage;
 
 pub use cluster::{Node, node};
 pub use forge::Forge;
@@ -2027,6 +2028,7 @@ fn routes(server: Server) -> Router {
         .route("/pipelines/{pipeline}/replay", post(ui::replay))
         .route("/tests", get(ui::tests))
         .route("/start", get(startpage::form).post(startpage::start))
+        .route("/write", get(writepage::form).post(writepage::write))
         .route("/analytics", get(ui::analytics))
         .route(protocol::ADVICE, get(advice::list))
         .route("/advice", get(advice::page))

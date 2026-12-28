@@ -685,6 +685,10 @@ fn the_pages_ask_the_assistant_and_escape_what_it_says() {
         assert!(html.contains("Written by local-model, a model"), "{html}");
     }
 
+    // This one may not write workflows: no link leads there, and the page says so.
+    assert!(!get("/").contains("/write"));
+    assert!(get("/write").contains("--assistant-about workflows"));
+
     // A server without an assistant has no such button.
     let server = start("no-button", None);
     let id = failed_pipeline(&server);
@@ -697,6 +701,68 @@ fn the_pages_ask_the_assistant_and_escape_what_it_says() {
     let request = request.header("Cookie", cookie.split(';').next().unwrap());
     let html = request.call().unwrap().body_mut().read_to_string().unwrap();
     assert!(!html.contains("assistant"), "{html}");
+}
+
+#[test]
+fn the_page_writes_a_workflow_then_changes_it() {
+    const FIRST: &str =
+        "jobs:\n  test:\n    runner: linux\n    steps: [checkout, { run: make test }]\n";
+    const SECOND: &str = "jobs:\n  \"a<b\":\n    runner: linux\n    steps: [checkout]\n";
+    let (url, received) = model_saying(&[FIRST, "no idea", "no idea", "no idea", SECOND]);
+    let server = start(
+        "write-page",
+        about(url, &[runix_api::AssistantAbout::Workflows]),
+    );
+    let browser: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .build()
+        .into();
+    let signed = browser
+        .post(format!("{server}/login"))
+        .send_form([("token", TOKEN)])
+        .unwrap();
+    let cookie = signed.headers()["set-cookie"].to_str().unwrap();
+    let cookie = cookie.split(';').next().unwrap().to_owned();
+    let page = format!("{server}/write");
+    let mut home = browser
+        .get(format!("{server}/"))
+        .header("Cookie", &cookie)
+        .call()
+        .unwrap();
+    let home = home.body_mut().read_to_string().unwrap();
+    assert!(home.contains("href=\"/write\""), "{home}");
+    let ask = |wish: &str, workflow: &str| {
+        let mut r = browser
+            .post(&page)
+            .header("Cookie", &cookie)
+            .send_form([("wish", wish), ("workflow", workflow)])
+            .unwrap();
+        let html = r.body_mut().read_to_string().unwrap();
+        (r.status().as_u16(), html)
+    };
+    let (code, html) = ask("run make test", "");
+    assert_eq!(code, 200, "{html}");
+    assert!(html.contains("{ run: make test }]\n</textarea>"), "{html}");
+    assert!(html.contains("on linux · 2 steps"), "{html}");
+
+    // None RUNIX reads: said, and what was written in the page is still there.
+    let (code, html) = ask("add <b>", "jobs: {}\r\n# mine\r\n");
+    assert_eq!(code, 502, "{html}");
+    assert!(html.contains("role=\"alert\""), "{html}");
+    assert!(html.contains("add &lt;b&gt;</textarea>"), "{html}");
+    assert!(html.contains("# mine"), "{html}");
+    assert!(
+        last_question(&received).contains("jobs: {}\n# mine\n"),
+        "without the carriage returns of the browser"
+    );
+    let (_, html) = ask("rename it", FIRST);
+    assert!(html.contains("a&lt;b") && !html.contains("a<b"), "{html}");
+    let signed_out = browser
+        .post(&page)
+        .send_form([("wish", "test"), ("workflow", "")])
+        .unwrap();
+    assert_eq!(signed_out.status().as_u16(), 303);
 }
 
 /// Against a real model server, when one is given.

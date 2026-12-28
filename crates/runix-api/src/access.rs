@@ -151,6 +151,7 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
         | "/pipelines/{pipeline}/jobs/{job}/explain"
         | "/pipelines/{pipeline}/summary"
         | "/releases/{version}/summary"
+        | "/write"
         | protocol::WRITE => Run,
         protocol::PIPELINES
         | protocol::START
@@ -387,7 +388,7 @@ async fn beyond(
         | protocol::CACHES => true,
         "/api/v1/secrets/{name}" | "/api/v1/projects/{*name}" => true,
         // A workflow written from their own words.
-        protocol::WRITE => true,
+        protocol::WRITE | "/write" => true,
         // The analytics count the pipelines of its projects only.
         // The events of the pipelines of its projects only; their artifacts too.
         protocol::WHOAMI

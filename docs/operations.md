@@ -1655,6 +1655,9 @@ runix pipeline write "test on stable and beta, then keep the binary" --server ht
 runix pipeline write "add a job that checks the format" --from .runix/pipeline.yml --server https://ci.example.org
 ```
 
+"Write a workflow", in the web interface, does the same without a terminal: what it wrote
+is there to be copied, or changed again.
+
 Without an assistant the server says so (404), a subject left out of its policy is refused
 (403), and an assistant that refuses or does not answer is reported (502). A summary is
 what a model says: it may be wrong, and what RUNIX decides never depends on it.

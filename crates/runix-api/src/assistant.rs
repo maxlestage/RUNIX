@@ -278,7 +278,7 @@ fn answered(text: &str) -> &str {
 }
 
 /// The assistant of the server, when it has one that may be asked about this.
-fn allowed(server: &Shared, about: About) -> Result<Assistant, Refusal> {
+pub(crate) fn allowed(server: &Shared, about: About) -> Result<Assistant, Refusal> {
     let Some(assistant) = server.config.policy.assistant.clone() else {
         return Err(refuse(
             StatusCode::NOT_FOUND,
@@ -694,7 +694,7 @@ pub(crate) async fn workflow(
     answer(written(&server, &wish).await)
 }
 
-async fn written(server: &Shared, wish: &Wish) -> Result<Written, Refusal> {
+pub(crate) async fn written(server: &Shared, wish: &Wish) -> Result<Written, Refusal> {
     let assistant = allowed(server, About::Workflows)?;
     let wanted = wish.wish.trim();
     if wanted.is_empty() || wanted.len() > WISH {
