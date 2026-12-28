@@ -14,6 +14,8 @@
 //!   publishes to it and `mvn` resolves dependencies from it.
 //! - A **RubyGems repository**: `gem push` publishes to it, `gem install` reads its
 //!   compact index and installs from it.
+//! - A **NuGet feed** (the protocol V3): `dotnet nuget push` publishes to it, `dotnet`
+//!   restores, searches and installs tools from it.
 //! - **Generic packages**: any file under a package and a version, put and fetched with
 //!   plain HTTP.
 
@@ -21,6 +23,7 @@ pub mod cargo;
 pub mod generic;
 pub mod maven;
 pub mod npm;
+pub mod nuget;
 pub mod oci;
 pub mod pypi;
 pub mod rubygems;

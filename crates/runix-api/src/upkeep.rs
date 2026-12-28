@@ -228,6 +228,14 @@ pub(crate) fn used(server: &Server) -> BTreeMap<String, Used> {
                 format!("gem {}", g.full_name()),
             ));
         }
+        for p in &inner.nuget {
+            packages.push((
+                crate::nuget::file_path(&p.file_name()),
+                sha256(&p.sha256),
+                Some(p.size),
+                format!("nuget {} {}", p.id, p.version),
+            ));
+        }
         let mut metadata = HashSet::new();
         for f in inner.maven.values() {
             let kept = crate::maven::file_path(&f.path);

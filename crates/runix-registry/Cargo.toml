@@ -4,12 +4,13 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 publish = false
-description = "The package registries of RUNIX: a Cargo registry (sparse index, publish, download, yank, search), a container registry (OCI Distribution), an npm registry, a Python package index, a Maven repository and a RubyGems repository, each checked against its official clients, and generic packages."
+description = "The package registries of RUNIX: a Cargo registry (sparse index, publish, download, yank, search), a container registry (OCI Distribution), an npm registry, a Python package index, a Maven repository, a RubyGems repository and a NuGet feed, each checked against its official clients, and generic packages."
 repository = "https://github.com/maxlestage/RUNIX"
 
 [dependencies]
 base64 = "0.23"
 flate2 = "1.1"
+quick-xml = "0.42"
 semver = "1.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

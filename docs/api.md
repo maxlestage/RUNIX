@@ -36,7 +36,7 @@ setting and removing secrets, `secrets`; registering an agent, `runners` or the 
 job and typing in its shell, `debug`; anything else
 that changes something (the tokens, the faults of the lab, collecting artifacts),
 `admin`. Publishing, yanking and unyanking a crate, publishing an npm package or
-changing its dist-tags, uploading a Python distribution, pushing a gem, deploying to the Maven repository, putting a file of a generic package, attaching a file to the draft of a release, and pushing or deleting an image, need `release`. The web interface is held to the role of the token it was signed in with.
+changing its dist-tags, uploading a Python distribution, pushing a gem, pushing a NuGet package (or hiding one), deploying to the Maven repository, putting a file of a generic package, attaching a file to the draft of a release, and pushing or deleting an image, need `release`. The web interface is held to the role of the token it was signed in with.
 
 Every request of the API that changes something (`POST`, `PUT`, `PATCH`, `DELETE`, with
 a token) takes an `Idempotency-Key` header, 1 to 255 visible ASCII characters: the same
@@ -295,6 +295,15 @@ server and the certificate of the client from `RUNIX_TLS_CA`, `RUNIX_TLS_CERT` a
 | `GET` | `/registry/rubygems/quick/Marshal.4.8/{file}` | token (raw, or Basic with any user) | `NAME-VERSION.gemspec.rz`: the specification of a version, marshalled and deflated, as `gem install` reads it |
 | `GET` | `/registry/rubygems/gems/{file}` | token (raw, or Basic with any user) | `NAME-VERSION.gem`, with `X-Checksum-Sha256` |
 | `POST` | `/registry/rubygems/api/v1/gems` | token (raw, as `gem push` sends its API key) | `gem push`: the body is the gem, read from its specification (`metadata.gz`); a version is never replaced (409) |
+| `GET` | `/registry/nuget/index.json` | anyone | The service index of the NuGet feed (V3): where each of its parts is, and nothing else |
+| `GET` | `/registry/nuget/v3-flatcontainer/{id}/index.json` | token (Basic with any user, or `X-NuGet-ApiKey`) | The versions of a package, those hidden too, as `dotnet restore` reads them |
+| `GET` | `/registry/nuget/v3-flatcontainer/{id}/{version}/{file}` | token (Basic with any user, or `X-NuGet-ApiKey`) | `ID.VERSION.nupkg`, with `X-Checksum-Sha256`, or `ID.nuspec` |
+| `GET` | `/registry/nuget/registration/{id}/{file}` | token (Basic with any user, or `X-NuGet-ApiKey`) | What is known of the versions of a package (`index.json`), or of one (`VERSION.json`): its dependencies, whether it is listed |
+| `GET` | `/registry/nuget/query` | token (Basic with any user, or `X-NuGet-ApiKey`) | The packages that have the words of `?q=` in their name, their description or their tags (`skip`, `take`, `prerelease`, `packageType`) |
+| `GET` | `/registry/nuget/autocomplete` | token (Basic with any user, or `X-NuGet-ApiKey`) | The names that `?q=` completes, or the versions of `?id=` |
+| `PUT` | `/registry/nuget/package/` | token (`X-NuGet-ApiKey`, `release`) | `dotnet nuget push`: a form that holds the package, read from its `.nuspec`; a version is never replaced (409) |
+| `DELETE` | `/registry/nuget/package/{id}/{version}` | token (`X-NuGet-ApiKey`, `release`) | `dotnet nuget delete`: hidden from the searches, still there for whoever has its version |
+| `POST` | `/registry/nuget/package/{id}/{version}` | token (`X-NuGet-ApiKey`, `release`) | Shown again |
 | `GET` | `/v2/` | token | The container registry (OCI Distribution): 200 with a token; 401 with `WWW-Authenticate: Basic` without one, so that `docker login` sends it |
 | `GET` | `/v2/{*rest}` | token | `NAME/manifests/REFERENCE` (a tag or a digest; also `HEAD`), `NAME/blobs/DIGEST` (also `HEAD`), `NAME/tags/list` (`?n=&last=`), `_catalog`, `NAME/blobs/uploads/ID` (how much of an upload arrived) |
 | `POST` | `/v2/{*rest}` | token | `NAME/blobs/uploads/`: an upload starts (202 and where to send it); with `?digest=`, the whole blob in one request; with `?mount=&from=`, a blob kept already |

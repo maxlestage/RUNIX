@@ -51,6 +51,7 @@ mod maven;
 mod missed;
 mod notify;
 mod npm;
+mod nuget;
 mod observe;
 mod oci;
 mod oidc;
@@ -1156,6 +1157,8 @@ struct Inner {
     maven: maven::Files,
     /// The gems of the RubyGems repository, the oldest first.
     gems: Vec<runix_registry::rubygems::Stored>,
+    /// The packages of the NuGet feed, the oldest first.
+    nuget: Vec<runix_registry::nuget::Stored>,
     /// How long the jobs took when they passed, machine by machine.
     history: runix_scheduler::History,
     /// The shared cache: the last result of each job that keeps a cache, by repository,
@@ -1418,6 +1421,7 @@ async fn open_with(
     inner.pypi = db.pypi_files().await?;
     inner.generic = db.generic_files().await?;
     inner.gems = db.gems().await?;
+    inner.nuget = db.nuget_packages().await?;
     for run in db.durations().await? {
         inner.history.record(
             runix_scheduler::JobKey {
@@ -2134,6 +2138,31 @@ fn routes(server: Server) -> Router {
                 runix_registry::rubygems::MAX_FILE as usize,
             )),
         )
+        .route("/registry/nuget/index.json", get(nuget::index))
+        .route(
+            "/registry/nuget/v3-flatcontainer/{id}/index.json",
+            get(nuget::versions),
+        )
+        .route(
+            "/registry/nuget/v3-flatcontainer/{id}/{version}/{file}",
+            get(nuget::content),
+        )
+        .route(
+            "/registry/nuget/registration/{id}/{file}",
+            get(nuget::registration),
+        )
+        .route("/registry/nuget/query", get(nuget::search))
+        .route("/registry/nuget/autocomplete", get(nuget::complete))
+        .route(
+            "/registry/nuget/package/",
+            axum::routing::put(nuget::push).layer(axum::extract::DefaultBodyLimit::max(
+                runix_registry::nuget::MAX_FILE + 1024 * 1024,
+            )),
+        )
+        .route(
+            "/registry/nuget/package/{id}/{version}",
+            axum::routing::delete(nuget::listed).post(nuget::listed),
+        )
         .route("/registry/pypi/simple/", get(pypi::index))
         .route("/registry/pypi/simple/{project}/", get(pypi::project))
         .route("/registry/pypi/files/{filename}", get(pypi::file))
@@ -2282,6 +2311,10 @@ fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
 /// to a container registry (whatever the user name).
 fn bearer(headers: &HeaderMap) -> Option<std::borrow::Cow<'_, str>> {
     use base64::Engine;
+    // `dotnet nuget push` sends its API key, and what it reads the source with beside it.
+    if let Some(key) = headers.get("x-nuget-apikey") {
+        return key.to_str().ok().map(Into::into);
+    }
     let value = headers.get("authorization")?.to_str().ok()?;
     if let Some(token) = value.strip_prefix("Bearer ") {
         return Some(token.into());

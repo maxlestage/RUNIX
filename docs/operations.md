@@ -1077,7 +1077,7 @@ runix server --bucket https://s3.eu-west-3.amazonaws.com/runix-artifacts --bucke
 ```
 
 With `--bucket`, every artifact file, every deliverable of a release and every file of
-the registries (Cargo, npm, Python, RubyGems, Maven, generic, containers) is also kept in a
+the registries (Cargo, npm, Python, RubyGems, NuGet, Maven, generic, containers) is also kept in a
 bucket of an S3-compatible object store (Amazon S3, RustFS, SeaweedFS, MinIO, Ceph,
 Garage…), addressed by path (`https://HOST[:PORT][/PREFIX]/BUCKET`), its requests signed
 with AWS Signature V4. The server checks at start that the bucket exists and that the
@@ -1176,10 +1176,10 @@ and what uses it, until a sound copy is found again (put back by hand in `--data
 replica that comes back: it is looked for every ten minutes) or nothing uses it any more.
 
 The packages of those registries are kept as `registry/cargo/NAME/VERSION.crate`,
-`registry/npm/NAME/FILE.tgz`, `registry/pypi/FILE` and `registry/rubygems/FILE.gem`: a
+`registry/npm/NAME/FILE.tgz`, `registry/pypi/FILE`, `registry/rubygems/FILE.gem` and `registry/nuget/FILE.nupkg`: a
 package missing from `--data/registry`, or that no longer has there the digest recorded
 when it was published (the checksum of the Cargo index, the npm integrity, the SHA-256 of
-a Python file or a gem), is fetched again from the bucket or a replica of it, and refused
+a Python file, a gem or a NuGet package), is fetched again from the bucket or a replica of it, and refused
 when no copy there has it either. The files of the Maven and generic registries
 (`registry/maven/PATH`, `registry/generic/PACKAGE/VERSION/FILE`), served as a stream,
 are checked against their SHA-256 the first time they are served and whenever their size
@@ -1229,7 +1229,7 @@ runix status --server http://127.0.0.1:7878
   `runix_queue_oldest_wait_seconds`); the cache (`runix_cache_jobs` by result: reused
   on its machine, reused from another machine through the shared cache, or missed;
   `runix_cache_saved_seconds`, `runix_cache_shared_entries`); what each registry holds
-  (`runix_registry_entries`: cargo, maven, npm, oci, pypi, rubygems, generic); the
+  (`runix_registry_entries`: cargo, maven, npm, oci, pypi, rubygems, nuget, generic); the
   deliveries of the forges by forge and answer (`runix_webhook_deliveries_total`); with
   `--bucket`, the requests to the bucket by operation and result and the bytes exchanged
   with it (`runix_object_storage_requests_total`, `runix_object_storage_bytes_total`), by
@@ -1912,6 +1912,40 @@ gem install app --clear-sources --source "https://token:$RUNIX_TOKEN@ci.example.
 
 In a `Gemfile`, `source "https://ci.example.org/registry/rubygems/"`, with the token given
 to Bundler by host: `bundle config set --global ci.example.org token:TOKEN`.
+
+## NuGet feed
+
+The server is a NuGet feed (the protocol V3), checked by the tests with the official client:
+`dotnet nuget push` publishes; `dotnet add package`, `dotnet restore`, `dotnet package
+search` and `dotnet tool install` read it. The token is the API key of the push, and the
+password of the source, with any user. Pushing needs `release`. A package is read from its
+`.nuspec`; a version is never replaced. `dotnet nuget delete` hides a version from the
+searches, as on nuget.org: whoever has asked for that version still gets it. The packages
+are kept in `DATA/registry/nuget` (and in the backups), what is known of them in PostgreSQL
+when there is one.
+
+In the `nuget.config` of the project, without any token:
+
+```xml
+<configuration>
+  <packageSources>
+    <add key="runix" value="https://ci.example.org/registry/nuget/index.json" />
+  </packageSources>
+  <packageSourceCredentials>
+    <runix>
+      <add key="Username" value="token" />
+      <add key="ClearTextPassword" value="%RUNIX_TOKEN%" />
+    </runix>
+  </packageSourceCredentials>
+</configuration>
+```
+
+```sh
+dotnet nuget push app.1.0.0.nupkg --source runix --api-key "$RUNIX_TOKEN"
+dotnet add package App
+```
+
+A server reached without TLS needs `allowInsecureConnections="true"` on its source.
 
 ## Maven repository
 

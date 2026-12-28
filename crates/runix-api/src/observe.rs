@@ -224,7 +224,7 @@ fn cache_count(inner: &crate::Inner) -> CacheCount {
 }
 
 /// The packages, images and files of each registry.
-fn registries(inner: &crate::Inner) -> [(&'static str, usize); 7] {
+fn registries(inner: &crate::Inner) -> [(&'static str, usize); 8] {
     [
         ("cargo", inner.crates.len()),
         ("maven", inner.maven.len()),
@@ -232,6 +232,7 @@ fn registries(inner: &crate::Inner) -> [(&'static str, usize); 7] {
         ("oci", inner.images.len()),
         ("pypi", inner.pypi.len()),
         ("rubygems", inner.gems.len()),
+        ("nuget", inner.nuget.len()),
         ("generic", inner.generic.len()),
     ]
 }
@@ -711,7 +712,7 @@ pub(crate) async fn measured(server: &crate::Server) -> String {
             &mut out,
             "runix_registry_entries",
             "gauge",
-            "What each registry holds: crates, Maven files, npm packages, images, Python files, gems, generic files.",
+            "What each registry holds: crates, Maven files, npm packages, images, Python files, gems, NuGet packages, generic files.",
         );
         for (registry, n) in registries(&inner) {
             let _ = writeln!(out, "runix_registry_entries{{registry=\"{registry}\"}} {n}");

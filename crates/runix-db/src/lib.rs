@@ -1283,7 +1283,30 @@ impl Db {
             .collect()
     }
 
-    /// Keeps a file of the Maven repository (its metadata replaced).
+    /// Keeps a pushed NuGet package, or whether it is shown.
+    pub async fn save_nuget(&self, package: &runix_registry::nuget::Stored) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO nuget (file, name, body) VALUES ($1, $2, $3)
+             ON CONFLICT (file) DO UPDATE SET body = excluded.body",
+        )
+        .bind(package.file_name())
+        .bind(package.lower_id())
+        .bind(Json(package))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The pushed NuGet packages, the oldest first.
+    pub async fn nuget_packages(&self) -> Result<Vec<runix_registry::nuget::Stored>, Error> {
+        let rows = sqlx::query("SELECT body FROM nuget ORDER BY (body->>'at')::bigint, file")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|row| decode("NuGet package", row.try_get("body")?))
+            .collect()
+    }
+
     /// Keeps a pushed gem.
     pub async fn save_gem(&self, gem: &runix_registry::rubygems::Stored) -> Result<(), Error> {
         sqlx::query("INSERT INTO rubygems (file, name, body) VALUES ($1, $2, $3)")
