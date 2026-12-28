@@ -38,6 +38,7 @@ mod forge;
 mod generic;
 mod groups;
 mod guard;
+mod helm;
 mod hooks;
 mod idempotency;
 mod includes;
@@ -1228,6 +1229,8 @@ struct Server {
     /// The files of the registries (`data/registry`), in the bucket too when there is
     /// one.
     registry_files: runix_artifacts::Mirror,
+    /// The charts among the images.
+    charts: helm::Known,
     /// Held while a package is published, and while a file that may be replaced is read
     /// or repaired: a bucket that hangs makes the registries wait, never the state of the
     /// server. Taken before `inner`.
@@ -1338,6 +1341,7 @@ pub fn router(config: Config) -> Router {
         layers: Default::default(),
         registry_files,
         publishing: Mutex::default(),
+        charts: Default::default(),
         vault: runix_secrets::Vault::open(&config.data.join("secrets.key")),
         external: external::Vault::from_env(),
         schedules: Default::default(),
@@ -1675,6 +1679,7 @@ async fn open_with(
         layers: Default::default(),
         registry_files,
         publishing: Mutex::default(),
+        charts: Default::default(),
         vault,
         external: external::Vault::from_env(),
         schedules: std::sync::Mutex::new(schedules),
@@ -2138,6 +2143,7 @@ fn routes(server: Server) -> Router {
                 runix_registry::rubygems::MAX_FILE as usize,
             )),
         )
+        .route("/registry/helm/{*path}", get(helm::any))
         .route("/registry/nuget/index.json", get(nuget::index))
         .route(
             "/registry/nuget/v3-flatcontainer/{id}/index.json",

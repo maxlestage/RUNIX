@@ -2004,6 +2004,28 @@ curl --fail -H "Authorization: Bearer $RUNIX_TOKEN" -O \
   https://ci.example.org/registry/releases/latest/SHA256SUMS
 ```
 
+## Helm charts
+
+The container registry (below) takes the charts of Helm, checked by the tests with the
+official `helm` client: `helm push` publishes (`release`), `helm install`, `helm pull`,
+`helm template` and the dependencies of a chart read it by its `oci://` address.
+
+```sh
+helm registry login ci.example.org -u token --password-stdin <<< "$RUNIX_TOKEN"
+helm push app-1.0.0.tgz oci://ci.example.org/charts
+helm install app oci://ci.example.org/charts/app --version 1.0.0
+```
+
+The same charts are in a classic repository, for `helm repo add` and the tools that read no
+other: those of `oci://ci.example.org/charts` are at
+`https://ci.example.org/registry/helm/charts`, with their provenance when they were pushed
+with one. Nothing is kept twice, and a chart is there as soon as it is pushed.
+
+```sh
+helm repo add acme https://ci.example.org/registry/helm/charts --username token --password-stdin <<< "$RUNIX_TOKEN"
+helm search repo acme/
+```
+
 ## Generic packages
 
 Any file, under a package and a version: binaries, archives, installers, reports. Put

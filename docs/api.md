@@ -295,6 +295,7 @@ server and the certificate of the client from `RUNIX_TLS_CA`, `RUNIX_TLS_CERT` a
 | `GET` | `/registry/rubygems/quick/Marshal.4.8/{file}` | token (raw, or Basic with any user) | `NAME-VERSION.gemspec.rz`: the specification of a version, marshalled and deflated, as `gem install` reads it |
 | `GET` | `/registry/rubygems/gems/{file}` | token (raw, or Basic with any user) | `NAME-VERSION.gem`, with `X-Checksum-Sha256` |
 | `POST` | `/registry/rubygems/api/v1/gems` | token (raw, as `gem push` sends its API key) | `gem push`: the body is the gem, read from its specification (`metadata.gz`); a version is never replaced (409) |
+| `GET` | `/registry/helm/{*path}` | token (Basic with any user) | A classic Helm repository of the charts that `helm push` put in the container registry: `FOLDER/index.yaml` lists those of `oci://SERVER/FOLDER`, `FOLDER/NAME-VERSION.tgz` is one of them (`.prov`: its provenance) |
 | `GET` | `/registry/nuget/index.json` | anyone | The service index of the NuGet feed (V3): where each of its parts is, and nothing else |
 | `GET` | `/registry/nuget/v3-flatcontainer/{id}/index.json` | token (Basic with any user, or `X-NuGet-ApiKey`) | The versions of a package, those hidden too, as `dotnet restore` reads them |
 | `GET` | `/registry/nuget/v3-flatcontainer/{id}/{version}/{file}` | token (Basic with any user, or `X-NuGet-ApiKey`) | `ID.VERSION.nupkg`, with `X-Checksum-Sha256`, or `ID.nuspec` |
