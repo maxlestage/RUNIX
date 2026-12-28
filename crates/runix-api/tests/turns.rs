@@ -150,6 +150,7 @@ fn pass(agent: &Client, task: protocol::Task) {
         artifacts: Vec::new(),
         tests: Vec::new(),
         coverage: None,
+        findings: None,
         cache: None,
         usage: None,
         toolchains: Vec::new(),

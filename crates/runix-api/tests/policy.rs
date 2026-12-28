@@ -263,6 +263,17 @@ fn a_release_is_published_only_as_the_policies_say() {
     )
     .unwrap();
     std::fs::write(
+        repo.join("found.sarif"),
+        json!({ "version": "2.1.0", "runs": [{ "tool": { "driver": { "name": "Semgrep" } }, "results": [
+            { "ruleId": "no-eval", "level": "error", "message": { "text": "eval" },
+              "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "src/run.py" }, "region": { "startLine": 4 } } }] },
+            { "ruleId": "shell", "message": { "text": "a shell" } },
+            { "ruleId": "name", "level": "note", "message": { "text": "a name" } },
+        ] }] })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
         repo.join("lcov.info"),
         "SF:src/lib.rs\nDA:1,1\nDA:2,1\nDA:3,1\nDA:4,1\nDA:5,1\nDA:6,1\nDA:7,1\nDA:8,0\nDA:9,0\nDA:10,0\nLF:10\nLH:7\nend_of_record\n",
     )
@@ -523,7 +534,7 @@ fn a_release_is_published_only_as_the_policies_say() {
     let (code, body) = call("PUT", &policies, Some(json!({ "min_tests": 4 })));
     assert_eq!(code, 200, "{body}");
     let tested = run_steps(
-        "      - checkout\n      - run: mkdir -p dist sbom && echo app > dist/app && cp clean.spdx.json sbom/\n      - artifact: { upload: dist, name: dist }\n      - artifact: { upload: sbom, name: sbom }\n      - tests: junit.xml\n      - coverage: lcov.info\n".to_owned(),
+        "      - checkout\n      - run: mkdir -p dist sbom && echo app > dist/app && cp clean.spdx.json sbom/\n      - artifact: { upload: dist, name: dist }\n      - artifact: { upload: sbom, name: sbom }\n      - tests: junit.xml\n      - coverage: lcov.info\n      - sarif: found.sarif\n".to_owned(),
     );
     release("2.0.0", tested);
     // Three passing tests, four required.
@@ -566,7 +577,34 @@ fn a_release_is_published_only_as_the_policies_say() {
     assert_eq!(code, 200, "{body}");
     let now: protocol::Policies = serde_json::from_str(&body).unwrap();
     assert_eq!((now.min_tests, now.min_coverage), (None, Some(70)));
+    // Not with a high finding in the analysis of its code, nor without an analysis.
+    let block = |level: &str| {
+        let (code, body) = call("PUT", &policies, Some(json!({ "block_findings": level })));
+        assert_eq!(code, 200, "{body}");
+    };
+    block("medium");
     let (code, body) = publish("2.0.0");
+    assert_eq!(code, 409, "{body}");
+    assert!(
+        body.contains(&format!(
+            "release 2.0.0: pipeline #{tested} has 2 findings in its code at or above medium: high no-eval (src/run.py:4), medium shell"
+        )),
+        "{body}"
+    );
+    let (code, body) = call(
+        "PUT",
+        &policies,
+        Some(json!({ "min_coverage": 0, "block_findings": "critical" })),
+    );
+    assert_eq!(code, 200, "{body}");
+    let (code, body) = publish("2.1.0");
+    assert_eq!(code, 409, "{body}");
+    assert!(body.contains("has no analysis of its code"), "{body}");
+    // Nothing critical: published.
+    let (code, body) = publish("2.0.0");
+    assert_eq!(code, 200, "{body}");
+    block("off");
+    let (code, body) = publish("2.1.0");
     assert_eq!(code, 200, "{body}");
 
     stop.store(true, Ordering::Relaxed);

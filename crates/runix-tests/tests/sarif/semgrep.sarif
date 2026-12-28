@@ -1,0 +1,74 @@
+{
+ "version": "2.1.0",
+ "runs": [
+  {
+   "invocations": [
+    {
+     "executionSuccessful": true,
+     "toolExecutionNotifications": []
+    }
+   ],
+   "results": [
+    {
+     "fingerprints": {
+      "matchBasedId/v1": "requires login"
+     },
+     "locations": [
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "src/run me.py",
+         "uriBaseId": "%SRCROOT%"
+        },
+        "region": {
+         "endColumn": 12,
+         "endLine": 4,
+         "snippet": {
+          "text": "    eval(x)"
+         },
+         "startColumn": 5,
+         "startLine": 4
+        }
+       }
+      }
+     ],
+     "message": {
+      "text": "eval of x"
+     },
+     "properties": {},
+     "ruleId": "no-eval"
+    }
+   ],
+   "tool": {
+    "driver": {
+     "name": "Semgrep OSS",
+     "rules": [
+      {
+       "defaultConfiguration": {
+        "level": "error"
+       },
+       "fullDescription": {
+        "text": "eval of $X"
+       },
+       "help": {
+        "markdown": "eval of $X",
+        "text": "eval of $X"
+       },
+       "id": "no-eval",
+       "name": "no-eval",
+       "properties": {
+        "precision": "very-high",
+        "tags": []
+       },
+       "shortDescription": {
+        "text": "Semgrep Finding: no-eval"
+       }
+      }
+     ],
+     "semanticVersion": "1.190.0"
+    }
+   }
+  }
+ ],
+ "$schema": "https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/schemas/sarif-schema-2.1.0.json"
+}

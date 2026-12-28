@@ -611,6 +611,7 @@ mod tests {
                 .collect(),
             tests: Vec::new(),
             coverage: None,
+            findings: None,
             runner: None,
             queued_at: None,
             ready_at: None,

@@ -1308,3 +1308,77 @@ fn the_links_of_a_repository_are_used_as_they_are() {
         );
     }
 }
+
+/// `sarif:` reads what an analysis found, after a failure too; `fail_on` fails the job on
+/// what is that serious, and a report that cannot be read always does.
+#[test]
+fn the_findings_of_an_analysis_are_read_and_may_fail_the_job() {
+    let dir = project("sarif");
+    let report = |level: &str| {
+        format!(
+            r#"{{"version":"2.1.0","runs":[{{"tool":{{"driver":{{"name":"Lint"}}}},"results":[{{"ruleId":"r","level":"{level}","message":{{"text":"holds hush-hush"}},"locations":[{{"physicalLocation":{{"artifactLocation":{{"uri":"a.sh"}},"region":{{"startLine":2}}}}}}]}}]}}]}}"#
+        )
+    };
+    std::fs::write(dir.join("high.sarif"), report("error")).unwrap();
+    std::fs::write(dir.join("low.sarif"), report("note")).unwrap();
+    std::fs::write(dir.join("bad.sarif"), "{}").unwrap();
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let sink = said.clone();
+    let (report, _) = go(
+        &dir,
+        r#"jobs:
+  told: { runner: linux, secrets: [WORD], steps: [checkout, { sarif: high.sarif }, { sarif: low.sarif, fail_on: medium }] }
+  refused: { runner: linux, steps: [checkout, { sarif: high.sarif, fail_on: high }, { run: echo not this }] }
+  failed: { runner: linux, steps: [checkout, { run: exit 3 }, { sarif: low.sarif, fail_on: low }] }
+  unread: { runner: linux, steps: [checkout, { sarif: bad.sarif }] }
+  absent: { runner: linux, steps: [checkout, { sarif: none.sarif }] }
+"#,
+        |options| {
+            options.secrets = vec![(
+                "WORD".to_owned(),
+                runix_secrets::Value("hush-hush".to_owned()),
+            )];
+            options.on_event = Arc::new(move |event| {
+                if let Event::Line { job, text, .. } = event {
+                    sink.lock().unwrap().push(format!("{job}: {text}"));
+                }
+            });
+        },
+    );
+    let said = said.lock().unwrap().join("\n");
+    assert_eq!(status(&report, "told"), &Status::Passed, "{said}");
+    for (job, step, code) in [
+        ("refused", 2, None),
+        ("failed", 2, Some(3)),
+        ("unread", 2, None),
+        ("absent", 2, None),
+    ] {
+        assert_eq!(
+            status(&report, job),
+            &Status::Failed { step, code },
+            "{said}"
+        );
+    }
+    let found = |id: &str| {
+        let job = report.jobs.iter().find(|j| j.id == id).unwrap();
+        job.findings.clone()
+    };
+    let told = found("told").unwrap();
+    assert_eq!(told.summary(), "2 findings: 1 high, 1 low");
+    assert_eq!(told.list[0].place().as_deref(), Some("a.sh:2"));
+    // The value of a secret is no more in it than in the log.
+    let log = said.lines().filter(|l| l.starts_with("told: "));
+    assert!(!format!("{told:?}{:?}", log.collect::<Vec<_>>()).contains("hush"));
+    assert_eq!(told.list[0].message, "holds ***");
+    assert_eq!(found("failed").unwrap().total(), 1);
+    assert_eq!(found("unread"), None);
+    for line in [
+        "told: sarif: 1 finding: 1 high",
+        "told: high: a.sh:2: holds *** (Lint, r)",
+        "refused: sarif: 1 at or above high: the job fails (fail_on)",
+        "unread: sarif: SARIF: not a report of version 2",
+    ] {
+        assert!(said.contains(line), "{line}: {said}");
+    }
+    assert!(!said.contains("refused: not this"), "{said}");
+}

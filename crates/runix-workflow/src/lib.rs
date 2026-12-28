@@ -286,6 +286,7 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
                 texts.extend(t.artifact.as_deref());
             }
             Step::Coverage(c) => texts.push(&c.coverage),
+            Step::Sarif(s) => texts.push(&s.sarif),
             Step::Federate(f) => {
                 texts.push(&f.federate.peer);
                 texts.extend(f.federate.workflow.as_deref());
@@ -308,7 +309,7 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
 
 /// How each step that is not an action is written: what to say of one that has a key too
 /// many, or lacks one.
-const WRITTEN: [(&str, &str); 6] = [
+const WRITTEN: [(&str, &str); 7] = [
     (
         "run",
         "`run: COMMAND`, with `name`, `with` and `when` when needed",
@@ -322,6 +323,7 @@ const WRITTEN: [(&str, &str); 6] = [
         "`tests: REPORT`, with `artifact: NAME` when needed",
     ),
     ("coverage", "`coverage: REPORT`"),
+    ("sarif", "`sarif: REPORT`, with `fail_on` when needed"),
     (
         "plugin",
         "`plugin: NAME@VERSION`, with `name` and `with` when needed",
@@ -331,6 +333,9 @@ const WRITTEN: [(&str, &str); 6] = [
         "`federate: { peer: NAME }`, with `workflow`, `branch`, `event` and `artifacts` when needed",
     ),
 ];
+
+/// How serious the finding of an analysis can be.
+const SEVERITIES: [&str; 4] = ["critical", "high", "medium", "low"];
 
 /// The built-in actions a step can name.
 pub const ACTIONS: [&str; 1] = ["checkout"];
@@ -719,6 +724,25 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                     say(format!(
                         "step {n}: `coverage` is a path inside the working directory, not `{}`",
                         c.coverage
+                    ));
+                }
+                Step::Sarif(s)
+                    if s.sarif.trim().is_empty()
+                        || s.sarif.starts_with('/')
+                        || s.sarif.split('/').any(|p| p == "..") =>
+                {
+                    say(format!(
+                        "step {n}: `sarif` is a path inside the working directory, not `{}`",
+                        s.sarif
+                    ));
+                }
+                Step::Sarif(s)
+                    if (s.fail_on.as_deref()).is_some_and(|l| !SEVERITIES.contains(&l)) =>
+                {
+                    say(format!(
+                        "step {n}: `fail_on` is one of {}, not `{}`",
+                        SEVERITIES.join(", "),
+                        s.fail_on.as_deref().unwrap_or_default()
                     ));
                 }
                 // A plugin of a matrix is checked once filled in, when it runs.

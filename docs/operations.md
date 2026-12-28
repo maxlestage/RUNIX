@@ -276,10 +276,12 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   request targets, for the same repository: the jobs failing here that passed there
   (and the reverse), the new jobs and those no longer there, the tests failing here
   only (the first five), how many failed there and no longer here, the duration
-  against that one, and the coverage of each job against its own there. When the
+  against that one, the coverage of each job against its own there, and what the analysis
+  of the code finds here and not there. When the
   branch has no pipeline that ended, it says so. When the server has release policies
   (`--require-sbom`, `--block-vulnerabilities`, `--block-leaks`,
-  `--require-signed-artifacts`, the licences, `--min-tests`, `--min-coverage`), the
+  `--require-signed-artifacts`, the licences, `--min-tests`, `--min-coverage`,
+  `--block-findings`), the
   comment ends with its decision of compliance: whether a release of this pipeline
   would be published, with every reason it would not (not only the first, as a refused
   release says), and its security report: the SBOM found among its artifacts and, under
@@ -1694,6 +1696,16 @@ least N passing tests (`tests:` steps; skipped and failed ones do not count); wi
 together (`coverage:` steps), and a pipeline without a coverage report is refused. The
 refusal says how many tests passed, or how many lines were covered (`pipeline #12
 covered 70.0% of its lines (7 of 10), below the 80% required`).
+
+```sh
+runix server --block-findings high
+```
+
+With `--block-findings LEVEL` (`critical`, `high`, `medium`, `low`), the analysis of its code
+(the [`sarif:` steps](workflow.md#analysis-of-the-code) of its pipeline) found nothing at that
+level or above, and a pipeline without any analysis is refused. The refusal names the first
+five (`pipeline #12 has 2 findings in its code at or above medium: high no-eval
+(src/run.py:4), medium shell`).
 
 These policies (the licences and the thresholds too, `0` to turn one off; those of the runners), `--require-signed-artifacts`, `--isolate-forks`, `--approve-forks` and `--public-badges`
 change while the server runs, at once:

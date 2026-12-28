@@ -187,6 +187,8 @@ pub struct JobRow {
     pub tests: Vec<runix_tests::TestCase>,
     /// Its code coverage, from its reports.
     pub coverage: Option<runix_tests::coverage::Coverage>,
+    /// What the analysis of its code found.
+    pub findings: Option<runix_tests::sarif::Findings>,
     /// What its cache decided, when it keeps one.
     pub cache: Option<runix_cache::Note>,
     /// What its steps consumed on their machine, when it was measured.
@@ -2307,7 +2309,7 @@ impl Db {
         };
         Ok(Parts {
             jobs: ask(
-                "SELECT pipeline, index, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage,
+                "SELECT pipeline, index, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage, findings,
                         cache, usage, toolchains, images, clean, queued_at, started_at, ended_at
                  FROM jobs WHERE pipeline BETWEEN $1 AND $2 ORDER BY pipeline, index",
             )
@@ -2428,6 +2430,10 @@ impl Db {
                         coverage: job
                             .try_get::<Option<serde_json::Value>, _>("coverage")?
                             .map(|v| decode("coverage", v))
+                            .transpose()?,
+                        findings: job
+                            .try_get::<Option<serde_json::Value>, _>("findings")?
+                            .map(|v| decode("findings", v))
                             .transpose()?,
                         cache: job
                             .try_get::<Option<serde_json::Value>, _>("cache")?
@@ -2677,12 +2683,12 @@ async fn upsert_jobs<'e, E: Executor<'e, Database = sqlx::Postgres>>(
         return Ok(());
     }
     sqlx::query(
-        "INSERT INTO jobs (pipeline, index, job_id, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage, queued_at, started_at, ended_at, cache, usage, toolchains, images, clean)
+        "INSERT INTO jobs (pipeline, index, job_id, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage, queued_at, started_at, ended_at, cache, usage, toolchains, images, clean, findings)
          SELECT $1, * FROM unnest(
            $2::integer[], $3::text[], $4::jsonb[], $5::text[], $6::text[], $7::integer[], $8::text[],
            $9::jsonb[], $10::jsonb[], $11::jsonb[], $12::bigint[], $13::jsonb[], $14::bigint[],
            $15::bigint[], $16::bigint[], $17::jsonb[], $18::jsonb[], $19::jsonb[], $20::jsonb[],
-           $21::boolean[])
+           $21::boolean[], $22::jsonb[])
          ON CONFLICT (pipeline, index) DO UPDATE SET
            state = excluded.state, agent_id = excluded.agent_id, agent_name = excluded.agent_name,
            attempts = excluded.attempts, waiting = excluded.waiting, artifacts = excluded.artifacts,
@@ -2690,7 +2696,7 @@ async fn upsert_jobs<'e, E: Executor<'e, Database = sqlx::Postgres>>(
            coverage = excluded.coverage, queued_at = excluded.queued_at,
            started_at = excluded.started_at, ended_at = excluded.ended_at, cache = excluded.cache,
            usage = excluded.usage, toolchains = excluded.toolchains, images = excluded.images,
-           clean = excluded.clean, updated_at = now()",
+           clean = excluded.clean, findings = excluded.findings, updated_at = now()",
     )
     .bind(int(pipeline))
     .bind(jobs.iter().map(|(index, _, _)| int32(*index)).collect::<Vec<_>>())
@@ -2713,6 +2719,7 @@ async fn upsert_jobs<'e, E: Executor<'e, Database = sqlx::Postgres>>(
     .bind(jobs.iter().map(|(_, _, j)| (!j.toolchains.is_empty()).then_some(Json(&j.toolchains))).collect::<Vec<_>>())
     .bind(jobs.iter().map(|(_, _, j)| (!j.images.is_empty()).then_some(Json(&j.images))).collect::<Vec<_>>())
     .bind(jobs.iter().map(|(_, _, j)| j.clean).collect::<Vec<_>>())
+    .bind(jobs.iter().map(|(_, _, j)| j.findings.as_ref().map(Json)).collect::<Vec<_>>())
     .execute(executor)
     .await?;
     Ok(())

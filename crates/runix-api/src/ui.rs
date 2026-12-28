@@ -1152,6 +1152,57 @@ fn secs(d: std::time::Duration) -> String {
     format!("{:.2}s", d.as_secs_f64())
 }
 
+/// What the analysis of the code of a job found: how many of each severity, then the most
+/// serious, each with its place.
+fn analysis(body: &mut String, found: &runix_tests::sarif::Findings) {
+    use runix_tests::sarif::Severity;
+    const SHOWN: usize = 100;
+    let class = |severity| match severity {
+        Severity::Critical | Severity::High => "bad",
+        Severity::Medium => "wait",
+        Severity::Low => "off",
+    };
+    let tools: Vec<&str> = found.tools.iter().map(String::as_str).collect();
+    let _ = write!(
+        body,
+        "<h2>Analysis of the code</h2><div class=\"card\"><div class=\"row\"><span class=\"name\">{}</span>",
+        esc(&tools.join(", "))
+    );
+    if found.total() == 0 {
+        badge(body, ("ok", "no finding"));
+    }
+    for severity in Severity::ALL {
+        let n = found.counts.get(&severity).copied().unwrap_or(0);
+        if n > 0 {
+            badge(body, (class(severity), &format!("{n} {}", severity.name())));
+        }
+    }
+    if found.accepted > 0 {
+        badge(body, ("off", &format!("{} accepted", found.accepted)));
+    }
+    body.push_str("</div><ul class=\"files\">");
+    for finding in found.list.iter().take(SHOWN) {
+        let _ = write!(
+            body,
+            "<li><div class=\"row\"><span class=\"name\">{}</span>",
+            esc(&finding.place().unwrap_or_else(|| finding.rule.clone()))
+        );
+        badge(body, (class(finding.severity), finding.severity.name()));
+        let _ = write!(
+            body,
+            "</div><p class=\"why\">{} ({})</p></li>",
+            esc(&finding.message),
+            esc(&finding.rule)
+        );
+    }
+    body.push_str("</ul>");
+    let more = found.total() - found.list.len().min(SHOWN) as u64;
+    if more > 0 {
+        let _ = write!(body, "<p class=\"meta\">And {more} more.</p>");
+    }
+    body.push_str("</div>");
+}
+
 /// The memory of the tests: failed, slowest, flaky, slower than before.
 pub(crate) async fn tests(
     State(server): State<Shared>,
@@ -2745,6 +2796,9 @@ pub(crate) async fn job(
         }
         body.push_str("</ul></div>");
     }
+    if let Some(found) = &job.findings {
+        analysis(&mut body, found);
+    }
     // What its steps are given: its variables, then its secrets (their values kept back).
     if !planned.env.is_empty() || !planned.secrets.is_empty() {
         body.push_str("<h2>Environment</h2><div class=\"card\"><dl class=\"env\">");
@@ -3910,6 +3964,26 @@ fn chart(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_an_analysis_found_is_shown_and_never_run() {
+        let text = r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"<b>Lint</b>"}},"results":[
+            {"ruleId":"r1","level":"error","message":{"text":"<script>alert(1)</script>"},
+             "locations":[{"physicalLocation":{"artifactLocation":{"uri":"a.sh"},"region":{"startLine":2}}}]},
+            {"ruleId":"<i>","message":{"text":"no place"}}]}]}"#;
+        let found = runix_tests::sarif::parse(text, &[]).unwrap();
+        let mut body = String::new();
+        super::analysis(&mut body, &found);
+        assert!(
+            body.contains("1 high") && body.contains("1 medium"),
+            "{body}"
+        );
+        assert!(body.contains("a.sh:2</span>"), "{body}");
+        assert!(body.contains("&lt;script&gt;"), "{body}");
+        for raw in ["<script", "<b>", "<i>"] {
+            assert!(!body.contains(raw), "{raw}: {body}");
+        }
+    }
 
     #[test]
     fn text_is_escaped() {

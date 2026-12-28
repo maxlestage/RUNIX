@@ -58,6 +58,13 @@ pub enum Action {
     },
     /// A coverage report to read (LCOV or Cobertura XML).
     Coverage { report: String },
+    /// A report of an analysis of the code to read (SARIF).
+    Sarif {
+        report: String,
+        /// The job fails on a finding this serious, or more.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fail_on: Option<String>,
+    },
     /// A plugin (`greet`, `greet@1.2`), found in the project or on the machine, with
     /// its inputs.
     Plugin {
@@ -472,6 +479,10 @@ fn action(step: &Step, values: &IndexMap<String, String>) -> Option<Action> {
         Step::Coverage(c) => Action::Coverage {
             report: fill(&c.coverage, values),
         },
+        Step::Sarif(s) => Action::Sarif {
+            report: fill(&s.sarif, values),
+            fail_on: s.fail_on.clone(),
+        },
         Step::Plugin(p) => Action::Plugin {
             plugin: fill(&p.plugin, values),
             with: p
@@ -572,6 +583,7 @@ fn step_text(step: &Step, values: &IndexMap<String, String>) -> String {
             None => format!("tests {}", fill(&t.tests, values)),
         },
         Step::Coverage(c) => format!("coverage {}", fill(&c.coverage, values)),
+        Step::Sarif(s) => format!("sarif {}", fill(&s.sarif, values)),
         Step::Plugin(p) => format!("plugin {}", fill(&p.plugin, values)),
         Step::Federate(f) => format!(
             "federate {} to {}",

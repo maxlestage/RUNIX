@@ -119,6 +119,9 @@ pub struct JobResult {
     /// The coverage of its reports (`coverage:` steps).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage: Option<runix_tests::coverage::Coverage>,
+    /// What the analysis of its code found (`sarif:` steps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findings: Option<runix_tests::sarif::Findings>,
     /// What its cache decided, when it keeps one: reused, or what invalidated it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<runix_cache::Note>,
@@ -466,6 +469,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                         artifacts: Vec::new(),
                         tests: Vec::new(),
                         coverage: None,
+                        findings: None,
                         cache: None,
                         usage: None,
                         toolchains: Vec::new(),
@@ -505,6 +509,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                         artifacts: Vec::new(),
                         tests: Vec::new(),
                         coverage: None,
+                        findings: None,
                         cache: None,
                         usage: None,
                         toolchains: Vec::new(),
@@ -569,6 +574,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                 artifacts: Vec::new(),
                 tests: Vec::new(),
                 coverage: None,
+                findings: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
@@ -928,6 +934,8 @@ struct Output {
     tests: Mutex<Vec<runix_tests::TestCase>>,
     /// The coverage its reports gave, in its last attempt.
     coverage: Mutex<Option<runix_tests::coverage::Coverage>>,
+    /// What its analyses found, in its last attempt.
+    findings: Mutex<Option<runix_tests::sarif::Findings>>,
     /// Set when the job is cancelled.
     cancel: Arc<std::sync::atomic::AtomicBool>,
     /// What its steps consumed, once one was measured.
@@ -989,6 +997,9 @@ impl Output {
     }
 }
 
+/// How many findings of an analysis are said in the log of a job, the most serious.
+const FINDINGS_SAID: usize = 20;
+
 /// How an attempt ended.
 enum Attempt {
     Passed(Vec<Artifact>),
@@ -1013,6 +1024,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                 .collect(),
             tests: Mutex::new(Vec::new()),
             coverage: Mutex::new(None),
+            findings: Mutex::new(None),
             cancel: context.cancel.clone(),
             usage: Mutex::new(None),
             toolchains: Mutex::new(Vec::new()),
@@ -1037,6 +1049,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                 artifacts: vec![],
                 tests: Vec::new(),
                 coverage: None,
+                findings: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
@@ -1062,6 +1075,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                 artifacts: Vec::new(),
                 tests: Vec::new(),
                 coverage: None,
+                findings: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
@@ -1099,6 +1113,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                             artifacts,
                             tests: Vec::new(),
                             coverage: None,
+                            findings: None,
                             cache: Some(runix_cache::Note::hit(run, saved)),
                             usage: None,
                             toolchains: Vec::new(),
@@ -1183,6 +1198,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             .map(|mut t| std::mem::take(&mut *t))
             .unwrap_or_default(),
         coverage: output.coverage.lock().ok().and_then(|mut c| c.take()),
+        findings: output.findings.lock().ok().and_then(|mut f| f.take()),
         cache: note,
         usage: output.usage.lock().ok().and_then(|u| *u),
         toolchains: output
@@ -1572,6 +1588,9 @@ fn run_attempt(
     if let Ok(mut coverage) = output.coverage.lock() {
         *coverage = None;
     }
+    if let Ok(mut findings) = output.findings.lock() {
+        *findings = None;
+    }
     let unique = ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tag = leftovers::tag();
     let name = format!(
@@ -1907,7 +1926,10 @@ fn run_attempt(
             }
             continue;
         }
-        let report = matches!(action, Action::Tests { .. } | Action::Coverage { .. });
+        let report = matches!(
+            action,
+            Action::Tests { .. } | Action::Coverage { .. } | Action::Sarif { .. }
+        );
         let when = match action {
             Action::Run { when, .. } | Action::Artifact { when, .. } => *when,
             _ => When::Success,
@@ -2282,6 +2304,75 @@ fn run_attempt(
                     }
                     Err(e) => {
                         output.line(Stream::Runix, &format!("coverage: {e}"));
+                        if result.is_none() {
+                            result = Some(Attempt::Failed { step, code: None });
+                        }
+                    }
+                }
+            }
+            Action::Sarif { report, fail_on } => {
+                output.line(Stream::Runix, &format!("$ sarif {report}"));
+                // Where the project is for a tool that writes its paths whole.
+                let here = workdir.display().to_string();
+                let read = safe_relative(report).and_then(|relative| {
+                    let (text, root) = match &container {
+                        Some(c) => {
+                            let base = workdir.join(".runix-reports");
+                            copied_out(c, report, &base, relative)?;
+                            (inside::text(&base, relative, held)?, docker::WORKSPACE)
+                        }
+                        None => (inside::text(&workdir, relative, held)?, here.as_str()),
+                    };
+                    runix_tests::sarif::parse(&text, &[root])
+                });
+                match read {
+                    Ok(mut findings) => {
+                        for finding in &mut findings.list {
+                            finding.message = runix_secrets::mask(&finding.message, &output.masks);
+                        }
+                        let refused = (fail_on.as_deref())
+                            .and_then(runix_tests::sarif::Severity::parse)
+                            .filter(|level| findings.at_least(*level) > 0);
+                        output.line(Stream::Runix, &format!("sarif: {}", findings.summary()));
+                        for finding in findings.list.iter().take(FINDINGS_SAID) {
+                            output.line(
+                                Stream::Runix,
+                                &format!(
+                                    "{}: {}{} ({}, {})",
+                                    finding.severity.name(),
+                                    (finding.place()).map_or(String::new(), |p| format!("{p}: ")),
+                                    finding.message,
+                                    finding.tool,
+                                    finding.rule
+                                ),
+                            );
+                        }
+                        let more = findings.total() - findings.list.len().min(FINDINGS_SAID) as u64;
+                        if more > 0 {
+                            output.line(Stream::Runix, &format!("sarif: and {more} more"));
+                        }
+                        if let Some(level) = refused {
+                            output.line(
+                                Stream::Runix,
+                                &format!(
+                                    "sarif: {} at or above {}: the job fails (fail_on)",
+                                    findings.at_least(level),
+                                    level.name()
+                                ),
+                            );
+                            if result.is_none() {
+                                result = Some(Attempt::Failed { step, code: None });
+                            }
+                        }
+                        if let Ok(mut f) = output.findings.lock() {
+                            match f.as_mut() {
+                                Some(f) => f.merge(findings),
+                                None => *f = Some(findings),
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        output.line(Stream::Runix, &format!("sarif: {e}"));
                         if result.is_none() {
                             result = Some(Attempt::Failed { step, code: None });
                         }
@@ -2795,6 +2886,7 @@ mod tests {
             masks: vec!["hunter22".into()],
             tests: Mutex::default(),
             coverage: Mutex::default(),
+            findings: Mutex::default(),
             cancel: Arc::default(),
             usage: Mutex::default(),
             toolchains: Mutex::default(),

@@ -1,0 +1,169 @@
+{
+ "runs": [
+  {
+   "tool": {
+    "driver": {
+     "name": "Bandit",
+     "rules": [
+      {
+       "id": "B404",
+       "name": "blacklist",
+       "helpUri": "https://bandit.readthedocs.io/en/1.9.4/blacklists/blacklist_imports.html#b404-import-subprocess"
+      },
+      {
+       "id": "B602",
+       "name": "subprocess_popen_with_shell_equals_true",
+       "helpUri": "https://bandit.readthedocs.io/en/1.9.4/plugins/b602_subprocess_popen_with_shell_equals_true.html"
+      },
+      {
+       "id": "B307",
+       "name": "blacklist",
+       "helpUri": "https://bandit.readthedocs.io/en/1.9.4/blacklists/blacklist_calls.html#b307-eval"
+      }
+     ]
+    }
+   },
+   "invocations": [
+    {
+     "executionSuccessful": true,
+     "endTimeUtc": "2026-12-28T19:21:27Z"
+    }
+   ],
+   "properties": {
+    "metrics": {
+     "_totals": {
+      "loc": 5,
+      "nosec": 1,
+      "skipped_tests": 0,
+      "SEVERITY.UNDEFINED": 0,
+      "CONFIDENCE.UNDEFINED": 0,
+      "SEVERITY.LOW": 1,
+      "CONFIDENCE.LOW": 0,
+      "SEVERITY.MEDIUM": 1,
+      "CONFIDENCE.MEDIUM": 0,
+      "SEVERITY.HIGH": 1,
+      "CONFIDENCE.HIGH": 3
+     },
+     "./src/run me.py": {
+      "loc": 5,
+      "nosec": 1,
+      "skipped_tests": 0,
+      "SEVERITY.UNDEFINED": 0,
+      "SEVERITY.LOW": 1,
+      "SEVERITY.MEDIUM": 1,
+      "SEVERITY.HIGH": 1,
+      "CONFIDENCE.UNDEFINED": 0,
+      "CONFIDENCE.LOW": 0,
+      "CONFIDENCE.MEDIUM": 0,
+      "CONFIDENCE.HIGH": 3
+     }
+    }
+   },
+   "results": [
+    {
+     "message": {
+      "text": "Consider possible security implications associated with the subprocess module."
+     },
+     "level": "note",
+     "locations": [
+      {
+       "physicalLocation": {
+        "region": {
+         "snippet": {
+          "text": "import subprocess, os\n"
+         },
+         "startLine": 1
+        },
+        "artifactLocation": {
+         "uri": "src/run%20me.py"
+        },
+        "contextRegion": {
+         "snippet": {
+          "text": "import subprocess, os\ndef go(x):\n    subprocess.call(x, shell=True)\n"
+         },
+         "endLine": 3,
+         "startLine": 1
+        }
+       }
+      }
+     ],
+     "properties": {
+      "issue_confidence": "HIGH",
+      "issue_severity": "LOW"
+     },
+     "ruleId": "B404",
+     "ruleIndex": 0
+    },
+    {
+     "message": {
+      "text": "subprocess call with shell=True identified, security issue."
+     },
+     "level": "error",
+     "locations": [
+      {
+       "physicalLocation": {
+        "region": {
+         "snippet": {
+          "text": "    subprocess.call(x, shell=True)\n"
+         },
+         "startLine": 3
+        },
+        "artifactLocation": {
+         "uri": "src/run%20me.py"
+        },
+        "contextRegion": {
+         "snippet": {
+          "text": "def go(x):\n    subprocess.call(x, shell=True)\n    eval(x)\n"
+         },
+         "endLine": 4,
+         "startLine": 2
+        }
+       }
+      }
+     ],
+     "properties": {
+      "issue_confidence": "HIGH",
+      "issue_severity": "HIGH"
+     },
+     "ruleId": "B602",
+     "ruleIndex": 1
+    },
+    {
+     "message": {
+      "text": "Use of possibly insecure function - consider using safer ast.literal_eval."
+     },
+     "locations": [
+      {
+       "physicalLocation": {
+        "region": {
+         "snippet": {
+          "text": "    eval(x)\n"
+         },
+         "startLine": 4
+        },
+        "artifactLocation": {
+         "uri": "src/run%20me.py"
+        },
+        "contextRegion": {
+         "snippet": {
+          "text": "    subprocess.call(x, shell=True)\n    eval(x)\n    subprocess.call(x, shell=True)  # nosec\n"
+         },
+         "endLine": 5,
+         "startLine": 3
+        }
+       }
+      }
+     ],
+     "properties": {
+      "issue_confidence": "HIGH",
+      "issue_severity": "MEDIUM"
+     },
+     "ruleId": "B307",
+     "ruleIndex": 2
+    }
+   ]
+  }
+ ],
+ "version": "2.1.0",
+ "$schema": "https://schemastore.azurewebsites.net/schemas/json/sarif-2.1.0-rtm.4.json"
+}

@@ -21,6 +21,7 @@ use crate::{Policy, Shared, refuse};
 pub(crate) struct Rules {
     pub(crate) require_sbom: bool,
     pub(crate) block_vulnerabilities: Option<Severity>,
+    pub(crate) block_findings: Option<runix_tests::sarif::Severity>,
     pub(crate) block_leaks: bool,
     pub(crate) require_signed_artifacts: bool,
     pub(crate) isolate_forks: bool,
@@ -41,6 +42,7 @@ impl Rules {
         Rules {
             require_sbom: policy.require_sbom,
             block_vulnerabilities: policy.block_vulnerabilities,
+            block_findings: policy.block_findings,
             block_leaks: policy.block_leaks,
             require_signed_artifacts: policy.require_signed_artifacts,
             isolate_forks: policy.isolate_forks,
@@ -67,6 +69,7 @@ impl Rules {
         Policies {
             require_sbom: self.require_sbom,
             block_vulnerabilities: self.block_vulnerabilities.map(|s| s.name().to_owned()),
+            block_findings: self.block_findings.map(|s| s.name().to_owned()),
             block_leaks: self.block_leaks,
             require_signed_artifacts: self.require_signed_artifacts,
             isolate_forks: self.isolate_forks,
@@ -111,6 +114,19 @@ impl Rules {
                             })?,
                     ),
                     _ => return Err("block_vulnerabilities: a level, or off".into()),
+                }
+            }
+            "block_findings" => {
+                self.block_findings = match value.as_str() {
+                    None if value.is_null() => None,
+                    Some("off") => None,
+                    level => Some(
+                        level
+                            .and_then(runix_tests::sarif::Severity::parse)
+                            .ok_or_else(|| {
+                                format!("{name}: {value} is not critical, high, medium, low or off")
+                            })?,
+                    ),
                 }
             }
             "allow_licenses" => self.licenses.allow = ids(name, value)?,
@@ -347,6 +363,11 @@ pub(crate) async fn set(State(server): State<Shared>, Json(set): Json<SetPolicie
             set.block_vulnerabilities
                 .map(|l| Value::from(l.trim().to_ascii_lowercase())),
         ),
+        (
+            "block_findings",
+            set.block_findings
+                .map(|l| Value::from(l.trim().to_ascii_lowercase())),
+        ),
         ("block_leaks", set.block_leaks.map(Value::from)),
         (
             "require_signed_artifacts",
@@ -503,6 +524,13 @@ mod tests {
         assert!(rules.apply("min_tests", &json!(-3)).is_err());
         rules.apply("min_tests", &json!(0)).unwrap();
         rules.apply("min_coverage", &json!("off")).unwrap();
+        rules.apply("block_findings", &json!("high")).unwrap();
+        assert_eq!(rules.view().block_findings.as_deref(), Some("high"));
+        for wrong in [json!("severe"), json!(3), json!("unknown")] {
+            assert!(rules.apply("block_findings", &wrong).is_err(), "{wrong}");
+        }
+        rules.apply("block_findings", &json!("off")).unwrap();
+        assert_eq!(rules.block_findings, None);
         assert_eq!((rules.min_tests, rules.min_coverage), (None, None));
         // The runners: capabilities by name, a version.
         rules

@@ -58,6 +58,7 @@ pub struct ServerOptions {
     pub otlp_endpoint: Option<String>,
     pub require_sbom: bool,
     pub block_vulnerabilities: Option<String>,
+    pub block_findings: Option<String>,
     pub osv: String,
     /// `--recheck-every`.
     pub recheck_every: String,
@@ -223,6 +224,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         otlp_endpoint,
         require_sbom,
         block_vulnerabilities,
+        block_findings,
         osv,
         recheck_every,
         block_leaks,
@@ -318,6 +320,19 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
             }
         },
     };
+    let block_findings = match block_findings.as_deref() {
+        None => None,
+        Some(level) => match runix_tests::sarif::Severity::parse(level) {
+            Some(level) => Some(level),
+            None => {
+                eprintln!(
+                    "{} --block-findings: critical, high, medium or low",
+                    paint.err("✗")
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+    };
     let (fork_network, fork_hosts) = match fork_network_policy(fork_network.as_deref(), fork_hosts)
     {
         Ok(policy) => policy,
@@ -358,6 +373,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
     let policy = runix_api::Policy {
         require_sbom,
         block_vulnerabilities: block,
+        block_findings,
         osv,
         recheck_every,
         block_leaks,
@@ -2821,6 +2837,79 @@ pub fn approve(
     queue_again(pipeline, job, server, token, paint, ("approve", "approved"))
 }
 
+/// `runix pipeline findings PIPELINE`.
+pub fn findings(
+    pipeline: u64,
+    severity: Option<&str>,
+    json: bool,
+    server: &str,
+    token: Option<String>,
+    paint: &Paint,
+) -> ExitCode {
+    use runix_tests::sarif::Severity;
+    let least = match severity.map(Severity::parse) {
+        None => Severity::Low,
+        Some(Some(level)) => level,
+        Some(None) => {
+            eprintln!(
+                "{} --severity: critical, high, medium or low",
+                paint.err("✗")
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let view: protocol::PipelineView =
+        match calls.get(&protocol::pipeline(pipeline)).and_then(parse) {
+            Ok(view) => view,
+            Err(e) => return done(Err(e), paint),
+        };
+    let mut jobs: Vec<(String, runix_tests::sarif::Findings)> = Vec::new();
+    for job in view.jobs {
+        if let Some(mut found) = job.findings {
+            found.list.retain(|f| f.severity >= least);
+            jobs.push((job.id, found));
+        }
+    }
+    if json {
+        let all: Vec<_> = (jobs.iter())
+            .map(|(job, found)| serde_json::json!({ "job": job, "findings": found }))
+            .collect();
+        return done(print_json(serde_json::json!(all).to_string()), paint);
+    }
+    if jobs.is_empty() {
+        println!(
+            "pipeline #{pipeline}: no analysis of its code (a `sarif: REPORT` step reads the report of a tool)"
+        );
+        return ExitCode::SUCCESS;
+    }
+    for (job, found) in &jobs {
+        let tools: Vec<&str> = found.tools.iter().map(String::as_str).collect();
+        println!("{job} · {} · {}", tools.join(", "), found.summary());
+        for finding in &found.list {
+            let level = finding.severity.name();
+            println!(
+                "  {}  {}{} {}",
+                match finding.severity {
+                    Severity::Critical | Severity::High => paint.err(level),
+                    Severity::Medium => paint.wrap("33", level),
+                    Severity::Low => paint.dim(level),
+                },
+                (finding.place()).map_or(String::new(), |p| format!("{p}  ")),
+                finding.message,
+                paint.dim(&format!("({})", finding.rule))
+            );
+        }
+        let left = found.at_least(least) - found.list.len() as u64;
+        if left > 0 {
+            println!("  and {left} more, not kept");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 /// `runix job retry PIPELINE JOB --server …`: a job that did not pass, run again; then
 /// the jobs left out because of it.
 pub fn retry(
@@ -4980,6 +5069,10 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
             "block-vulnerabilities     {}",
             p.block_vulnerabilities.as_deref().unwrap_or("off")
         );
+        println!(
+            "block-findings            {}",
+            p.block_findings.as_deref().unwrap_or("off")
+        );
         println!("block-leaks               {}", on(p.block_leaks));
         println!(
             "require-signed-artifacts  {}",
@@ -5079,6 +5172,7 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
         C::Set {
             require_sbom,
             block_vulnerabilities,
+            block_findings,
             block_leaks,
             require_signed_artifacts,
             isolate_forks,
@@ -5128,6 +5222,7 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
             let set = protocol::SetPolicies {
                 require_sbom,
                 block_vulnerabilities,
+                block_findings,
                 block_leaks,
                 require_signed_artifacts,
                 isolate_forks,

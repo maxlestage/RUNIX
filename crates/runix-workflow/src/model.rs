@@ -473,6 +473,9 @@ pub enum Step {
     /// `coverage: lcov.info`: a coverage report (LCOV or Cobertura XML), read even when
     /// a step before it failed.
     Coverage(CoverageStep),
+    /// `sarif: report.sarif`: what an analysis of the code found, read even when a step
+    /// before it failed.
+    Sarif(SarifStep),
     /// `plugin: greet@1.2`, with its inputs under `with:`.
     Plugin(PluginStep),
     /// `federate: { peer: eu, workflow: ci/release.yml }`: a pipeline run by another
@@ -539,6 +542,17 @@ pub struct PluginStep {
 pub struct CoverageStep {
     /// A report file in the working directory.
     pub coverage: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SarifStep {
+    /// A report file in the working directory.
+    pub sarif: String,
+    /// The job fails on a finding this serious (`critical`, `high`, `medium`, `low`), or
+    /// more.
+    #[serde(default)]
+    pub fail_on: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]

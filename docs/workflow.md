@@ -1033,6 +1033,7 @@ on Windows.
 | `artifact: { upload: PATH, name: NAME, expire_in: 7d }` | Keeps files of the job; on a server, they are sent to it (by SHA-256, each file once) and can be downloaded until they expire: after `expire_in` (`d`, `h`, `m`, `s`), or the retention of the server. `when:` as for `run`: with `failure` or `always`, kept from a job that failed too (its diagnostics); see below |
 | `tests: PATH` | A JUnit XML report, or that of `rythme test` or `rythme verify` with `--format json` (or a folder of them), read even when a step before it failed: the tests, the failed ones, the slowest, the flaky ones and how each evolved over the commits (and, with `coverage:`, whether the coverage dropped since the run before, and where), which tests to run first and which may be useless, how long the tests would take on the next run, and how many shards they would split into with a real gain. With `artifact: NAME` beside it, the reports are kept too, as an artifact of that name, whether the job passes or fails |
 | `coverage: PATH` | A coverage report, LCOV (cargo-llvm-cov, grcov, Istanbul/Jest, c8) or Cobertura XML (coverage.py, cargo-llvm-cov, Istanbul), read even when a step before it failed: the lines that ran, file by file; several reports of a job add up |
+| `sarif: PATH` | What an analysis of the code found, in SARIF, the format most tools write (Semgrep, CodeQL, Bandit, Ruff, gosec, ESLint, Clippy through `clippy-sarif`…), read even when a step before it failed; `fail_on: high` (or `critical`, `medium`, `low`) fails the job on a finding that serious, or more (see [Analysis of the code](#analysis-of-the-code)) |
 | `plugin: NAME` | A plugin (below), `NAME` or `NAME@1.2` for the versions it takes, with its inputs under `with:` |
 | `federate: { peer: NAME }` | A pipeline run by another RUNIX, a peer (below), at the same commit: the step waits for it and passes when it passes; with `artifacts: [NAME]`, its artifacts come into the workspace |
 
@@ -1093,10 +1094,46 @@ jobs:
           name: sbom
 ```
 
+### Analysis of the code
+
+RUNIX does not analyse the code itself: the tool of your choice does, in a step, and
+`sarif:` reads its report.
+
+```yaml
+jobs:
+  analysis:
+    runner: linux
+    container: semgrep/semgrep
+    steps:
+      - checkout
+      - run: semgrep scan --config auto --sarif --sarif-output found.sarif
+      - sarif: found.sarif
+        fail_on: high
+```
+
+A finding is as serious as its score says (`security-severity`, from 0 to 10: `critical`
+from 9, `high` from 7, `medium` from 4, `low` below); without a score, as its level does
+(`error`: `high`, `warning`: `medium`, `note`: `low`). What the code or the tool accepts
+(`suppressions`: a `# nosec`, a `nosemgrep`, when the tool tells it) is counted apart and
+fails nothing. A report that cannot be read, or whose tool says it did not finish, fails
+the step.
+
+The log of the job has the 20 most serious. The job keeps the 500 most serious, and how
+many there were: on its page in the web interface, in `GET /api/v1/pipelines/{id}`
+(`findings`), and with
+
+```sh
+runix pipeline findings 42 --severity medium --server http://127.0.0.1:7878
+```
+
+The comment of a pull request says those the branch it targets does not have (the same rule,
+file and message at another line is the same finding). A server can refuse to publish a
+release whose code has too serious a finding ([`--block-findings`](operations.md#release-policies)).
+
 ### After a failure
 
-A failed step stops its job: the steps after it do not run, except the test and
-coverage reports and the `run` steps whose `when:` says so. `when: failure` runs only once
+A failed step stops its job: the steps after it do not run, except the reports of
+the tests, of the coverage and of the analysis (`tests:`, `coverage:`, `sarif:`), and the `run` steps whose `when:` says so. `when: failure` runs only once
 a step failed (to print a log, keep what explains the failure), `when: always` whether
 they passed or not (to clean up, stop what was started). The job still fails at its
 first failure, with its exit code, whatever fails after it; a job out of time runs

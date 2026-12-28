@@ -181,6 +181,7 @@ fn built(agent: &Client, given: &Assignment, text: &str, clean: bool) {
         artifacts: Vec::new(),
         tests: Vec::new(),
         coverage: None,
+        findings: None,
         cache: None,
         usage: None,
         toolchains: Vec::new(),

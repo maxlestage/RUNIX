@@ -729,6 +729,9 @@ pub struct JobView {
     /// Its code coverage, from its reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage: Option<runix_tests::coverage::Coverage>,
+    /// What the analysis of its code found, from its reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findings: Option<runix_tests::sarif::Findings>,
     /// What its cache decided, when it keeps one: reused (from this machine or
     /// another), or what invalidated it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1482,6 +1485,9 @@ pub struct Policies {
     /// Nor with a known vulnerability at or above this level (`low`, `medium`, `high`,
     /// `critical`); none: not checked.
     pub block_vulnerabilities: Option<String>,
+    /// Nor with a finding this serious, or more, in the analysis of its code (`sarif:`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_findings: Option<String>,
     /// Nor with a credential of a known service in its files.
     pub block_leaks: bool,
     /// An artifact is served, and a release published, only signed by the server.
@@ -1540,6 +1546,9 @@ pub struct SetPolicies {
     /// A level, or `off`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_vulnerabilities: Option<String>,
+    /// A level, or `off`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_findings: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_leaks: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

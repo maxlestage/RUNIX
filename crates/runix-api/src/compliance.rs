@@ -1,6 +1,7 @@
 //! The decision of compliance of a pull request's pipeline: the release policies of the
 //! server (`--require-sbom`, `--block-vulnerabilities`, `--block-leaks`,
-//! `--require-signed-artifacts`, the licences, `--min-tests`, `--min-coverage`) applied
+//! `--require-signed-artifacts`, the licences, `--min-tests`, `--min-coverage`,
+//! `--block-findings`) applied
 //! to everything it kept, as if a release were made of it, and the security report that
 //! goes with them: its SBOM and the known vulnerabilities of its packages.
 
@@ -68,6 +69,52 @@ pub(crate) fn refused(findings: &[Finding], level: Severity, shown: usize) -> Op
     (!said.is_empty()).then(|| said.join("; "))
 }
 
+/// Why a policy that blocks at `level` refuses what the analyses of a pipeline found; or
+/// that there was none.
+pub(crate) fn analysis_refused(
+    findings: Option<&runix_tests::sarif::Findings>,
+    level: runix_tests::sarif::Severity,
+) -> Option<String> {
+    let Some(findings) = findings else {
+        return Some("no analysis of its code (a `sarif:` step), and one is required".into());
+    };
+    let count = findings.at_least(level);
+    if count == 0 {
+        return None;
+    }
+    let named: Vec<String> = (findings.list.iter())
+        .take_while(|f| f.severity >= level)
+        .map(|f| match f.place() {
+            Some(place) => format!("{} {} ({place})", f.severity.name(), f.rule),
+            None => format!("{} {}", f.severity.name(), f.rule),
+        })
+        .collect();
+    let more = count - named.len().min(5) as u64;
+    Some(format!(
+        "{} in its code at or above {}: {}{}",
+        plural(count as usize, "finding", "findings"),
+        level.name(),
+        named[..named.len().min(5)].join(", "),
+        if more > 0 {
+            format!(", and {more} more")
+        } else {
+            String::new()
+        }
+    ))
+}
+
+/// What the analyses of all the jobs of a pipeline found; none when none ran.
+pub(crate) fn analysed(pipeline: &Pipeline) -> Option<runix_tests::sarif::Findings> {
+    let mut all: Option<runix_tests::sarif::Findings> = None;
+    for findings in pipeline.jobs.iter().filter_map(|j| j.findings.as_ref()) {
+        match &mut all {
+            Some(all) => all.merge(findings.clone()),
+            None => all = Some(findings.clone()),
+        }
+    }
+    all
+}
+
 /// The findings nobody accepted.
 pub(crate) fn left(rules: &Rules, mut findings: Vec<Finding>) -> Vec<Finding> {
     findings.retain(|f| !crate::policies::accepted(&rules.exceptions, &f.ids, f.malicious));
@@ -105,6 +152,7 @@ pub(crate) struct Check {
     store: runix_artifacts::Store,
     passed: u64,
     coverage: Option<(u64, u64)>,
+    findings: Option<runix_tests::sarif::Findings>,
     leaked: Vec<String>,
     unsigned: Vec<String>,
     /// The JSON files of its artifacts (`artifact/path`, SHA-256): its SBOMs are those
@@ -122,6 +170,7 @@ impl Rules {
             || !self.licenses.is_empty()
             || self.min_tests.is_some()
             || self.min_coverage.is_some()
+            || self.block_findings.is_some()
     }
 
     fn needs_sbom(&self) -> bool {
@@ -183,6 +232,7 @@ pub(crate) fn gather(server: &crate::Server, pipeline: &Pipeline) -> Option<Chec
         rules,
         passed,
         coverage,
+        findings: analysed(pipeline),
         leaked,
         unsigned,
         candidates,
@@ -228,6 +278,9 @@ impl Check {
                     }
                 }
             }
+        }
+        if let Some(level) = rules.block_findings {
+            refusals.extend(analysis_refused(self.findings.as_ref(), level));
         }
         // Its SBOMs: the JSON files of its artifacts that are one, all of them.
         let sboms: Vec<(&String, String, runix_security::Sbom)> = self

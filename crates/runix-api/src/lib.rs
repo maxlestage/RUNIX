@@ -171,6 +171,9 @@ pub struct Policy {
     /// Nor with a known vulnerability at or above this level (checked against OSV,
     /// from its SBOM, when it is published).
     pub block_vulnerabilities: Option<runix_security::vulns::Severity>,
+    /// Nor with a finding at or above this level in the analysis of its code (`sarif:`),
+    /// nor without one.
+    pub block_findings: Option<runix_tests::sarif::Severity>,
     /// The OSV API.
     pub osv: String,
     /// How often the releases in service are checked again, under that policy.
@@ -330,6 +333,7 @@ impl Default for Policy {
         Policy {
             require_sbom: false,
             block_vulnerabilities: None,
+            block_findings: None,
             osv: "https://api.osv.dev".into(),
             recheck_every: Duration::from_secs(86_400),
             block_leaks: false,
@@ -679,6 +683,8 @@ struct Job {
     tests: Vec<runix_tests::TestCase>,
     /// Its code coverage, from its reports.
     coverage: Option<runix_tests::coverage::Coverage>,
+    /// What the analysis of its code found.
+    findings: Option<runix_tests::sarif::Findings>,
     /// What its cache decided, when it keeps one.
     cache: Option<runix_cache::Note>,
     /// What its steps consumed on their machine, when it was measured.
@@ -762,6 +768,7 @@ impl Job {
             tools: self.tools.to_vec(),
             tests: self.tests.clone(),
             coverage: self.coverage.clone(),
+            findings: self.findings.clone(),
             cache: self.cache.clone(),
             usage: self.usage,
             toolchains: self.toolchains.clone(),
@@ -1609,6 +1616,7 @@ async fn open_with(
                     artifacts: row.artifacts,
                     tests: row.tests,
                     coverage: row.coverage,
+                    findings: row.findings,
                     cache: row.cache,
                     usage: row.usage,
                     toolchains: row.toolchains,
@@ -4582,6 +4590,7 @@ async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish)
         if !simulated {
             p.jobs[job].tests = result.tests;
             p.jobs[job].coverage = result.coverage;
+            p.jobs[job].findings = result.findings;
             p.jobs[job].cache = result.cache.clone();
             p.jobs[job].usage = result.usage;
             p.jobs[job].toolchains = result.toolchains.clone();
@@ -5116,6 +5125,7 @@ fn view(p: &Pipeline) -> PipelineView {
                 tools: job.tools.to_vec(),
                 tests: job.tests.clone(),
                 coverage: job.coverage.clone(),
+                findings: job.findings.clone(),
                 cache: job.cache.clone(),
                 usage: job.usage,
                 toolchains: job.toolchains.clone(),

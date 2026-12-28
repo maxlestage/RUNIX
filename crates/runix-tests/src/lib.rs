@@ -27,6 +27,7 @@
 
 pub mod coverage;
 pub mod rythme;
+pub mod sarif;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;

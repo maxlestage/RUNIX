@@ -354,6 +354,7 @@ fn texts(job: &mut Job) -> Vec<&mut String> {
                 texts.extend(t.artifact.as_mut());
             }
             Step::Coverage(c) => texts.push(&mut c.coverage),
+            Step::Sarif(s) => texts.push(&mut s.sarif),
             Step::Federate(f) => {
                 texts.push(&mut f.federate.peer);
                 texts.extend(f.federate.workflow.as_mut());

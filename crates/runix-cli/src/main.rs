@@ -936,6 +936,10 @@ enum Command {
         /// level (critical, high, medium, low), checked against OSV from its SBOM.
         #[arg(long)]
         block_vulnerabilities: Option<String>,
+        /// Policy: nor with a finding at or above this level (critical, high, medium, low)
+        /// in the analysis of its code (`sarif:` steps), nor without one.
+        #[arg(long, value_name = "LEVEL")]
+        block_findings: Option<String>,
         /// The OSV API the vulnerabilities are checked against.
         #[arg(long, default_value = "https://api.osv.dev")]
         osv: String,
@@ -2231,6 +2235,10 @@ pub(crate) enum PolicyCommand {
         /// Nor with a known vulnerability at or above this level.
         #[arg(long, value_name = "critical|high|medium|low|off")]
         block_vulnerabilities: Option<String>,
+        /// Nor with a finding at or above this level in the analysis of its code
+        /// (`sarif:` steps), nor without one.
+        #[arg(long, value_name = "critical|high|medium|low|off")]
+        block_findings: Option<String>,
         /// Nor with a credential of a known service in its files.
         #[arg(long, value_name = "on|off", value_parser = switch)]
         block_leaks: Option<bool>,
@@ -3377,6 +3385,21 @@ enum PipelineCommand {
         #[arg(long)]
         level: Option<String>,
         /// Each line as a JSON object, one a line (JSON Lines), with its job.
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// What the analysis of the code found in a pipeline of a RUNIX server (its `sarif:`
+    /// steps): each finding, the most serious first, with its place, its rule and its job.
+    Findings {
+        pipeline: u64,
+        /// Only those of this level or more serious: critical, high, medium or low.
+        #[arg(long)]
+        severity: Option<String>,
+        /// As JSON, job by job.
         #[arg(long)]
         json: bool,
         #[arg(long, default_value = profile::server(), required = profile::required())]
@@ -6285,6 +6308,16 @@ fn main() -> ExitCode {
         ),
         Command::Pipeline {
             command:
+                PipelineCommand::Findings {
+                    pipeline,
+                    severity,
+                    json,
+                    server,
+                    token,
+                },
+        } => remote::findings(pipeline, severity.as_deref(), json, &server, token, &paint),
+        Command::Pipeline {
+            command:
                 PipelineCommand::Cancel {
                     pipeline,
                     job,
@@ -6413,6 +6446,7 @@ fn main() -> ExitCode {
             otlp_endpoint,
             require_sbom,
             block_vulnerabilities,
+            block_findings,
             osv,
             recheck_every,
             block_leaks,
@@ -6495,6 +6529,7 @@ fn main() -> ExitCode {
                 otlp_endpoint,
                 require_sbom,
                 block_vulnerabilities,
+                block_findings,
                 osv,
                 recheck_every,
                 block_leaks,
