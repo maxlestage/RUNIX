@@ -215,13 +215,18 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   again 15 seconds later so that a webhook on its way comes first, and takes each one that
   moved as the push it was: its trigger, its `paths:` (a new branch is compared with the
   default one) and `[skip ci]` hold, one pipeline at the commit it is at now, 20 at most
-  for a repository. A repository that does not
-  answer then is asked again for forty minutes. The audit trail says each one (`missed
-  push`), and its webhook, come after all, gets that pipeline, not another one. While it
-  runs, the server looks every hour whether something moved without a word from the
-  webhook (removed, or the repository renamed): it then forgets that repository until its
-  webhook tells of a push again. Pull requests are not looked for: a new push to theirs, or
-  a redelivery by the forge, runs them.
+  for a repository. A repository that does not answer then is asked again for forty
+  minutes. The audit trail says each one (`missed push`), and its webhook, come after all,
+  gets that pipeline, not another one. While it runs, the server looks every hour whether
+  something moved without a word from the webhook (removed, or the repository renamed): it
+  then forgets that repository until its webhook tells of a push again.
+- **Pull requests changed while the server was stopped**: the same, with a token of the
+  forge that may read them (`--forge-token`), as Git does not tell them. The server keeps
+  the open pull (or merge) requests from the first one its webhook tells; when it starts,
+  it asks the forge for those open now, twice as well. One opened or updated meanwhile runs
+  as its webhook would have it (the rules for a fork included; `missed pull request` in the
+  audit trail), one closed or merged loses its previews. Without that token, a new push to
+  a pull request, or a redelivery by the forge, runs it.
 - **Status checks**: with a token of the forge allowed to set commit statuses
   (`RUNIX_FORGE_TOKEN`, or `--forge-token`), a pipeline started by a webhook reports
   `pending` on its commit when it is created, then `success`, `failure` (naming the

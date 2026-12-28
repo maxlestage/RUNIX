@@ -39,12 +39,12 @@ pub(crate) fn status_url(
 }
 
 /// The API v4 of GitLab (`…/api/v4/projects/ID/…`), which has its own words.
-fn gitlab(url: &str) -> bool {
+pub(crate) fn gitlab(url: &str) -> bool {
     url.contains("/api/v4/projects/")
 }
 
 /// The API 2.0 of Bitbucket (`…/2.0/repositories/WORKSPACE/REPO/…`), and its words.
-fn bitbucket(url: &str) -> bool {
+pub(crate) fn bitbucket(url: &str) -> bool {
     url.contains("/2.0/repositories/")
 }
 
@@ -382,6 +382,21 @@ fn until_taken(
         std::thread::sleep(apart);
         apart = (apart * 2).min(Duration::from_secs(30));
     }
+}
+
+/// What a forge says at an address of its API.
+pub(crate) fn ask(url: &str, token: &str) -> Result<serde_json::Value, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(20)))
+        .build()
+        .into();
+    let asked = agent
+        .get(url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("User-Agent", "runix")
+        .header("Accept", "application/json");
+    answer(asked.call()).map_err(|e| e.why.chars().take(300).collect())
 }
 
 /// The answer of a forge: its JSON, or why it did not take it.

@@ -11,6 +11,8 @@
 //! A repository whose webhook was removed, or renamed, is no longer told of, and nobody
 //! wants its pushes: while the server runs, it looks every [`LOOK`] whether something moved
 //! without a word. Then it is forgotten until its webhook tells of a push again.
+//!
+//! Its pull requests: [`crate::proposals`].
 
 use std::collections::BTreeMap;
 use std::sync::Weak;
@@ -22,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::{Server, Shared};
 
 /// How long a push has to be told by its webhook.
-const GRACE: Duration = Duration::from_secs(15);
+pub(crate) const GRACE: Duration = Duration::from_secs(15);
 /// How often the server looks whether the webhooks still tell of every push.
 const LOOK: Duration = Duration::from_secs(3600);
 /// When a repository that does not answer as the server starts is asked again.
@@ -32,7 +34,7 @@ const AGAIN: [Duration; 3] = [
     Duration::from_secs(1800),
 ];
 /// The most pushes of a repository taken at once: more is not people pushing.
-const MOST: usize = 20;
+pub(crate) const MOST: usize = 20;
 
 /// What the forge says with a push, and Git does not.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,14 +192,18 @@ pub(crate) fn schedule(server: Weak<Server>) {
     });
 }
 
-/// The repositories whose webhook tells of their pushes, and what it said of them.
-async fn known(server: &Shared) -> Vec<(String, About)> {
+/// The repositories whose webhook tells of their pushes, or of their pull requests, and
+/// what it said of them.
+async fn known(server: &Shared) -> Vec<(runix_db::Hooked, About)> {
     let Some(db) = &server.db else {
         return Vec::new();
     };
     match db.hooked().await {
         Ok(all) => (all.into_iter())
-            .map(|(name, about)| (name, serde_json::from_value(about).unwrap_or_default()))
+            .map(|one| {
+                let about = serde_json::from_value(one.about.clone()).unwrap_or_default();
+                (one, about)
+            })
             .collect(),
         Err(e) => {
             tracing::warn!("the repositories of the webhook: {e}");
@@ -237,7 +243,8 @@ async fn untold(server: &Shared, repository: &str) -> Result<Vec<Moved>, String>
 async fn catch_up(server: &Shared, only: Option<&[String]>) -> Vec<String> {
     let mut silent = Vec::new();
     let mut looking = tokio::task::JoinSet::new();
-    for (repository, about) in known(server).await {
+    for (one, about) in known(server).await {
+        let repository = one.repository;
         if only.is_some_and(|only| !only.contains(&repository)) {
             continue;
         }
@@ -249,16 +256,28 @@ async fn catch_up(server: &Shared, only: Option<&[String]>) -> Vec<String> {
         }
         let server = server.clone();
         looking.spawn(async move {
-            match untold(&server, &repository).await {
-                Ok(moved) => {
+            let pushes = async {
+                if one.heads {
+                    let moved = untold(&server, &repository).await?;
                     take(&server, &repository, &about, moved).await;
-                    None
                 }
-                Err(e) => {
-                    tracing::warn!("the pushes {repository} had meanwhile are not known: {e}");
-                    Some(repository)
+                Ok::<_, String>(())
+            };
+            let proposals = async {
+                if one.proposals {
+                    crate::proposals::catch_up(&server, &repository, &about).await?;
+                }
+                Ok::<_, String>(())
+            };
+            let (pushes, proposals) = tokio::join!(pushes, proposals);
+            let mut silent = false;
+            for (what, done) in [("pushes", pushes), ("pull requests", proposals)] {
+                if let Err(e) = done {
+                    tracing::warn!("the {what} {repository} had meanwhile are not known: {e}");
+                    silent = true;
                 }
             }
+            silent.then_some(repository)
         });
     }
     while let Some(done) = looking.join_next().await {
@@ -292,7 +311,14 @@ async fn take(server: &Shared, repository: &str, about: &About, moved: Vec<Moved
 /// Whether the webhook of each repository still tells of its pushes: one that does not is
 /// forgotten until it does.
 async fn look(server: &Shared) {
-    for (repository, _) in known(server).await {
+    for (one, about) in known(server).await {
+        let repository = one.repository;
+        if one.proposals {
+            crate::proposals::look(server, &repository, &about).await;
+        }
+        if !one.heads {
+            continue;
+        }
         let Ok(moved) = untold(server, &repository).await else {
             continue;
         };

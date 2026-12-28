@@ -194,11 +194,11 @@ impl Delivery {
         Some(Delivery { forge, id, again })
     }
 
-    /// A push nothing told of.
-    fn missed(repository: &str, hash: &str) -> Delivery {
+    /// A push, or a pull request, nothing told of.
+    fn missed(place: &str, hash: &str) -> Delivery {
         Delivery {
             forge: "(missed)",
-            id: format!("{repository} {hash}"),
+            id: format!("{place} {hash}"),
             again: true,
         }
     }
@@ -210,18 +210,18 @@ impl Delivery {
 }
 
 /// The pipeline this delivery started for that branch or tag, when it was received before;
-/// or, for a `push` (its repository and its commit), the one the server started when it saw
-/// that nothing had told of it ([`crate::missed`]).
+/// or, for a push or a pull request (`it`: its place and its commit), the one the server
+/// started when it saw that nothing had told of it ([`crate::missed`]).
 async fn received(
     server: &Shared,
     delivery: Option<&Delivery>,
     reference: &str,
-    push: Option<(&str, &str)>,
+    it: Option<(&str, &str)>,
 ) -> Option<Response> {
     let names: Vec<crate::idempotency::Name> = (delivery.filter(|d| d.again))
         .map(|d| d.name(reference))
         .into_iter()
-        .chain(push.map(|(repository, hash)| Delivery::missed(repository, hash).name(reference)))
+        .chain(it.map(|(place, hash)| Delivery::missed(place, hash).name(reference)))
         .collect();
     let (id, jobs) = (server.inner.lock().await.pipelines.iter().rev())
         .find(|p| {
@@ -649,7 +649,7 @@ struct PullRequestEvent {
 }
 
 #[derive(Deserialize)]
-struct PullRequest {
+pub(crate) struct PullRequest {
     number: u64,
     head: Side,
     base: Side,
@@ -696,54 +696,63 @@ async fn pull_request(server: &Shared, body: &[u8], delivery: Option<&Delivery>)
         other => Proposal::Ignored(format!("pull request {other}")),
     };
     let pr = event.pull_request;
-    let Some(head) = pr.head.repo else {
+    if pr.head.repo.is_none() {
         return answer(
             StatusCode::OK,
             serde_json::json!({ "ignored": "the repository of the pull request is gone" }),
         );
+    }
+    let (repository, api, status) = match &event.repository {
+        Some(r) => (
+            r.clone_url.as_str(),
+            r.url.as_deref().filter(|u| u.contains("/api/")),
+            crate::forge::status_url(r.statuses_url.as_deref(), r.url.as_deref(), "{sha}"),
+        ),
+        None => ("", None, None),
     };
-    let fork = pr
-        .base
-        .repo
-        .as_ref()
-        .is_none_or(|base| base.full_name != head.full_name);
-    let status_url = event.repository.as_ref().and_then(|r| {
-        crate::forge::status_url(r.statuses_url.as_deref(), r.url.as_deref(), &pr.head.sha)
-    });
-    let comments_url = pr.comments_url.clone().or_else(|| {
-        event
-            .repository
-            .as_ref()
-            .and_then(|r| r.url.as_deref())
-            .filter(|u| u.contains("/api/"))
-            .map(|u| format!("{}/issues/{}/comments", u.trim_end_matches('/'), pr.number))
-    });
-    proposed(
-        server,
-        delivery,
+    let mut pr = pr.proposed(repository, api, status.as_deref());
+    pr.action = action;
+    proposed(server, delivery, pr).await
+}
+
+impl PullRequest {
+    /// As every forge tells one: to `repository`, whose API is at `api` and which takes the
+    /// status of a commit at `status`. It comes from nowhere when its repository is gone.
+    pub(crate) fn proposed(
+        self,
+        repository: &str,
+        api: Option<&str>,
+        status: Option<&str>,
+    ) -> Proposed {
+        let (head, base) = (self.head.repo, self.base.repo);
+        let fork = match (&head, &base) {
+            (Some(head), Some(base)) => base.full_name != head.full_name,
+            _ => true,
+        };
+        let clone_url = head.map(|h| h.clone_url).unwrap_or_default();
         Proposed {
-            action,
-            number: pr.number,
-            head_reference: pr.head.reference,
-            head_sha: pr.head.sha,
-            target_url: pr
-                .base
-                .repo
+            action: Proposal::Changed,
+            number: self.number,
+            status_url: status.map(|url| url.replace("{sha}", &self.head.sha)),
+            comments_url: self.comments_url.or_else(|| {
+                let api = api?.trim_end_matches('/');
+                Some(format!("{api}/issues/{}/comments", self.number))
+            }),
+            head_reference: self.head.reference,
+            head_sha: self.head.sha,
+            target_url: base
                 .map(|r| r.clone_url)
-                .or_else(|| event.repository.as_ref().map(|r| r.clone_url.clone()))
-                .unwrap_or_else(|| head.clone_url.clone()),
-            clone_url: head.clone_url,
-            target: pr.base.reference,
+                .or_else(|| Some(repository.to_owned()).filter(|r| !r.is_empty()))
+                .unwrap_or_else(|| clone_url.clone()),
+            clone_url,
+            target: self.base.reference,
             fork,
-            status_url,
-            comments_url,
-        },
-    )
-    .await
+        }
+    }
 }
 
 /// What happened to a pull (or merge) request.
-enum Proposal {
+pub(crate) enum Proposal {
     /// Opened, reopened, or new commits: its pipeline runs.
     Changed,
     /// Closed, merged or not: its preview environments go.
@@ -752,31 +761,91 @@ enum Proposal {
 }
 
 /// A pull request, or a merge request, whichever forge told it.
-struct Proposed {
+pub(crate) struct Proposed {
     action: Proposal,
-    number: u64,
+    pub(crate) number: u64,
     head_reference: String,
-    head_sha: String,
+    pub(crate) head_sha: String,
     /// The repository it comes from.
-    clone_url: String,
+    pub(crate) clone_url: String,
     /// The repository it targets (the same, unless it comes from a fork).
     target_url: String,
     /// The branch it targets.
     target: String,
-    fork: bool,
+    pub(crate) fork: bool,
     status_url: Option<String>,
-    comments_url: Option<String>,
+    pub(crate) comments_url: Option<String>,
 }
 
+/// The previews of a closed pull request go: the teardowns started.
+pub(crate) async fn close(server: &Shared, number: u64, repository: &str) -> Vec<u64> {
+    let mut inner = server.inner.lock().await;
+    let teardowns = crate::deploys::close(&mut inner, number, repository);
+    server.persist(&mut inner).await;
+    teardowns
+}
+
+/// A pull request the webhook told; where it is now is kept.
 async fn proposed(server: &Shared, delivery: Option<&Delivery>, pr: Proposed) -> Response {
+    let open = match pr.action {
+        Proposal::Ignored(_) => return propose(server, delivery, pr).await,
+        Proposal::Changed => true,
+        Proposal::Closed => false,
+    };
+    let about = crate::missed::About {
+        status_url: (pr.status_url.as_ref()).map(|url| url.replace(&pr.head_sha, "{sha}")),
+        default_branch: None,
+    };
+    let (repository, number) = (pr.target_url.clone(), pr.number);
+    let (source, hash) = (pr.clone_url.clone(), pr.head_sha.clone());
+    let response = propose(server, delivery, pr).await;
+    // One that has to be sent again is not told yet.
+    if !repository.is_empty() && !response.status().is_server_error() {
+        let at = open.then_some((source.as_str(), hash.as_str()));
+        crate::proposals::told(server, &repository, &about, number, at).await;
+    }
+    response
+}
+
+/// A pull request nothing told of: taken as its webhook would have been, unless a pipeline
+/// of the webhook is there (the server was killed before it noted it).
+pub(crate) async fn missed_proposal(server: &Shared, pr: Proposed) {
+    let there = (server.inner.lock().await.pipelines.iter()).any(|p| {
+        (p.asked.as_ref()).is_some_and(|a| Delivery::FORGES.contains(&a.0.as_str()))
+            && p.pull_request == Some(pr.number)
+            && p.source.repository == pr.clone_url
+            && p.source.revision.starts_with(&pr.head_sha)
+    });
+    if there {
+        return;
+    }
+    let (name, repository) = (format!("pull request {}", pr.number), pr.target_url.clone());
+    let delivery = Delivery::missed(&pr.place(), &pr.head_sha);
+    let (pipeline, said) = crate::cron::made(propose(server, Some(&delivery), pr).await).await;
+    tracing::info!(
+        "{name} of {repository} changed while no server ran: {}",
+        match (&pipeline, &said) {
+            (Some(id), _) => format!("pipeline {id}"),
+            (None, why) => format!("no pipeline: {}", why.as_deref().unwrap_or_default()),
+        }
+    );
+    crate::cron::record(server, "missed pull request", &repository, &name, pipeline).await;
+}
+
+impl Proposed {
+    /// What names it among those of every repository.
+    fn place(&self) -> String {
+        format!("{} {}", self.target_url, self.number)
+    }
+}
+
+async fn propose(server: &Shared, delivery: Option<&Delivery>, pr: Proposed) -> Response {
     match pr.action {
         Proposal::Ignored(why) => {
             return answer(StatusCode::OK, serde_json::json!({ "ignored": why }));
         }
         Proposal::Closed => {
-            let mut inner = server.inner.lock().await;
-            let teardowns = crate::deploys::close(&mut inner, pr.number, &pr.clone_url);
-            server.persist(&mut inner).await;
+            let teardowns = close(server, pr.number, &pr.clone_url).await;
             return answer(
                 StatusCode::OK,
                 serde_json::json!({ "closed": pr.number, "teardowns": teardowns }),
@@ -784,7 +853,9 @@ async fn proposed(server: &Shared, delivery: Option<&Delivery>, pr: Proposed) ->
         }
         Proposal::Changed => {}
     }
-    if let Some(response) = received(server, delivery, &pr.head_reference, None).await {
+    let place = pr.place();
+    let it = Some((place.as_str(), pr.head_sha.as_str()));
+    if let Some(response) = received(server, delivery, &pr.head_reference, it).await {
         return response;
     }
     // What it changes since it left the branch it targets; unknown when Git cannot
@@ -1030,7 +1101,7 @@ struct BitbucketPullRequestEvent {
 }
 
 #[derive(Deserialize)]
-struct BitbucketPullRequest {
+pub(crate) struct BitbucketPullRequest {
     id: u64,
     source: BitbucketSide,
     destination: BitbucketSide,
@@ -1070,39 +1141,44 @@ async fn bitbucket_pull_request(
         }
     };
     let pr = event.pullrequest;
-    let (Some(head), Some(sha)) = (pr.source.repository, pr.source.commit) else {
+    if pr.source.repository.is_none() || pr.source.commit.is_none() {
         return answer(
             StatusCode::OK,
             serde_json::json!({ "ignored": "the repository of the pull request is gone" }),
         );
-    };
-    let fork = pr
-        .destination
-        .repository
-        .as_ref()
-        .is_none_or(|base| base.full_name != head.full_name);
-    let api = event.repository.api();
-    proposed(
-        server,
-        delivery,
+    }
+    let mut pr = pr.proposed(&event.repository.clone_url(), event.repository.api());
+    if closed {
+        pr.action = Proposal::Closed;
+    }
+    proposed(server, delivery, pr).await
+}
+
+impl BitbucketPullRequest {
+    /// As every forge tells one: to `repository`, whose API is at `api`. It comes from
+    /// nowhere when its repository is gone.
+    pub(crate) fn proposed(self, repository: &str, api: Option<&str>) -> Proposed {
+        let (head, base) = (self.source.repository, self.destination.repository);
+        let sha = self.source.commit.map(|c| c.hash).unwrap_or_default();
+        let fork = match (&head, &base) {
+            (Some(head), Some(base)) => base.full_name != head.full_name,
+            _ => true,
+        };
         Proposed {
-            action: if closed {
-                Proposal::Closed
-            } else {
-                Proposal::Changed
-            },
-            number: pr.id,
-            status_url: api.map(|api| format!("{api}/commit/{}/statuses/build", sha.hash)),
-            comments_url: api.map(|api| format!("{api}/pullrequests/{}/comments", pr.id)),
-            head_reference: pr.source.branch.name,
-            head_sha: sha.hash,
-            clone_url: head.clone_url(),
-            target_url: event.repository.clone_url(),
-            target: pr.destination.branch.name,
+            action: Proposal::Changed,
+            number: self.id,
+            status_url: api.map(|api| format!("{api}/commit/{sha}/statuses/build")),
+            comments_url: api.map(|api| format!("{api}/pullrequests/{}/comments", self.id)),
+            head_reference: self.source.branch.name,
+            clone_url: (head.filter(|_| !sha.is_empty()))
+                .map(|h| h.clone_url())
+                .unwrap_or_default(),
+            head_sha: sha,
+            target_url: repository.to_owned(),
+            target: self.destination.branch.name,
             fork,
-        },
-    )
-    .await
+        }
+    }
 }
 
 /// A project of GitLab, as its webhooks describe it.
@@ -1238,25 +1314,71 @@ async fn gitlab_merge_request(
         other => Proposal::Ignored(format!("merge request {other}")),
     };
     let api = event.project.api();
-    proposed(
-        server,
-        delivery,
+    let status = api.as_ref().map(|api| format!("{api}/statuses/{{sha}}"));
+    let it = GitLabProposal {
+        iid: mr.iid,
+        source_branch: mr.source_branch,
+        target_branch: mr.target_branch,
+        source_project_id: Some(mr.source_project_id),
+        target_project_id: mr.target_project_id,
+        sha: Some(mr.last_commit.id),
+    };
+    let mut pr = it.proposed(
+        &event.project.git_http_url,
+        mr.source.git_http_url,
+        api.as_deref().unwrap_or_default(),
+        status.as_deref(),
+    );
+    pr.comments_url = pr.comments_url.filter(|_| api.is_some());
+    pr.action = action;
+    proposed(server, delivery, pr).await
+}
+
+/// A merge request, as the API of GitLab lists it.
+#[derive(Deserialize)]
+pub(crate) struct GitLabProposal {
+    iid: u64,
+    source_branch: String,
+    target_branch: String,
+    /// Absent when the fork it came from was deleted.
+    pub(crate) source_project_id: Option<u64>,
+    target_project_id: u64,
+    /// Its commit; absent when its branch is gone.
+    sha: Option<String>,
+}
+
+impl GitLabProposal {
+    pub(crate) fn fork(&self) -> bool {
+        self.source_project_id != Some(self.target_project_id)
+    }
+
+    /// As every forge tells one: from `source` to `repository`, whose API is at `api`.
+    pub(crate) fn proposed(
+        self,
+        repository: &str,
+        source: String,
+        api: &str,
+        status: Option<&str>,
+    ) -> Proposed {
+        let fork = self.fork();
+        let sha = self.sha.unwrap_or_default();
         Proposed {
-            action,
-            number: mr.iid,
-            status_url: api
-                .as_ref()
-                .map(|api| format!("{api}/statuses/{}", mr.last_commit.id)),
-            comments_url: api.map(|api| format!("{api}/merge_requests/{}/notes", mr.iid)),
-            head_reference: mr.source_branch,
-            head_sha: mr.last_commit.id,
-            clone_url: mr.source.git_http_url,
-            target_url: event.project.git_http_url.clone(),
-            target: mr.target_branch,
-            fork: mr.source_project_id != mr.target_project_id,
-        },
-    )
-    .await
+            action: Proposal::Changed,
+            number: self.iid,
+            status_url: status.map(|url| url.replace("{sha}", &sha)),
+            comments_url: Some(format!("{api}/merge_requests/{}/notes", self.iid)),
+            head_reference: self.source_branch,
+            clone_url: if sha.is_empty() {
+                String::new()
+            } else {
+                source
+            },
+            head_sha: sha,
+            target_url: repository.to_owned(),
+            target: self.target_branch,
+            fork,
+        }
+    }
 }
 
 /// Reads the workflow at the commit and, when its trigger accepts the event, creates

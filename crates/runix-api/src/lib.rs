@@ -52,6 +52,7 @@ mod npm;
 mod observe;
 mod oci;
 mod oidc;
+mod proposals;
 pub use oidc::Oidc;
 mod github;
 pub use github::GitHubLogin;

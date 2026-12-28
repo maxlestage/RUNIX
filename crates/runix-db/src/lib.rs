@@ -519,6 +519,18 @@ pub fn away(error: &Error) -> bool {
     }
 }
 
+/// A repository whose Git webhook tells what happens in it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hooked {
+    pub repository: String,
+    /// What the webhook said of it.
+    pub about: serde_json::Value,
+    /// Where all its branches and its tags were is known.
+    pub heads: bool,
+    /// All its open pull requests are known.
+    pub proposals: bool,
+}
+
 impl Db {
     /// Connects, and brings the schema up to date.
     pub async fn connect(url: &str) -> Result<Db, Error> {
@@ -1995,6 +2007,115 @@ impl Db {
         Ok(())
     }
 
+    /// The Git webhook told of a pull request of a repository: the repository it comes from
+    /// and its commit, or closed. Whether the other open ones are known.
+    pub async fn saw_proposal(
+        &self,
+        repository: &str,
+        about: &serde_json::Value,
+        number: u64,
+        at: Option<(&str, &str)>,
+    ) -> Result<bool, Error> {
+        // What a push says of the repository is more than this.
+        let known = sqlx::query_scalar(
+            "INSERT INTO hooked (repository, about) VALUES ($1, $2)
+             ON CONFLICT (repository) DO UPDATE SET repository = $1 RETURNING proposals_known",
+        )
+        .bind(repository)
+        .bind(Json(about))
+        .fetch_one(&self.pool)
+        .await?;
+        self.set_proposal(repository, number, at).await?;
+        Ok(known)
+    }
+
+    /// Where an open pull request of a repository comes from and its commit, or closed.
+    pub async fn set_proposal(
+        &self,
+        repository: &str,
+        number: u64,
+        at: Option<(&str, &str)>,
+    ) -> Result<(), Error> {
+        match at {
+            Some((source, hash)) => sqlx::query(
+                "INSERT INTO proposals (repository, number, source, hash) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (repository, number) DO UPDATE SET source = $3, hash = $4",
+            )
+            .bind(repository)
+            .bind(number.cast_signed())
+            .bind(source)
+            .bind(hash),
+            None => sqlx::query("DELETE FROM proposals WHERE repository = $1 AND number = $2")
+                .bind(repository)
+                .bind(number.cast_signed()),
+        }
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Every open pull request of a repository, in the place of those known: its number,
+    /// the repository it comes from, its commit.
+    pub async fn save_proposals(
+        &self,
+        repository: &str,
+        open: &[(u64, &str, &str)],
+    ) -> Result<(), Error> {
+        let numbers: Vec<i64> = open.iter().map(|p| p.0.cast_signed()).collect();
+        let sources: Vec<&str> = open.iter().map(|p| p.1).collect();
+        let hashes: Vec<&str> = open.iter().map(|p| p.2).collect();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM proposals WHERE repository = $1")
+            .bind(repository)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO proposals (repository, number, source, hash)
+             SELECT $1, * FROM unnest($2::BIGINT[], $3::TEXT[], $4::TEXT[])
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(repository)
+        .bind(numbers)
+        .bind(sources)
+        .bind(hashes)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE hooked SET proposals_known = TRUE WHERE repository = $1")
+            .bind(repository)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The open pull requests of a repository are no longer known.
+    pub async fn forget_proposals(&self, repository: &str) -> Result<(), Error> {
+        sqlx::query("UPDATE hooked SET proposals_known = FALSE WHERE repository = $1")
+            .bind(repository)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The open pull requests known of a repository, by number: the repository each comes
+    /// from, and its commit.
+    pub async fn proposals(
+        &self,
+        repository: &str,
+    ) -> Result<std::collections::BTreeMap<u64, (String, String)>, Error> {
+        let rows = sqlx::query("SELECT number, source, hash FROM proposals WHERE repository = $1")
+            .bind(repository)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|row| {
+                let number: i64 = row.try_get("number")?;
+                let at = (row.try_get("source")?, row.try_get("hash")?);
+                Ok((number.cast_unsigned(), at))
+            })
+            .collect()
+    }
+
     /// Where the branches and the tags of a repository are is no longer known.
     pub async fn forget_heads(&self, repository: &str) -> Result<(), Error> {
         sqlx::query("UPDATE hooked SET known = FALSE WHERE repository = $1")
@@ -2004,15 +2125,24 @@ impl Db {
         Ok(())
     }
 
-    /// The repositories whose webhook tells of their pushes, where they were known, and
-    /// what it said of them.
-    pub async fn hooked(&self) -> Result<Vec<(String, serde_json::Value)>, Error> {
-        let rows =
-            sqlx::query("SELECT repository, about FROM hooked WHERE known ORDER BY repository")
-                .fetch_all(&self.pool)
-                .await?;
+    /// The repositories whose webhook tells of their pushes, or of their pull requests,
+    /// where they were known.
+    pub async fn hooked(&self) -> Result<Vec<Hooked>, Error> {
+        let rows = sqlx::query(
+            "SELECT repository, about, known, proposals_known FROM hooked
+             WHERE known OR proposals_known ORDER BY repository",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         rows.into_iter()
-            .map(|row| Ok((row.try_get("repository")?, row.try_get("about")?)))
+            .map(|row| {
+                Ok(Hooked {
+                    repository: row.try_get("repository")?,
+                    about: row.try_get("about")?,
+                    heads: row.try_get("known")?,
+                    proposals: row.try_get("proposals_known")?,
+                })
+            })
             .collect()
     }
 
