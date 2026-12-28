@@ -1426,6 +1426,39 @@ pub struct Explanation {
     pub lines: usize,
 }
 
+/// A pipeline, a pull request or a release, as the assistant of the server sums it up.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Summary {
+    pub summary: String,
+    /// The model that answered.
+    pub model: String,
+    /// The facts it was sent, whole.
+    pub sent: String,
+}
+
+/// `POST` a [`Wish`]: a workflow the assistant of the server writes. Answer [`Written`].
+pub const WRITE: &str = "/api/v1/assistant/workflow";
+
+/// What a workflow should do, in a few words.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Wish {
+    pub wish: String,
+    /// The workflow to change; a new one otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
+}
+
+/// A workflow the assistant wrote: RUNIX reads it, and started nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Written {
+    pub workflow: String,
+    /// The model that wrote it.
+    pub model: String,
+    /// How many it wrote before one without a problem.
+    pub tries: usize,
+}
+
 /// What a collection of the artifacts did.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Collection {

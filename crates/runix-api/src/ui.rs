@@ -752,6 +752,14 @@ pub(crate) async fn release(
             "<form class=\"actions\" method=\"post\" action=\"/releases/{encoded}/{action}\"><button>{label}</button></form>"
         );
     }
+    if crate::assistant::may(&server, crate::AssistantAbout::Releases) {
+        ask_assistant(
+            &mut body,
+            &format!("/releases/{}/summary", esc(&encoded)),
+            "Sum up with the assistant",
+            "Sends its notes, the names of its files and its known vulnerabilities to the model of the server.",
+        );
+    }
     let _ = write!(
         body,
         "<h2>Files · <a href=\"/releases/{encoded}/SHA256SUMS\">SHA256SUMS</a></h2>"
@@ -2068,8 +2076,116 @@ pub(crate) async fn pipeline(
             body,
             "<form class=\"actions\" method=\"post\" action=\"/pipelines/{id}/replay\"><button>Replay at the same commit</button><p class=\"meta\">The same plan and inputs, run again, then compared job by job.</p></form>"
         );
+        if crate::assistant::may(&server, crate::AssistantAbout::Pipelines) {
+            ask_assistant(
+                &mut body,
+                &format!("/pipelines/{id}/summary"),
+                "Sum up with the assistant",
+                "Sends its jobs, its failed tests and what it changes, no line of its logs, to the model of the server.",
+            );
+        }
     }
     page(StatusCode::OK, &v.name, v.outcome.is_none(), true, &body)
+}
+
+/// A button that asks the assistant of the server, with what it sends.
+fn ask_assistant(body: &mut String, action: &str, label: &str, sends: &str) {
+    let _ = write!(
+        body,
+        "<form class=\"actions\" method=\"post\" action=\"{action}\"><button>{label}</button><p class=\"meta\">{sends}</p></form>"
+    );
+}
+
+/// What the assistant answered, as a page; what it was sent under it.
+fn assistant_page(
+    back: (&str, &str),
+    title: &str,
+    said: Result<(String, String, String), crate::Refusal>,
+) -> Response {
+    let mut body = format!(
+        "<a class=\"back\" href=\"{}\">← {}</a><h1>{}</h1>",
+        back.0,
+        esc(back.1),
+        esc(title)
+    );
+    let code = match said {
+        Ok((text, model, sent)) => {
+            let _ = write!(
+                body,
+                "<pre class=\"log\">{}</pre><p class=\"meta\">Written by {}, a model: it may be wrong. {}</p>",
+                esc(&text),
+                esc(&model),
+                esc(&sent)
+            );
+            StatusCode::OK
+        }
+        Err(crate::Refusal(code, why)) => {
+            let _ = write!(body, "<p class=\"why\">{}</p>", esc(&why));
+            code
+        }
+    };
+    page(code, title, false, true, &body)
+}
+
+/// Why a job failed, asked of the assistant by a signed-in person.
+pub(crate) async fn explain(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path((id, index)): Path<(u64, usize)>,
+) -> Response {
+    if !signed_in(&server, &mut *server.inner.lock().await, &headers) {
+        return to_login();
+    }
+    let said = crate::assistant::explained(&server, id, index).await;
+    assistant_page(
+        (&format!("/pipelines/{id}/jobs/{index}"), "The job"),
+        "Why it failed",
+        said.map(|e| {
+            let sent = format!("It was sent {} lines of the log.", e.lines);
+            (e.explanation, e.model, sent)
+        }),
+    )
+}
+
+/// A pipeline summed up by the assistant, for a signed-in person.
+pub(crate) async fn pipeline_summary(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> Response {
+    let Some(who) = session(&server, &mut *server.inner.lock().await, &headers) else {
+        return to_login();
+    };
+    let said = crate::assistant::pipeline_summed(&server, &who, id).await;
+    assistant_page(
+        (&format!("/pipelines/{id}"), "The pipeline"),
+        &format!("Pipeline #{id}, summed up"),
+        said.map(|s| (s.summary, s.model, "It was sent no line of a log.".into())),
+    )
+}
+
+/// A release summed up by the assistant, for a signed-in person.
+pub(crate) async fn release_summary(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(version): Path<String>,
+) -> Response {
+    if !signed_in(&server, &mut *server.inner.lock().await, &headers) {
+        return to_login();
+    }
+    let said = crate::assistant::release_summed(&server, &version).await;
+    assistant_page(
+        (
+            &format!("/releases/{}", runix_runner::protocol::encode(&version)),
+            "The release",
+        ),
+        &format!("{version}, summed up"),
+        said.map(|s| {
+            let sent =
+                "It was sent the notes, the names of the files and the known vulnerabilities.";
+            (s.summary, s.model, sent.into())
+        }),
+    )
 }
 
 /// Replays a pipeline, for a signed-in person.
@@ -2732,6 +2848,18 @@ pub(crate) async fn job(
         let _ = write!(
             body,
             "<form class=\"actions\" method=\"post\" action=\"/pipelines/{id}/jobs/{index}/retry\"><button>Run again</button><p class=\"meta\">A new attempt of this job, then of the jobs left out because it did not pass.</p></form>"
+        );
+    }
+    if matches!(
+        job.state,
+        JobState::Done(Status::Failed { .. } | Status::TimedOut { .. })
+    ) && crate::assistant::may(&server, crate::AssistantAbout::Failures)
+    {
+        ask_assistant(
+            &mut body,
+            &format!("/pipelines/{id}/jobs/{index}/explain"),
+            "Explain with the assistant",
+            "Sends the failed step and the last lines of this log, secrets hidden, to the model of the server.",
         );
     }
     // A manual job that waits: approved from here, it runs (and what waited for it).

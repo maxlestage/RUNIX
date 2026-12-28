@@ -1604,24 +1604,60 @@ other secrets of the service.
 ## The assistant (optional)
 
 RUNIX never needs a model to work. A server can be given one to explain why a job
-failed: a local model server, or a provider, through the chat completions protocol
+failed, to sum up a pipeline, a pull request or a release, and to write workflows: a
+local model server, or a provider, through the chat completions protocol
 they speak (`POST {url}/chat/completions`).
 
 ```sh
 runix server --assistant-url http://127.0.0.1:11434/v1 --assistant-model qwen2.5-coder
 RUNIX_ASSISTANT_KEY=… runix server --assistant-url https://models.example.org/v1 --assistant-model m
+runix server --assistant-url http://127.0.0.1:11434/v1 --assistant-model qwen2.5-coder --assistant-about failures,pipelines,releases,workflows
 runix job explain 12 test --server https://ci.example.org
 ```
 
-Asking needs the `run` permission: it sends lines of the log to the model of the server,
-and has it work.
+Asking needs the `run` permission: it sends something to the model of the server, and
+has it work. The pages of a failed job, of a pipeline that ended and of a release have a
+button for it, that says what is sent.
 
-What it is sent is fenced by the policy of the server: the pipeline, the job, where it
-runs, its failed step and the last 60 lines of its log (`--assistant-lines`), with the
+What it may be asked about is the policy of the server (`--assistant-about`), and nothing
+of the rest is ever sent to it: `failures` alone unless it is told otherwise, then
+`pipelines`, `releases` and `workflows`.
+
+**Why a job failed** (`failures`). It is sent the pipeline, the job, where it runs, its failed step and the last 60 lines of its log (`--assistant-lines`), with the
 values of the secrets given to the job masked; the whole log only with
 `--assistant-full-logs`. It never gets a secret, an artifact or another job. Only a
-job that failed or ran out of time is explained; without an assistant the server says
-so (404), and an assistant that refuses or does not answer is reported (502).
+job that failed or ran out of time is explained.
+
+**A pipeline, a pull request** (`pipelines`), once it ended. It is sent what the comment
+of a pull request says (the jobs, how long they took, the failed tests, the coverage, what
+it changes, what the analyses found), why each job that did not pass did not and in how
+many of the last runs it failed, what its caches did, and the advice of `runix advise`;
+the values of the secrets of its jobs masked, and never a line of a log.
+
+**A release** (`releases`). It is sent its notes, the names and sizes of its files, how
+many packages it is made of and their known vulnerabilities, against the release before it.
+
+`--sent` prints what the model was sent, whole:
+
+```sh
+runix pipeline summary 12 --sent --server https://ci.example.org
+runix release summary 1.2.0 --server https://ci.example.org
+```
+
+**A workflow** (`workflows`), new or changed. It is sent what is asked, the workflow to
+change if there is one, and the keys RUNIX reads. The server reads what it writes as any
+workflow, sends it its problems back, three times at most, and gives only one that is
+valid. Nothing is started, nor written in the repository: the command prints it, to be read
+first.
+
+```sh
+runix pipeline write "test on stable and beta, then keep the binary" --server https://ci.example.org > pipeline.yml
+runix pipeline write "add a job that checks the format" --from .runix/pipeline.yml --server https://ci.example.org
+```
+
+Without an assistant the server says so (404), a subject left out of its policy is refused
+(403), and an assistant that refuses or does not answer is reported (502). A summary is
+what a model says: it may be wrong, and what RUNIX decides never depends on it.
 
 ## Credentials in the logs and the artifacts
 

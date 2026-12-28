@@ -357,7 +357,11 @@ fn secret(method: &Method, route: &str) -> bool {
 fn changes_nothing(route: &str) -> bool {
     matches!(
         route,
-        protocol::SIMULATE | "/api/v1/pipelines/{pipeline}/jobs/{job}/explain"
+        protocol::SIMULATE
+            | "/api/v1/pipelines/{pipeline}/jobs/{job}/explain"
+            | "/api/v1/pipelines/{pipeline}/summary"
+            | "/api/v1/releases/{version}/summary"
+            | protocol::WRITE
     )
 }
 

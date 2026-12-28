@@ -81,7 +81,7 @@ mod room;
 mod rubygems;
 mod runners;
 mod teams;
-pub use assistant::{Assistant, LINES as ASSISTANT_LINES};
+pub use assistant::{About as AssistantAbout, Assistant, LINES as ASSISTANT_LINES};
 mod secrets;
 mod simulate;
 mod startpage;
@@ -212,7 +212,7 @@ pub struct Policy {
     /// The badges of the branches (`/badge.svg`) are served to everybody, without a
     /// token: for a public repository.
     pub public_badges: bool,
-    /// The assistant that explains failed jobs, and what it may be sent: none, unless
+    /// The assistant that explains failed jobs and sums up, and what it may be sent: none, unless
     /// the server is told.
     pub assistant: Option<Assistant>,
     /// The other RUNIX the `federate` steps of the jobs may run pipelines on, and for
@@ -1914,6 +1914,21 @@ fn routes(server: Server) -> Router {
             "/api/v1/pipelines/{pipeline}/jobs/{job}/explain",
             post(assistant::explain),
         )
+        .route(
+            "/api/v1/pipelines/{pipeline}/summary",
+            post(assistant::pipeline),
+        )
+        .route(
+            "/api/v1/releases/{version}/summary",
+            post(assistant::release),
+        )
+        .route(protocol::WRITE, post(assistant::workflow))
+        .route(
+            "/pipelines/{pipeline}/jobs/{job}/explain",
+            post(ui::explain),
+        )
+        .route("/pipelines/{pipeline}/summary", post(ui::pipeline_summary))
+        .route("/releases/{version}/summary", post(ui::release_summary))
         .route(protocol::BLOBS_MISSING, post(artifacts::missing))
         .route(
             protocol::BLOBS_TOGETHER,

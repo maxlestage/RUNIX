@@ -72,6 +72,8 @@ runix cache inspect --branch main --event push --json
 runix job logs test
 runix job logs "test (linux, stable)" --run 3
 runix job explain 12 test --server https://ci.example.org
+runix pipeline summary 12 --server https://ci.example.org
+runix pipeline write "test on stable and beta" --server https://ci.example.org
 runix job debug 12 test --server https://ci.example.org --time 45m
 runix job approve 12 deploy --server https://ci.example.org
 runix job retry 12 test --server https://ci.example.org
@@ -808,6 +810,7 @@ runix release unpublish 1.2.0 --server http://127.0.0.1:7878
 runix release list --server http://127.0.0.1:7878
 runix release list --package pkg:npm/chalk@5.6.1 --server http://127.0.0.1:7878
 runix release show 1.2.0 --server http://127.0.0.1:7878
+runix release summary 1.2.0 --server http://127.0.0.1:7878
 runix release key --server http://127.0.0.1:7878
 runix release key --pem --server http://127.0.0.1:7878 > runix.pem
 runix artifacts provenance --pipeline 12 --output app.sigstore.json --server http://127.0.0.1:7878

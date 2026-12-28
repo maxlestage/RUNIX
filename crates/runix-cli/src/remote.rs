@@ -2084,7 +2084,7 @@ pub fn explain(
             .iter()
             .position(|j| j.id == job)
             .ok_or_else(|| format!("pipeline #{pipeline} has no job {job}"))?;
-        parse(calls.post(
+        parse(calls.post_to_a_model(
             &format!("{}/jobs/{index}/explain", protocol::pipeline(pipeline)),
             &serde_json::json!({}),
         )?)
@@ -2098,6 +2098,83 @@ pub fn explain(
                 answer.lines
             );
             println!("{}", answer.explanation);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `runix pipeline summary`, `runix release summary`: what the assistant of the server says
+/// of `what`.
+pub fn summary(
+    what: &str,
+    path: &str,
+    sent: bool,
+    server: &str,
+    token: Option<String>,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let result = calls
+        .post_to_a_model(path, &serde_json::json!({}))
+        .and_then(parse::<protocol::Summary>);
+    match result {
+        Ok(answer) => {
+            println!(
+                "{} {what}, as {} sums it up:\n",
+                paint.ok("✓"),
+                answer.model
+            );
+            println!("{}", answer.summary);
+            if sent {
+                println!("\n{}\n\n{}", paint.dim("It was sent:"), answer.sent.trim());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `runix pipeline write WISH`: a workflow the assistant of the server writes, on the
+/// standard output alone, to be kept in a file.
+pub fn write_workflow(
+    wish: String,
+    from: Option<&Path>,
+    server: &str,
+    token: Option<String>,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let result = (|| -> Result<protocol::Written, String> {
+        let current = from
+            .map(|file| {
+                std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))
+            })
+            .transpose()?;
+        let written: protocol::Written =
+            parse(calls.post_to_a_model(protocol::WRITE, &protocol::Wish { wish, current })?)?;
+        // The server says it reads it; this command too.
+        runix_workflow::parse(&written.workflow).map_err(|e| e.problems().join("\n"))?;
+        Ok(written)
+    })();
+    match result {
+        Ok(written) => {
+            print!("{}", written.workflow);
+            eprintln!(
+                "{} written by {}, a model: RUNIX reads it, but read it before you use it (`runix pipeline inspect` shows what it does)",
+                paint.ok("✓"),
+                written.model
+            );
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -4045,6 +4122,16 @@ fn walk_files(paths: &[PathBuf]) -> Vec<PathBuf> {
 /// `runix release …`.
 pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
     use crate::ReleaseCommand as C;
+    if let C::Summary {
+        version,
+        sent,
+        server,
+        token,
+    } = command
+    {
+        let path = format!("{}/summary", protocol::release(&version));
+        return summary(&version, &path, sent, &server, token, paint);
+    }
     if let C::Simulate { version, files } = &command {
         let commit = git(&["rev-parse", "HEAD"]).unwrap_or_else(|| "(no commit)".into());
         let dirty = git(&["status", "--porcelain"]).is_some();
@@ -4081,7 +4168,7 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
         | C::Verify { server, token, .. } => {
             (server.trim_end_matches('/').to_owned(), token.clone())
         }
-        C::Simulate { .. } => unreachable!(),
+        C::Simulate { .. } | C::Summary { .. } => unreachable!(),
     };
     let Some(token) = self::token(token, Some(&server), paint) else {
         return ExitCode::FAILURE;
@@ -4580,6 +4667,21 @@ impl Calls {
                 .build()
                 .header("Authorization", &self.auth)
                 .send_empty(),
+        )
+    }
+
+    /// [`Calls::post`] of what the server asks its assistant: a local model may take
+    /// minutes to answer, and the server knows when to stop waiting for it.
+    fn post_to_a_model<B: serde::Serialize>(&self, path: &str, body: &B) -> Result<String, String> {
+        self.answer(
+            http()
+                .post(format!("{}{path}", self.server))
+                .config()
+                .timeout_global(None)
+                .timeout_connect(Some(Duration::from_secs(30)))
+                .build()
+                .header("Authorization", &self.auth)
+                .send_json(body),
         )
     }
 

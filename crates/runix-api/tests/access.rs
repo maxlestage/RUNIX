@@ -1629,6 +1629,23 @@ fn explaining_a_failed_job_needs_run() {
     // This server has no assistant: it says so.
     let (code, body) = explain(&dev);
     assert_eq!(code, 404, "{body}");
+    // Whatever else it may be asked; a token of some projects has it write workflows, and
+    // sum up its pipelines, not the releases.
+    let named = json!({ "name": "other", "role": "developer", "projects": ["other/*"] });
+    let (code, body) = api.send("POST", OWNER, protocol::TOKENS, &named);
+    assert_eq!(code, 201, "{body}");
+    let created: Value = serde_json::from_str(&body).unwrap();
+    let other = created["token"].as_str().unwrap().to_owned();
+    let wish = json!({ "wish": "run the tests" });
+    for (path, limited) in [
+        ("/api/v1/pipelines/1/summary", 403),
+        ("/api/v1/releases/1.0.0/summary", 403),
+        (protocol::WRITE, 404),
+    ] {
+        assert_eq!(api.send("POST", &viewer, path, &wish).0, 403, "{path}");
+        assert_eq!(api.send("POST", &dev, path, &wish).0, 404, "{path}");
+        assert_eq!(api.send("POST", &other, path, &wish).0, limited, "{path}");
+    }
 }
 
 #[test]

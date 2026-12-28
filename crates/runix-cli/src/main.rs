@@ -1094,6 +1094,11 @@ enum Command {
         /// Policy: the assistant is sent the whole log of a job, not only its last lines.
         #[arg(long)]
         assistant_full_logs: bool,
+        /// Policy: what the assistant may be asked about, and so what it is sent, among
+        /// `failures` (why a job failed), `pipelines` (a summary of a pipeline or a pull
+        /// request: no line of a log), `releases` and `workflows` (write one).
+        #[arg(long, value_delimiter = ',', default_value = "failures")]
+        assistant_about: Vec<runix_api::AssistantAbout>,
         /// The other RUNIX the `federate` steps of the jobs may run pipelines on, and
         /// for which repositories: a file of peers, their tokens in the environment
         /// variables it names.
@@ -1512,6 +1517,18 @@ pub(crate) enum ReleaseCommand {
         /// As JSON, the answer of the server as it is (for `jq`).
         #[arg(long)]
         json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Have the assistant of the server sum up a release, against the one before it (when
+    /// the server has one, that may be asked about releases: `--assistant-about`).
+    Summary {
+        version: String,
+        /// What the assistant was sent, after its summary.
+        #[arg(long)]
+        sent: bool,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
@@ -3412,6 +3429,33 @@ enum PipelineCommand {
         /// As JSON, job by job.
         #[arg(long)]
         json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Have the assistant of a RUNIX server sum up a pipeline that ended, or the pull
+    /// request it ran for (when the server has one, that may be asked about pipelines:
+    /// `--assistant-about`).
+    Summary {
+        pipeline: u64,
+        /// What the assistant was sent, after its summary.
+        #[arg(long)]
+        sent: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Have the assistant of a RUNIX server write a workflow from a few words, or change
+    /// one (when the server has one, that may write workflows: `--assistant-about`). It is
+    /// checked as `runix validate` does, and printed: nothing is written nor started.
+    Write {
+        /// What it should do: "test on stable and beta, then publish on a tag".
+        wish: String,
+        /// The workflow to change, instead of a new one.
+        #[arg(long)]
+        from: Option<PathBuf>,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
@@ -6333,6 +6377,31 @@ fn main() -> ExitCode {
         } => remote::findings(pipeline, severity.as_deref(), json, &server, token, &paint),
         Command::Pipeline {
             command:
+                PipelineCommand::Summary {
+                    pipeline,
+                    sent,
+                    server,
+                    token,
+                },
+        } => remote::summary(
+            &format!("pipeline #{pipeline}"),
+            &format!("{}/summary", runix_runner::protocol::pipeline(pipeline)),
+            sent,
+            &server,
+            token,
+            &paint,
+        ),
+        Command::Pipeline {
+            command:
+                PipelineCommand::Write {
+                    wish,
+                    from,
+                    server,
+                    token,
+                },
+        } => remote::write_workflow(wish, from.as_deref(), &server, token, &paint),
+        Command::Pipeline {
+            command:
                 PipelineCommand::Cancel {
                     pipeline,
                     job,
@@ -6500,6 +6569,7 @@ fn main() -> ExitCode {
             assistant_model,
             assistant_lines,
             assistant_full_logs,
+            assistant_about,
             peers,
             git_credentials,
             log_format,
@@ -6649,6 +6719,7 @@ fn main() -> ExitCode {
                             .filter(|k| !k.is_empty()),
                         lines: assistant_lines,
                         full_logs: assistant_full_logs,
+                        about: assistant_about.into_iter().collect(),
                     }
                 }),
                 peers,

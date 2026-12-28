@@ -143,9 +143,15 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
     Some(match route {
         // A simulation changes nothing.
         protocol::SIMULATE => Read,
-        // It changes nothing either, but it sends lines of the log to the model of the
-        // server, and has it work: more than reading.
-        "/api/v1/pipelines/{pipeline}/jobs/{job}/explain" => Run,
+        // They change nothing either, but they send something to the model of the server,
+        // and have it work: more than reading.
+        "/api/v1/pipelines/{pipeline}/jobs/{job}/explain"
+        | "/api/v1/pipelines/{pipeline}/summary"
+        | "/api/v1/releases/{version}/summary"
+        | "/pipelines/{pipeline}/jobs/{job}/explain"
+        | "/pipelines/{pipeline}/summary"
+        | "/releases/{version}/summary"
+        | protocol::WRITE => Run,
         protocol::PIPELINES
         | protocol::START
         | "/start"
@@ -380,6 +386,8 @@ async fn beyond(
         | protocol::PROJECTS
         | protocol::CACHES => true,
         "/api/v1/secrets/{name}" | "/api/v1/projects/{*name}" => true,
+        // A workflow written from their own words.
+        protocol::WRITE => true,
         // The analytics count the pipelines of its projects only.
         // The events of the pipelines of its projects only; their artifacts too.
         protocol::WHOAMI
