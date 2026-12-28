@@ -14,7 +14,7 @@
 //!     steps: [checkout, { run: cargo test }]
 //! ```
 //!
-//! A file included holds `templates:`, `jobs:`, and may include others: those it names
+//! A file included holds `templates:`, `jobs:`, `defaults:`, and may include others: those it names
 //! without a repository are of its own. Nothing is declared twice.
 //!
 //! Whoever reads the workflow reads those files too ([`bundle`]) and puts them after it,
@@ -328,6 +328,9 @@ pub(crate) fn document(source: &str) -> Result<Document, Error> {
     let mut problems = Vec::new();
     let mut templates = Declared::default();
     let mut jobs = Declared::default();
+    // Of several, the last read goes first; and its own before all.
+    let mut defaults: Option<Box<Job>> = None;
+    let mut copied = crate::size::Copied::default();
     for (include, _, included) in files {
         let name = include.name();
         let Document {
@@ -337,6 +340,7 @@ pub(crate) fn document(source: &str) -> Result<Document, Error> {
             pipeline,
             jobs: theirs,
             templates: shared,
+            defaults: usual,
             fast_finish,
             env,
             parameters,
@@ -352,11 +356,17 @@ pub(crate) fn document(source: &str) -> Result<Document, Error> {
         ];
         for (key, _) in more.iter().filter(|(_, there)| *there) {
             problems.push(format!(
-                "{name}: a file that is included holds `templates:`, `jobs:` and `include:`, not `{key}:`"
+                "{name}: a file that is included holds `templates:`, `jobs:`, `defaults:` and `include:`, not `{key}:`"
             ));
         }
         if version.is_some_and(|v| v.to_string() != crate::VERSION.to_string()) {
             problems.push(format!("{name}: its version is not {}", crate::VERSION));
+        }
+        if let Some(mut usual) = usual {
+            if let Some(before) = &defaults {
+                crate::templates::put(&mut usual, before, &mut copied)?;
+            }
+            defaults = Some(usual);
         }
         templates.take("template", shared, &name, &mut problems);
         jobs.take("job", theirs.unwrap_or_default(), &name, &mut problems);
@@ -370,6 +380,12 @@ pub(crate) fn document(source: &str) -> Result<Document, Error> {
         &mut problems,
     );
     document.templates = templates.jobs;
+    if let Some(before) = defaults {
+        match &mut document.defaults {
+            Some(own) => crate::templates::put(own, &before, &mut copied)?,
+            none => *none = Some(before),
+        }
+    }
     let place = match (&mut document.pipeline, &mut document.jobs) {
         (Some(pipeline), None) => &mut pipeline.jobs,
         // Both: said by the parser.
@@ -482,6 +498,37 @@ mod tests {
     }
 
     #[test]
+    fn the_defaults_of_the_files_are_put_together() {
+        let mut shared = |i: &Include| -> Result<String, String> {
+            Ok(match i.file.as_str() {
+                "acme.yml" => "defaults: { extends: base, timeout: 10m, retry: { max: 2 }, env: { A: acme, B: acme } }\ntemplates:\n  base: { runner: linux, shell: sh, cache: cargo }\n",
+                "team.yml" => "defaults: { extends: team, timeout: 20m, env: { B: team, C: team } }\ntemplates:\n  team: { shell: bash }\n",
+                other => return Err(format!("{other}: no such file")),
+            }
+            .into())
+        };
+        let mut job = |own: &str| {
+            let source = format!(
+                "include: [acme.yml, team.yml]\n{own}\njobs:\n  a: {{ steps: [checkout] }}\n"
+            );
+            let whole = parse(&bundle(&source, &mut shared).unwrap()).unwrap();
+            whole.jobs["a"].clone()
+        };
+        let a = job("");
+        assert_eq!(a.timeout.as_deref(), Some("20m"));
+        assert!(a.retry.is_some() && a.cache.is_some() && a.runner.is_some());
+        assert_eq!(a.shell.as_deref(), Some("bash"));
+        let env: Vec<_> = a.env.values().map(|v| v.to_string()).collect();
+        assert_eq!(env, ["acme", "team", "team"]);
+        // Its own before all.
+        let a = job("defaults: { timeout: 1m, shell: pwsh, env: { A: own } }");
+        assert_eq!(a.timeout.as_deref(), Some("1m"));
+        assert_eq!(a.shell.as_deref(), Some("pwsh"));
+        assert!(a.retry.is_some());
+        assert_eq!(a.env["A"].to_string(), "own");
+    }
+
+    #[test]
     fn files_that_include_each_other_are_read_once() {
         let workflow = whole("include: round.yml\n").unwrap();
         assert_eq!(workflow.jobs.len(), 1);
@@ -497,7 +544,7 @@ mod tests {
             ),
             (
                 "more.yml",
-                "more.yml: a file that is included holds `templates:`, `jobs:` and `include:`, not `pipeline:`",
+                "more.yml: a file that is included holds `templates:`, `jobs:`, `defaults:` and `include:`, not `pipeline:`",
             ),
             ("gone.yml", "include: gone.yml: no such file"),
             ("broken.yml", "broken.yml: "),

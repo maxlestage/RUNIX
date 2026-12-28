@@ -31,6 +31,9 @@ pub struct Document {
     /// Jobs that do not run by themselves: what others take with `extends:`.
     #[serde(default)]
     pub templates: IndexMap<String, Job>,
+    /// What every job has unless it, or a template of it, says otherwise.
+    #[serde(default)]
+    pub defaults: Option<Box<Job>>,
     /// The pipeline ends once its jobs that must pass are done (with `jobs:` at the top).
     #[serde(default)]
     pub fast_finish: Option<bool>,
@@ -209,6 +212,9 @@ pub struct Job {
     /// empty once the workflow is read.
     #[serde(default, deserialize_with = "one_or_more")]
     pub extends: Vec<String>,
+    /// `false`: it takes nothing of the `defaults:` of the workflow.
+    #[serde(default)]
+    pub defaults: Option<bool>,
     #[serde(default)]
     pub runner: Option<Runner>,
     #[serde(default)]

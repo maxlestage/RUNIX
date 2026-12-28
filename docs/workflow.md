@@ -203,6 +203,37 @@ inspect` shows the jobs as they will run; a name that is no template, or templat
 extend each other in a circle, or more than 50 of them one from the next, are refused by
 `runix validate`.
 
+### Defaults
+
+`defaults:`, at the top of the file, is what every job has unless it, or a template it
+extends, says otherwise.
+
+```yaml
+defaults:
+  runner: linux
+  timeout: 20m
+  retry: { max: 2 }
+  env: { CI: "true" }
+
+jobs:
+  test:
+    steps: [checkout, { run: cargo test }]
+  package:
+    runner: macos
+    timeout: 1h
+    steps: [checkout, { run: ./package.sh }]
+  publish:
+    defaults: false
+    runner: linux
+    steps: [{ run: ./publish.sh }]
+```
+
+It is written as a template is, and put together the same way: `env`, `toolchains` and
+`services` name by name, the job's first, then those of its templates; the `env:` of the
+workflow goes before that of its defaults. It may extend templates itself. A job that says
+`defaults: false` takes nothing of it, nor does one whose template says so. `steps` and
+`depends_on` are those of a job: `defaults:` does not take them.
+
 ### Several files
 
 `include:`, at the top of the file, takes the templates and the jobs of others: files of
@@ -232,8 +263,8 @@ templates:
     cache: cargo
 ```
 
-A file included holds `templates:`, `jobs:` and other `include:` (a path without a
-repository is then of its own), nothing else: the name, the triggers and the variables are
+A file included holds `templates:`, `jobs:`, [`defaults:`](#defaults) and other `include:`
+(a path without a repository is then of its own), nothing else: the name, the triggers and the variables are
 those of the workflow. A job or a template declared twice is refused, and says where; a
 file included twice, or that includes itself, is read once. At most 50 files and 4 MB, all
 together.
@@ -254,11 +285,16 @@ otherwise, and then over HTTPS or SSH only. For a pull request from a fork, no c
 and the host of its repository only. `packages:` of a monorepo looks at what changed in the
 repository: a change of a shared file in another one starts nothing.
 
+The `defaults:` of several files are put together, the last named over those before, and
+those of the workflow over them all: a file of defaults in one repository is what every
+project that includes it starts from, and each says what is its own.
+
 ## Jobs
 
 | Key | What it does |
 |---|---|
 | `extends` | The [template](#templates) it takes what it does not say from, or a list of them |
+| `defaults: false` | It takes nothing of the [defaults](#defaults) of the workflow |
 | `runner` | Where it runs: an operating system (`linux`, `macos`, `windows`), a tag its machine must have (`gpu`: any other word, so that a mistyped one waits and says so, and never runs elsewhere), or `{ os, arch, labels }`: `labels` are tags its machine must have, all of them (`labels: [gpu, eu-west]`, `${{ matrix.NAME }}` filled in), those its owner gave it with `runix agent run --tags`; a machine without them is never given the job, and says why (`gpu-less: no tag gpu (it has none)`). `arch` is `x86_64` (or `amd64`, `x64`) or `arm64` (or `aarch64`), and `linux-arm64`, `linux-amd64`, `macos-arm64`, `macos-x86_64` name both at once; without it, either (see [Architectures and pools](#architectures-and-pools)) |
 | `machine` | `{ os, execution, pool, architecture }`: `execution: simulated` for a machine that is not there (a Mac in RUNIX LAB); a simulated result is never presented as a real one; `pool` and `architecture`: see [Architectures and pools](#architectures-and-pools) |
 | `container` | An image (`rust:1`, or `{ image: rust:1 }`): the steps run in a new Linux container, destroyed afterwards; of the architecture the job names, if it names one |

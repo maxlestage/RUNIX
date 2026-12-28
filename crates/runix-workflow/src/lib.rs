@@ -175,10 +175,27 @@ pub fn parse(source: &str) -> Result<Workflow, Error> {
         ),
     };
     let mut copied = size::Copied::default();
-    templates::extend(&mut jobs, &document.templates, &mut copied, &mut problems)?;
+    // The variables of the defaults go under those of the workflow.
+    let mut defaults = document.defaults;
+    let usual = (defaults.as_mut()).map_or_else(IndexMap::new, |d| std::mem::take(&mut d.env));
+    templates::extend(
+        &mut jobs,
+        &document.templates,
+        defaults.as_deref(),
+        &mut copied,
+        &mut problems,
+    )?;
     // The variables of the workflow go to every job, under those it declares itself.
+    let workflow = env;
+    let mut both = usual;
+    both.extend(workflow.clone());
     for job in jobs.values_mut() {
-        if !copied.fits(&env) {
+        let env = if job.defaults == Some(false) {
+            &workflow
+        } else {
+            &both
+        };
+        if !copied.fits(env) {
             return Err(Error::Invalid(vec![size::too_long()]));
         }
         let own = std::mem::take(&mut job.env);
