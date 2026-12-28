@@ -304,6 +304,39 @@ fn what_nobody_verified_is_never_said_to_be() {
     assert!(log.contains("control character"), "{log}");
 }
 
+/// A workflow in several files is that of the commit when all of them are.
+#[test]
+fn a_workflow_and_the_files_it_includes_are_those_of_the_commit() {
+    let main = "include: ci/lib.yml\njobs:\n  app:\n    runner: linux\n    steps:\n      - run: mkdir dist && echo app > dist/app\n      - artifact: { name: dist, upload: dist }\n";
+    let lib = "jobs:\n  lib:\n    runner: linux\n    steps:\n      - run: echo lib\n";
+    let files = [(".runix/pipeline.yml", main), ("ci/lib.yml", lib)];
+    let place = Place::new("includes", &files, &[]);
+    let whole = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(["validate", "--whole"])
+            .current_dir(place.app())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let text = whole();
+    assert_eq!(
+        text,
+        format!("{main}# --- runix include: ci/lib.yml\n{lib}")
+    );
+    let id = place.submit(&text, "main", serde_json::json!({ "branch": "main" }));
+    let statement = place.provenance(id).unwrap();
+    assert_eq!(statement.origin(), Origin::Commit);
+    let parameters = statement.predicate.build_definition.external_parameters;
+    let sha256 = runix_artifacts::sha256_of_bytes(text.as_bytes());
+    assert_eq!(parameters.workflow.sha256, Some(sha256));
+    // One of them changed here, and not committed: who submits it wrote it.
+    place.write("app/ci/lib.yml", lib.replace("echo lib", "echo evil"));
+    let id = place.submit(&whole(), "main", serde_json::json!({ "branch": "main" }));
+    assert_eq!(place.provenance(id).unwrap().origin(), Origin::Caller);
+}
+
 #[test]
 fn a_repository_that_never_answers_holds_nobody() {
     let place = built("silent", &[]);

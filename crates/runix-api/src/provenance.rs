@@ -22,6 +22,7 @@ use runix_runner::protocol::{JobState, Release, Source};
 use serde::{Deserialize, Serialize};
 
 use crate::hooks::{WORKFLOW, fetch_within, hash, scratch};
+use crate::includes::Reader;
 use crate::{Inner, Pipeline, Shared, refuse};
 
 /// How long a repository has to say its branches and tags: the caller waits for it.
@@ -314,7 +315,12 @@ fn whole(revision: &str) -> bool {
 
 impl Comparing {
     /// Reads the workflow at the commit: is it the one submitted?
-    fn origin(&self, found: &Found, credential: Option<&GitCredential>) -> Result<Origin, String> {
+    fn origin(
+        &self,
+        found: &Found,
+        credential: Option<&GitCredential>,
+        reader: &Reader,
+    ) -> Result<Origin, String> {
         scratch(|dir| {
             let (url, commit) = (&self.source.repository, &self.source.revision);
             // The workflow only is read: not the large files.
@@ -331,6 +337,8 @@ impl Comparing {
             // text is never the same as a text.
             let show = format!("{commit}:{WORKFLOW}");
             let there = fetch_within(dir, &["show", &show], None, READING).ok();
+            // With the files it includes, those of other repositories as they are now.
+            let there = there.and_then(|text| reader.whole(dir, &text, &self.source).ok());
             Ok(match there {
                 Some(text) if text == self.text && !text.contains('\u{fffd}') => {
                     if found.referenced {
@@ -351,6 +359,7 @@ impl Comparing {
         tokio::spawn(async move {
             let one = server.reading.acquire().await;
             let credential = crate::hooks::credential_for(&server, &self.source.repository);
+            let reader = Reader::new(&server, false);
             let found = tokio::task::spawn_blocking(move || -> Result<_, String> {
                 let found = match self.found.take() {
                     Some(found) => found,
@@ -361,7 +370,7 @@ impl Comparing {
                     }
                 };
                 let origin = self
-                    .origin(&found, credential.as_ref())
+                    .origin(&found, credential.as_ref(), &reader)
                     .map_err(|e| format!("{}: {e}", self.source.repository));
                 Ok((found, origin))
             })

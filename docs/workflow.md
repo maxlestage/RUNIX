@@ -152,6 +152,57 @@ inspect` shows the jobs as they will run; a name that is no template, or templat
 extend each other in a circle, or more than 50 of them one from the next, are refused by
 `runix validate`.
 
+### Several files
+
+`include:`, at the top of the file, takes the templates and the jobs of others: files of
+the repository, by their path from its root, or of another repository, at a branch, a tag
+or a commit (`ref`; its default branch without it).
+
+```yaml
+include:
+  - ci/lint.yml
+  - repository: https://git.example.org/acme/ci.git
+    ref: v2
+    file: rust.yml
+
+jobs:
+  test:
+    extends: rust
+    steps: [checkout, { run: cargo test }]
+```
+
+`ci/lint.yml` holds jobs, `rust.yml` the template `rust`:
+
+```yaml
+templates:
+  rust:
+    runner: linux
+    toolchains: { rust: stable }
+    cache: cargo
+```
+
+A file included holds `templates:`, `jobs:` and other `include:` (a path without a
+repository is then of its own), nothing else: the name, the triggers and the variables are
+those of the workflow. A job or a template declared twice is refused, and says where; a
+file included twice, or that includes itself, is read once. At most 50 files and 4 MB, all
+together.
+
+They are read when the pipeline starts, the ones of the repository at its commit, and kept
+with it: a replay has the same. What its commit was built with is then the whole: the
+SHA-256 of the workflow in the [provenance](provenance.md) is that of its text followed by
+theirs, each under a line `# --- runix include: NAME`, as this prints it:
+
+```sh
+runix validate --whole
+```
+
+`runix pipeline run`, `validate` and `submit` read the files of the folder as they are, and
+those of others with the Git of the user. The server reads those of others with its
+`--git-credentials` when they are of the same host and the same owner; without any
+otherwise, and then over HTTPS or SSH only. For a pull request from a fork, no credential,
+and the host of its repository only. `packages:` of a monorepo looks at what changed in the
+repository: a change of a shared file in another one starts nothing.
+
 ## Jobs
 
 | Key | What it does |

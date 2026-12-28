@@ -20,6 +20,7 @@
 
 pub mod condition;
 pub mod cron;
+pub mod include;
 pub mod model;
 mod plan;
 mod size;
@@ -91,10 +92,10 @@ impl Error {
     }
 }
 
-/// Reads and checks a workflow.
+/// Reads and checks a workflow: its text, or that and those of the files it includes
+/// ([`include::bundle`]).
 pub fn parse(source: &str) -> Result<Workflow, Error> {
-    let document: model::Document =
-        serde_saphyr::from_str(source).map_err(|e| Error::Syntax(e.to_string()))?;
+    let document = include::document(source)?;
     let mut problems = Vec::new();
 
     let version = match &document.version {

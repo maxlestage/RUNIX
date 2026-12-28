@@ -1170,14 +1170,17 @@ pub fn submit(options: SubmitOptions, paint: &Paint) -> ExitCode {
     let Some(token) = token(options.token, Some(&options.server), paint) else {
         return ExitCode::FAILURE;
     };
-    let workflow = match std::fs::read_to_string(&options.file) {
+    // Read by the server, which says what is wrong with it; the files it includes, here.
+    let read = std::fs::read_to_string(&options.file)
+        .map_err(|e| format!("cannot read {}: {e}", options.file.display()))
+        .and_then(|text| {
+            crate::included::whole(&options.file, &text)
+                .map_err(|e| format!("{}: {}", options.file.display(), e.problems().join("; ")))
+        });
+    let workflow = match read {
         Ok(text) => text,
         Err(e) => {
-            eprintln!(
-                "{} cannot read {}: {e}",
-                paint.err("✗"),
-                options.file.display()
-            );
+            eprintln!("{} {e}", paint.err("✗"));
             return ExitCode::FAILURE;
         }
     };

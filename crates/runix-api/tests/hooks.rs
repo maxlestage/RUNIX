@@ -683,6 +683,100 @@ fn a_release_published_starts_the_pipeline_at_the_commit_of_its_tag() {
     assert_eq!(pipelines(&server), 3);
 }
 
+/// The files a workflow includes are read with it: those of its repository at its commit,
+/// those of another at the tag it says; nowhere else for a pull request from a fork.
+#[test]
+fn a_workflow_has_the_files_it_includes() {
+    let server = start(Some(SECRET));
+    let os = std::env::consts::OS;
+    let shared = Repo::new("shared");
+    let one = format!(
+        "include: base.yml\ntemplates:\n  rust:\n    extends: base\n    env: {{ FROM: v1 }}\njobs: {{}}\n# {os}\n"
+    );
+    shared.commit(&[
+        ("rust.yml", &one),
+        (
+            "base.yml",
+            &format!("templates:\n  base:\n    runner: {os}\n"),
+        ),
+    ]);
+    shared.git(&["tag", "v1"]);
+    // Moved on since: the tag is what is asked for.
+    shared.commit(&[("rust.yml", "jobs: [")]);
+    let repo = Repo::new("includes");
+    let from = shared.path().display().to_string();
+    let main = |file: &str| {
+        format!(
+            "include:\n  - {file}\n  - {{ repository: \"{from}\", ref: v1, file: rust.yml }}\npipeline:\n  trigger: {{ push: {{}}, pull_request: true }}\n  jobs:\n    test:\n      extends: rust\n      steps: [{{ run: test }}]\n"
+        )
+    };
+    let lint = "jobs:\n  lint:\n    extends: rust\n    steps: [{ run: lint }]\n";
+    let commit = repo.commit(&[
+        (".runix/pipeline.yml", &main("ci/lint.yml")),
+        ("ci/lint.yml", lint),
+    ]);
+    let body = push(&repo, "refs/heads/main", &commit, &["ci/lint.yml"]);
+    let (code, answer) = hook(&server, "push", &body, SECRET);
+    assert_eq!(code, 201, "{answer}");
+    let v = view(&server, answer["pipeline"].as_u64().unwrap());
+    let names: Vec<&str> = v.jobs.iter().map(|j| j.id.as_str()).collect();
+    assert_eq!(names, ["lint", "test"]);
+
+    // Submitted without them: the server reads them where the source is, on its branch too.
+    let submit = |path: &str, revision: &str| {
+        let mut response = http()
+            .post(format!("{server}{path}"))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_json(serde_json::json!({
+                "workflow": main("ci/lint.yml"),
+                "source": { "repository": repo.path(), "revision": revision },
+            }))
+            .unwrap();
+        let text = response.body_mut().read_to_string().unwrap();
+        let said = serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text));
+        (response.status().as_u16(), said)
+    };
+    let (code, said) = submit(protocol::PIPELINES, "main");
+    assert_eq!((code, said["jobs"].as_u64()), (200, Some(2)), "{said}");
+    let (code, said) = submit("/api/v1/pipelines/simulate", &commit);
+    assert_eq!(
+        (code, said["jobs"].as_array().map(Vec::len)),
+        (200, Some(2)),
+        "{said}"
+    );
+    let (code, said) = submit(protocol::PIPELINES, "gone");
+    assert_eq!(code, 422, "{said}");
+    assert!(
+        said.to_string()
+            .contains("the files it includes cannot be read"),
+        "{said}"
+    );
+
+    // One that is not there: said, and no pipeline.
+    let before = pipelines(&server);
+    let commit = repo.commit(&[(".runix/pipeline.yml", &main("ci/gone.yml"))]);
+    let body = push(&repo, "refs/heads/main", &commit, &["ci/lint.yml"]);
+    let (code, answer) = hook(&server, "push", &body, SECRET);
+    assert_eq!(code, 422, "{answer}");
+    let why = format!("include: ci/gone.yml: the repository has no such file at {commit}");
+    assert!(answer.to_string().contains(&why), "{answer}");
+    // What only the machine of the server would reach is not asked for.
+    let commit = repo.commit(&[(
+        ".runix/pipeline.yml",
+        "include: { repository: \"http://127.0.0.1:1/x\", file: a.yml }\npipeline: { trigger: { push: {} }, jobs: {} }\n",
+    )]);
+    let body = push(&repo, "refs/heads/main", &commit, &["ci/lint.yml"]);
+    let (code, answer) = hook(&server, "push", &body, SECRET);
+    assert_eq!(code, 422, "{answer}");
+    assert!(
+        answer
+            .to_string()
+            .contains("another host is reached over HTTPS or SSH"),
+        "{answer}"
+    );
+    assert_eq!(pipelines(&server), before);
+}
+
 /// Sends a webhook with those headers more; the status and the JSON answer.
 fn told(
     server: &str,

@@ -17,6 +17,7 @@ mod looking;
 pub mod phases;
 pub mod protocol;
 mod source;
+pub use source::same_host;
 pub mod tls;
 
 use std::collections::HashMap;

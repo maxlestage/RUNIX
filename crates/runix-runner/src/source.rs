@@ -90,6 +90,15 @@ fn of_the_host(address: &str, host: &str) -> bool {
             .any(|a| address.starts_with(a.as_str()))
 }
 
+/// Whether two repositories are of the same host; two of the machine are.
+pub fn same_host(one: &str, other: &str) -> bool {
+    match (host(one), host(other)) {
+        (_, Some(other)) => of_the_host(one, &other),
+        (None, None) => !one.contains("://") && !other.contains("://"),
+        _ => false,
+    }
+}
+
 impl Git<'_> {
     fn command(&self, args: &[&str], within: Option<&Path>) -> Command {
         let mut cmd = Command::new("git");

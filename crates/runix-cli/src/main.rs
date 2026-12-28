@@ -36,6 +36,7 @@ mod bench;
 mod docs;
 mod doctor;
 mod host;
+mod included;
 mod kubernetes;
 mod lock;
 mod logfile;
@@ -86,6 +87,9 @@ enum Command {
         /// The workflow file.
         #[arg(default_value = DEFAULT_FILE)]
         file: PathBuf,
+        /// Print it as the servers read it: its text, then those of the files it includes.
+        #[arg(long)]
+        whole: bool,
     },
     /// Lock what the workflow is built with, in .runix/lock.toml, to commit: the exact
     /// version and the SHA-256 of each toolchain, the digest of each image. The jobs then
@@ -3465,7 +3469,11 @@ fn load_with_source(file: &Path, paint: &Paint) -> Result<(Workflow, String), Ex
             return Err(ExitCode::FAILURE);
         }
     };
-    let workflow = runix_workflow::parse(&source).map_err(|e| {
+    let read = included::whole(file, &source).and_then(|source| {
+        let workflow = runix_workflow::parse(&source)?;
+        Ok((workflow, source))
+    });
+    read.map_err(|e| {
         let problems = e.problems();
         eprintln!(
             "{} workflow invalid · {} · {}",
@@ -3477,8 +3485,7 @@ fn load_with_source(file: &Path, paint: &Paint) -> Result<(Workflow, String), Ex
             eprintln!("  - {problem}");
         }
         ExitCode::FAILURE
-    })?;
-    Ok((workflow, source))
+    })
 }
 
 /// `runix leaks`.
@@ -5204,7 +5211,14 @@ fn main() -> ExitCode {
     let paint = Paint::new();
     match cli.command {
         Command::Init { force, template } => init(force, template, &paint),
-        Command::Validate { file } => validate(&file, &paint),
+        Command::Validate { file, whole: false } => validate(&file, &paint),
+        Command::Validate { file, whole: true } => match load_with_source(&file, &paint) {
+            Ok((_, source)) => {
+                print!("{source}");
+                ExitCode::SUCCESS
+            }
+            Err(code) => code,
+        },
         Command::Lock { check, update } => lock::run(check, update, &paint),
         Command::Update {
             check,

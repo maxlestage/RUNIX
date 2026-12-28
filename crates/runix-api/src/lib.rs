@@ -39,6 +39,7 @@ mod groups;
 mod guard;
 mod hooks;
 mod idempotency;
+mod includes;
 mod install;
 mod invitations;
 mod joblog;
@@ -4696,7 +4697,7 @@ async fn submit(
     State(server): State<Shared>,
     headers: HeaderMap,
     with_key: Option<axum::Extension<idempotency::Asked>>,
-    Json(request): Json<Submit>,
+    Json(mut request): Json<Submit>,
 ) -> Response {
     let who = match access::caller(&server, &headers)
         .and_then(|who| access::within(&who, &request.source.repository).map(|()| who))
@@ -4715,6 +4716,10 @@ async fn submit(
             ),
         )
         .into_response();
+    }
+    if let Err(refusal) = includes::submitted(&server, &request.source, &mut request.workflow).await
+    {
+        return refusal.into_response();
     }
     let workflow = match runix_workflow::parse(&request.workflow) {
         Ok(w) => w,

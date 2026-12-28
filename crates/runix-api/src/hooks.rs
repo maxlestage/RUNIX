@@ -38,6 +38,7 @@ use runix_workflow::{Context, GitEvent};
 use serde::Deserialize;
 use sha2::Sha256;
 
+use crate::includes::{Reader, Whole};
 use crate::{Origin, Shared, refuse};
 
 /// Where a repository keeps its workflow.
@@ -1570,8 +1571,11 @@ pub(crate) async fn start(
         let source = source.clone();
         let reference = reference.clone();
         let credential = credential_for(server, &source.repository);
-        tokio::task::spawn_blocking(move || workflow_at(&source, &reference, credential.as_ref()))
-            .await
+        let reader = Reader::new(server, origin.fork);
+        tokio::task::spawn_blocking(move || {
+            workflow_at(&source, &reference, credential.as_ref(), &reader)
+        })
+        .await
     };
     let (text, graph, commit) = match fetched {
         Ok(Ok(found)) => found,
@@ -1593,11 +1597,14 @@ pub(crate) async fn start(
             .map(|u| u.replace(&format!("/{}/", source.revision), &format!("/{commit}/")));
         source.revision = commit;
     }
-    let workflow = match runix_workflow::parse(&text) {
-        Ok(w) => w,
-        Err(e) => {
-            return refuse(StatusCode::UNPROCESSABLE_ENTITY, e.problems().join("\n"))
-                .into_response();
+    let read = text.and_then(|text| {
+        let workflow = runix_workflow::parse(&text).map_err(|e| e.problems())?;
+        Ok((text, workflow))
+    });
+    let (text, workflow) = match read {
+        Ok(read) => read,
+        Err(problems) => {
+            return refuse(StatusCode::UNPROCESSABLE_ENTITY, problems.join("\n")).into_response();
         }
     };
     // What it schedules (`cron:`), from the workflow a push or a schedule brings to the
@@ -1667,7 +1674,7 @@ pub(crate) async fn start(
 }
 
 /// What a commit holds: its workflow, its packages, and its whole hash.
-type Found = (String, Result<runix_monorepo::Graph, String>, String);
+type Found = (Whole, Result<runix_monorepo::Graph, String>, String);
 
 /// A temporary repository for `work`, removed after it.
 pub(crate) fn scratch<T>(work: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
@@ -1686,8 +1693,9 @@ fn workflow_at(
     source: &Source,
     reference: &str,
     credential: Option<&GitCredential>,
+    reader: &Reader,
 ) -> Result<Found, String> {
-    scratch(|dir| read_at(dir, source, reference, credential))
+    scratch(|dir| read_at(dir, source, reference, credential, reader))
 }
 
 /// What opens a private repository, when the server was given it.
@@ -1843,11 +1851,33 @@ fn asked(
     runix_executor::run_read(git, until, MOST)
 }
 
+/// The source fetched into a new repository of `dir`, by its commit, its branch or its tag;
+/// its commit.
+pub(crate) fn fetched(
+    dir: &Path,
+    source: &Source,
+    credential: Option<&GitCredential>,
+) -> Result<String, String> {
+    let (url, revision) = (source.repository.as_str(), source.revision.as_str());
+    if url.starts_with('-') || revision.starts_with('-') {
+        return Err("invalid repository or revision".into());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    run_git(dir, &["init", "--quiet"])?;
+    let fetching = ["fetch", "--quiet", "--depth", "1", "--", url, revision];
+    // Someone waits for the answer.
+    fetch_within(dir, &fetching, credential, Duration::from_secs(60))?;
+    Ok(run_git(dir, &["rev-parse", "FETCH_HEAD^{commit}"])?
+        .trim()
+        .to_owned())
+}
+
 fn read_at(
     dir: &Path,
     source: &Source,
     reference: &str,
     credential: Option<&GitCredential>,
+    reader: &Reader,
 ) -> Result<Found, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     run_git(dir, &["init", "--quiet"])?;
@@ -1884,6 +1914,11 @@ fn read_at(
         .to_owned();
     let commit = commit.as_str();
     let workflow = run_git(dir, &["show", &format!("{commit}:{WORKFLOW}")])?;
+    let at = Source {
+        repository: url.to_owned(),
+        revision: commit.to_owned(),
+    };
+    let workflow = reader.whole(dir, &workflow, &at);
     // The files of the commit, for the packages of the monorepo and their dependencies.
     let graph = run_git(dir, &["checkout", "--quiet", "--detach", commit])
         .and_then(|_| runix_monorepo::detect(dir));

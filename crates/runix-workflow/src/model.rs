@@ -25,6 +25,9 @@ pub struct Document {
     pub pipeline: Option<PipelineSection>,
     #[serde(default)]
     pub jobs: Option<IndexMap<String, Job>>,
+    /// Other files, whose templates and jobs are its own ([`crate::include`]).
+    #[serde(default)]
+    pub include: Option<crate::include::Includes>,
     /// Jobs that do not run by themselves: what others take with `extends:`.
     #[serde(default)]
     pub templates: IndexMap<String, Job>,

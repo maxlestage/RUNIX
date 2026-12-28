@@ -5581,6 +5581,67 @@ fn an_agent_reserved_to_a_project_says_so() {
     drop(server);
 }
 
+/// Run here, with a file of the project and one of another repository, from any folder.
+#[test]
+fn a_workflow_runs_with_the_files_it_includes() {
+    let dir = folder("includes");
+    let git = |at: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(at)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    let (shared, app) = (dir.join("shared"), dir.join("app"));
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::create_dir_all(app.join(".runix")).unwrap();
+    std::fs::create_dir_all(app.join("ci")).unwrap();
+    let os = std::env::consts::OS;
+    std::fs::write(
+        shared.join("base.yml"),
+        format!("templates:\n  base:\n    runner: {os}\n    env: {{ WHO: shared }}\n"),
+    )
+    .unwrap();
+    git(&shared, &["init", "--quiet", "--initial-branch=main"]);
+    git(&shared, &["add", "."]);
+    git(&shared, &["commit", "--quiet", "-m", "base"]);
+    std::fs::write(
+        app.join(".runix/pipeline.yml"),
+        format!(
+            "include:\n  - ci/hello.yml\n  - {{ repository: '{}', file: base.yml }}\njobs: {{}}\n",
+            shared.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("ci/hello.yml"),
+        "jobs:\n  hello:\n    extends: base\n    steps:\n      - run: echo said by $WHO\n        with: { shell: sh }\n",
+    )
+    .unwrap();
+    // Without a repository of its own, then within one, from a folder below.
+    let out = runix(&app, &["validate"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    git(&app, &["init", "--quiet"]);
+    let out = runix(&app.join("ci"), &["validate", "../.runix/pipeline.yml"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    if cfg!(unix) {
+        let out = runix(&app, &["pipeline", "run"]);
+        let said = text(&out.stdout);
+        assert!(out.status.success(), "{said}{}", text(&out.stderr));
+        assert!(said.contains("said by shared"), "{said}");
+    }
+    std::fs::remove_file(app.join("ci/hello.yml")).unwrap();
+    let out = runix(&app, &["validate"]);
+    assert_eq!(out.status.code(), Some(1));
+    let said = text(&out.stderr);
+    assert!(
+        said.contains("include: ci/hello.yml: cannot read "),
+        "{said}"
+    );
+}
+
 #[test]
 fn a_submit_that_cannot_reach_its_server_is_sent_again_with_the_same_key() {
     let dir = folder("submit-again");

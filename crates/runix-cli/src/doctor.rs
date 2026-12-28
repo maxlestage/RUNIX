@@ -135,7 +135,8 @@ pub fn workflow(file: &Path, out: &mut Vec<Check>) {
     let Ok(text) = std::fs::read_to_string(file) else {
         return;
     };
-    out.push(match runix_workflow::parse(&text) {
+    let read = crate::included::whole(file, &text).and_then(|text| runix_workflow::parse(&text));
+    out.push(match read {
         Ok(w) => check(
             "project",
             Level::Ok,

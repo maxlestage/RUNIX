@@ -14,16 +14,29 @@ use runix_runner::protocol::{SimulatedJob, Simulation, Submit};
 use runix_scheduler::{JobKey, Need, Placement, Slot};
 use runix_workflow::{Context, Execution, Skip};
 
-use crate::{Agent, Shared, among, is_simulated, millis, refuse, room, with_reserved};
+use crate::{
+    Agent, Shared, access, among, includes, is_simulated, millis, refuse, room, with_reserved,
+};
 
 /// `POST /api/v1/pipelines/simulate`.
 pub(crate) async fn simulate(
     State(server): State<Shared>,
     headers: HeaderMap,
-    Json(request): Json<Submit>,
+    Json(mut request): Json<Submit>,
 ) -> Response {
     if let Err(refusal) = server.user(&headers) {
         return refusal.into_response();
+    }
+    if runix_workflow::include::wanted(&request.workflow) {
+        // The server reads the repository for who asks: only one of theirs.
+        let asked = &request.source.repository;
+        let read = match access::caller(&server, &headers).and_then(|w| access::within(&w, asked)) {
+            Ok(_) => includes::submitted(&server, &request.source, &mut request.workflow).await,
+            Err(refusal) => Err(refusal),
+        };
+        if let Err(refusal) = read {
+            return refusal.into_response();
+        }
     }
     let workflow = match runix_workflow::parse(&request.workflow) {
         Ok(w) => w,
