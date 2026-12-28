@@ -5604,12 +5604,8 @@ fn a_submit_that_cannot_reach_its_server_is_sent_again_with_the_same_key() {
             .unwrap();
         assert!(out.status.success(), "{out:?}");
     }
-    // A port nothing listens on.
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // A port nothing listens on, nor any other test: one the system gives nobody.
+    let port = 1;
     let started = std::time::Instant::now();
     let out = bin()
         .args(["pipeline", "submit", "--server"])
