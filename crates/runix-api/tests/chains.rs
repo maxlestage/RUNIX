@@ -20,7 +20,7 @@ fn config(name: &str) -> runix_api::Config {
         tokens: vec![TOKEN.to_owned()],
         offline_after: Duration::from_secs(30),
         webhook_secret: Some(SECRET.to_owned()),
-        data: std::env::temp_dir().join(format!("runix-chains-{}-{name}", std::process::id())),
+        data: std::env::temp_dir().join(format!("runix-chains-{}-{name}-data", std::process::id())),
         lab: false,
         limits: runix_api::Limits::default(),
         retention: runix_api::Retention::default(),
