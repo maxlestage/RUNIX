@@ -24,8 +24,8 @@ pub(crate) fn diagnose(
         Status::Failed { step, code } => {
             let summary = match (*step, code) {
                 (0, _) => "failed before its first step".to_owned(),
-                (s, Some(c)) => format!("failed at step {s}, exit code {c}"),
-                (s, None) => format!("failed at step {s}"),
+                (s, Some(c)) => format!("failed at {}, exit code {c}", planned.step(s)),
+                (s, None) => format!("failed at {}", planned.step(s)),
             };
             (summary, Some(*step), *code)
         }
@@ -37,7 +37,11 @@ pub(crate) fn diagnose(
                 )),
                 None => hints.push("It reached the longest time a job may run.".to_owned()),
             }
-            (format!("ran out of time at step {step}"), Some(*step), None)
+            (
+                format!("ran out of time at {}", planned.step(*step)),
+                Some(*step),
+                None,
+            )
         }
         Status::Unavailable(why) => {
             hints.push(
@@ -80,7 +84,9 @@ pub(crate) fn diagnose(
         .filter(|(_, text, stream)| {
             // What RUNIX said of the end of the step is in the summary already.
             !(*stream == Stream::Runix
-                && (text.starts_with("exit code ") || text.starts_with("$ ")))
+                && ["exit code ", "$ ", "step "]
+                    .iter()
+                    .any(|told| text.starts_with(told)))
         })
         .map(|(n, text, _)| (n, text))
         .collect();

@@ -344,6 +344,7 @@ fn texts(job: &mut Job) -> Vec<&mut String> {
             Step::Action(action) => texts.push(action),
             Step::Run(run) => {
                 texts.push(&mut run.run);
+                texts.extend(run.name.as_mut());
                 texts.extend(of(&mut run.with));
             }
             Step::Artifact(a) => {

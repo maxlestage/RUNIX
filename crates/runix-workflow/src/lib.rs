@@ -40,7 +40,7 @@ pub use model::{Execution, Job, Step};
 pub use model::{Priority, RetryReason};
 pub use plan::{
     Action, CacheRule, FEDERATED_WORKFLOW, Folders, Mount, Plan, PlannedJob, PlannedService,
-    RetryPolicy, Skip, When, normalize_arch, plan,
+    RetryPolicy, Skip, When, normalize_arch, plan, step_told,
 };
 pub use trigger::{GitEvent, starts};
 
@@ -333,6 +333,7 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
             Step::Action(action) => texts.push(action),
             Step::Run(run) => {
                 texts.push(&run.run);
+                texts.extend(run.name.as_deref());
                 texts.extend(run.with.values().filter_map(|v| match v {
                     model::Scalar::Text(t) => Some(t.as_str()),
                     _ => None,
@@ -746,6 +747,14 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                 )),
                 Step::Run(run) if run.run.trim().is_empty() => {
                     say(format!("step {n}: `run` is empty"));
+                }
+                Step::Run(run)
+                    if run
+                        .name
+                        .as_deref()
+                        .is_some_and(|t| t.trim().is_empty() || t.contains(char::is_control)) =>
+                {
+                    say(format!("step {n}: `name` is a text of one line"));
                 }
                 Step::Run(run)
                     if run

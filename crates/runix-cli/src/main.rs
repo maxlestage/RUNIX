@@ -5126,6 +5126,12 @@ fn run_pipeline(
         Arc::default();
     let rows: Arc<std::sync::Mutex<Vec<host::Row>>> = Arc::default();
     let (held_by_print, rows_by_print) = (held.clone(), rows.clone());
+    // A step as its workflow calls it.
+    let planned = plan.jobs.clone();
+    let told = move |id: &str, step: usize| {
+        (planned.iter().find(|j| j.id == id))
+            .map_or_else(|| format!("step {step}"), |j| j.step(step))
+    };
     let print = move |event: &Event| {
         let paint = Paint(colour);
         match event {
@@ -5165,13 +5171,18 @@ fn run_pipeline(
                         )
                     }
                     Status::Failed { step, code } => format!(
-                        "{} {id} failed at step {step}{}",
+                        "{} {id} failed at {}{}",
                         paint.err("✗"),
+                        told(id, *step),
                         code.map(|c| format!(" (exit code {c})"))
                             .unwrap_or_default()
                     ),
                     Status::TimedOut { step } => {
-                        format!("{} {id} ran out of time at step {step}", paint.err("✗"))
+                        format!(
+                            "{} {id} ran out of time at {}",
+                            paint.err("✗"),
+                            told(id, *step)
+                        )
                     }
                     Status::Simulated => format!(
                         "{} {id} simulated: not run, its result is marked as simulated",

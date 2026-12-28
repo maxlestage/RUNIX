@@ -30,6 +30,9 @@ pub enum Action {
     Builtin { name: String },
     /// A command, run by the shell of the machine.
     Run {
+        /// What its workflow calls it (`name: Install the tools`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
         command: String,
         with: IndexMap<String, String>,
         /// After which steps it runs.
@@ -315,6 +318,29 @@ pub struct Plan {
     pub stages: Vec<Vec<usize>>,
 }
 
+/// A step as it is told, from 1, by what its workflow calls it.
+pub fn step_told(step: usize, name: Option<&str>) -> String {
+    match name {
+        Some(name) => format!("step {step} \"{name}\""),
+        None => format!("step {step}"),
+    }
+}
+
+impl PlannedJob {
+    /// What its workflow calls a step, from 1, when it names it.
+    pub fn step_name(&self, step: usize) -> Option<&str> {
+        match self.actions.get(step.checked_sub(1)?)? {
+            Action::Run { name, .. } => name.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// A step as it is told, from 1: `step 2`, or `step 2 "Install the tools"`.
+    pub fn step(&self, step: usize) -> String {
+        step_told(step, self.step_name(step))
+    }
+}
+
 impl Plan {
     /// The jobs, each after those it needs: what one decides is known by the next.
     pub fn in_order(&self) -> Vec<usize> {
@@ -480,6 +506,7 @@ fn action(step: &Step, values: &IndexMap<String, String>) -> Option<Action> {
     Some(match step {
         Step::Action(name) => Action::Builtin { name: name.clone() },
         Step::Run(run) => Action::Run {
+            name: run.name.as_ref().map(|n| fill(n.trim(), values)),
             command: fill(&run.run, values),
             with: run
                 .with
@@ -889,6 +916,45 @@ mod tests {
             let found = crate::parse(&source.replace("branch", wrong)).unwrap_err();
             let found = found.problems().join("\n");
             assert!(found.contains(told), "{found}");
+        }
+    }
+
+    #[test]
+    fn a_step_is_told_as_its_workflow_calls_it() {
+        let of = |name: &str| {
+            crate::parse(&format!(
+                "jobs:\n  a:\n    runner: linux\n    matrix:\n      rust: [stable]\n    steps:\n      - run: make\n      - name: {name}\n        run: make check\n"
+            ))
+        };
+        let planned = plan(
+            &of("'Check with ${{ matrix.rust }} '").unwrap(),
+            &crate::Context::default(),
+        );
+        let job = &planned.jobs[0];
+        assert_eq!(job.step(1), "step 1");
+        assert_eq!(job.step(2), "step 2 \"Check with stable\"");
+        // Not a step of it.
+        assert_eq!(
+            (job.step(0), job.step(3)),
+            ("step 0".into(), "step 3".into())
+        );
+        // An agent of before reads it; one of now, a plan of before.
+        let json = serde_json::to_value(&job.actions).unwrap();
+        assert!(json[0].get("name").is_none(), "{json}");
+        assert_eq!(json[1]["name"], "Check with stable");
+        let back: Vec<Action> = serde_json::from_value(json).unwrap();
+        assert_eq!(back, job.actions);
+
+        for (name, why) in [
+            ("''", "step 2: `name` is a text of one line"),
+            ("\"a\\nb\"", "step 2: `name` is a text of one line"),
+            (
+                "Check ${{ github.ref }}",
+                "`${{ github.ref }}` is not filled in",
+            ),
+        ] {
+            let e = of(name).unwrap_err().to_string();
+            assert!(e.contains(why), "{name}: {e}");
         }
     }
 

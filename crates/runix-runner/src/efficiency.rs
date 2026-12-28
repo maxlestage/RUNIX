@@ -208,6 +208,7 @@ mod tests {
     fn job(id: &str, runner: &str, agent: &str, state: JobState, times: [u64; 3]) -> JobView {
         JobView {
             allow_failure: false,
+            step_name: None,
             id: id.into(),
             state,
             agent: Some(agent.into()),

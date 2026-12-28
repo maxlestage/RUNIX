@@ -1440,17 +1440,19 @@ fn follow(server: &str, token: &str, id: u64, paint: &Paint) -> ExitCode {
                 JobState::Done(status) => match status {
                     Status::Passed => format!("{} {} passed{on}", paint.ok("✓"), job.id),
                     Status::Failed { step, code } => format!(
-                        "{} {} failed at step {step}{}{on}",
+                        "{} {} failed at {}{}{on}",
                         paint.err("✗"),
                         job.id,
+                        job.step(*step),
                         code.map(|c| format!(" (exit code {c})"))
                             .unwrap_or_default()
                     ),
                     Status::TimedOut { step } => {
                         format!(
-                            "{} {} ran out of time at step {step}{on}",
+                            "{} {} ran out of time at {}{on}",
                             paint.err("✗"),
-                            job.id
+                            job.id,
+                            job.step(*step)
                         )
                     }
                     Status::Simulated => format!("{} {} simulated", paint.wrap("35", "◇"), job.id),

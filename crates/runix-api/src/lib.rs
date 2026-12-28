@@ -5139,6 +5139,12 @@ fn view(p: &Pipeline) -> PipelineView {
                 queued_at: job.queued.map(epoch_millis),
                 started_at: job.started.map(epoch_millis),
                 ended_at: job.ended.map(epoch_millis),
+                step_name: match &job.state {
+                    JobState::Done(Status::Failed { step, .. } | Status::TimedOut { step }) => {
+                        planned.step_name(*step).map(str::to_owned)
+                    }
+                    _ => None,
+                },
                 state: job.state.clone(),
                 agent: job.agent.clone(),
                 attempts: job.attempts,

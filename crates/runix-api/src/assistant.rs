@@ -185,11 +185,11 @@ pub(crate) fn question(
         Status::Failed { step, code } => (
             *step,
             match code {
-                Some(code) => format!("failed at step {step}, exit code {code}"),
-                None => format!("failed at step {step}, stopped"),
+                Some(code) => format!("failed at {}, exit code {code}", planned.step(*step)),
+                None => format!("failed at {}, stopped", planned.step(*step)),
             },
         ),
-        Status::TimedOut { step } => (*step, format!("ran out of time at step {step}")),
+        Status::TimedOut { step } => (*step, format!("ran out of time at {}", planned.step(*step))),
         other => (0, format!("{other:?}")),
     };
     let command = step

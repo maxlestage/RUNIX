@@ -1359,8 +1359,15 @@ fn look_up(
     let key = runix_cache::Cache::key(&job.id, std::env::consts::OS, &arch);
     let files = checkout::files(project);
     let inputs = runix_cache::inputs(project, &files, &rule.inputs)?;
-    // What the job does: its steps, its image, its matrix values, its variables.
-    let does = (&job.actions, &job.container, &job.matrix, &job.services);
+    // What the job does: its steps (whatever they are called), its image, its matrix
+    // values, its variables.
+    let mut actions = job.actions.clone();
+    for action in &mut actions {
+        if let Action::Run { name, .. } = action {
+            *name = None;
+        }
+    }
+    let does = (&actions, &job.container, &job.matrix, &job.services);
     let mut said = if job.env.is_empty() {
         serde_json::to_string(&does)
     } else {
@@ -2012,7 +2019,15 @@ fn run_attempt(
                 result = Some(Attempt::Failed { step, code: None });
                 continue;
             }
-            Action::Run { command, with, .. } => {
+            Action::Run {
+                name,
+                command,
+                with,
+                ..
+            } => {
+                if let Some(name) = name {
+                    output.line(Stream::Runix, &format!("step {step}: {name}"));
+                }
                 output.line(Stream::Runix, &format!("$ {command}"));
                 let mut step_env = env.clone();
                 for (key, value) in with {
@@ -2526,7 +2541,10 @@ fn debug(
         .map_err(|e| e.to_string())
         .and_then(|steps| {
             for (index, action) in job.actions.iter().enumerate() {
-                let text = job.steps.get(index).cloned().unwrap_or_default();
+                let text = match job.step_name(index + 1) {
+                    Some(name) => name.to_owned(),
+                    None => job.steps.get(index).cloned().unwrap_or_default(),
+                };
                 if let Action::Run { command, with, .. } = action {
                     let mut script = String::new();
                     for (key, value) in with {

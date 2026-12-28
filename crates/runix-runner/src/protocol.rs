@@ -712,6 +712,9 @@ pub enum JobState {
 pub struct JobView {
     pub id: String,
     pub state: JobState,
+    /// What its workflow calls the step it stopped at, when it names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_name: Option<String>,
     /// The agent that runs it, or ran it.
     pub agent: Option<String>,
     pub attempts: u32,
@@ -769,6 +772,13 @@ pub struct JobView {
     pub started_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<u64>,
+}
+
+impl JobView {
+    /// The step it stopped at, as it is told: `step 2 "Install the tools"`.
+    pub fn step(&self, step: usize) -> String {
+        runix_workflow::step_told(step, self.step_name.as_deref())
+    }
 }
 
 /// `GET` (a list of [`Release`]) or `POST` (a [`NewRelease`]): the releases.

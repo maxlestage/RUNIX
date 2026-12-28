@@ -559,6 +559,7 @@ mod tests {
     fn job(id: &str, status: Status, times: [u64; 3]) -> JobView {
         JobView {
             allow_failure: false,
+            step_name: None,
             id: id.into(),
             state: JobState::Done(status),
             agent: Some("mac-mini".into()),

@@ -866,7 +866,7 @@ pub(crate) fn comment_of(forge: &Forge, pipeline: &Pipeline, base: Option<&Pipel
     let mut failed_tests = Vec::new();
     for (job, planned) in pipeline.jobs.iter().zip(&pipeline.plan.jobs) {
         let result = match &job.state {
-            runix_runner::protocol::JobState::Done(s) => crate::replay::describe(s),
+            runix_runner::protocol::JobState::Done(s) => crate::replay::ended(s, planned),
             other => format!("{other:?}").to_lowercase(),
         };
         let t = runix_tests::summary(&job.tests);

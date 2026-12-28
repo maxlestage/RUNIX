@@ -173,7 +173,11 @@ fn events(
                         s @ (Status::Failed { .. }
                         | Status::TimedOut { .. }
                         | Status::Unavailable(_)),
-                    ) => Some(format!("{}: {}", planned.id, crate::replay::describe(s))),
+                    ) => Some(format!(
+                        "{}: {}",
+                        planned.id,
+                        crate::replay::ended(s, planned)
+                    )),
                     _ => None,
                 })
                 .collect();

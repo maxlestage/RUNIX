@@ -542,8 +542,9 @@ pub(crate) fn progress(inner: &mut Inner) {
             .zip(&p.plan.jobs)
             .find_map(|(job, planned)| match &job.state {
                 JobState::Done(Status::Failed { step, code }) => Some(format!(
-                    "{} failed at step {step}{}",
+                    "{} failed at {}{}",
                     planned.id,
+                    planned.step(*step),
                     code.map(|c| format!(" (exit code {c})"))
                         .unwrap_or_default()
                 )),

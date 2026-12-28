@@ -2011,11 +2011,11 @@ pub(crate) async fn pipeline(
         }
         let why = match &job.state {
             JobState::Done(Status::Failed { step, code }) => Some(match code {
-                Some(code) => format!("step {step}, exit code {code}"),
-                None => format!("step {step}"),
+                Some(code) => format!("{}, exit code {code}", job.step(*step)),
+                None => job.step(*step),
             }),
             JobState::Done(Status::TimedOut { step }) => {
-                Some(format!("out of time at step {step}"))
+                Some(format!("out of time at {}", job.step(*step)))
             }
             JobState::Done(Status::Skipped(why) | Status::Unavailable(why)) => Some(why.clone()),
             JobState::Done(Status::Reused(run)) => Some(format!("passed in run #{run}")),

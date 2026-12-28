@@ -494,6 +494,12 @@ fn the_cache_reuses_a_result_and_says_why() {
     // A job without `cache:` always runs.
     assert_eq!(status(&second, "plain"), &Status::Passed);
 
+    // A step called otherwise does the same: reused.
+    let named = build.replace("- run: cat", "- name: Build it\n        run: cat");
+    assert_ne!(named, build);
+    let (renamed, _) = go(&dir, &named, |_| {});
+    assert_eq!(status(&renamed, "build"), &Status::Reused(first.run));
+
     // An input changed: it runs, and says which.
     std::fs::write(dir.join("src/a.txt"), "two\n").unwrap();
     let (third, _) = go(&dir, &build, |_| {});

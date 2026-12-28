@@ -190,12 +190,21 @@ fn runs_a_pipeline_on_this_machine() {
 
     std::fs::write(
         dir.join(".runix/pipeline.yml"),
-        "jobs:\n  broken:\n    runner: linux\n    steps: [{ run: exit 7 }]\n",
+        "jobs:\n  broken:\n    runner: linux\n    steps: [{ run: exit 7 }]\n  named:\n    runner: linux\n    steps: [{ name: Break it, run: exit 8 }]\n",
     )
     .unwrap();
     let out = runix(&dir, &["pipeline", "run"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(text(&out.stdout).contains("✗ broken failed at step 1 (exit code 7)"));
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.contains("✗ broken failed at step 1 (exit code 7)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("│ step 1: Break it\n"), "{stdout}");
+    assert!(
+        stdout.contains("✗ named failed at step 1 \"Break it\" (exit code 8)"),
+        "{stdout}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3623,7 +3632,7 @@ fn a_failed_job_diagnosed_from_the_command_line() {
     std::fs::write(
         dir.join("pipeline.yml"),
         format!(
-            "jobs:\n  build:\n    runner: {os}\n    steps:\n      - run: echo ready\n      - run: runix-no-such-tool --version\n  lint:\n    runner: {os}\n    steps:\n      - run: 'true'\n"
+            "jobs:\n  build:\n    runner: {os}\n    steps:\n      - run: echo ready\n      - name: Look for a tool\n        run: runix-no-such-tool --version\n  lint:\n    runner: {os}\n    steps:\n      - run: 'true'\n"
         ),
     )
     .unwrap();
@@ -3651,12 +3660,24 @@ fn a_failed_job_diagnosed_from_the_command_line() {
     };
     let out = run(&["pipeline", "submit", "pipeline.yml", "--wait"]);
     assert!(!out.status.success(), "it fails: {out:?}");
+    // Its step is told as its workflow calls it, here and in its log.
+    let told = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        told.contains("✗ build failed at step 2 \"Look for a tool\" (exit code 127) on builder"),
+        "{told}"
+    );
+    let log = run(&["job", "follow", "1", "build"]);
+    let log = String::from_utf8_lossy(&log.stdout);
+    assert!(
+        log.contains("step 2: Look for a tool\n") && !log.contains("step 1"),
+        "{log}"
+    );
 
     let out = run(&["job", "diagnose", "1", "build"]);
     assert!(out.status.success(), "{out:?}");
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        text.starts_with("✗ build of pipeline #1 failed at step 2, exit code 127\n  step: runix-no-such-tool --version\n"),
+        text.starts_with("✗ build of pipeline #1 failed at step 2 \"Look for a tool\", exit code 127\n  step: runix-no-such-tool --version\n"),
         "{text}"
     );
     assert!(
