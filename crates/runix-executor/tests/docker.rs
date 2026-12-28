@@ -558,6 +558,7 @@ fn an_image_that_never_comes_ends_with_the_job() {
     let single = Single {
         run: 1,
         pipeline: "never".into(),
+        variables: Vec::new(),
         project: dir.clone(),
         dir,
         keep: false,

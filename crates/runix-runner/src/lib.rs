@@ -2753,6 +2753,7 @@ fn execute(
     let single = Single {
         run: u32::try_from(task.pipeline).unwrap_or(u32::MAX),
         pipeline: assignment.pipeline.clone(),
+        variables: assignment.variables.clone(),
         project: source,
         dir: logs,
         keep,

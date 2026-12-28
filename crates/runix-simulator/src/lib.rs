@@ -459,6 +459,7 @@ mod tests {
         let plan = runix_workflow::plan(&workflow, &Default::default());
         Assignment {
             folders_key: None,
+            variables: Vec::new(),
             task: Task {
                 pipeline: 1,
                 job: 0,

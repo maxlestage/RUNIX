@@ -51,9 +51,9 @@ pipeline:
         - run: cargo build --release
 ```
 
-Triggers: `push` (branches, tags, paths), `pull_request` and `merge_request` (`true`
-or a filter on the target branch and the paths), `tag`, `release`, `manual`, `webhook`,
-`cron`. A push or a pull request received by the server's Git webhook (see
+Triggers: `push` (branches, tags, paths), `branch_created`, `branch_deleted`,
+`pull_request` and `merge_request` (`true` or a filter on the target branch and the paths),
+`tag`, `release`, `manual`, `webhook`, `cron`. A push or a pull request received by the server's Git webhook (see
 [operations](operations.md)) starts the pipeline when its trigger accepts it; a pull
 request from a fork never gets a secret. The paths of a pull request are those it
 changes since it left the branch it targets (its own commits, not those of that branch
@@ -73,6 +73,14 @@ page "Start a pipeline", or `POST /api/v1/pipelines/start`), `webhook: true` ano
 webhooks (see [operations](operations.md)): both with the values of its
 [parameters](#parameters), and the events `manual` and `webhook`. A workflow without
 `trigger:` is started by hand too, not by another system.
+
+`branch_created:` (`true`, or `{ branches: ["feature/*"] }`) starts the pipeline for the push
+that makes a branch, whatever its paths, with the event `branch_created`; without it, that
+push is one as any other. `branch_deleted:`, written the same, starts it when a branch is
+deleted, to clean what it had: the branch is no more, so the workflow and the commit are
+those of the default branch, `branch` is the default one, and `RUNIX_DELETED_BRANCH` names
+the one deleted. A branch deleted while the server was stopped, and of which the forge does
+not tell later, starts nothing.
 
 `release: true` starts the pipeline when a release is published at the forge (GitHub,
 Gitea, Forgejo, GitLab), at the commit of its tag, with the event `release` and that tag
@@ -604,12 +612,34 @@ jobs:
 ```
 
 A name is made of letters, digits and `_`, and does not start with a digit. RUNIX
-refuses, when it reads the workflow, a name starting with `RUNIX` (those it gives:
-`RUNIX_JOB`, `RUNIX_WORKSPACE`, `RUNIX_MATRIX_*`, `RUNIX_JOB_STATUS`…), `PATH` (its `toolchains:` come
+refuses, when it reads the workflow, a name starting with `RUNIX` (those it gives, below), `PATH` (its `toolchains:` come
 first in it), and a name that is also one of the job's `secrets`. The variables reach
 its steps on the machine and in its container; a change of one of them is a change of
 the job, whose cached result is then not reused. The page of the job on a server lists
 them, with the names of its secrets (never their values).
+
+Those RUNIX gives to every step:
+
+| Variable | What it is |
+| --- | --- |
+| `RUNIX` | `true` |
+| `RUNIX_PIPELINE`, `RUNIX_RUN` | the name of the pipeline, and its number |
+| `RUNIX_JOB`, `RUNIX_MATRIX_*` | the job, and the values of its matrix |
+| `RUNIX_WORKSPACE` | the folder it works in |
+| `RUNIX_COMMIT` | the commit it runs at |
+| `RUNIX_BRANCH`, `RUNIX_TAG` | the branch, or the tag, it runs for: not set when there is none (a tag has no branch) |
+| `RUNIX_EVENT` | what started it, as an `if:` sees it: `push`, `pull_request`, `tag`, `cron`… |
+| `RUNIX_PROJECT` | on a server, its repository, as `acme/app` |
+| `RUNIX_PULL_REQUEST`, `RUNIX_TARGET_BRANCH` | on a server, for a pull (or merge) request: its number, and the branch it would merge into (`RUNIX_BRANCH` is the one it comes from) |
+| `RUNIX_DELETED_BRANCH` | for the event `branch_deleted`, the branch that is no more |
+| `RUNIX_PARAMETER_*` | the [parameters](#parameters) |
+| `RUNIX_UPSTREAM_*` | the pipeline whose end started this one |
+| `RUNIX_JOB_STATUS` | for its last steps, how the job ended |
+
+Who opens a pull request chooses the name of its branch: quote it (`"$RUNIX_BRANCH"`), as
+any variable. A replay has those of the pipeline it replays. A change of the commit, the
+branch, the tag or the event is not a change of the job for its cache: one whose
+result depends on them should not have `cache:`.
 
 ### Parameters
 
@@ -812,7 +842,8 @@ What to know:
 - Both builds are told by one server, on machines of one owner: they show that the source
   gives these files, not that two parties who do not know each other agree.
 
-Every job of an agent also has `RUNIX_COMMIT`, the commit it runs at.
+Every job of an agent also has `RUNIX_COMMIT`, the commit it runs at (see
+[Variables](#variables)).
 
 ### Shell
 

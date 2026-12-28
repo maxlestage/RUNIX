@@ -530,15 +530,23 @@ fn message_at(
 
 /// The pipeline a push starts, or why it starts none.
 async fn begin(server: &Shared, delivery: Option<&Delivery>, push: Pushed) -> Response {
-    if push.deleted {
-        return answer(
-            StatusCode::OK,
-            serde_json::json!({ "ignored": "the branch or tag was deleted" }),
-        );
-    }
     let queued = (push.reference.strip_prefix("refs/heads/"))
         .and_then(runix_workflow::trigger::queued_for)
         .map(str::to_owned);
+    if push.deleted {
+        // A merge queue makes and removes its own at each turn.
+        return match push.reference.strip_prefix("refs/heads/") {
+            Some(branch) if queued.is_none() => ended(server, delivery, &push, branch).await,
+            _ => answer(
+                StatusCode::OK,
+                serde_json::json!({ "ignored": if queued.is_some() {
+                    "the branch of a merge queue was deleted"
+                } else {
+                    "the tag was deleted"
+                } }),
+            ),
+        };
+    }
     // `[skip ci]` and its kin in the message of the commit pushed: no pipeline, and why. A
     // merge queue would wait for its check in vain.
     if let Some(why) = push
@@ -622,6 +630,7 @@ async fn begin(server: &Shared, delivery: Option<&Delivery>, push: Pushed) -> Re
             GitEvent::Push {
                 branch: branch.to_owned(),
                 paths,
+                created: zeros(&push.before),
             },
             Context {
                 branch: Some(branch.to_owned()),
@@ -666,6 +675,27 @@ async fn begin(server: &Shared, delivery: Option<&Delivery>, push: Pushed) -> Re
         origin,
     )
     .await
+}
+
+/// The pipeline the end of a branch starts (`branch_deleted:`): the branch is no more, so
+/// the workflow, and the commit it runs at, are those of the default branch.
+async fn ended(
+    server: &Shared,
+    delivery: Option<&Delivery>,
+    push: &Pushed,
+    branch: &str,
+) -> Response {
+    if let Some(response) = received(server, delivery, &push.reference, None).await {
+        return response;
+    }
+    let origin = Origin {
+        asked: delivery.map(|d| Arc::new(d.name(&push.reference))),
+        ..Origin::default()
+    };
+    let event = GitEvent::BranchDeleted {
+        branch: branch.to_owned(),
+    };
+    crate::starts::at(server, &push.clone_url, None, event, origin).await
 }
 
 /// A pull request, as GitHub, Gitea and Forgejo send it.
@@ -1044,6 +1074,15 @@ struct BitbucketReference {
     target: BitbucketTarget,
 }
 
+impl BitbucketReference {
+    fn whole(&self) -> String {
+        match self.kind.as_str() {
+            "tag" => format!("refs/tags/{}", self.name),
+            _ => format!("refs/heads/{}", self.name),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct BitbucketTarget {
     hash: String,
@@ -1067,12 +1106,12 @@ async fn bitbucket_push(server: &Shared, body: &[u8], delivery: Option<&Delivery
     for change in event.push.changes {
         let pushed_one = match change.new {
             None => Pushed {
-                reference: String::new(),
+                reference: (change.old.as_ref()).map_or(String::new(), BitbucketReference::whole),
                 before: String::new(),
                 after: String::new(),
                 deleted: true,
                 rewritten: false,
-                clone_url: String::new(),
+                clone_url: event.repository.clone_url(),
                 commits: Vec::new(),
                 complete: false,
                 diff: false,
@@ -1081,10 +1120,7 @@ async fn bitbucket_push(server: &Shared, body: &[u8], delivery: Option<&Delivery
                 default_branch: None,
             },
             Some(new) => Pushed {
-                reference: match new.kind.as_str() {
-                    "tag" => format!("refs/tags/{}", new.name),
-                    _ => format!("refs/heads/{}", new.name),
-                },
+                reference: new.whole(),
                 before: change.old.map(|o| o.target.hash).unwrap_or_default(),
                 status_url: event
                     .repository
@@ -1591,7 +1627,7 @@ pub(crate) async fn start(
     mut source: Source,
     reference: String,
     event: GitEvent,
-    context: Context,
+    mut context: Context,
     changed: Option<Vec<String>>,
     mut origin: Origin,
 ) -> Response {
@@ -1657,7 +1693,16 @@ pub(crate) async fn start(
     if let Err(problems) = runix_workflow::parameters::give(&mut workflow, &origin.parameters) {
         return refuse(StatusCode::UNPROCESSABLE_ENTITY, problems.join("\n")).into_response();
     }
-    for (name, value) in (origin.upstream.iter()).flat_map(|u| u.variables()) {
+    if let GitEvent::Push { .. } = &event {
+        let name = runix_workflow::trigger::name_for(workflow.trigger.as_ref(), &event);
+        context.event = Some(name.into());
+    }
+    let deleted = match &event {
+        GitEvent::BranchDeleted { branch } => Some(("RUNIX_DELETED_BRANCH", branch.clone())),
+        _ => None,
+    };
+    let upstream = (origin.upstream.iter()).flat_map(|u| u.variables());
+    for (name, value) in upstream.chain(deleted) {
         for job in workflow.jobs.values_mut() {
             job.env.insert(
                 name.into(),

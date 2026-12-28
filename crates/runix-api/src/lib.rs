@@ -1038,6 +1038,18 @@ pub(crate) struct Origin {
 }
 
 impl Pipeline {
+    /// What it runs for, as variables of the steps of its jobs.
+    fn variables(&self) -> Vec<(String, String)> {
+        let project = runix_auth::project_of(&self.source.repository);
+        let mut all = vec![("RUNIX_PROJECT".to_owned(), project)];
+        all.extend(self.plan.context.variables());
+        if let Some(number) = self.pull_request {
+            all.push(("RUNIX_PULL_REQUEST".into(), number.to_string()));
+            all.extend(self.base.clone().map(|b| ("RUNIX_TARGET_BRANCH".into(), b)));
+        }
+        all
+    }
+
     /// One of the jobs of another built again alone: it stands for none of its branch.
     fn alone(&self) -> bool {
         self.rebuild.as_ref().is_some_and(|r| r.job.is_some())
@@ -3963,6 +3975,7 @@ async fn hand_out(
                     // What was measured decided against another machine: said in its log.
                     let moved = runix_scheduler::moved(&need, slots, &known, names, 0);
                     let agent = &mut inner.agents[me];
+                    let variables = pipeline.variables();
                     let job = &mut pipeline.jobs[i];
                     job.state = JobState::Running;
                     job.agent = Some(agent.name.clone());
@@ -4050,6 +4063,7 @@ async fn hand_out(
                     let assignment = Assignment {
                         task,
                         pipeline: pipeline.plan.name.clone(),
+                        variables,
                         source: pipeline.source.clone(),
                         job: lab::faulted(&faults, planned.clone()),
                         attempt: job.attempts,

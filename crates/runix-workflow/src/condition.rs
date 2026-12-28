@@ -30,12 +30,33 @@ impl Variable {
 }
 
 /// What a pipeline was started for.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Context {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
     /// `push`, `pull_request`, `tag`, `cron`, `manual`…
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<String>,
+}
+
+impl Context {
+    pub fn is_empty(&self) -> bool {
+        *self == Context::default()
+    }
+
+    /// The variables that say it, in every step of its jobs.
+    pub fn variables(&self) -> Vec<(String, String)> {
+        [
+            ("RUNIX_BRANCH", &self.branch),
+            ("RUNIX_TAG", &self.tag),
+            ("RUNIX_EVENT", &self.event),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| Some((name.to_owned(), value.clone()?)))
+        .collect()
+    }
 }
 
 /// What a condition is read in: what the pipeline was started for, and its parameters.

@@ -70,10 +70,27 @@ pub(crate) async fn of(
     event: GitEvent,
     name: Option<Arc<idempotency::Name>>,
 ) -> Response {
-    let credential = crate::hooks::credential_for(server, &asked.repository);
-    let (repository, reference) = (asked.repository.clone(), asked.reference);
+    let origin = Origin {
+        asked: name,
+        parameters: asked.parameters,
+        ..Origin::default()
+    };
+    let (repository, reference) = (&asked.repository, asked.reference);
+    at(server, repository, reference, event, origin).await
+}
+
+/// A pipeline of a repository, at a branch or a tag; its default branch otherwise.
+pub(crate) async fn at(
+    server: &Shared,
+    repository: &str,
+    reference: Option<String>,
+    event: GitEvent,
+    origin: Origin,
+) -> Response {
+    let credential = crate::hooks::credential_for(server, repository);
+    let wanted = repository.to_owned();
     let found = tokio::task::spawn_blocking(move || {
-        place(&repository, reference.as_deref(), credential.as_ref())
+        place(&wanted, reference.as_deref(), credential.as_ref())
     })
     .await;
     let (commit, reference) = match found {
@@ -89,18 +106,14 @@ pub(crate) async fn of(
     crate::hooks::start(
         server,
         Source {
-            repository: asked.repository,
+            repository: repository.to_owned(),
             revision: commit,
         },
         reference,
         event,
         context,
         None,
-        Origin {
-            asked: name,
-            parameters: asked.parameters,
-            ..Origin::default()
-        },
+        origin,
     )
     .await
 }

@@ -135,6 +135,7 @@ fn usual(path: &str, jobs: &Mutex<Vec<&'static str>>) -> (u16, String) {
                 &runix_workflow::Context::default(),
             );
             let assignment = Assignment {
+                variables: Vec::new(),
                 task: Task {
                     pipeline: name.len() as u64,
                     job: 0,

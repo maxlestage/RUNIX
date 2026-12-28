@@ -175,8 +175,69 @@ pipeline:
       needs: [build]
       if: tag
       steps:
-        - run: echo "release $RUNIX_PIPELINE"
+        - run: echo "release $RUNIX_PIPELINE $RUNIX_TAG by $RUNIX_EVENT of $RUNIX_PROJECT, branch ${RUNIX_BRANCH-none}"
 "#;
+
+/// An agent on this machine, until it is dropped.
+struct Agent {
+    stop: Arc<AtomicBool>,
+    serving: Option<std::thread::JoinHandle<()>>,
+    work: PathBuf,
+}
+
+impl Agent {
+    fn new(server: &str, name: &str) -> Agent {
+        let work =
+            std::env::temp_dir().join(format!("runix-hooks-work-{name}-{}", std::process::id()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let config = runix_runner::Config {
+            projects: Vec::new(),
+            server: server.to_owned(),
+            token: TOKEN.into(),
+            name: "here".into(),
+            capacity: 2,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+            organisations: Vec::new(),
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stopped = stop.clone();
+        let serving = std::thread::spawn(move || {
+            runix_runner::serve(&config, &profile, &stopped, &|_| {}).unwrap();
+        });
+        Agent {
+            stop,
+            serving: Some(serving),
+            work,
+        }
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let served = self.serving.take().unwrap().join();
+        let _ = std::fs::remove_dir_all(&self.work);
+        if !std::thread::panicking() {
+            served.unwrap();
+        }
+    }
+}
+
+fn log(server: &str, pipeline: u64, job: usize) -> String {
+    http()
+        .get(format!(
+            "{server}{}",
+            protocol::log(protocol::Task { pipeline, job })
+        ))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_to_string()
+        .unwrap()
+}
 
 #[test]
 fn a_signed_push_starts_the_pipeline_at_that_commit() {
@@ -238,7 +299,10 @@ fn a_signed_push_starts_the_pipeline_at_that_commit() {
     );
     let mut deleted = push(&repo, "refs/heads/main", &second, &[]);
     deleted["deleted"] = serde_json::Value::Bool(true);
-    assert!(hook(&server, "push", &deleted, SECRET).1["ignored"].is_string());
+    let (code, answer) = hook(&server, "push", &deleted, SECRET);
+    assert_eq!(code, 200, "{answer}");
+    let why = answer["skipped"].as_str().unwrap();
+    assert!(why.contains("no `branch_deleted:` takes `main`"), "{why}");
 
     // A tag: the release job runs too.
     repo.git(&["tag", "v1.0.0"]);
@@ -253,24 +317,7 @@ fn a_signed_push_starts_the_pipeline_at_that_commit() {
     assert_eq!(view(&server, tagged).jobs[1].state, JobState::Queued);
 
     // An agent runs them, from the repository at the pushed commits.
-    let work = std::env::temp_dir().join(format!("runix-hooks-work-{}", std::process::id()));
-    let stop = Arc::new(AtomicBool::new(false));
-    let agent = {
-        let config = runix_runner::Config {
-            projects: Vec::new(),
-            server: server.clone(),
-            token: TOKEN.into(),
-            name: "here".into(),
-            capacity: 2,
-            work: work.clone(),
-            poll: Duration::from_millis(50),
-            keep: false,
-            organisations: Vec::new(),
-        };
-        let profile = runix_runner_agent::detect(&work);
-        let stop = stop.clone();
-        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
-    };
+    let _agent = Agent::new(&server, "push");
     let start = Instant::now();
     while view(&server, id).outcome.is_none() || view(&server, tagged).outcome.is_none() {
         assert!(start.elapsed() < Duration::from_secs(60), "timed out");
@@ -280,24 +327,115 @@ fn a_signed_push_starts_the_pipeline_at_that_commit() {
     let v = view(&server, tagged);
     assert_eq!(v.outcome, Some(Outcome::Passed));
     assert_eq!(v.jobs[1].state, JobState::Done(Status::Passed));
-    let log = http()
-        .get(format!(
-            "{server}{}",
-            protocol::log(protocol::Task {
-                pipeline: id,
-                job: 0
-            })
-        ))
-        .header("Authorization", format!("Bearer {TOKEN}"))
-        .call()
-        .unwrap()
-        .body_mut()
-        .read_to_string()
-        .unwrap();
+    let log = log(&server, id, 0);
     assert!(log.contains("version one"), "{log}");
-    stop.store(true, Ordering::Relaxed);
-    agent.join().unwrap().unwrap();
-    let _ = std::fs::remove_dir_all(work);
+    let released = self::log(&server, tagged, 1);
+    let project = runix_auth::project_of(&repo.path().display().to_string());
+    let wanted = format!("release app v1.0.0 by tag of {project}, branch none");
+    assert!(released.contains(&wanted), "{released}");
+}
+
+/// The push that makes a branch, and the end of one, which runs what the default branch has.
+#[test]
+fn a_branch_made_or_removed_starts_its_pipelines() {
+    let server = start(Some(SECRET));
+    let repo = Repo::new("branches");
+    let workflow = format!(
+        "pipeline:\n  name: branches\n  trigger:\n    push: {{ branches: ['feature/*'] }}\n    branch_created: {{ branches: ['feature/*'] }}\n    branch_deleted: {{ branches: ['feature/*'] }}\n    pull_request: true\n  jobs:\n    review:\n      runner: {os}\n      if: event == \"pull_request\"\n      steps: [{{ run: 'echo \"$RUNIX_BRANCH, #$RUNIX_PULL_REQUEST into $RUNIX_TARGET_BRANCH\"' }}]\n    make:\n      runner: {os}\n      if: event == \"branch_created\"\n      steps: [{{ run: echo made }}]\n    test:\n      runner: {os}\n      if: event == \"push\"\n      steps: [{{ run: echo tested }}]\n    clean:\n      runner: {os}\n      if: event == \"branch_deleted\"\n      steps: [{{ run: 'echo \"clean $RUNIX_DELETED_BRANCH: $RUNIX_BRANCH\"' }}]\n",
+        os = std::env::consts::OS
+    );
+    let head = repo.commit(&[(".runix/pipeline.yml", &workflow)]);
+    repo.git(&["branch", "feature/a"]);
+    let _agent = Agent::new(&server, "branches");
+    let zeros = "0".repeat(40);
+    let started = |id: &str, body: &serde_json::Value| {
+        let headers = [("X-GitHub-Event", "push"), ("X-GitHub-Delivery", id)];
+        told(&server, &headers, body)
+    };
+    // The only job of it that runs, and its log.
+    let ran = |answer: &serde_json::Value| {
+        let id = answer["pipeline"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{answer}"));
+        let began = Instant::now();
+        while view(&server, id).outcome.is_none() {
+            assert!(began.elapsed() < Duration::from_secs(60), "timed out");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let v = view(&server, id);
+        let ran: Vec<usize> = (0..v.jobs.len())
+            .filter(|j| v.jobs[*j].state == JobState::Done(Status::Passed))
+            .collect();
+        assert_eq!(ran.len(), 1, "{:?}", v.jobs);
+        (v.jobs[ran[0]].id.clone(), log(&server, id, ran[0]), v)
+    };
+
+    let mut made = push(&repo, "refs/heads/feature/a", &head, &[]);
+    let (code, answer) = started("1", &made);
+    assert_eq!(code, 201, "{answer}");
+    assert_eq!(ran(&answer).0, "make");
+    // The next push to it is only a push.
+    made["before"] = head.clone().into();
+    let (code, answer) = started("2", &made);
+    assert_eq!(code, 201, "{answer}");
+    assert_eq!(ran(&answer).0, "test");
+
+    // Removed: at the default branch, told which one it was; once for a delivery.
+    repo.git(&["branch", "-D", "feature/a"]);
+    let gone = |reference: &str| {
+        let mut gone = push(&repo, reference, &zeros, &[]);
+        gone["before"] = head.clone().into();
+        gone["deleted"] = true.into();
+        gone["commits"] = serde_json::json!([]);
+        gone
+    };
+    let (code, answer) = started("3", &gone("refs/heads/feature/a"));
+    assert_eq!(code, 201, "{answer}");
+    let (job, said, v) = ran(&answer);
+    assert_eq!(job, "clean");
+    assert!(said.contains("clean feature/a: main"), "{said}");
+    assert_eq!(
+        (v.source.revision, v.branch.as_deref()),
+        (head.clone(), Some("main"))
+    );
+    let (code, again) = started("3", &gone("refs/heads/feature/a"));
+    assert_eq!(
+        (code, &again["pipeline"]),
+        (200, &answer["pipeline"]),
+        "{again}"
+    );
+
+    // A pull request knows its number, and both branches.
+    let body = pull_request(&repo, &repo, "topic", &head);
+    let headers = [
+        ("X-GitHub-Event", "pull_request"),
+        ("X-GitHub-Delivery", "pr"),
+    ];
+    let (code, answer) = told(&server, &headers, &body);
+    assert_eq!(code, 201, "{answer}");
+    let (job, said, _) = ran(&answer);
+    assert_eq!(job, "review");
+    let number = &body["pull_request"]["number"];
+    assert!(
+        said.contains(&format!("topic, #{number} into main")),
+        "{said}"
+    );
+
+    // Another branch, one of a merge queue, a tag: nothing starts.
+    for (id, reference, why) in [
+        (
+            "4",
+            "refs/heads/other",
+            "no `branch_deleted:` takes `other`",
+        ),
+        ("5", "refs/heads/gh-readonly-queue/main/pr-7-abc", "deleted"),
+        ("6", "refs/tags/v1", "the tag was deleted"),
+    ] {
+        let (code, answer) = started(id, &gone(reference));
+        assert_eq!(code, 200, "{answer}");
+        assert!(answer.to_string().contains(why), "{answer}");
+        assert!(answer["pipeline"].is_null(), "{answer}");
+    }
 }
 
 #[test]

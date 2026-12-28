@@ -548,6 +548,9 @@ pub struct Assignment {
     pub task: Task,
     /// The name of the pipeline.
     pub pipeline: String,
+    /// What it runs for, as variables of its steps (`RUNIX_BRANCH`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variables: Vec<(String, String)>,
     pub source: Source,
     pub job: PlannedJob,
     /// Which attempt this is: more than 1 when the agent that ran it before was lost.

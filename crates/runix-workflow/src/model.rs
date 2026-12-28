@@ -83,6 +83,11 @@ pub struct Trigger {
     pub tag: Option<Switch>,
     #[serde(default)]
     pub release: Option<bool>,
+    /// The push that makes a branch, and the end of one: any, or those of `branches:`.
+    #[serde(default)]
+    pub branch_created: Option<Switch>,
+    #[serde(default)]
+    pub branch_deleted: Option<Switch>,
     #[serde(default)]
     pub manual: Option<bool>,
     #[serde(default)]

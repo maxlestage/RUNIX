@@ -329,8 +329,11 @@ fn gitlab_starts_pipelines_and_is_told_their_results() {
         &push("refs/heads/old", &green, &zeros),
     );
     assert_eq!(
-        (code, answer["ignored"].as_str()),
-        (200, Some("the branch or tag was deleted"))
+        (code, answer["skipped"].as_str()),
+        (
+            200,
+            Some("no `branch_deleted:` takes `old`: its end does not start this pipeline")
+        )
     );
     let (_, answer) = hook(&server, "Pipeline Hook", Some(HOOK), &json!({}));
     assert!(

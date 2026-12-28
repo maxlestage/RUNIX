@@ -274,6 +274,9 @@ pub struct Plan {
     /// Its parameters, and their values.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub parameters: IndexMap<String, String>,
+    /// What it was started for.
+    #[serde(default, skip_serializing_if = "Context::is_empty")]
+    pub context: Context,
     pub jobs: Vec<PlannedJob>,
     /// Indexes of the jobs of each stage.
     pub stages: Vec<Vec<usize>>,
@@ -783,6 +786,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
         stages[job.stage].push(i);
     }
     Plan {
+        context: context.clone(),
         name: workflow.name.clone(),
         priority: workflow.priority,
         concurrency: workflow.concurrency.clone(),

@@ -408,6 +408,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
     let (done_tx, done_rx) = mpsc::channel::<(usize, JobResult)>();
     let context = Arc::new(RunContext {
         run,
+        variables: options.context.variables(),
         dir: dir.clone(),
         pipeline: plan.name.clone(),
         project: options.project.clone(),
@@ -750,6 +751,8 @@ pub struct Single {
     /// The number of the run, given to the steps as `RUNIX_RUN`.
     pub run: u32,
     pub pipeline: String,
+    /// What the pipeline runs for, given to the steps as they are (`RUNIX_BRANCH`).
+    pub variables: Vec<(String, String)>,
     /// The source of the job: what `checkout` copies, and where its artifacts are kept.
     pub project: PathBuf,
     /// Where its log is written.
@@ -829,6 +832,7 @@ pub fn run_one(job: &PlannedJob, single: &Single) -> JobResult {
     }
     let context = RunContext {
         run: single.run,
+        variables: single.variables.clone(),
         dir: single.dir.clone(),
         pipeline: single.pipeline.clone(),
         project: single.project.clone(),
@@ -858,6 +862,8 @@ pub fn run_one(job: &PlannedJob, single: &Single) -> JobResult {
 #[derive(Clone)]
 struct RunContext {
     run: u32,
+    /// What the pipeline runs for, as variables of its steps.
+    variables: Vec<(String, String)>,
     dir: PathBuf,
     pipeline: String,
     project: PathBuf,
@@ -1763,6 +1769,7 @@ fn run_attempt(
     if let Some(commit) = commit_of(&context.project) {
         env.push(("RUNIX_COMMIT".into(), commit));
     }
+    env.extend(context.variables.iter().cloned());
     // The same for its two builds; the variables of the workflow win.
     let dated = if job.reproducible {
         date_of(&context.project)

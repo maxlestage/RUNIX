@@ -2,6 +2,8 @@
 //!
 //! - A push to a branch starts it when `push:` is there, its `branches:` (if any) match
 //!   the branch and its `paths:` (if any) match at least one changed file.
+//! - The push that makes a branch starts it too when `branch_created:` is on or matches it,
+//!   whatever its paths, and the end of a branch when `branch_deleted:` is.
 //! - A pushed tag starts it when `tag:` is on (or its filter matches), or when the
 //!   `tags:` of `push:` match.
 //! - A pull request starts it when `pull_request:` (or `merge_request:`) is on, or its
@@ -26,6 +28,12 @@ pub enum GitEvent {
         branch: String,
         /// The files the push added, changed or removed.
         paths: Vec<String>,
+        /// It makes that branch.
+        created: bool,
+    },
+    /// A branch that is no more.
+    BranchDeleted {
+        branch: String,
     },
     Tag {
         tag: String,
@@ -66,6 +74,7 @@ impl GitEvent {
     /// The name of the event, as conditions (`event == "push"`) see it.
     pub fn name(&self) -> &'static str {
         match self {
+            GitEvent::BranchDeleted { .. } => "branch_deleted",
             GitEvent::Push { .. } => "push",
             GitEvent::Tag { .. } => "tag",
             GitEvent::PullRequest { .. } => "pull_request",
@@ -76,6 +85,28 @@ impl GitEvent {
             GitEvent::Pipeline { .. } => "pipeline",
             GitEvent::Cron { .. } => "cron",
         }
+    }
+}
+
+/// The name of an event for a workflow: the push that makes a branch is `branch_created` for
+/// one whose `branch_created:` takes it, a push for the others.
+pub fn name_for(trigger: Option<&Trigger>, event: &GitEvent) -> &'static str {
+    match event {
+        GitEvent::Push {
+            branch,
+            created: true,
+            ..
+        } if trigger.is_some_and(|t| takes(t.branch_created.as_ref(), branch)) => "branch_created",
+        event => event.name(),
+    }
+}
+
+/// A switch is on, or its `branches:` match that one.
+fn takes(switch: Option<&Switch>, branch: &str) -> bool {
+    match switch {
+        Some(Switch::On(on)) => *on,
+        Some(Switch::Filter(f)) => any(&f.branches, branch),
+        None => false,
     }
 }
 
@@ -103,6 +134,17 @@ pub(crate) fn check(trigger: &Trigger, problems: &mut Vec<String>) {
     for switch in [&trigger.pull_request, &trigger.merge_request, &trigger.tag] {
         if let Some(Switch::Filter(f)) = switch {
             filters.push(f);
+        }
+    }
+    for (name, switch) in [
+        ("branch_created", &trigger.branch_created),
+        ("branch_deleted", &trigger.branch_deleted),
+    ] {
+        if let Some(Switch::Filter(f)) = switch {
+            filters.push(f);
+            if !f.tags.is_empty() || !f.paths.is_empty() {
+                problems.push(format!("trigger: {name}: only `branches:` can narrow it"));
+            }
         }
     }
     for schedule in &trigger.cron {
@@ -223,6 +265,9 @@ pub fn starts(trigger: Option<&Trigger>, event: &GitEvent) -> Result<(), String>
             GitEvent::PullRequest { .. } => {
                 Err("the workflow has no trigger: pull requests do not start it".into())
             }
+            GitEvent::BranchDeleted { .. } => {
+                Err("the workflow has no trigger: the end of a branch does not start it".into())
+            }
             GitEvent::Release { .. } => {
                 Err("the workflow has no trigger: releases do not start it".into())
             }
@@ -237,7 +282,19 @@ pub fn starts(trigger: Option<&Trigger>, event: &GitEvent) -> Result<(), String>
         };
     };
     match event {
-        GitEvent::Push { branch, paths } => {
+        GitEvent::Push {
+            branch,
+            created: true,
+            ..
+        } if takes(trigger.branch_created.as_ref(), branch) => Ok(()),
+        GitEvent::BranchDeleted { branch } => (takes(trigger.branch_deleted.as_ref(), branch))
+            .then_some(())
+            .ok_or_else(|| {
+                format!(
+                    "no `branch_deleted:` takes `{branch}`: its end does not start this pipeline"
+                )
+            }),
+        GitEvent::Push { branch, paths, .. } => {
             let Some(push) = &trigger.push else {
                 return Err("the trigger has no `push:`".into());
             };
@@ -341,6 +398,7 @@ mod tests {
         GitEvent::Push {
             branch: branch.into(),
             paths: paths.iter().map(|p| p.to_string()).collect(),
+            created: false,
         }
     }
 
@@ -427,6 +485,65 @@ mod tests {
         );
         let t = trigger("    push:\n      branches: [main]");
         assert!(starts(Some(&t), &GitEvent::Tag { tag: "v1".into() }).is_err());
+    }
+
+    #[test]
+    fn branches_made_and_removed() {
+        let made = |branch: &str, created: bool| GitEvent::Push {
+            branch: branch.into(),
+            paths: vec!["README.md".into()],
+            created,
+        };
+        let gone = |branch: &str| GitEvent::BranchDeleted {
+            branch: branch.into(),
+        };
+        let name = |t: &Trigger, e: &GitEvent| {
+            starts(Some(t), e)
+                .is_ok()
+                .then(|| name_for(Some(t), e).to_owned())
+        };
+        let t = trigger(
+            "    push: { branches: [main, 'feature/*'], paths: ['src/**'] }\n    branch_created: { branches: ['feature/*'] }\n    branch_deleted: true",
+        );
+        // Made: whatever it holds. Then a push as any other.
+        assert_eq!(
+            name(&t, &made("feature/a", true)).as_deref(),
+            Some("branch_created")
+        );
+        assert_eq!(name(&t, &made("feature/a", false)), None);
+        assert_eq!(name(&t, &made("main", true)), None);
+        assert_eq!(
+            name(&t, &gone("any/one")).as_deref(),
+            Some("branch_deleted")
+        );
+        let t = trigger("    push: true\n    branch_deleted: { branches: ['feature/*'] }");
+        assert_eq!(name(&t, &made("x", true)).as_deref(), Some("push"));
+        assert_eq!(
+            name(&t, &gone("feature/a")).as_deref(),
+            Some("branch_deleted")
+        );
+        assert_eq!(name(&t, &gone("main")), None);
+        // Without a trigger, every push and no end.
+        assert!(starts(None, &made("x", true)).is_ok());
+        assert_eq!(name_for(None, &made("x", true)), "push");
+        assert!(starts(None, &gone("x")).is_err());
+        for (yaml, why) in [
+            (
+                "branch_deleted: { paths: [src] }",
+                "branch_deleted: only `branches:`",
+            ),
+            (
+                "branch_created: { tags: [v1] }",
+                "branch_created: only `branches:`",
+            ),
+            ("branch_created: { branches: ['a['] }", "pattern `a[`"),
+        ] {
+            let text = format!(
+                "pipeline:\n  trigger: {{ {yaml} }}\n  jobs:\n    a: {{ runner: linux, steps: [{{ run: 'true' }}] }}\n"
+            );
+            let e = crate::parse(&text).unwrap_err().to_string();
+            assert!(e.contains(why), "{e}");
+        }
     }
 
     #[test]
