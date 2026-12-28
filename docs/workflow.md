@@ -676,6 +676,13 @@ Those RUNIX gives to every step:
 | `RUNIX_UPSTREAM_*` | the pipeline whose end started this one |
 | `RUNIX_JOB_STATUS` | for its last steps, how the job ended |
 
+Only `${{ matrix.NAME }}` and `${{ parameters.NAME }}` are filled in: any other `${{ … }}`,
+as `${{ github.sha }}` or `${{ secrets.TOKEN }}` of GitHub Actions, is refused when the
+workflow is read, with the variable to use instead. So is any of them in the values of a
+matrix, in `cache:` and in the paths of `volumes:`. A command that writes one for another
+tool has it between single quotes, or in a here-document whose word is quoted
+(`<<'EOF'`): it is left as it is.
+
 Who opens a pull request chooses the name of its branch: quote it (`"$RUNIX_BRANCH"`), as
 any variable. A replay has those of the pipeline it replays. A change of the commit, the
 branch, the tag or the event is not a change of the job for its cache: one whose

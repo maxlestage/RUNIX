@@ -20,6 +20,7 @@
 
 pub mod condition;
 pub mod cron;
+mod filled;
 pub mod include;
 pub mod model;
 pub mod parameters;
@@ -991,6 +992,7 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
             }
         }
         parameters::check(job, &workflow.parameters, &mut say);
+        filled::check(job, &mut say);
         for text in job_texts(job) {
             for name in matrix_references(text) {
                 if job.matrix.is_none() {
