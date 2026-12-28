@@ -102,6 +102,7 @@ runix vulns --sbom bom.cdx.json --fail-on high
 runix licenses
 runix licenses --deny GPL-3.0-only,AGPL-3.0-only
 runix licenses --allow MIT,Apache-2.0,ISC --json
+runix licenses --allow MIT --known "pkg:pypi/packaging@24.0=Apache-2.0 OR BSD-2-Clause"
 runix outdated
 runix outdated --fail-on breaking --json
 runix risky
@@ -176,15 +177,34 @@ asked of OSV in the advisories of its release (`Alpine:v3.19`, `Debian:13`,
 `Ubuntu:24.04:LTS`), with the versions of that release that fix it.
 `runix licenses` gives the licence of every package of the lockfiles, as an SPDX
 expression (`MIT OR Apache-2.0`, `(MIT OR Apache-2.0) AND Unicode-3.0`; the old
-`MIT/Apache-2.0` of Cargo reads as an `OR`): from `package-lock.json` for npm, and for
-a crate from its `Cargo.toml` as Cargo unpacked it (its registry, or the checkout of its
-Git repository), else from crates.io (`--crates-io` or `RUNIX_CRATES_URL` for another
-address; one request a second, as crates.io asks of programs). A crate whose licence is
-only a file (`license-file`) has no SPDX expression and is listed as such. With
-`--deny` (licences refused) or `--allow` (the only ones accepted, a package without an
-SPDX licence then refused too), a package is refused when no way its expression allows
+`MIT/Apache-2.0` of Cargo reads as an `OR`). It is read first on this machine, else in
+the registry of the package:
+
+| Packages | On this machine | Else |
+|---|---|---|
+| crates | the `Cargo.toml` of the crate as Cargo unpacked it (its registry, or the checkout of its Git repository) | crates.io (`--crates-io` or `RUNIX_CRATES_URL`), one request a second, as it asks of programs |
+| npm, pnpm, yarn | `package-lock.json`, `node_modules` | the npm registry (`--npm-registry` or `RUNIX_NPM_REGISTRY`) |
+| uv, poetry | the virtual environment (`.venv`, `venv` or `VIRTUAL_ENV`) | PyPI (`--pypi` or `RUNIX_PYPI_URL`), then the licence file of the sources it has |
+| Go | the licence file of the module, in the module cache | deps.dev (`--deps-dev` or `RUNIX_DEPS_DEV_URL`) |
+
+A package that names no licence, or one that may be several (`BSD License` on PyPI), is
+known by the text of its licence file, when it is word for word that of a common licence
+(MIT, BSD, ISC, Apache, MPL, GPL…) and holds nothing more: a licence with a condition
+added is told as unknown, never as the one it looks like. A package of another registry
+than the public one is not asked of it, nor a Go module that is private (`GOPRIVATE`,
+`GONOPROXY`): their names do not leave the machine.
+
+With `--deny` (licences refused) or `--allow` (the only ones accepted, a package without
+an SPDX licence then refused too), a package is refused when no way its expression allows
 avoids the refused licences (one side of an `OR`, every side of an `AND`), and the exit
-code is 1.
+code is 1. `GPL-2.0` and `GPL-2.0+`, the old names, are taken as `GPL-2.0-only` and
+`GPL-2.0-or-later`. The licence of a package that says none for sure can be given with
+`--known`, once somebody read it: a package URL, with its version or for all of them, and
+an SPDX expression. `runix sbom --licenses` takes the same options.
+
+`runix licenses`, `vulns`, `outdated` and `risky` honour `SSL_CERT_FILE`, as curl does:
+behind a proxy that inspects TLS, they trust the authorities of that bundle.
+
 `runix outdated` gives the packages of the lockfiles behind their latest version, as
 their clients find it: for a crate of crates.io, the latest version of its file in the
 sparse index (`--crates-index` or `RUNIX_CRATES_INDEX`), yanked ones left out, as

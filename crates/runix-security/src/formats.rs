@@ -444,7 +444,7 @@ fn percent(text: &str) -> String {
 }
 
 /// The name of a Python package as PyPI compares it: `Foo.Bar_baz` is `foo-bar-baz`.
-fn python_name(name: &str) -> String {
+pub(crate) fn python_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for c in name.chars() {
         if !matches!(c, '-' | '_' | '.') {

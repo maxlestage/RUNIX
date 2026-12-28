@@ -3,16 +3,21 @@
 //! `Apache-2.0 WITH LLVM-exception`; the old `MIT/Apache-2.0` of Cargo is an `OR`),
 //! read where the package says it: the `license` of each package in a
 //! `package-lock.json`; for a crate, its `Cargo.toml` in the local registry of Cargo
-//! (or the checkout of its Git repository), then the API of crates.io. A package is
-//! accepted when one of the ways its expression allows uses no refused licence.
+//! (or the checkout of its Git repository), then the API of crates.io; for the others of
+//! npm, Python and Go, what their tools installed, then their registry (`sources`). A
+//! package that names no licence is known by the text of its `LICENSE`, when it is that of
+//! a licence and of nothing more. A package is accepted when one of the ways its
+//! expression allows uses no refused licence.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::Component;
+use crate::sources::{self, Found, Installed};
 
 /// An SPDX licence expression.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,7 +186,8 @@ impl Policy {
     }
 
     fn accepts(&self, id: &str) -> bool {
-        let same = |list: &[String]| list.iter().any(|l| l.eq_ignore_ascii_case(id));
+        let id = today(id);
+        let same = |list: &[String]| list.iter().any(|l| today(l).eq_ignore_ascii_case(&id));
         !same(&self.deny) && (self.allow.is_empty() || same(&self.allow))
     }
 
@@ -196,6 +202,22 @@ impl Policy {
     }
 }
 
+/// The id SPDX gives today to a licence of the GNU family: `GPL-2.0` was `GPL-2.0-only`,
+/// and `GPL-2.0+` `GPL-2.0-or-later`. A policy that names one holds for the other.
+fn today(id: &str) -> String {
+    let lower = id.to_ascii_lowercase();
+    let gnu = ["gpl-", "lgpl-", "agpl-", "gfdl-"]
+        .iter()
+        .any(|family| lower.starts_with(family));
+    match id.strip_suffix('+') {
+        Some(id) if gnu => format!("{id}-or-later"),
+        None if gnu && !lower.ends_with("-only") && !lower.ends_with("-or-later") => {
+            format!("{id}-only")
+        }
+        _ => id.to_owned(),
+    }
+}
+
 /// The licence of a package, and where it was read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Licensed {
@@ -204,8 +226,8 @@ pub struct Licensed {
     pub version: String,
     /// Its SPDX expression, as the package writes it.
     pub license: Option<String>,
-    /// `package-lock.json`, `Cargo registry`, `Git checkout`, `crates.io`; or, without
-    /// an expression, why (`license-file LICENSE`, `not found`).
+    /// `package-lock.json`, `Cargo registry`, `Git checkout`, `crates.io`, `PyPI`…; or,
+    /// without an expression, why (`license-file LICENSE`, `not found`).
     pub from: String,
 }
 
@@ -282,6 +304,25 @@ fn manifest_license(
     }
 }
 
+/// The same; and when it is a file, the licence its text is, if it is one.
+fn licence_in(
+    folder: &Path,
+    manifest: &toml::Table,
+    workspace: Option<(&Path, &toml::Table)>,
+) -> Result<String, String> {
+    manifest_license(manifest, workspace.map(|(_, manifest)| manifest)).or_else(|why| {
+        let file = why.strip_prefix("license-file ").unwrap_or_default();
+        // One said by the workspace is beside its manifest.
+        [Some(folder), workspace.map(|(root, _)| root)]
+            .into_iter()
+            .flatten()
+            .filter(|_| !file.is_empty())
+            .filter_map(|folder| std::fs::read_to_string(folder.join(file)).ok())
+            .find_map(|text| crate::texts::licence(&text))
+            .ok_or(why)
+    })
+}
+
 fn read_manifest(path: &Path) -> Option<toml::Table> {
     toml::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
@@ -296,9 +337,9 @@ fn cargo_home() -> Option<PathBuf> {
 /// The licence of a crate of a registry, from the sources Cargo unpacked.
 fn registry_license(home: &Path, name: &str, version: &str) -> Option<Result<String, String>> {
     for index in std::fs::read_dir(home.join("registry/src")).ok()?.flatten() {
-        let manifest = index.path().join(format!("{name}-{version}/Cargo.toml"));
-        if let Some(manifest) = read_manifest(&manifest) {
-            return Some(manifest_license(&manifest, None));
+        let folder = index.path().join(format!("{name}-{version}"));
+        if let Some(manifest) = read_manifest(&folder.join("Cargo.toml")) {
+            return Some(licence_in(&folder, &manifest, None));
         }
     }
     None
@@ -339,7 +380,8 @@ fn git_license(home: &Path, name: &str, source: &str) -> Option<Result<String, S
                     .and_then(|n| n.as_str())
                     == Some(name)
             {
-                return Some(manifest_license(&manifest, workspace.as_ref()));
+                let workspace = workspace.as_ref().map(|manifest| (&*root, manifest));
+                return Some(licence_in(&dir, &manifest, workspace));
             }
             if depth < 3 {
                 for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -372,6 +414,36 @@ impl Default for CratesIo {
     }
 }
 
+/// Where the licences are asked, for the packages that are not installed here.
+#[derive(Clone, Debug)]
+pub struct Sites {
+    /// Those somebody has read, that nothing is asked for: by package URL, with a version
+    /// or without (`pkg:pypi/packaging`).
+    pub known: BTreeMap<String, String>,
+    pub crates: CratesIo,
+    /// The npm registry.
+    pub npm: String,
+    /// PyPI, for its JSON API.
+    pub pypi: String,
+    /// deps.dev, that finds the licences of the Go modules in their files.
+    pub deps_dev: String,
+}
+
+impl Default for Sites {
+    fn default() -> Self {
+        Sites {
+            known: BTreeMap::new(),
+            crates: CratesIo::default(),
+            npm: "https://registry.npmjs.org".into(),
+            pypi: "https://pypi.org".into(),
+            deps_dev: "https://api.deps.dev".into(),
+        }
+    }
+}
+
+/// How these requests name themselves.
+pub(crate) const AGENT: &str = "runix-licenses (https://github.com/maxlestage/RUNIX)";
+
 /// The licence of a version of a crate, from crates.io (`None`: it does not know it).
 fn crates_io_license(
     agent: &ureq::Agent,
@@ -386,10 +458,7 @@ fn crates_io_license(
     let answer = crate::again::patiently(|| {
         agent
             .get(&url)
-            .header(
-                "User-Agent",
-                "runix-licenses (https://github.com/maxlestage/RUNIX)",
-            )
+            .header("User-Agent", AGENT)
             .call()?
             .body_mut()
             .read_json()
@@ -403,70 +472,150 @@ fn crates_io_license(
 }
 
 /// The licences of the packages of a project (its `package-lock.json` is read again
-/// for those of npm).
+/// for those of npm): from this machine when they are there, else asked, crates.io at its
+/// pace and the others eight at a time.
 pub fn licenses(
     project: &Path,
     components: &[Component],
-    crates: &CratesIo,
+    sites: &Sites,
 ) -> Result<Vec<Licensed>, String> {
-    let npm = std::fs::read_to_string(project.join("package-lock.json"))
-        .map(|t| npm_licenses(&t))
-        .unwrap_or_default();
+    let mut npm = BTreeMap::new();
+    for lockfile in ["package-lock.json", "npm-shrinkwrap.json"] {
+        if let Ok(text) = std::fs::read_to_string(project.join(lockfile)) {
+            for (purl, license) in npm_licenses(&text) {
+                npm.entry(purl).or_insert((license, lockfile.to_owned()));
+            }
+        }
+    }
     let home = cargo_home();
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(30)))
+    let installed = Installed::of(project);
+    // What this machine says: none when it does not know the package, and why it does not
+    // know the licence of one it has.
+    let here = |c: &Component| -> Option<Found> {
+        let whole = |purl: &str| purl.rfind('@').map(|at| purl[..at].to_owned());
+        let read = sites
+            .known
+            .get(&c.purl)
+            .or_else(|| sites.known.get(&whole(&c.purl)?));
+        if let Some(license) = read {
+            return Some(Ok((license.clone(), "given".to_owned())));
+        }
+        if c.ecosystem == "cargo" {
+            let home = home.as_deref()?;
+            let source = c.source.as_deref().unwrap_or_default();
+            let (license, from) = if source.starts_with("git+") {
+                (git_license(home, &c.name, source)?, "Git checkout")
+            } else {
+                (
+                    registry_license(home, &c.name, &c.version)?,
+                    "Cargo registry",
+                )
+            };
+            return Some(license.map(|l| (l, from.to_owned())));
+        }
+        match npm.get(&c.purl) {
+            Some(said) => Some(Ok(said.clone())),
+            None => installed.licence(c),
+        }
+    };
+    let mut found: Vec<Option<Found>> = components.iter().map(here).collect();
+
+    let agent: ureq::Agent = crate::again::config()
+        .timeout_global(Some(Duration::from_secs(60)))
         .http_status_as_error(true)
         .build()
         .into();
-    let mut asked = false;
-    let mut out = Vec::new();
-    for c in components {
-        let found: Result<(String, String), String> = match c.ecosystem {
-            "npm" => npm
-                .get(&c.purl)
-                .map(|l| (l.clone(), "package-lock.json".to_owned()))
-                .ok_or_else(|| "its lockfile does not say it".to_owned()),
-            "cargo" => {
-                let source = c.source.as_deref().unwrap_or_default();
-                let local = home.as_deref().and_then(|home| {
-                    if source.starts_with("git+") {
-                        git_license(home, &c.name, source).map(|l| (l, "Git checkout"))
-                    } else {
-                        registry_license(home, &c.name, &c.version).map(|l| (l, "Cargo registry"))
-                    }
-                });
-                match local {
-                    Some((Ok(license), from)) => Ok((license, from.to_owned())),
-                    Some((Err(why), _)) => Err(why),
-                    None if source.contains("crates.io-index")
-                        || source.contains("index.crates.io") =>
-                    {
-                        if asked {
-                            std::thread::sleep(crates.pace);
+    // A crate unpacked here says all there is to know; the files of another package may be
+    // read better elsewhere.
+    let (crates, others): (Vec<usize>, Vec<usize>) = (0..components.len())
+        .filter(|&i| match &found[i] {
+            None => true,
+            Some(Ok(_)) => false,
+            Some(Err(_)) => components[i].ecosystem == "golang",
+        })
+        .partition(|&i| components[i].ecosystem == "cargo");
+    let stopped = AtomicBool::new(false);
+    let next = AtomicUsize::new(0);
+    let one = |c: &Component| sources::asked(&agent, sites, c);
+    let asked = std::thread::scope(|scope| -> Result<Vec<(usize, Found)>, String> {
+        let workers: Vec<_> = (0..others.len().min(8))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut got = Vec::new();
+                    while let Some(&i) = others.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if stopped.load(Ordering::Relaxed) {
+                            break;
                         }
-                        asked = true;
-                        crates_io_license(&agent, crates, &c.name, &c.version)?
-                            .map(|l| (l, "crates.io".to_owned()))
-                            .ok_or_else(|| "not on crates.io".to_owned())
+                        match one(&components[i]) {
+                            Ok(found) => got.push((i, found)),
+                            Err(e) => {
+                                stopped.store(true, Ordering::Relaxed);
+                                return Err(e);
+                            }
+                        }
                     }
-                    None => Err("not found".into()),
-                }
+                    Ok(got)
+                })
+            })
+            .collect();
+        let mut got = Vec::new();
+        let mut paced = false;
+        for i in crates {
+            let c = &components[i];
+            let source = c.source.as_deref().unwrap_or_default();
+            if !source.contains("crates.io-index") && !source.contains("index.crates.io") {
+                got.push((i, Err("not found".to_owned())));
+                continue;
             }
-            other => Err(format!("licences of {other} packages are not read")),
-        };
-        let (license, from) = match found {
-            Ok((license, from)) => (Some(license), from),
-            Err(why) => (None, why),
-        };
-        out.push(Licensed {
-            purl: c.purl.clone(),
-            name: c.name.clone(),
-            version: c.version.clone(),
-            license,
-            from,
+            if paced {
+                std::thread::sleep(sites.crates.pace);
+            }
+            if stopped.load(Ordering::Relaxed) {
+                break;
+            }
+            paced = true;
+            let license = crates_io_license(&agent, &sites.crates, &c.name, &c.version)
+                .inspect_err(|_| stopped.store(true, Ordering::Relaxed))?;
+            got.push((
+                i,
+                license
+                    .map(|l| (l, "crates.io".to_owned()))
+                    .ok_or_else(|| "not on crates.io".to_owned()),
+            ));
+        }
+        for worker in workers {
+            got.extend(
+                worker
+                    .join()
+                    .map_err(|_| "a lookup panicked".to_owned())??,
+            );
+        }
+        Ok(got)
+    })?;
+    for (i, now) in asked {
+        found[i] = Some(match (now, found[i].take()) {
+            // Not known elsewhere either: what is wrong here says more.
+            (Err(_), Some(here)) => here,
+            (now, _) => now,
         });
     }
-    Ok(out)
+    Ok(components
+        .iter()
+        .zip(found)
+        .map(|(c, found)| {
+            let (license, from) = match found.unwrap_or_else(|| Err("not found".to_owned())) {
+                Ok((license, from)) => (Some(license), from),
+                Err(why) => (None, why),
+            };
+            Licensed {
+                purl: c.purl.clone(),
+                name: c.name.clone(),
+                version: c.version.clone(),
+                license,
+                from,
+            }
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -518,6 +667,25 @@ mod tests {
         assert!(parse("MIT OR").is_err());
         assert!(parse("MIT, Apache").is_err());
         assert!(parse("").is_err());
+    }
+
+    #[test]
+    fn a_licence_of_the_gnu_family_is_the_same_under_its_old_id() {
+        let deny = |id: &str| Policy {
+            allow: Vec::new(),
+            deny: vec![id.into()],
+        };
+        for (named, refused) in [
+            ("GPL-2.0-only", "GPL-2.0"),
+            ("GPL-2.0", "GPL-2.0-only"),
+            ("AGPL-3.0-or-later", "AGPL-3.0+"),
+            ("lgpl-2.1+", "LGPL-2.1-or-later"),
+        ] {
+            assert!(!deny(named).allows(&parse(refused).unwrap()), "{refused}");
+        }
+        assert!(deny("GPL-2.0-only").allows(&parse("GPL-2.0+").unwrap()));
+        assert!(deny("GPL-2.0-only").allows(&parse("LGPL-2.0").unwrap()));
+        assert!(deny("Apache-2.0-only").allows(&parse("Apache-2.0").unwrap()));
     }
 
     #[test]

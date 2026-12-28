@@ -6294,6 +6294,68 @@ impl Authority {
     }
 }
 
+/// Behind a proxy that inspects TLS, the registries present a certificate of its authority,
+/// which `SSL_CERT_FILE` names: they are asked over TLS, trusted with it only.
+#[test]
+fn the_registries_are_trusted_with_the_authorities_of_ssl_cert_file() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    let dir = folder("inspected");
+    let authority = Authority::new("A proxy that inspects TLS");
+    let (cert, key) = authority.sign("registry", true);
+    for (name, text) in [
+        ("ca.pem", &authority.pem),
+        ("cert.pem", &cert),
+        ("key.pem", &key),
+    ] {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    std::fs::write(
+        dir.join("package-lock.json"),
+        r#"{ "lockfileVersion": 3, "packages": { "": {}, "node_modules/a": { "version": "1.0.0" } } }"#,
+    )
+    .unwrap();
+    // Any server over TLS: this one has no such package.
+    let mut server = Child(
+        bin()
+            .args(["server", "--listen", "127.0.0.1:0", "--data", "data"])
+            .args(["--tls-cert", "cert.pem", "--tls-key", "key.pem"])
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", "cli-inspected-token-0123456789")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut lines = std::io::BufReader::new(server.0.stdout.take().unwrap()).lines();
+    let first = lines.next().unwrap().unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("https://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let ask = |bundle: &str| {
+        bin()
+            .args(["licenses", "--npm-registry", &address])
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("SSL_CERT_FILE", bundle)
+            .output()
+            .unwrap()
+    };
+    let out = ask("ca.pem");
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        text(&out.stdout).contains("? pkg:npm/a@1.0.0 not in the npm registry\n"),
+        "{out:?}"
+    );
+    let out = ask("");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("certificate"), "{out:?}");
+}
+
 #[test]
 fn agents_present_a_certificate_to_a_server_over_mutual_tls() {
     use std::io::BufRead;

@@ -19,8 +19,11 @@ pub mod image;
 pub mod leaks;
 pub mod licenses;
 pub mod lockfiles;
+mod named;
 pub mod outdated;
 pub mod scripts;
+mod sources;
+mod texts;
 pub mod vulns;
 
 use base64::Engine;

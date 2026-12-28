@@ -187,12 +187,11 @@ enum Command {
         #[arg(long)]
         output: Option<PathBuf>,
         /// With the licence of each package (its SPDX expression), looked up like
-        /// `runix licenses` does: from package-lock.json, the Cargo registry, crates.io.
+        /// `runix licenses` does: on this machine, else in the registry of each one.
         #[arg(long)]
         licenses: bool,
-        /// The API of crates.io (or RUNIX_CRATES_URL), with --licenses.
-        #[arg(long, requires = "licenses")]
-        crates_io: Option<String>,
+        #[command(flatten)]
+        sites: LicenceSites,
     },
     /// The known vulnerabilities of the packages of the project (its lockfiles), from
     /// OSV (osv.dev: RustSec, GitHub, npm and other advisories): each one with its
@@ -318,8 +317,9 @@ enum Command {
         json: bool,
     },
     /// The licences of the packages of the project (its lockfiles): the SPDX
-    /// expression of each one, from its package-lock.json, from the Cargo.toml of a
-    /// crate as Cargo unpacked it, or from crates.io. With --deny or --allow, a policy:
+    /// expression of each one, from what its tool installed here (or its
+    /// package-lock.json), else from its registry; a package that only holds the text of
+    /// its licence is known by it. With --deny or --allow, a policy:
     /// a package is refused when no way its expression allows avoids the refused
     /// licences, and the exit code is then 1.
     Licenses {
@@ -333,10 +333,8 @@ enum Command {
         /// without an SPDX licence is then refused too.
         #[arg(long, value_delimiter = ',')]
         allow: Vec<String>,
-        /// The API of crates.io (or RUNIX_CRATES_URL), for the crates Cargo did not
-        /// unpack here.
-        #[arg(long)]
-        crates_io: Option<String>,
+        #[command(flatten)]
+        sites: LicenceSites,
         /// Every package, as JSON.
         #[arg(long)]
         json: bool,
@@ -4001,7 +3999,7 @@ fn licenses(
     project: &Path,
     deny: Vec<String>,
     allow: Vec<String>,
-    crates_io: Option<String>,
+    sites: LicenceSites,
     json: bool,
     paint: &Paint,
 ) -> ExitCode {
@@ -4014,8 +4012,8 @@ fn licenses(
             return ExitCode::FAILURE;
         }
     };
-    let crates = crates_io_of(crates_io);
-    let packages = match runix_security::licenses::licenses(project, &inventory.components, &crates)
+    let sites = sites.read();
+    let packages = match runix_security::licenses::licenses(project, &inventory.components, &sites)
     {
         Ok(p) => p,
         Err(e) => {
@@ -4324,25 +4322,81 @@ pub(crate) fn first_of(list: &[String], shown: usize) -> String {
     }
 }
 
-/// `runix sbom`.
-/// The crates.io the licences of crates are asked from.
-fn crates_io_of(crates_io: Option<String>) -> runix_security::licenses::CratesIo {
-    match crates_io.or_else(|| std::env::var("RUNIX_CRATES_URL").ok()) {
-        // Another registry than crates.io itself is not held to its pace.
-        Some(url) => runix_security::licenses::CratesIo {
-            url,
-            pace: std::time::Duration::ZERO,
-        },
-        None => runix_security::licenses::CratesIo::default(),
+/// Where the licences of the packages that are not installed here are asked.
+#[derive(clap::Args, Debug)]
+struct LicenceSites {
+    /// The API of crates.io (or RUNIX_CRATES_URL), for the licences of the crates Cargo
+    /// did not unpack here.
+    #[arg(long)]
+    crates_io: Option<String>,
+    /// The npm registry (or RUNIX_NPM_REGISTRY), for those of the packages that are not in
+    /// node_modules.
+    #[arg(long)]
+    npm_registry: Option<String>,
+    /// PyPI (or RUNIX_PYPI_URL), for those that are in no virtual environment.
+    #[arg(long)]
+    pypi: Option<String>,
+    /// deps.dev (or RUNIX_DEPS_DEV_URL), for the Go modules whose files are not here or are
+    /// no licence known. A private module (GOPRIVATE) is never asked.
+    #[arg(long)]
+    deps_dev: Option<String>,
+    /// The licence of a package that says none for sure, once you have read it:
+    /// PACKAGE=LICENCE, a package URL and an SPDX expression
+    /// (`pkg:pypi/packaging@24.0=Apache-2.0 OR BSD-2-Clause`; without a version, for all
+    /// of them). Can be given several times.
+    #[arg(long, value_name = "PACKAGE=LICENCE", value_parser = known_licence)]
+    known: Vec<(String, String)>,
+}
+
+fn known_licence(given: &str) -> Result<(String, String), String> {
+    let (package, licence) = given
+        .split_once('=')
+        .map(|(package, licence)| (package.trim(), licence.trim()))
+        .filter(|(package, _)| package.starts_with("pkg:"))
+        .ok_or("PACKAGE=LICENCE, as pkg:pypi/packaging@24.0=Apache-2.0")?;
+    runix_security::licenses::parse(licence)?;
+    Ok((package.to_owned(), licence.to_owned()))
+}
+
+impl LicenceSites {
+    fn given(&self) -> bool {
+        [
+            &self.crates_io,
+            &self.npm_registry,
+            &self.pypi,
+            &self.deps_dev,
+        ]
+        .iter()
+        .any(|site| site.is_some())
+            || !self.known.is_empty()
+    }
+
+    fn read(self) -> runix_security::licenses::Sites {
+        let own = runix_security::licenses::Sites::default();
+        let of = |given: Option<String>, key: &str| given.or_else(|| std::env::var(key).ok());
+        runix_security::licenses::Sites {
+            known: self.known.into_iter().collect(),
+            crates: match of(self.crates_io, "RUNIX_CRATES_URL") {
+                // Another registry than crates.io itself is not held to its pace.
+                Some(url) => runix_security::licenses::CratesIo {
+                    url,
+                    pace: std::time::Duration::ZERO,
+                },
+                None => own.crates,
+            },
+            npm: of(self.npm_registry, "RUNIX_NPM_REGISTRY").unwrap_or(own.npm),
+            pypi: of(self.pypi, "RUNIX_PYPI_URL").unwrap_or(own.pypi),
+            deps_dev: of(self.deps_dev, "RUNIX_DEPS_DEV_URL").unwrap_or(own.deps_dev),
+        }
     }
 }
 
-/// `licenses`: looked up, with this crates.io, and written in the SBOM.
+/// `runix sbom`. `licenses`: looked up, from these sites, and written in the SBOM.
 fn sbom(
     project: &Path,
     format: &str,
     output: Option<&Path>,
-    licenses: Option<Option<String>>,
+    licenses: Option<LicenceSites>,
     paint: &Paint,
 ) -> ExitCode {
     let mut inventory = match runix_security::inventory(project) {
@@ -4353,9 +4407,8 @@ fn sbom(
         }
     };
     let looked = licenses.is_some();
-    if let Some(crates_io) = licenses {
-        let crates = crates_io_of(crates_io);
-        match runix_security::licenses::licenses(project, &inventory.components, &crates) {
+    if let Some(sites) = licenses {
+        match runix_security::licenses::licenses(project, &inventory.components, &sites.read()) {
             Ok(found) => {
                 inventory.licenses = found
                     .into_iter()
@@ -5761,16 +5814,25 @@ fn main() -> ExitCode {
             &server, token, pipeline, &job, &artifact, key, &files, &paint,
         ),
         Command::Sbom {
+            licenses, sites, ..
+        } if !licenses && sites.given() => {
+            eprintln!(
+                "{} what tells the licences goes with --licenses",
+                paint.err("✗")
+            );
+            ExitCode::from(2)
+        }
+        Command::Sbom {
             project,
             format,
             output,
             licenses,
-            crates_io,
+            sites,
         } => sbom(
             &project,
             &format,
             output.as_deref(),
-            licenses.then_some(crates_io),
+            licenses.then_some(sites),
             &paint,
         ),
         Command::Vulns {
@@ -5844,9 +5906,9 @@ fn main() -> ExitCode {
             project,
             deny,
             allow,
-            crates_io,
+            sites,
             json,
-        } => licenses(&project, deny, allow, crates_io, json, &paint),
+        } => licenses(&project, deny, allow, sites, json, &paint),
         Command::Leaks {
             project,
             history,

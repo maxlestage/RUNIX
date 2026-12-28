@@ -51,6 +51,8 @@ ureq = { version = "3", features = ["json", "socks-proxy"] }
 rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
+flate2 = "1.1"
+tar = "0.4"
 sha2 = "0.11"
 hmac = "0.13"
 axum = "0.8"
