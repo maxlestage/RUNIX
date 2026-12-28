@@ -511,17 +511,19 @@ job fails; when a version that matches is on the machine, the job uses it withou
 | `rust` | `stable`, `beta`, `nightly`, `"1.84"` (the latest 1.84.x), `1.84.1` | static.rust-lang.org: its installer, run into the cache (`rustc`, `cargo`, the standard library) |
 | `python` | `"3.13"` (the latest 3.13.x), `latest`, `3.13.1` | python-build-standalone (the builds `uv` uses; python.org has none for Linux) |
 | `java` | `21` (the latest Java 21), `lts`, `latest` | Eclipse Temurin (api.adoptium.net); `JAVA_HOME` is set for the steps |
-| `rythme` | `latest`, `5.2.0`; `5` or `"5.2"` under a condition (below) | the site of its releases (`pub-557c67d3ac8344c8a14acaf22f106562.r2.dev`) |
+| `rythme` | `"5.2"` (the latest 5.2.x), `latest`, `5.2.0` (see below) | the site of its releases (`pub-557c67d3ac8344c8a14acaf22f106562.r2.dev`) |
 
-Rythme publishes no index of its versions, and its `latest` does not say which one it is:
+The versions of Rythme are those its site lists in `versions.txt`, when it does, and its
+`latest` does not say which one it is:
 
 - `latest` is kept under the version its program says once its SHA-256 is checked, and
   only when the folder of that version (`releases/v5.2.0`) does not publish another
   program. It is downloaded again only when it changed. When it changes while it is
   downloaded, it is read again, whole;
-- `5` or `"5.2"` is `latest` when it matches, else the newest one kept on the machine that
-  does, which the log says; else the job fails and says to name a whole version. Name one
-  (`5.2.0`) for the same version on every machine;
+- `5` or `"5.2"` is the newest one of the list that matches. Without a list, it is
+  `latest` when it matches, else the newest one kept on the machine that does, which the
+  log says; else the job fails and says to name a whole version. Name one (`5.2.0`) for
+  the same version on every machine;
 - a version that is not published fails the job, and says so.
 
 The downloads honour `SSL_CERT_FILE`, as curl does: behind a proxy that inspects TLS,

@@ -217,8 +217,10 @@ fn the_latest_release_of_its_site_is_installed_once_under_the_version_it_says() 
     assert!(e.contains("rythme 0.0.1: not published: "), "{e}");
     let e = ensure(&home, "rythme", "999").unwrap_err();
     assert!(
-        e.contains(&format!("its latest version is {}", first.version))
-            && e.ends_with("name a whole version, like 999.0.0"),
+        // With its list, and before it had one.
+        e.contains("/versions.txt names no such version, and ")
+            || e.contains(&format!("its latest version is {}", first.version))
+                && e.ends_with("name a whole version, like 999.0.0"),
         "{e}"
     );
     let e = ensure(&home, "rythme", "lts").unwrap_err();
@@ -282,6 +284,55 @@ fn a_partial_version_is_the_latest_or_one_kept_since_no_index_names_the_others()
         );
     }
     assert!(alone("4.2.0").unwrap_err().contains("127.0.0.1:1"));
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn a_partial_version_is_the_newest_of_the_list_of_the_site() {
+    let site = Site::default();
+    for version in ["4.2.9", "4.2.10", "4.10.0", "5.0.0"] {
+        site.publish(&[&format!("v{version}")], &release(version, ""));
+    }
+    site.publish(&["latest"], &release("5.0.0", ""));
+    let list = |text: &str| {
+        let name = "/releases/versions.txt".to_owned();
+        let mut files = site.files.lock().unwrap();
+        files.insert(name, text.as_bytes().to_vec());
+    };
+    list("5.0.0\n4.2.9\nv4.2.10\r\n4.10.0\n\n4.11.0-beta.1\n# a remark\n");
+    let releases = site.serve();
+    let home = temp("listed");
+    let get = |wanted: &str| ensure_rythme_from(&releases, &home, wanted);
+
+    // By their numbers, whatever the order of the list; `latest` is not read.
+    for (wanted, version) in [("4.2", "4.2.10"), ("4", "4.10.0"), ("5", "5.0.0")] {
+        let found = get(wanted).unwrap();
+        assert_eq!(found.version, version);
+        assert_eq!(says(&found), format!("rythme {version}"));
+        assert!(matches!(found.how, How::Installed { .. }), "{found:?}");
+        assert_eq!(site.downloaded(), [format!("v{version}")]);
+        assert_eq!(get(wanted).unwrap().how, How::Kept);
+        assert!(site.downloaded().is_empty());
+    }
+    assert_eq!(
+        get("4.3").unwrap_err(),
+        format!(
+            "toolchain rythme 4.3: not published: {releases}/versions.txt names no such version, and 5.0.0 is the last one"
+        )
+    );
+    // A list ahead of what it lists: the newest one kept, which the log says.
+    list("4.10.0\n4.12.0\n");
+    let found = get("4").unwrap();
+    assert_eq!(found.version, "4.10.0");
+    assert!(
+        found.describe().contains("/v4.12.0/SHA256SUMS answers 404"),
+        "{}",
+        found.describe()
+    );
+    // What is no list is as none.
+    list("<html>Not Found</html>");
+    assert_eq!(get("5").unwrap().version, "5.0.0");
+    assert!(get("4.3").unwrap_err().contains("no list of the others"));
     let _ = std::fs::remove_dir_all(home);
 }
 

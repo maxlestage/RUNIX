@@ -6,8 +6,8 @@
 //!   the latest long-term support (Node.js, Java), `1.23` the latest Go 1.23.x, `1.84`
 //!   the latest Rust 1.84.x, `stable`/`beta`/`nightly` a Rust channel, `3.13` the latest
 //!   CPython 3.13.x, `21` the latest Java 21, `latest` (or `stable`) the latest stable
-//!   release; a whole version (`22.12.0`) is itself. Rythme publishes no index: a partial
-//!   version is its latest one, or one kept.
+//!   release; a whole version (`22.12.0`) is itself. Without the list of the versions of
+//!   Rythme on its site, a partial one is its latest one, or one kept.
 //! - **Downloaded** for the system and the processor of the machine: Node.js from
 //!   nodejs.org, Go from go.dev, Rust from static.rust-lang.org (its whole installer,
 //!   run into the cache), Java from Eclipse Temurin (Adoptium), CPython from
@@ -275,7 +275,7 @@ fn address(
 }
 
 /// What `language` at `wanted` is today, on every platform it has a build for: what a
-/// lock keeps. Rythme, whose site lists no versions, is installed in `home` to know it.
+/// lock keeps. Rythme, whose `latest` does not say its version, is installed in `home` to know it.
 pub fn locked(home: &Path, language: &str, wanted: &str) -> Result<lock::Locked, String> {
     locked_from(rythme::RELEASES, home, language, wanted)
 }

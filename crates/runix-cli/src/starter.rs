@@ -130,8 +130,8 @@ pub fn pinned(template: Template, dir: &Path) -> Option<String> {
                 version(&pom[start..end])
             })
         }
-        // `rythme = "5.0"`: the oldest one that runs the project. Rythme publishes no
-        // index to find the last 5.0 in: that very one, 5.0.0.
+        // `rythme = "5.0"`: the oldest one that runs the project, and not the last 5.0:
+        // that very one, 5.0.0.
         Template::Rythme => {
             let toml = read(dir, "rythme.toml")?;
             let oldest = toml
