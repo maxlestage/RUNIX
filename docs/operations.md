@@ -208,6 +208,20 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   (`X-GitHub-Delivery`), GitLab too (`webhook-id`, or `Idempotency-Key`, from 17.4);
   Bitbucket counts its attempts (`X-Attempt-Number`), told apart by what they hold. To run
   a commit once more, replay its pipeline (`runix pipeline replay`).
+- **Pushes made while the server was stopped**: a forge does not always deliver later what
+  it could not (GitHub never does). With a database, the server keeps where the branches
+  and the tags of a repository were when its webhook last told of a push; when it starts,
+  it asks each repository where they are now (`git ls-remote`, with its Git credentials),
+  again 15 seconds later so that a webhook on its way comes first, and takes each one that
+  moved as the push it was: its trigger, its `paths:` (a new branch is compared with the
+  default one) and `[skip ci]` hold, one pipeline at the commit it is at now, 20 at most
+  for a repository. A repository that does not
+  answer then is asked again for forty minutes. The audit trail says each one (`missed
+  push`), and its webhook, come after all, gets that pipeline, not another one. While it
+  runs, the server looks every hour whether something moved without a word from the
+  webhook (removed, or the repository renamed): it then forgets that repository until its
+  webhook tells of a push again. Pull requests are not looked for: a new push to theirs, or
+  a redelivery by the forge, runs them.
 - **Status checks**: with a token of the forge allowed to set commit statuses
   (`RUNIX_FORGE_TOKEN`, or `--forge-token`), a pipeline started by a webhook reports
   `pending` on its commit when it is created, then `success`, `failure` (naming the
@@ -1976,7 +1990,8 @@ is told are insecure (`insecure-registries` in `daemon.json`).
   `anonymous`), from which address, the route, the path,
   what it was and on what (`secret.set` on `secret DEPLOY_KEY`, `token.revoke` on
   `token ci-bot`, `pipeline.cancel` on `pipeline 12`…), through what it came (`origin`:
-  `api`, `cli` when the `runix` command sent it, `web`, `webhook`, `agent`), the project
+  `api`, `cli` when the `runix` command sent it, `web`, `webhook`, `agent`, `cron` for what
+  the server starts of itself, a schedule or a push it missed), the project
   it is about (`project`: that of its pipeline, or the project made or removed) and the
   answer; in PostgreSQL when
   there is one. Of the traffic of the agents, what they did is kept too, by

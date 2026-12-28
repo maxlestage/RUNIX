@@ -46,6 +46,7 @@ mod keys;
 mod lab;
 mod levels;
 mod maven;
+mod missed;
 mod notify;
 mod npm;
 mod observe;
@@ -1754,6 +1755,7 @@ fn routes(server: Server) -> Router {
     notify::schedule(Arc::downgrade(&server));
     alerts::schedule(Arc::downgrade(&server));
     cron::schedule(Arc::downgrade(&server));
+    missed::schedule(Arc::downgrade(&server));
     forge::follow(Arc::downgrade(&server));
     notify::follow(Arc::downgrade(&server));
     secrets::schedule(Arc::downgrade(&server));

@@ -301,26 +301,7 @@ async fn fire(server: &Shared, entry: Entry, minute: u64) {
                 },
             )
             .await;
-            let status = response.status();
-            let id = response
-                .extensions()
-                .get::<crate::guard::Object>()
-                .and_then(|o| o.0.strip_prefix("pipeline ")?.parse::<u64>().ok());
-            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
-                .await
-                .unwrap_or_default();
-            let said = serde_json::from_slice::<serde_json::Value>(&body)
-                .ok()
-                .and_then(|v| {
-                    v.get("skipped")
-                        .or_else(|| v.get("error"))
-                        .and_then(|s| s.as_str().map(str::to_owned))
-                })
-                .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
-            match (status, id) {
-                (StatusCode::CREATED, Some(id)) => (Some(id), None),
-                _ => (None, Some(said)),
-            }
+            made(response).await
         }
     };
     match (&pipeline, &skipped) {
@@ -336,31 +317,63 @@ async fn fire(server: &Shared, entry: Entry, minute: u64) {
         ),
         _ => {}
     }
+    record(server, "cron", &entry.repository, &entry.branch, pipeline).await;
+    keep(server, &entry, minute, pipeline, skipped).await;
+}
+
+/// What the server started of itself: its pipeline, or why there is none.
+pub(crate) async fn made(response: Response) -> (Option<u64>, Option<String>) {
+    let status = response.status();
+    let id = response
+        .extensions()
+        .get::<crate::guard::Object>()
+        .and_then(|o| o.0.strip_prefix("pipeline ")?.parse::<u64>().ok());
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap_or_default();
+    let said = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| {
+            v.get("skipped")
+                .or_else(|| v.get("error"))
+                .and_then(|s| s.as_str().map(str::to_owned))
+        })
+        .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
+    match (status, id) {
+        (StatusCode::CREATED, Some(id)) => (Some(id), None),
+        _ => (None, Some(said)),
+    }
+}
+
+/// That, into the audit trail: `why` the server did it, for a branch (or a tag).
+pub(crate) async fn record(
+    server: &Server,
+    why: &str,
+    repository: &str,
+    branch: &str,
+    pipeline: Option<u64>,
+) {
+    let (status, action, object) = match pipeline {
+        Some(id) => (201, "pipeline.create", format!("pipeline {id}")),
+        None => (200, "pipeline.skip", format!("branch {branch}")),
+    };
     crate::guard::record(
         server,
         AuditEntry {
             at: crate::seconds_now(),
-            actor: "cron".into(),
+            actor: why.into(),
             ip: "-".into(),
             method: "-".into(),
             route: "-".into(),
             path: "-".into(),
-            status: if pipeline.is_some() { 201 } else { 200 },
-            action: if pipeline.is_some() {
-                "pipeline.create".into()
-            } else {
-                "pipeline.skip".into()
-            },
-            object: Some(match pipeline {
-                Some(id) => format!("pipeline {id}"),
-                None => format!("branch {}", entry.branch),
-            }),
+            status,
+            action: action.into(),
+            object: Some(object),
             origin: "cron".into(),
-            project: Some(runix_auth::project_of(&entry.repository)),
+            project: Some(runix_auth::project_of(repository)),
         },
     )
     .await;
-    keep(server, &entry, minute, pipeline, skipped).await;
 }
 
 /// Keeps what a schedule started at that minute, or why not, unless it came due again.

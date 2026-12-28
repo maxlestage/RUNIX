@@ -78,7 +78,7 @@ struct Repository {
     default_branch: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Commit {
     #[serde(default)]
     id: String,
@@ -167,6 +167,9 @@ struct Delivery {
 }
 
 impl Delivery {
+    /// The names they are kept under. No token has such a name.
+    const FORGES: [&str; 3] = ["(github)", "(gitlab)", "(bitbucket)"];
+
     fn of(headers: &HeaderMap, body: &[u8]) -> Option<Delivery> {
         let get = |name: &str| {
             let value = headers.get(name)?.to_str().ok()?;
@@ -174,35 +177,58 @@ impl Delivery {
         };
         let (forge, id, again) = if headers.contains_key("x-gitlab-event") {
             let id = get("webhook-id").or_else(|| get("idempotency-key"))?;
-            ("(gitlab)", id, true)
+            (Self::FORGES[1], id, true)
         } else if headers.contains_key("x-event-key") {
             // It does not say that the name of a delivery stays: it counts how often it
             // sends one, the same each time.
             let again = get("x-attempt-number").is_some_and(|n| n != "1");
-            ("(bitbucket)", runix_artifacts::sha256_of_bytes(body), again)
+            (
+                Self::FORGES[2],
+                runix_artifacts::sha256_of_bytes(body),
+                again,
+            )
         } else {
             let id = get("x-github-delivery").or_else(|| get("x-gitea-delivery"))?;
-            ("(github)", id, true)
+            (Self::FORGES[0], id, true)
         };
         Some(Delivery { forge, id, again })
     }
 
-    /// What names, in a pipeline, that delivery and the branch or the tag it tells of. No
-    /// token has such a name.
+    /// A push nothing told of.
+    fn missed(repository: &str, hash: &str) -> Delivery {
+        Delivery {
+            forge: "(missed)",
+            id: format!("{repository} {hash}"),
+            again: true,
+        }
+    }
+
+    /// What names, in a pipeline, that delivery and the branch or the tag it tells of.
     fn name(&self, reference: &str) -> crate::idempotency::Name {
         (self.forge.to_owned(), format!("{} {reference}", self.id))
     }
 }
 
-/// The pipeline this delivery started for that branch or tag, when it was received before.
+/// The pipeline this delivery started for that branch or tag, when it was received before;
+/// or, for a `push` (its repository and its commit), the one the server started when it saw
+/// that nothing had told of it ([`crate::missed`]).
 async fn received(
     server: &Shared,
     delivery: Option<&Delivery>,
     reference: &str,
+    push: Option<(&str, &str)>,
 ) -> Option<Response> {
-    let name = delivery.filter(|d| d.again)?.name(reference);
+    let names: Vec<crate::idempotency::Name> = (delivery.filter(|d| d.again))
+        .map(|d| d.name(reference))
+        .into_iter()
+        .chain(push.map(|(repository, hash)| Delivery::missed(repository, hash).name(reference)))
+        .collect();
     let (id, jobs) = (server.inner.lock().await.pipelines.iter().rev())
-        .find(|p| p.asked.as_deref() == Some(&name))
+        .find(|p| {
+            p.asked
+                .as_deref()
+                .is_some_and(|asked| names.contains(asked))
+        })
         .map(|p| (p.id, p.jobs.len()))?;
     tracing::info!("a delivery for {reference} received again: pipeline {id} is that of it");
     let mut response = answer(
@@ -375,7 +401,124 @@ fn zeros(sha: &str) -> bool {
     sha.is_empty() || sha.bytes().all(|b| b == b'0')
 }
 
+/// A push the webhook told; where its branch or its tag is now is kept with it.
 async fn pushed(server: &Shared, delivery: Option<&Delivery>, push: Pushed) -> Response {
+    let (repository, reference) = (push.clone_url.clone(), push.reference.clone());
+    let hash = (!push.deleted).then(|| push.after.clone());
+    let about = crate::missed::About {
+        status_url: (push.status_url.as_ref()).map(|url| url.replace(&push.after, "{sha}")),
+        default_branch: push.default_branch.clone(),
+    };
+    let response = begin(server, delivery, push).await;
+    // One that has to be sent again is not told yet.
+    if !repository.is_empty() && !response.status().is_server_error() {
+        crate::missed::told(server, &repository, &reference, hash.as_deref(), &about).await;
+    }
+    response
+}
+
+/// A push nothing told of: taken as its webhook would have been, unless a pipeline of the
+/// webhook is there (the server was killed before it noted it).
+pub(crate) async fn missed(
+    server: &Shared,
+    repository: &str,
+    about: &crate::missed::About,
+    moved: &crate::missed::Moved,
+) {
+    let (branch, tag) = (
+        moved.reference.strip_prefix("refs/heads/"),
+        moved.reference.strip_prefix("refs/tags/"),
+    );
+    let there = (server.inner.lock().await.pipelines.iter()).any(|p| {
+        (p.asked.as_ref()).is_some_and(|a| Delivery::FORGES.contains(&a.0.as_str()))
+            && p.source.repository == repository
+            && moved.at.is(&p.source.revision)
+            && p.branch.as_deref() == branch
+            && p.tag.as_deref() == tag
+    });
+    if there {
+        return;
+    }
+    let hash = &moved.at.hash;
+    let credential = credential_for(server, repository);
+    let source = (repository.to_owned(), hash.clone());
+    // A new branch has nothing before it: what it changes is what the default one has not.
+    let new = (moved.before.is_none() && branch.is_some())
+        .then_some(about.default_branch.as_ref())
+        .flatten();
+    let base = match (new, &server.db) {
+        (Some(name), Some(db)) => (db.heads(repository).await.ok())
+            .and_then(|mut heads| heads.remove(&format!("refs/heads/{name}"))),
+        _ => None,
+    };
+    // What the forge would have said: the files, and what `[skip ci]` is looked for in.
+    let (message, modified) = tokio::task::spawn_blocking(move || {
+        let (repository, hash, credential) = (&source.0, &source.1, credential.as_ref());
+        let paths = base
+            .and_then(|base| changed_between(repository, &base, hash, credential).ok())
+            .unwrap_or_default();
+        (message_at(repository, hash, credential).ok(), paths)
+    })
+    .await
+    .unwrap_or_default();
+    let response = begin(
+        server,
+        Some(&Delivery::missed(repository, hash)),
+        Pushed {
+            reference: moved.reference.clone(),
+            before: moved.before.clone().unwrap_or_default(),
+            after: hash.clone(),
+            deleted: false,
+            rewritten: false,
+            clone_url: repository.to_owned(),
+            commits: vec![Commit {
+                modified,
+                ..Commit::default()
+            }],
+            complete: false,
+            diff: moved.before.is_some(),
+            status_url: (about.status_url.as_ref()).map(|url| url.replace("{sha}", hash)),
+            message,
+            default_branch: about.default_branch.clone(),
+        },
+    )
+    .await;
+    let (pipeline, said) = crate::cron::made(response).await;
+    tracing::info!(
+        "{} of {repository} was pushed while no server ran: {}",
+        moved.reference,
+        match (&pipeline, &said) {
+            (Some(id), _) => format!("pipeline {id}"),
+            (None, why) => format!("no pipeline: {}", why.as_deref().unwrap_or_default()),
+        }
+    );
+    crate::cron::record(
+        server,
+        "missed push",
+        repository,
+        &moved.reference,
+        pipeline,
+    )
+    .await;
+}
+
+/// The message of a commit of a repository.
+fn message_at(
+    repository: &str,
+    hash: &str,
+    credential: Option<&GitCredential>,
+) -> Result<String, String> {
+    scratch(|dir| {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        run_git(dir, &["init", "--quiet"])?;
+        let args = ["fetch", "--quiet", "--depth", "1", "--", repository, hash];
+        fetch(dir, &args, credential)?;
+        run_git(dir, &["log", "-1", "--format=%B", "FETCH_HEAD"])
+    })
+}
+
+/// The pipeline a push starts, or why it starts none.
+async fn begin(server: &Shared, delivery: Option<&Delivery>, push: Pushed) -> Response {
     if push.deleted {
         return answer(
             StatusCode::OK,
@@ -402,7 +545,8 @@ async fn pushed(server: &Shared, delivery: Option<&Delivery>, push: Pushed) -> R
             }),
         );
     }
-    if let Some(response) = received(server, delivery, &push.reference).await {
+    let pushed = Some((push.clone_url.as_str(), push.after.as_str()));
+    if let Some(response) = received(server, delivery, &push.reference, pushed).await {
         return response;
     }
     // What changed is known for an ordinary push to a branch; for a new branch, a forced
@@ -640,7 +784,7 @@ async fn proposed(server: &Shared, delivery: Option<&Delivery>, pr: Proposed) ->
         }
         Proposal::Changed => {}
     }
-    if let Some(response) = received(server, delivery, &pr.head_reference).await {
+    if let Some(response) = received(server, delivery, &pr.head_reference, None).await {
         return response;
     }
     // What it changes since it left the branch it targets; unknown when Git cannot

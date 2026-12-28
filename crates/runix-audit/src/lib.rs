@@ -37,7 +37,7 @@ pub struct AuditEntry {
     pub object: Option<String>,
     /// Through what it came: `api` (a token, by a tool of its own), `cli` (the
     /// `runix` command), `web` (the web interface), `webhook` (the Git forge),
-    /// `agent` (an agent about its jobs).
+    /// `agent` (an agent about its jobs), `cron` (the server itself).
     #[serde(default)]
     pub origin: String,
     /// The project it is about (`acme/app`), when it is about one: that of its

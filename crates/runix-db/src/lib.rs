@@ -1925,6 +1925,111 @@ impl Db {
             .collect()
     }
 
+    /// The webhook told of a push to a branch or a tag, at `hash` now (none: deleted).
+    /// Whether where the others of its repository are is known.
+    pub async fn saw_push(
+        &self,
+        repository: &str,
+        reference: &str,
+        hash: Option<&str>,
+        about: &serde_json::Value,
+    ) -> Result<bool, Error> {
+        let known = sqlx::query_scalar(
+            "INSERT INTO hooked (repository, about) VALUES ($1, $2)
+             ON CONFLICT (repository) DO UPDATE SET about = $2 RETURNING known",
+        )
+        .bind(repository)
+        .bind(Json(about))
+        .fetch_one(&self.pool)
+        .await?;
+        self.set_head(repository, reference, hash).await?;
+        Ok(known)
+    }
+
+    /// Where a branch or a tag of a repository is, or nowhere.
+    pub async fn set_head(
+        &self,
+        repository: &str,
+        reference: &str,
+        hash: Option<&str>,
+    ) -> Result<(), Error> {
+        match hash {
+            Some(hash) => sqlx::query(
+                "INSERT INTO heads (repository, reference, hash) VALUES ($1, $2, $3)
+                 ON CONFLICT (repository, reference) DO UPDATE SET hash = $3",
+            )
+            .bind(repository)
+            .bind(reference)
+            .bind(hash),
+            None => sqlx::query("DELETE FROM heads WHERE repository = $1 AND reference = $2")
+                .bind(repository)
+                .bind(reference),
+        }
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Where every branch and tag of a repository is, in the place of what was known.
+    pub async fn save_heads(&self, repository: &str, heads: &[(&str, &str)]) -> Result<(), Error> {
+        let (references, hashes): (Vec<&str>, Vec<&str>) = heads.iter().copied().unzip();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM heads WHERE repository = $1")
+            .bind(repository)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO heads (repository, reference, hash)
+             SELECT $1, * FROM unnest($2::TEXT[], $3::TEXT[])",
+        )
+        .bind(repository)
+        .bind(references)
+        .bind(hashes)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE hooked SET known = TRUE WHERE repository = $1")
+            .bind(repository)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Where the branches and the tags of a repository are is no longer known.
+    pub async fn forget_heads(&self, repository: &str) -> Result<(), Error> {
+        sqlx::query("UPDATE hooked SET known = FALSE WHERE repository = $1")
+            .bind(repository)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The repositories whose webhook tells of their pushes, where they were known, and
+    /// what it said of them.
+    pub async fn hooked(&self) -> Result<Vec<(String, serde_json::Value)>, Error> {
+        let rows =
+            sqlx::query("SELECT repository, about FROM hooked WHERE known ORDER BY repository")
+                .fetch_all(&self.pool)
+                .await?;
+        rows.into_iter()
+            .map(|row| Ok((row.try_get("repository")?, row.try_get("about")?)))
+            .collect()
+    }
+
+    /// Where the branches and the tags of a repository were, by their references.
+    pub async fn heads(
+        &self,
+        repository: &str,
+    ) -> Result<std::collections::BTreeMap<String, String>, Error> {
+        let rows = sqlx::query("SELECT reference, hash FROM heads WHERE repository = $1")
+            .bind(repository)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|row| Ok((row.try_get("reference")?, row.try_get("hash")?)))
+            .collect()
+    }
+
     /// Every secret, sealed.
     pub async fn secrets(&self) -> Result<Vec<Sealed>, Error> {
         let rows = sqlx::query(
@@ -2540,6 +2645,9 @@ pub mod scratch {
                     "--rm",
                     "--label",
                     "runix=scratch-db",
+                    // In memory: faster, and no volume left if the test is killed.
+                    "--tmpfs",
+                    "/var/lib/postgresql:size=2g",
                     "--env",
                     "POSTGRES_PASSWORD=runix",
                     "--env",
