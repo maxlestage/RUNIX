@@ -274,6 +274,7 @@ async fn deliver(server: &Shared, headers: HeaderMap, body: Bytes) -> Response {
         return match event.to_str().unwrap_or("") {
             "Push Hook" | "Tag Push Hook" => gitlab_push(&server, &body, delivery).await,
             "Merge Request Hook" => gitlab_merge_request(&server, &body, delivery).await,
+            "Release Hook" => gitlab_release(&server, &body, delivery).await,
             other => answer(
                 StatusCode::OK,
                 serde_json::json!({ "ignored": format!("`{other}` events are not handled yet") }),
@@ -321,6 +322,7 @@ async fn deliver(server: &Shared, headers: HeaderMap, body: Bytes) -> Response {
         "ping" => answer(StatusCode::OK, serde_json::json!({ "pong": true })),
         "push" => push(&server, &body, delivery).await,
         "pull_request" => pull_request(&server, &body, delivery).await,
+        "release" => release(&server, &body, delivery).await,
         other => answer(
             StatusCode::OK,
             serde_json::json!({ "ignored": format!("`{other}` events are not handled yet") }),
@@ -1274,6 +1276,159 @@ async fn gitlab_push(server: &Shared, body: &[u8], delivery: Option<&Delivery>) 
     .await
 }
 
+/// A release of the forge, as GitHub, Gitea and Forgejo tell it.
+#[derive(Deserialize)]
+struct ReleaseEvent {
+    action: String,
+    release: ForgeRelease,
+    repository: Repository,
+}
+
+#[derive(Deserialize)]
+struct ForgeRelease {
+    tag_name: String,
+}
+
+/// A release published at the forge: the pipeline runs at the commit of its tag. A draft,
+/// or a release changed or removed, starts nothing.
+async fn release(server: &Shared, body: &[u8], delivery: Option<&Delivery>) -> Response {
+    let event: ReleaseEvent = match serde_json::from_slice(body) {
+        Ok(e) => e,
+        Err(e) => {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                format!("not a release payload: {e}"),
+            )
+            .into_response();
+        }
+    };
+    if event.action != "published" {
+        return answer(
+            StatusCode::OK,
+            serde_json::json!({ "ignored": format!("release {}", event.action) }),
+        );
+    }
+    let repository = event.repository;
+    let status = crate::forge::status_url(
+        repository.statuses_url.as_deref(),
+        repository.url.as_deref(),
+        "{sha}",
+    );
+    released(
+        server,
+        delivery,
+        Released {
+            clone_url: repository.clone_url,
+            tag: event.release.tag_name,
+            commit: None,
+            status,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct GitLabReleaseEvent {
+    #[serde(default)]
+    action: String,
+    tag: String,
+    commit: GitLabCommit,
+    project: GitLabProject,
+}
+
+async fn gitlab_release(server: &Shared, body: &[u8], delivery: Option<&Delivery>) -> Response {
+    let event: GitLabReleaseEvent = match serde_json::from_slice(body) {
+        Ok(e) => e,
+        Err(e) => {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                format!("not a release payload: {e}"),
+            )
+            .into_response();
+        }
+    };
+    if event.action != "create" {
+        return answer(
+            StatusCode::OK,
+            serde_json::json!({ "ignored": format!("release {}", event.action) }),
+        );
+    }
+    let status = (event.project.api()).map(|api| format!("{api}/statuses/{{sha}}"));
+    released(
+        server,
+        delivery,
+        Released {
+            clone_url: event.project.git_http_url,
+            tag: event.tag,
+            commit: Some(event.commit.id),
+            status,
+        },
+    )
+    .await
+}
+
+/// A release, as every forge tells one.
+struct Released {
+    clone_url: String,
+    tag: String,
+    /// The commit of its tag, when the forge says it; asked of the repository otherwise.
+    commit: Option<String>,
+    /// Where the status of a commit goes (`{sha}`).
+    status: Option<String>,
+}
+
+async fn released(server: &Shared, delivery: Option<&Delivery>, release: Released) -> Response {
+    let reference = format!("refs/tags/{}", release.tag);
+    if let Some(response) = received(server, delivery, &reference, None).await {
+        return response;
+    }
+    let commit = match release.commit {
+        Some(commit) => commit,
+        None => {
+            let credential = credential_for(server, &release.clone_url);
+            let (repository, asked) = (release.clone_url.clone(), reference.clone());
+            let found = tokio::task::spawn_blocking(move || {
+                commit_of(&repository, &asked, credential.as_ref())
+            })
+            .await;
+            match found {
+                Ok(Ok(commit)) => commit,
+                Ok(Err(why)) => {
+                    return refuse(StatusCode::UNPROCESSABLE_ENTITY, why).into_response();
+                }
+                Err(e) => {
+                    return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+                        .into_response();
+                }
+            }
+        }
+    };
+    let origin = Origin {
+        asked: delivery.map(|d| Arc::new(d.name(&reference))),
+        status_url: release.status.map(|url| url.replace("{sha}", &commit)),
+        ..Origin::default()
+    };
+    start(
+        server,
+        Source {
+            repository: release.clone_url,
+            revision: commit,
+        },
+        reference,
+        GitEvent::Release {
+            tag: release.tag.clone(),
+        },
+        Context {
+            branch: None,
+            tag: Some(release.tag),
+            event: Some("release".into()),
+        },
+        None,
+        origin,
+    )
+    .await
+}
+
 #[derive(Deserialize)]
 struct GitLabMergeRequestEvent {
     /// The project it targets: where its statuses and its comment go.
@@ -1546,21 +1701,36 @@ pub(crate) fn head_of(
     branch: &str,
     credential: Option<&GitCredential>,
 ) -> Result<String, String> {
-    if repository.starts_with('-') || branch.starts_with('-') {
-        return Err("invalid repository or branch".into());
+    commit_of(repository, &format!("refs/heads/{branch}"), credential)
+}
+
+/// The commit `refs/heads/BRANCH` or `refs/tags/TAG` is at, that an annotated tag points
+/// to, asked of the repository itself.
+fn commit_of(
+    repository: &str,
+    reference: &str,
+    credential: Option<&GitCredential>,
+) -> Result<String, String> {
+    if repository.starts_with('-') {
+        return Err("invalid repository".into());
     }
-    let reference = format!("refs/heads/{branch}");
+    let pointed = format!("{reference}^{{}}");
     let said = fetch(
         &std::env::temp_dir(),
-        &["ls-remote", "--", repository, &reference],
+        &["ls-remote", "--", repository, reference, &pointed],
         credential,
     )?;
-    said.lines()
-        .find_map(|line| {
+    let at = |wanted: &str| {
+        said.lines().find_map(|line| {
             let (commit, name) = line.split_once('\t')?;
-            (name == reference && hash(commit)).then(|| commit.to_owned())
+            (name == wanted && hash(commit)).then(|| commit.to_owned())
         })
-        .ok_or_else(|| format!("no branch {branch} in {repository}"))
+    };
+    at(&pointed).or_else(|| at(reference)).ok_or_else(|| {
+        let name = (reference.strip_prefix("refs/heads/")).map(|b| format!("branch {b}"));
+        let name = name.unwrap_or_else(|| reference.replacen("refs/tags/", "tag ", 1));
+        format!("no {name} in {repository}")
+    })
 }
 
 pub(crate) fn hash(text: &str) -> bool {

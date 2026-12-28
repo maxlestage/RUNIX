@@ -68,6 +68,11 @@ branch does (or those whose `push:` takes that branch), whatever the paths it ch
 its message say: the queue waits for their checks. Their event is `merge_group` (`if:
 event != "merge_group"` for a job that has nothing to do there).
 
+`release: true` starts the pipeline when a release is published at the forge (GitHub,
+Gitea, Forgejo, GitLab), at the commit of its tag, with the event `release` and that tag
+(`if: event == "release"`); a draft, or a release changed or removed, starts nothing. The
+push of the tag is another event, that `tag:` takes.
+
 A push whose last commit says so in its message starts no pipeline, as in Travis CI:
 `[skip ci]`, `[ci skip]`, `[no ci]`, `[skip runix]` or `[runix skip]` anywhere in it
 (in any case), or a line `skip-checks: true`. The webhook of GitHub, Gitea, GitLab or

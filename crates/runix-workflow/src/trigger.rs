@@ -6,6 +6,7 @@
 //!   `tags:` of `push:` match.
 //! - A pull request starts it when `pull_request:` (or `merge_request:`) is on, or its
 //!   filter matches the target branch.
+//! - A release published at the forge starts it when `release:` is on.
 //! - A workflow without `trigger:` runs for every push and every tag.
 //!
 //! Patterns are globs: `*` stays within a path segment, `**` crosses them
@@ -39,6 +40,10 @@ pub enum GitEvent {
         /// The branch they would merge into.
         target: String,
     },
+    /// A release published at the forge.
+    Release {
+        tag: String,
+    },
     /// A schedule of `cron:` that came due, for the head of a branch.
     Cron {
         branch: String,
@@ -53,6 +58,7 @@ impl GitEvent {
             GitEvent::Tag { .. } => "tag",
             GitEvent::PullRequest { .. } => "pull_request",
             GitEvent::MergeGroup { .. } => "merge_group",
+            GitEvent::Release { .. } => "release",
             GitEvent::Cron { .. } => "cron",
         }
     }
@@ -177,6 +183,9 @@ pub fn starts(trigger: Option<&Trigger>, event: &GitEvent) -> Result<(), String>
             GitEvent::PullRequest { .. } => {
                 Err("the workflow has no trigger: pull requests do not start it".into())
             }
+            GitEvent::Release { .. } => {
+                Err("the workflow has no trigger: releases do not start it".into())
+            }
             GitEvent::Cron { .. } => Err("the workflow has no trigger: no `cron:`".into()),
         };
     };
@@ -214,6 +223,13 @@ pub fn starts(trigger: Option<&Trigger>, event: &GitEvent) -> Result<(), String>
             } else {
                 Err(format!("tag `{tag}` does not start this pipeline"))
             }
+        }
+        GitEvent::Release { tag } => {
+            (trigger.release == Some(true))
+                .then_some(())
+                .ok_or_else(|| {
+                    format!("the trigger has no `release: true`: that of `{tag}` does not start it")
+                })
         }
         GitEvent::PullRequest { target, paths } => {
             let switch = trigger

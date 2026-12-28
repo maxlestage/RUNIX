@@ -584,6 +584,105 @@ fn a_merge_queue_is_given_its_checks() {
     );
 }
 
+/// A release published at the forge starts the workflows that say `release: true`, at the
+/// commit of its tag: whatever the forge says of it, and once.
+#[test]
+fn a_release_published_starts_the_pipeline_at_the_commit_of_its_tag() {
+    let server = start(Some(SECRET));
+    let repo = Repo::new("release");
+    let os = std::env::consts::OS;
+    let workflow = |trigger: &str| {
+        format!(
+            "pipeline:\n  name: publish\n  trigger:\n    {trigger}\n  jobs:\n    publish:\n      runner: {os}\n      if: event == \"release\" && tag == \"v1.0.0\"\n      steps:\n        - run: 'true'\n"
+        )
+    };
+    let tagged = repo.commit(&[(".runix/pipeline.yml", &workflow("release: true"))]);
+    // An annotated tag: an object of its own, that points to the commit.
+    repo.git(&["tag", "-a", "v1.0.0", "-m", "the first"]);
+    let after = repo.commit(&[("README.md", "later\n")]);
+    let url = repo.path().display().to_string();
+    let github = |action: &str, tag: &str| {
+        serde_json::json!({
+            "action": action,
+            "release": { "tag_name": tag, "target_commitish": "main", "draft": false, "prerelease": false },
+            "repository": { "clone_url": url, "full_name": "acme/app" },
+        })
+    };
+    let gitlab = |action: &str| {
+        serde_json::json!({
+            "object_kind": "release", "action": action, "tag": "v1.0.0", "commit": { "id": tagged },
+            "project": { "id": 7, "path_with_namespace": "acme/app", "git_http_url": url, "web_url": "http://gitlab.test/acme/app" },
+        })
+    };
+    let started = [
+        (
+            [("X-GitHub-Event", "release"), ("X-GitHub-Delivery", "r-1")],
+            github("published", "v1.0.0"),
+        ),
+        (
+            [("X-Gitea-Event", "release"), ("X-Gitea-Delivery", "r-2")],
+            github("published", "v1.0.0"),
+        ),
+        (
+            [("X-Gitlab-Event", "Release Hook"), ("webhook-id", "r-3")],
+            gitlab("create"),
+        ),
+    ];
+    for (headers, body) in &started {
+        let (code, answer) = told(&server, headers, body);
+        assert_eq!(code, 201, "{answer}");
+        let v = view(&server, answer["pipeline"].as_u64().unwrap());
+        assert_eq!(
+            (v.source.revision.as_str(), v.branch),
+            (tagged.as_str(), None)
+        );
+        assert_eq!(v.jobs[0].state, JobState::Queued);
+        // Sent again: the same one.
+        let (code, again) = told(&server, headers, body);
+        assert_eq!(
+            (code, &again["pipeline"]),
+            (200, &answer["pipeline"]),
+            "{again}"
+        );
+    }
+    // A draft, a release changed or removed: nothing. A tag that is not there: said.
+    let of_github = [("X-GitHub-Event", "release")];
+    for action in ["created", "edited", "deleted"] {
+        let (code, answer) = told(&server, &of_github, &github(action, "v1.0.0"));
+        assert_eq!(
+            (code, answer["ignored"].is_string()),
+            (200, true),
+            "{answer}"
+        );
+    }
+    let (code, answer) = told(
+        &server,
+        &[("X-Gitlab-Event", "Release Hook")],
+        &gitlab("update"),
+    );
+    assert_eq!(
+        (code, answer["ignored"].is_string()),
+        (200, true),
+        "{answer}"
+    );
+    let (code, answer) = told(&server, &of_github, &github("published", "v9"));
+    assert_eq!(code, 422, "{answer}");
+    assert!(answer.to_string().contains("no tag v9 in "), "{answer}");
+    // The push of the tag itself is not for it, nor a release for one that does not say so.
+    let mut body = push(&repo, "refs/tags/v1.0.0", &tagged, &[]);
+    body["created"] = true.into();
+    let (code, answer) = told(&server, &[("X-GitHub-Event", "push")], &body);
+    assert_eq!(code, 200, "{answer}");
+    assert_ne!(after, tagged);
+    repo.commit(&[(".runix/pipeline.yml", &workflow("tag: true"))]);
+    repo.git(&["tag", "v2"]);
+    let (code, answer) = told(&server, &of_github, &github("published", "v2"));
+    assert_eq!(code, 200, "{answer}");
+    let why = "the trigger has no `release: true`: that of `v2` does not start it";
+    assert_eq!(answer["skipped"], why);
+    assert_eq!(pipelines(&server), 3);
+}
+
 /// Sends a webhook with those headers more; the status and the JSON answer.
 fn told(
     server: &str,
