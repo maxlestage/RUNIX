@@ -10,6 +10,7 @@ use axum::response::{IntoResponse, Response};
 use runix_runner::protocol::{SecretView, SetSecret};
 use runix_secrets::{Sealed, Value, Vault};
 
+use crate::external::Unrevoked;
 use crate::{Shared, refuse};
 
 /// The job that asks for secrets, and where it runs.
@@ -182,6 +183,8 @@ fn may_hold(
 /// How often the temporary secrets whose time is up are removed, the secrets kept in an
 /// external system read again, and the leases of the jobs that ended revoked.
 const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+/// When a lease is revoked again, Vault not having answered.
+const REVOKE_AGAIN: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Removes the temporary secrets whose time is up, from the server and its database,
 /// now and then (until then they are already given to no job); reads again those kept
@@ -238,7 +241,7 @@ async fn sweep(server: &crate::Server) {
         });
         tracing::info!("secret {} of {} expired: removed", s.name, s.repository);
     }
-    let ended = crate::ended_leases(&mut inner);
+    let ended = crate::ended_leases(&inner);
     drop(inner);
     revoke(server, ended).await;
     reread(server).await;
@@ -253,16 +256,42 @@ async fn revoke(server: &crate::Server, leases: Vec<String>) {
     if leases.is_empty() {
         return;
     }
-    let _ = tokio::task::spawn_blocking(move || {
+    let done = tokio::task::spawn_blocking(move || {
+        let mut done = Vec::new();
         for lease in leases {
-            match external.revoke(&lease) {
-                Ok(()) => tracing::info!("lease {lease} of a job that ended: revoked"),
-                // Not revoked: it ends at its time in Vault.
-                Err(e) => tracing::warn!("{e}"),
-            }
+            let over = match external.revoke(&lease) {
+                Ok(()) => {
+                    tracing::info!("lease {lease} of a job that ended: revoked");
+                    true
+                }
+                Err(Unrevoked::Refused(e)) => {
+                    // Vault knows it no more, or does not let it be: it ends at its time.
+                    tracing::warn!("{e}");
+                    true
+                }
+                Err(Unrevoked::Away(e)) => {
+                    tracing::warn!("{e}: asked again in half a minute");
+                    false
+                }
+            };
+            done.push((lease, over));
         }
+        done
     })
-    .await;
+    .await
+    .unwrap_or_default();
+    let mut inner = server.inner.lock().await;
+    let again = std::time::Instant::now() + REVOKE_AGAIN;
+    for (lease, over) in &done {
+        if *over {
+            inner.leases.retain(|l| l.id != *lease);
+        } else if let Some(l) = inner.leases.iter_mut().find(|l| l.id == *lease) {
+            l.again = Some(again);
+        }
+    }
+    if done.iter().any(|(_, over)| *over) {
+        crate::keep_leases(server, &inner).await;
+    }
 }
 
 /// The secrets kept in an external system, read there again: a value changed there is
@@ -497,7 +526,7 @@ pub(crate) async fn set(
                 if crate::external::is_dynamic(&reference) {
                     let (lease, _) = external.issue(&named, &reference)?;
                     if let Some(lease) = lease {
-                        external.revoke(&lease)?;
+                        external.revoke(&lease).map_err(Unrevoked::why)?;
                     }
                     Ok(String::new())
                 } else {

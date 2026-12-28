@@ -132,17 +132,34 @@ impl Vault {
     }
 
     /// Ends a lease: what was issued under it stops working (its user is dropped).
-    pub(crate) fn revoke(&self, lease: &str) -> Result<(), String> {
+    pub(crate) fn revoke(&self, lease: &str) -> Result<(), Unrevoked> {
         let response = agent()
             .put(format!("{}/v1/sys/leases/revoke", self.address))
             .header("X-Vault-Token", &self.token)
             .send_json(serde_json::json!({ "lease_id": lease }))
-            .map_err(|e| format!("vault: {e}"))?;
-        match response.status().as_u16() {
+            .map_err(|e| Unrevoked::Away(format!("vault: lease {lease}: {e}")))?;
+        let status = response.status().as_u16();
+        let said = format!("vault: lease {lease}: revocation answered {status}");
+        match status {
             200 | 204 => Ok(()),
-            status => Err(format!(
-                "vault: lease {lease}: revocation answered {status}"
-            )),
+            429 | 500.. => Err(Unrevoked::Away(said)),
+            _ => Err(Unrevoked::Refused(said)),
+        }
+    }
+}
+
+/// Why a lease is not revoked.
+pub(crate) enum Unrevoked {
+    /// Vault does not want it: asked again, it would say the same.
+    Refused(String),
+    /// Vault does not answer now (it is sealed, restarts, is out of reach).
+    Away(String),
+}
+
+impl Unrevoked {
+    pub(crate) fn why(self) -> String {
+        match self {
+            Unrevoked::Refused(why) | Unrevoked::Away(why) => why,
         }
     }
 }

@@ -752,8 +752,9 @@ once the job has ended (passed, failed, cancelled or given back), within 5 secon
 user is dropped. Without a field, each field of the answer is given as `NAME_FIELD`
 (`DB_USERNAME`, `DB_PASSWORD`); with one, that field as `NAME`. The values are masked
 in the log like any other. The server issues one when it is set, to see that it can,
-and revokes it at once; a job it cannot issue one for ends unavailable. A lease the
-server could not revoke (it stopped meanwhile) ends at its time in Vault.
+and revokes it at once; a job it cannot issue one for ends unavailable. Vault not
+answering, it is asked again every 30 seconds; the server stopped meanwhile, the next one
+on its database revokes it (without a database, it ends at its time in Vault).
 
 With `--pipeline` (a glob on the name of the pipelines, `pipeline: name:` in the
 workflow, `main` when it names none; again for each), a secret is kept for those

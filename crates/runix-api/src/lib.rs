@@ -1078,12 +1078,20 @@ impl Pipeline {
 }
 
 /// A lease of Vault under which a dynamic secret was issued for a job, at an attempt:
-/// revoked once that attempt is no longer running.
+/// revoked once that attempt is no longer running, by this server or by the next one on
+/// its database ([`LEASES`]).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Lease {
     task: Task,
     attempt: u32,
     id: String,
+    /// Vault did not answer: when it is asked again.
+    #[serde(skip)]
+    again: Option<Instant>,
 }
+
+/// Where the leases are kept among what the server remembers.
+const LEASES: &str = "leases";
 
 #[derive(Default)]
 struct Inner {
@@ -1472,6 +1480,9 @@ async fn open_with(
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default(),
     );
+    inner.leases = (states.remove(LEASES))
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
     // The policies changed while it ran win over those it starts with.
     let mut rules = policies::Rules::of(&config.policy);
     policies::kept(&mut rules, db.policies().await?);
@@ -4076,9 +4087,14 @@ async fn issue(
     let (task, attempt) = (assignment.task, assignment.attempt);
     let mut guard = server.inner.lock().await;
     let inner = &mut *guard;
-    inner
-        .leases
-        .extend(leases.into_iter().map(|id| Lease { task, attempt, id }));
+    inner.leases.extend(leases.into_iter().map(|id| Lease {
+        task,
+        attempt,
+        id,
+        again: None,
+    }));
+    // Before the job has them: a server that stops now leaves them to the next one.
+    keep_leases(server, inner).await;
     let pipeline = inner.pipeline(task.pipeline)?;
     let job = pipeline.jobs.get_mut(task.job)?;
     if job.state != JobState::Running || job.attempts != attempt {
@@ -4116,20 +4132,28 @@ async fn issue(
     }
 }
 
-/// The leases of the jobs no longer running (ended, cancelled, given back), taken out
-/// to be revoked.
-fn ended_leases(inner: &mut Inner) -> Vec<String> {
-    let leases = std::mem::take(&mut inner.leases);
-    let (running, ended): (Vec<Lease>, Vec<Lease>) = leases.into_iter().partition(|l| {
-        inner
-            .pipelines
-            .iter()
+/// The leases of the jobs no longer running (ended, cancelled, given back), to be revoked
+/// now.
+fn ended_leases(inner: &Inner) -> Vec<String> {
+    let running = |l: &Lease| {
+        (inner.pipelines.iter())
             .find(|p| p.id == l.task.pipeline)
             .and_then(|p| p.jobs.get(l.task.job))
             .is_some_and(|j| j.state == JobState::Running && j.attempts == l.attempt)
-    });
-    inner.leases = running;
-    ended.into_iter().map(|l| l.id).collect()
+    };
+    (inner.leases.iter())
+        .filter(|l| l.again.is_none_or(|at| at <= Instant::now()) && !running(l))
+        .map(|l| l.id.clone())
+        .collect()
+}
+
+/// Writes which leases are to be revoked one day.
+async fn keep_leases(server: &Server, inner: &Inner) {
+    if let Some(db) = &server.db
+        && let Err(e) = (db.save_state(LEASES, &serde_json::json!(inner.leases))).await
+    {
+        tracing::warn!("the leases of the running jobs are not kept: {e}");
+    }
 }
 
 /// A job of a pipeline, from one run to the next: what the scheduler remembers.
