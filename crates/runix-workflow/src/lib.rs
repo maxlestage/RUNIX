@@ -443,6 +443,19 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
         if c.limit == 0 {
             problems.push("concurrency: the limit must be at least 1".to_owned());
         }
+        for name in references(&c.group, "") {
+            match name.strip_prefix(parameters::PREFIX) {
+                Some(name) if workflow.parameters.contains_key(name) => {}
+                Some(name) => problems.push(format!(
+                    "concurrency: {}",
+                    parameters::unknown(name, &workflow.parameters)
+                )),
+                None if name == "branch" => {}
+                None => problems.push(format!(
+                    "concurrency: `${{{{ {name} }}}}`: a group may hold `${{{{ branch }}}}` and `${{{{ parameters.NAME }}}}`"
+                )),
+            }
+        }
     }
     let mut made: usize = 0;
     for (id, job) in &workflow.jobs {

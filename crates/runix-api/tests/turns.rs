@@ -267,3 +267,40 @@ fn a_group_of_two_runs_two() {
     );
     assert_eq!(waiting(&server, ids[3]), Some(why));
 }
+
+#[test]
+fn a_group_is_one_for_each_place_a_parameter_names() {
+    let server = start();
+    let agent = agent(&server);
+    let deploy = |to: &str| {
+        let submitted: protocol::Submitted =
+            ureq::post(format!("{server}{}", protocol::PIPELINES))
+                .header("Authorization", format!("Bearer {TOKEN}"))
+                .send_json(Submit {
+                    workflow: "parameters: { to: staging }\npipeline:\n  concurrency: { group: \"deploy ${{ parameters.to }}\", limit: 1 }\n  jobs:\n    deploy:\n      runner: linux\n      steps: [{ run: ./deploy.sh }]\n".into(),
+                    source: Source {
+                        repository: APP.into(),
+                        revision: "abc123".into(),
+                    },
+                    branch: Some("main".into()),
+                    tag: None,
+                    event: None,
+                    approve: Vec::new(),
+                    parameters: [("to".to_owned(), to.to_owned())].into(),
+                })
+                .unwrap()
+                .body_mut()
+                .read_json()
+                .unwrap();
+        submitted.pipeline
+    };
+    let (first, second, elsewhere) = (deploy("staging"), deploy("staging"), deploy("production"));
+    let mut runs = given(&agent);
+    runs.sort_by_key(|t| t.pipeline);
+    assert_eq!(runs, [task(first, 0), task(elsewhere, 0)]);
+    let why =
+        format!("the concurrency group deploy staging: 1 pipeline at once, #{first} before it");
+    assert_eq!(waiting(&server, second), Some(why));
+    pass(&agent, task(first, 0));
+    assert_eq!(given(&agent), [task(second, 0)]);
+}

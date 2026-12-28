@@ -159,6 +159,10 @@ keeps its place from its first job to its last, and gives it back while it only 
 someone (paused, or a manual job to approve): resumed or approved, it goes before those
 that have not begun. A job run to be debugged, or built again alone, is outside of its
 group. `runix pipeline run`, on one machine, runs one pipeline and does not look at it.
+The name may hold `${{ branch }}` (the branch, or the tag) and the
+[parameters](#parameters): `group: "deploy ${{ parameters.target }}"` deploys to staging
+while production is deployed, and `group: "${{ branch }}"` runs one pipeline for each
+branch at a time.
 
 `fast_finish: true` (under `pipeline:`, or at the top of the file with `jobs:`): the
 pipeline ends as soon as every job that must pass is done; its jobs allowed to fail
@@ -712,6 +716,8 @@ workflow is read, in one that something starts with nobody to give it (`push`,
 - **In a step**, its variable: `RUNIX_PARAMETER_VERSION` for `version`.
 - **In an `if:`**, `parameters.target`, compared as `branch` is; alone, it holds when it is
   neither empty nor `false`.
+- **In the group of `concurrency:`**, `${{ parameters.target }}`: one deployment at a time
+  for each place it goes to.
 - **In what a job declares**, `${{ parameters.target }}`, where `${{ matrix.NAME }}` may
   be: its runner, its image, its variables, its artifacts. Never in a command, whose shell
   would read what somebody gave as a part of it: `runix validate` refuses it, and names the

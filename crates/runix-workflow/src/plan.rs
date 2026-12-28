@@ -416,6 +416,15 @@ pub(crate) fn replace(text: &str, prefix: &str, values: &IndexMap<String, String
     out
 }
 
+/// The group of a pipeline: `deploy-${{ parameters.target }}`, `${{ branch }}` (or its tag).
+fn group(name: &str, context: &Context, parameters: &IndexMap<String, String>) -> String {
+    let named = replace(name, crate::parameters::PREFIX, parameters);
+    let on = context.branch.as_ref().or(context.tag.as_ref());
+    // What is left of a reference to `branch` once its name is taken as a prefix: nothing.
+    let on = IndexMap::from([(String::new(), on.cloned().unwrap_or_default())]);
+    replace(&named, "branch", &on)
+}
+
 fn target(job: &Job, values: &IndexMap<String, String>) -> (String, Execution) {
     match (&job.runner, &job.machine) {
         (Some(Runner::Label(label)), _) => (fill(label, values), Execution::Real),
@@ -831,7 +840,13 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
         context: context.clone(),
         name: workflow.name.clone(),
         priority: workflow.priority,
-        concurrency: workflow.concurrency.clone(),
+        concurrency: workflow
+            .concurrency
+            .clone()
+            .map(|c| crate::model::Concurrency {
+                group: group(&c.group, context, &parameters),
+                ..c
+            }),
         fast_finish: workflow.fast_finish,
         parameters,
         jobs,
@@ -842,6 +857,40 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_group_is_that_of_a_branch_or_of_what_was_given() {
+        let source = "parameters:\n  to: staging\npipeline:\n  concurrency: { group: \"deploy ${{ parameters.to }} of ${{branch}}\", limit: 1 }\n  jobs:\n    a:\n      runner: linux\n      steps: [checkout]\n";
+        let mut workflow = crate::parse(source).unwrap();
+        let group = |workflow: &Workflow, branch: Option<&str>, tag: Option<&str>| {
+            let context = Context {
+                branch: branch.map(Into::into),
+                tag: tag.map(Into::into),
+                ..Context::default()
+            };
+            plan(workflow, &context).concurrency.unwrap().group
+        };
+        assert_eq!(
+            group(&workflow, Some("main"), None),
+            "deploy staging of main"
+        );
+        let given = [("to".to_owned(), "production".to_owned())].into();
+        crate::parameters::give(&mut workflow, &given).unwrap();
+        assert_eq!(
+            group(&workflow, None, Some("v1")),
+            "deploy production of v1"
+        );
+        // What it may not hold is said, never taken as a name.
+        for (wrong, told) in [
+            ("parameters.where", "`where` is not a parameter (to)"),
+            ("matrix.os", "`${{ matrix.os }}`: a group may hold"),
+            ("branches", "`${{ branches }}`: a group may hold"),
+        ] {
+            let found = crate::parse(&source.replace("branch", wrong)).unwrap_err();
+            let found = found.problems().join("\n");
+            assert!(found.contains(told), "{found}");
+        }
+    }
 
     #[test]
     fn when_reaches_the_agent_and_is_left_out_by_default() {
