@@ -136,6 +136,7 @@ mod here {
     use std::process::Stdio;
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
 
     use serde::{Deserialize, Serialize};
 
@@ -559,7 +560,7 @@ mod here {
             {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(10));
         }
         stopped.len()
     }
@@ -611,18 +612,36 @@ mod here {
                 let Some((id, owner)) = line.split_once(' ') else {
                     continue;
                 };
-                if Owner::read(owner).is_some_and(|o| o.gone(me) || gone.contains(&o))
-                    && crate::docker::docker()
-                        .args(remove)
-                        .arg(id)
-                        .output()
-                        .is_ok_and(|out| out.status.success())
-                {
+                if !Owner::read(owner).is_some_and(|o| o.gone(me) || gone.contains(&o)) {
+                    continue;
+                }
+                let Ok(out) = crate::docker::docker().args(remove).arg(id).output() else {
+                    continue;
+                };
+                if out.status.success() {
                     removed += 1;
+                } else if String::from_utf8_lossy(&out.stderr).contains("already in progress") {
+                    // Another agent that starts removes it: it counts it, but nothing
+                    // runs here before it is gone.
+                    let deadline = Instant::now() + LEAVING;
+                    while there(id) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
                 }
             }
         }
         removed
+    }
+
+    /// The time left to another agent to remove a container.
+    const LEAVING: Duration = Duration::from_secs(10);
+
+    /// Whether Docker still has this container.
+    fn there(id: &str) -> bool {
+        crate::docker::docker()
+            .args(["ps", "--all", "--quiet", "--filter", &format!("id={id}")])
+            .output()
+            .is_ok_and(|out| out.status.success() && !out.stdout.is_empty())
     }
 
     /// Removes the thing of this name in `temp`, if it is `user`'s; whether it did. A

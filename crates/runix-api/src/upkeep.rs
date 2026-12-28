@@ -376,11 +376,8 @@ pub(crate) fn mourn(server: &Server) -> Vec<String> {
         tracing::warn!("folders forgotten: {entry}, one of their files is lost");
     }
     for sha256 in gone {
-        let key = server.store.object(&sha256, None).key;
         // Unless an agent sent it again meanwhile.
-        if copies.is_lost(&key) && server.store.remove(&sha256).is_ok() {
-            copies.forget(&key);
-        }
+        server.store.remove_lost(&sha256);
     }
     let new: Vec<(String, LostFile)> = {
         let known = server.upkeep.lock();

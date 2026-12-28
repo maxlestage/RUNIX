@@ -22,7 +22,7 @@ use std::io::{self, Read, Write};
 use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest as _, Sha256, Sha512};
@@ -220,6 +220,9 @@ struct Shared {
     uneven: AtomicBool,
     /// The files no copy of which is sound, by key.
     lost: Mutex<BTreeMap<String, Lost>>,
+    /// The files being put in place or removed, by key: see [`Copies::turn`].
+    turns: Mutex<HashSet<String>>,
+    turned: Condvar,
     /// The copies read and checked, and those put back, by place.
     checked: Mutex<BTreeMap<String, u64>>,
     repaired: Mutex<BTreeMap<String, u64>>,
@@ -244,6 +247,19 @@ const AGAIN: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(4)];
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The file of a key is this one's to put in place or to remove, until it is dropped.
+pub(crate) struct Turn<'a> {
+    of: &'a Shared,
+    key: String,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        lock(&self.of.turns).remove(&self.key);
+        self.of.turned.notify_all();
+    }
 }
 
 impl std::fmt::Debug for Copies {
@@ -688,6 +704,21 @@ impl Copies {
         lock(&self.0.lost).contains_key(key)
     }
 
+    /// Waits until nobody puts that file in place nor removes it, then keeps others from
+    /// it: who removes a file looks first at whether it has to, and one that came between
+    /// the two would go with it.
+    pub(crate) fn turn(&self, key: &str) -> Turn<'_> {
+        let mut turns = lock(&self.0.turns);
+        while turns.contains(key) {
+            turns = (self.0.turned.wait(turns)).unwrap_or_else(PoisonError::into_inner);
+        }
+        turns.insert(key.to_owned());
+        Turn {
+            of: &self.0,
+            key: key.to_owned(),
+        }
+    }
+
     /// Notes that no copy of a file is sound; `forget` it when it is used no more.
     pub fn lose(&self, object: &Object, why: &str) {
         let lost = Lost {
@@ -844,6 +875,7 @@ impl Copies {
             let read = read_through(&mut *content, &object.digest, &FREELY, &mut file);
             match read {
                 Ok(actual) if object.digest.is(&actual) => {
+                    let _turn = self.turn(&object.key);
                     let placed = file.sync_all().and_then(|()| {
                         if let Some(dir) = object.path.parent() {
                             fs::create_dir_all(dir)?;
