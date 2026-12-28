@@ -866,6 +866,54 @@ the workflow, decides which networks inside its jobs may reach: `RUNIX_INTERNAL_
 in its environment, addresses and networks separated by commas (`10.1.2.0/24,
 10.0.0.7`), for an internal registry or mirror (see [workflows](workflow.md#network)).
 
+### A kernel of their own for its containers
+
+The containers of Docker share the kernel of the machine: a flaw of that kernel is a way
+out of them. For the jobs of people you do not know, `--container-runtime NAME` (of
+`agent run` and `agent install`) has the containers of the jobs of this agent, services
+included, run by another runtime of its Docker:
+
+- `runsc`, [gVisor](https://gvisor.dev/): a kernel written for that, in a program, answers
+  the job; that of the machine sees little of it. RUNIX is tested with it: artifacts,
+  services, limits;
+- one that starts each container in a virtual machine, such as
+  [Kata Containers](https://katacontainers.io/) (`io.containerd.kata.v2`), on a machine
+  with `/dev/kvm`. RUNIX has not been tried with it.
+
+gVisor keeps to itself what a container writes unless told to share it, and RUNIX would
+find no artifact there. So, in `/etc/docker/daemon.json`, then Docker restarted:
+
+```json
+{
+  "runtimes": {
+    "runsc": {
+      "path": "/usr/local/bin/runsc",
+      "runtimeArgs": ["--overlay2=none", "--file-access=shared"]
+    }
+  }
+}
+```
+
+```sh
+runix agent run --server https://ci.example.org --container-runtime runsc --isolate --tags strong
+```
+
+A job asks for such a machine by its tag (`runner: [linux, strong]`). The agent says why and does not
+start when its Docker has no such runtime, or has gVisor without these options; a runtime of
+containerd (`io.containerd.…`) is not among those Docker lists, and a job fails where it is
+missing. Never is the usual one taken in its place. The log of the job names it:
+`container … started from alpine:3 by runsc`.
+
+There, a job of `network: restricted` reaches nothing, not even the hosts it names, and its
+log says so: the proxy to them listens on the loopback of the container, which is then in a
+kernel of its own.
+
+This is about containers: a job without `container:` still runs on the machine itself,
+which `--isolate` keeps it apart from. Name the runtime here even when it is the default one
+of your Docker: the resolver Docker gives the containers of a network does not answer a
+kernel that is not that of the machine, and it is on seeing this option that RUNIX names the
+services to the job itself and gives it the resolvers of the machine.
+
 ### A machine in one command
 
 A new machine needs neither Rust nor a copy of `runix`: its server gives it. On any

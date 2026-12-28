@@ -1234,7 +1234,7 @@ pub fn serve(
     stop: &AtomicBool,
     say: &dyn Fn(&str),
 ) -> Result<(), Error> {
-    serve_with(config, profile, stop, say, real(None, profile.most))
+    serve_with(config, profile, stop, say, real(None, profile.most, None))
 }
 
 /// How an agent plays a job handed to it: its assignment, its folder, whether to keep
@@ -1471,7 +1471,7 @@ pub fn serve_kept(
         Some(identity),
         stop,
         say,
-        real(None, profile.most),
+        real(None, profile.most, None),
     )
 }
 
@@ -1484,7 +1484,7 @@ pub fn serve_once(
     stop: &AtomicBool,
     say: &dyn Fn(&str),
 ) -> Result<(), Error> {
-    serve_once_with(config, profile, stop, say, real(None, profile.most))
+    serve_once_with(config, profile, stop, say, real(None, profile.most, None))
 }
 
 /// [`serve_once`], each job run by `play`.
@@ -2501,11 +2501,17 @@ fn flush(
 /// How a real agent plays a job: with the executor. With `isolate`, a job that runs on
 /// the machine itself is kept apart from it ([`private`], with what the agent has besides
 /// to hide), or does not run. It gets no more of the machine than `most`.
-pub fn real(isolate: Option<Vec<PathBuf>>, most: runix_executor::Most) -> Play {
+///
+/// `runtime` runs its containers, when the owner of the machine chose one.
+pub fn real(
+    isolate: Option<Vec<PathBuf>>,
+    most: runix_executor::Most,
+    runtime: Option<String>,
+) -> Play {
     Arc::new(move |assignment, dir, keep, lines, cancel, input, client| {
-        let isolate = isolate.as_deref();
+        let (isolate, runtime) = (isolate.as_deref(), runtime.as_deref());
         execute(
-            assignment, dir, keep, isolate, most, lines, cancel, input, client,
+            assignment, dir, keep, isolate, most, runtime, lines, cancel, input, client,
         )
     })
 }
@@ -2648,6 +2654,7 @@ fn execute(
     keep: bool,
     isolate: Option<&[PathBuf]>,
     most: runix_executor::Most,
+    runtime: Option<&str>,
     lines: Arc<Mutex<Vec<Line>>>,
     cancel: Arc<AtomicBool>,
     input: Option<Arc<runix_executor::Input>>,
@@ -2772,6 +2779,7 @@ fn execute(
         private: view,
         cloned: true,
         most,
+        runtime: runtime.map(str::to_owned),
     };
     // The folders it keeps: from the server, when this machine has not their key.
     let shared = folders::before(client, assignment, &single.project, &cache, &|text| {

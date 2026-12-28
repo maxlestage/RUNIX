@@ -2647,6 +2647,12 @@ pub(crate) enum AgentCommand {
         /// own, removed with it. The agent does not start where that cannot hold.
         #[arg(long)]
         isolate: bool,
+        /// Run the containers of its jobs, services included, with this runtime of Docker
+        /// rather than its usual one: `runsc` (gVisor), or one that gives each a virtual
+        /// machine (`io.containerd.kata.v2`), for the jobs of people you do not know. The
+        /// agent does not start where Docker does not have it.
+        #[arg(long)]
+        container_runtime: Option<String>,
         /// Ephemeral: registered with the token, it takes one job, runs it in a folder
         /// of its own, reports it, removes that folder and leaves the server, which
         /// refuses its secret from then on. No identity is kept.
@@ -2737,6 +2743,12 @@ pub(crate) enum AgentCommand {
         /// own, removed with it. The agent does not start where that cannot hold.
         #[arg(long)]
         isolate: bool,
+        /// Run the containers of its jobs, services included, with this runtime of Docker
+        /// rather than its usual one: `runsc` (gVisor), or one that gives each a virtual
+        /// machine (`io.containerd.kata.v2`), for the jobs of people you do not know. The
+        /// agent does not start where Docker does not have it.
+        #[arg(long)]
+        container_runtime: Option<String>,
         /// A service of the system (Linux, as root) rather than of the user.
         #[arg(long)]
         system: bool,
@@ -5599,6 +5611,7 @@ fn main() -> ExitCode {
                     tags,
                     most,
                     isolate,
+                    container_runtime,
                     system,
                     start,
                 },
@@ -5615,6 +5628,7 @@ fn main() -> ExitCode {
                 tags,
                 most,
                 isolate,
+                container_runtime,
                 system,
                 start,
             },
@@ -5643,6 +5657,7 @@ fn main() -> ExitCode {
                     tags,
                     most,
                     isolate,
+                    container_runtime,
                     ephemeral,
                 },
         } => remote::agent_run(
@@ -5658,6 +5673,7 @@ fn main() -> ExitCode {
                 tags,
                 most,
                 isolate,
+                container_runtime,
                 ephemeral,
             },
             &paint,
@@ -5688,6 +5704,7 @@ fn main() -> ExitCode {
                 tags,
                 most,
                 isolate: false,
+                container_runtime: None,
                 ephemeral: false,
             },
             &paint,

@@ -108,6 +108,7 @@ pub struct Install {
     pub most: crate::JobMost,
     /// Its jobs are kept apart from the machine.
     pub isolate: bool,
+    pub container_runtime: Option<String>,
     /// A unit of the system (Linux, as root) rather than of the user.
     pub system: bool,
     /// Started now (and at every start of the machine, or session).
@@ -240,6 +241,9 @@ fn arguments(install: &Install, exe: &Path) -> Vec<String> {
     out.extend(install.most.options());
     if install.isolate {
         out.push("--isolate".into());
+    }
+    if let Some(runtime) = &install.container_runtime {
+        out.extend(["--container-runtime".into(), runtime.clone()]);
     }
     out
 }
@@ -719,6 +723,7 @@ fn enrol(
             projects: install.projects.clone(),
             tags: install.tags.clone(),
             isolate: install.isolate,
+            container_runtime: install.container_runtime.clone(),
             most: install.most.clone(),
             ephemeral: false,
         },
@@ -746,6 +751,11 @@ pub fn install(mut install: Install, paint: &Paint) -> ExitCode {
     // Said now, not by a service that does not start.
     if let Err(e) = install.most.read() {
         return fail(e);
+    }
+    if let Some(name) = &install.container_runtime
+        && let Err(e) = runix_executor::docker::runtime(name)
+    {
+        return fail(format!("--container-runtime: {e}"));
     }
     if !(install.server.starts_with("http://") || install.server.starts_with("https://")) {
         return fail(format!(
@@ -1074,6 +1084,7 @@ mod tests {
                 ..Default::default()
             },
             isolate: true,
+            container_runtime: Some("runsc".into()),
             system: false,
             start: false,
         }
@@ -1091,7 +1102,7 @@ mod tests {
         assert!(text.contains(
             "ExecStart=\"/usr/local/bin/runix\" \"agent\" \"run\" \"--server\" \"https://ci.example.org\" \
              \"--capacity\" \"2\" \"--name\" \"mac mini \\\"2\\\"\" \"--work\" \"/var/runix 100%%\" \"--keep\" \
-             \"--organisations\" \"acme,other\" \"--projects\" \"third/app\" \"--tags\" \"gpu\" \"--job-memory\" \"4GB\" \"--isolate\"\n"
+             \"--organisations\" \"acme,other\" \"--projects\" \"third/app\" \"--tags\" \"gpu\" \"--job-memory\" \"4GB\" \"--isolate\" \"--container-runtime\" \"runsc\"\n"
         ), "{text}");
         assert!(text.contains("EnvironmentFile=/home/me/.config/runix/agent.env\n"));
         assert!(text.contains("WantedBy=default.target\n"));

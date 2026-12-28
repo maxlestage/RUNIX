@@ -675,6 +675,7 @@ pub struct AgentRun {
     pub tags: Vec<String>,
     /// Its jobs are kept apart from the machine.
     pub isolate: bool,
+    pub container_runtime: Option<String>,
     /// The most a job gets.
     pub most: crate::JobMost,
     /// One job, then it leaves.
@@ -801,6 +802,13 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
+    // The same for the runtime of their containers: never the usual one in its place.
+    if let Some(name) = &options.container_runtime
+        && let Err(why) = runix_executor::docker::runtime(name)
+    {
+        eprintln!("{} --container-runtime: {why}", paint.err("✗"));
+        return ExitCode::FAILURE;
+    }
     let mut profile = runix_runner_agent::detect(&work);
     profile.tags = match runix_runner_agent::tags(&options.tags) {
         Ok(tags) => tags,
@@ -907,7 +915,14 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
             left.processes, left.containers, left.folders
         ));
     }
-    let play = runix_runner::real(options.isolate.then_some(besides), profile.most);
+    if let Some(name) = &options.container_runtime {
+        say(&format!("the containers of its jobs are run by {name}"));
+    }
+    let play = runix_runner::real(
+        options.isolate.then_some(besides),
+        profile.most,
+        options.container_runtime,
+    );
     let served = if options.ephemeral {
         runix_runner::serve_once_with(&config, &profile, &stop, &say, play)
     } else {

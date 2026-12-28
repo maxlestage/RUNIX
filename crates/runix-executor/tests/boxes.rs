@@ -118,6 +118,7 @@ fn given(dir: &Path, workflow: &str, most: Most) -> (JobResult, Vec<String>) {
         run: 1,
         pipeline: "boxes".into(),
         variables: Vec::new(),
+        runtime: None,
         project: dir.to_path_buf(),
         dir: dir.to_path_buf(),
         keep: false,

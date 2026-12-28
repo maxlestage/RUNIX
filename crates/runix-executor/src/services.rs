@@ -23,6 +23,9 @@ use crate::{Most, Output, Stream};
 pub(crate) struct Services {
     network: String,
     containers: Vec<String>,
+    /// Their names and addresses there, for containers Docker does not name them to
+    /// ([`docker::names_itself`]).
+    hosts: Vec<(String, String)>,
     /// What the steps get to reach them.
     pub(crate) env: Vec<(String, String)>,
 }
@@ -82,6 +85,7 @@ impl Services {
         prefix: &str,
         in_container: bool,
         most: &Most,
+        runtime: Option<&str>,
         deadline: Option<Instant>,
         output: &Output,
     ) -> Result<Services, String> {
@@ -96,11 +100,20 @@ impl Services {
         }
         let mut this = Services {
             network,
+            hosts: Vec::new(),
             containers: Vec::new(),
             env: Vec::new(),
         };
         for service in services {
-            this.start_one(service, prefix, in_container, most, deadline, output)?;
+            this.start_one(
+                service,
+                prefix,
+                in_container,
+                most,
+                runtime,
+                deadline,
+                output,
+            )?;
         }
         for service in services {
             this.wait(service, prefix, in_container, deadline, output)?;
@@ -108,12 +121,14 @@ impl Services {
         Ok(this)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_one(
         &mut self,
         service: &PlannedService,
         prefix: &str,
         in_container: bool,
         most: &Most,
+        runtime: Option<&str>,
         deadline: Option<Instant>,
         output: &Output,
     ) -> Result<(), String> {
@@ -122,11 +137,12 @@ impl Services {
         let mut run = docker();
         run.args(["run", "--detach", "--name", &name])
             .args(["--label", "runix=service"])
-            .args(docker::held(docker::SERVICE_PIDS_LIMIT))
+            .args(docker::held(docker::SERVICE_PIDS_LIMIT, runtime))
             .args(docker::given(most.cpus, most.memory))
             .args(crate::leftovers::labels())
             .args(["--network", &self.network])
-            .args(["--network-alias", &service.name]);
+            .args(["--network-alias", &service.name])
+            .args(docker::hosts(&self.hosts));
         // The names only: the values go through the environment of the docker command,
         // never its arguments (which any user of the machine can list).
         for (key, value) in &service.env {
@@ -149,6 +165,11 @@ impl Services {
             ));
         }
         self.containers.push(name.clone());
+        if runtime.is_some_and(docker::names_itself) {
+            let address = docker::address(&name, &self.network)
+                .map_err(|e| format!("service {}: {e}", service.name))?;
+            self.hosts.push((service.name.clone(), address));
+        }
         let key = variable(&service.name);
         let mut reached = Vec::new();
         for (index, &port) in service.ports.iter().enumerate() {
@@ -270,20 +291,12 @@ impl Services {
         }
     }
 
-    /// A job in a container joins the network of the services.
-    pub(crate) fn connect(&self, container: &str) -> Result<(), String> {
-        let out = docker()
-            .args(["network", "connect", &self.network, container])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "cannot join the network of the services: {}",
-                reason(&out)
-            ))
-        }
+    /// The `docker run` options of the container of a job that reaches them by their names:
+    /// on their network, through which it goes out too.
+    pub(crate) fn network(&self) -> Vec<String> {
+        let mut args = vec!["--network".to_owned(), self.network.clone()];
+        args.extend(docker::hosts(&self.hosts));
+        args
     }
 }
 

@@ -442,6 +442,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
         private: options.private.clone(),
         cloned: false,
         most: Most::default(),
+        runtime: None,
         unlimited: false,
     });
 
@@ -784,6 +785,9 @@ pub struct Single {
     pub cloned: bool,
     /// The most the owner of its machine gives a job, and each of its services.
     pub most: Most,
+    /// The runtime of its containers, when the owner of the machine chose one
+    /// ([`docker::runtime`]): one that keeps them further apart from it than Docker does.
+    pub runtime: Option<String>,
 }
 
 /// `job`, given no more than `most`: what it does not limit itself is limited to it.
@@ -851,6 +855,7 @@ pub fn run_one(job: &PlannedJob, single: &Single) -> JobResult {
         private: single.private.clone(),
         cloned: single.cloned,
         most,
+        runtime: single.runtime.clone(),
         unlimited: job.resources.is_none(),
     };
     let result = run_job(&held, &context);
@@ -886,6 +891,8 @@ struct RunContext {
     cloned: bool,
     /// What each of its services gets at most.
     most: Most,
+    /// The runtime of its containers.
+    runtime: Option<String>,
     /// Its job sets no `resources` itself: those it has are what the owner of its machine
     /// gives it at most.
     unlimited: bool,
@@ -1666,6 +1673,7 @@ fn run_attempt(
             &boxed,
             job.container.is_some(),
             &context.most,
+            context.runtime.as_deref(),
             deadline,
             output,
         ) {
@@ -1685,7 +1693,9 @@ fn run_attempt(
                 job.arch.as_deref(),
                 &boxed,
                 job.resources.as_ref(),
+                running_services.as_ref(),
                 &context.internal,
+                context.runtime.as_deref(),
                 deadline,
                 output,
             ) {
@@ -1745,13 +1755,6 @@ fn run_attempt(
             step: 0,
             code: None,
         };
-    }
-    if let (Some(c), Some(s)) = (&container, &running_services)
-        && let Err(e) = s.connect(&c.name)
-    {
-        output.line(Stream::Runix, &e);
-        let _ = runix_sandbox::remove(&workdir);
-        return not_begun(output, deadline);
     }
     let workspace = if container.is_some() {
         docker::WORKSPACE.to_owned()

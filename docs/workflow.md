@@ -966,7 +966,8 @@ Its steps run as the user of its image. When that is not root, the workspace is 
 that user, with each `checkout` (by the `chown` of the image; the log says when it
 cannot).
 
-A container still shares the kernel of the machine, and what the machine listens on for
+A container still shares the kernel of the machine, unless its agent was given
+[another runtime](operations.md#a-kernel-of-their-own-for-its-containers), and what the machine listens on for
 its own network is within its reach unless its `network` is `none` or `restricted`.
 
 ### Services
