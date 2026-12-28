@@ -7,9 +7,9 @@
 //!   before it is kept. That program is kept under this version only if the folder of the
 //!   version publishes the same one, or is not there: `4.0.0` is the same program on every
 //!   machine, whichever way it came;
-//! - a partial version (`4`, `4.0`) is the newest one of the list that matches. Without a
-//!   list, it is `latest` when it matches, else the newest one kept that does, else an
-//!   error;
+//! - a partial version (`4`, `4.0`) is the newest one of the list that matches, or `latest`
+//!   when the list does not name it yet. Without a list, it is `latest` when it matches,
+//!   else the newest one kept that does, else an error;
 //! - `latest` is known by its SHA-256: it is downloaded only when no version kept has it.
 
 use std::path::Path;
@@ -76,8 +76,16 @@ pub(crate) fn ensure(releases: &str, dir: &Path, wanted: &str) -> Result<(String
         };
         // Without a list, what `latest` is and what is kept.
         if let Some(last) = listed.last().cloned() {
+            let ahead = unlisted(releases, dir, &listed);
             listed.retain(|v| matches(v, wanted));
+            if let Some((version, how)) = &ahead
+                && matches(version, wanted)
+                && listed.last().is_none_or(|v| numbers(v) < numbers(version))
+            {
+                return Ok((version.clone(), how.clone()));
+            }
             let version = listed.pop().ok_or_else(|| {
+                let last = ahead.map_or(last, |(version, _)| version);
                 format!("not published: {releases}/{VERSIONS} names no such version, and {last} is the last one")
             })?;
             if installed(dir, &version) {
@@ -127,6 +135,27 @@ fn listed(releases: &str) -> Result<Vec<String>, String> {
         .collect();
     versions.sort_by_key(|v| numbers(v));
     Ok(versions)
+}
+
+/// What `latest` is when the list `listed` does not name it: it may be written after the
+/// releases, or by hand. Its program is downloaded to know, once, and only when it is not
+/// the one of the last version listed. None as well when `latest` cannot be read: the list
+/// will do.
+fn unlisted(releases: &str, dir: &Path, listed: &[String]) -> Option<(String, How)> {
+    let release = {
+        let _haste = Haste::when(true);
+        let release = published(releases, LATEST, here().ok()?).ok()??;
+        if with_sum(dir, &release.sha256).is_none() {
+            let last = published(releases, &format!("v{}", listed.last()?), here().ok()?);
+            if last.is_ok_and(|last| last.is_some_and(|last| last.sha256 == release.sha256)) {
+                return None;
+            }
+        }
+        release
+    };
+    latest(releases, dir, release)
+        .ok()
+        .filter(|(version, _)| whole(version) && !listed.contains(version))
 }
 
 /// The whole version `version`, downloaded from its folder.

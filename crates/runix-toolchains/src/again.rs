@@ -63,19 +63,18 @@ thread_local! {
 }
 
 /// While it lives, a site is asked once on this thread, if `kept`: there is a version on
-/// the machine to use when it does not answer, sooner than wait for it.
-pub(crate) struct Haste;
+/// the machine to use when it does not answer, sooner than wait for it. Then as before it.
+pub(crate) struct Haste(bool);
 
 impl Haste {
     pub(crate) fn when(kept: bool) -> Haste {
-        HASTE.set(kept);
-        Haste
+        Haste(HASTE.replace(kept))
     }
 }
 
 impl Drop for Haste {
     fn drop(&mut self) {
-        HASTE.set(false);
+        HASTE.set(self.0);
     }
 }
 
@@ -96,5 +95,21 @@ pub(crate) fn patiently<T>(mut ask: impl FnMut() -> Result<T, Fault>) -> Result<
             });
         };
         std::thread::sleep(Duration::from_secs(*wait));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_haste_within_another_gives_it_back() {
+        let kept = Haste::when(true);
+        drop(Haste::when(false));
+        assert!(HASTE.get());
+        drop(Haste::when(true));
+        assert!(HASTE.get());
+        drop(kept);
+        assert!(!HASTE.get());
     }
 }
