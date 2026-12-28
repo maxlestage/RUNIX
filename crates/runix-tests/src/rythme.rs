@@ -1,5 +1,8 @@
-//! The document of `rythme test --format json`, version 1 (`rythme-output.schema.json` in
-//! the repository of Rythme): Rythme writes no JUnit report, and says the same there.
+//! The documents of `rythme test --format json` and `rythme verify --format json`,
+//! version 1 (`rythme-output.schema.json` in the repository of Rythme): Rythme writes no
+//! JUnit report, and says the same there. `rythme verify`, since Rythme 5, says which
+//! promises of the functions (`requires`, `ensures`…) are true without running the
+//! program.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -8,11 +11,10 @@ use serde::Deserialize;
 
 use crate::{Outcome, TestCase};
 
-/// What is read of it; the fields not known are left out, as its schema asks.
+/// The document of `rythme test`: what is read of it; the fields not known are left out,
+/// as its schema asks.
 #[derive(Deserialize)]
 struct Document {
-    version: u32,
-    command: String,
     #[serde(default)]
     files: Vec<File>,
     #[serde(default)]
@@ -89,35 +91,125 @@ impl Diagnostic {
     }
 }
 
-/// Whether `text` is a document of `rythme test`: what tells it from the other JSON files
-/// of a folder of reports.
-pub fn is(text: &str) -> bool {
-    #[derive(Deserialize)]
-    struct Head {
-        command: String,
-        #[serde(rename = "rythme")]
-        _rythme: String,
-    }
-    serde_json::from_str::<Head>(text).is_ok_and(|head| head.command == "test")
+/// The document of `rythme verify`: what is read of it.
+#[derive(Deserialize)]
+struct Verified {
+    promises: Vec<Promise>,
 }
 
-/// The tests of a document of `rythme test --format json`: the suite of each is its file.
-/// A file with errors, whose tests could not run, is a failed test of its name.
+/// A promise, at a place where it must be true.
+#[derive(Deserialize)]
+struct Promise {
+    /// `requires`, `ensures`, `invariant` or `where`, that someone wrote; `division` or
+    /// `index`, that the code asks for.
+    kind: String,
+    text: String,
+    at: At,
+    status: String,
+    /// Checked: why it is not proved, and how many cases were tried, all of them true.
+    why: Option<String>,
+    cases: Option<u64>,
+    /// Broken: a call for which it is false; empty when it always is.
+    values: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct At {
+    path: String,
+    line: u64,
+    column: u64,
+}
+
+/// What tells the document of a command from another.
+#[derive(Deserialize)]
+struct Head {
+    command: String,
+    version: u32,
+    #[serde(rename = "rythme")]
+    _rythme: String,
+}
+
+/// Whether `text` is a document of `rythme test` or of `rythme verify`: what tells it from
+/// the other JSON files of a folder of reports.
+pub fn is(text: &str) -> bool {
+    serde_json::from_str::<Head>(text)
+        .is_ok_and(|head| matches!(head.command.as_str(), "test" | "verify"))
+}
+
+/// The tests of a document of `rythme test` or `rythme verify`, with `--format json`.
 pub fn parse(text: &str) -> Result<Vec<TestCase>, String> {
-    let wanted = "not a report of `rythme test --format json`";
-    let document: Document = serde_json::from_str(text).map_err(|e| format!("{wanted}: {e}"))?;
-    if document.command != "test" {
+    let wanted = "not a report of `rythme test` or `rythme verify` (`--format json`)";
+    let not = |e: serde_json::Error| format!("{wanted}: {e}");
+    let Head {
+        command, version, ..
+    } = serde_json::from_str(text).map_err(not)?;
+    if !matches!(command.as_str(), "test" | "verify") {
+        return Err(format!("{wanted}: the document of `rythme {command}`"));
+    }
+    if version != 1 {
         return Err(format!(
-            "{wanted}: the document of `rythme {}`",
-            document.command
+            "a report of `rythme {command}` in version {version} of its format: this RUNIX reads version 1"
         ));
     }
-    if document.version != 1 {
-        return Err(format!(
-            "a report of `rythme test` in version {} of its format: this RUNIX reads version 1",
-            document.version
-        ));
+    if command == "verify" {
+        serde_json::from_str(text).map(promises).map_err(not)
+    } else {
+        serde_json::from_str(text).map(tests).map_err(not)
     }
+}
+
+/// The promises of a program, as tests: the suite of each is its file, its name what was
+/// written. Proved, or true for every case tried, it passed; broken, it failed. Neither
+/// proved nor tried, it is skipped, and says why: it is only looked at while the program
+/// runs. The divisions and the indexes, that nobody wrote as promises, are there only
+/// when one is broken.
+fn promises(document: Verified) -> Vec<TestCase> {
+    let mut times: HashMap<(String, String), usize> = HashMap::new();
+    let mut cases = Vec::new();
+    for promise in document.promises {
+        let written = !matches!(promise.kind.as_str(), "division" | "index");
+        let place = &promise.at;
+        let place = format!("[{}:{}:{}]", place.path, place.line, place.column);
+        let (outcome, message) = match (promise.status.as_str(), promise.cases) {
+            ("BROKEN", _) => {
+                let when = match promise.values.as_deref() {
+                    None | Some("") => "false each time".to_owned(),
+                    Some(values) => format!("false with {values}"),
+                };
+                (Outcome::Failed, Some(format!("{when} {place}")))
+            }
+            _ if !written => continue,
+            ("PROVED", _) | (_, Some(1..)) => (Outcome::Passed, None),
+            _ => {
+                let why = promise.why.as_deref().unwrap_or("not proved");
+                let said = format!("checked while the program runs: {why} {place}");
+                (Outcome::Skipped, Some(said))
+            }
+        };
+        // The same one, at several places of a file: told apart by their order, which
+        // lines added above do not change.
+        let mut name = format!("{} {}", promise.kind, promise.text);
+        let nth = times
+            .entry((promise.at.path.clone(), name.clone()))
+            .or_default();
+        *nth += 1;
+        if *nth > 1 {
+            name.push_str(&format!(" ({nth})"));
+        }
+        cases.push(TestCase {
+            suite: promise.at.path,
+            name,
+            outcome,
+            duration: Duration::ZERO,
+            message,
+        });
+    }
+    cases
+}
+
+/// The tests of a program: the suite of each is its file. A file with errors, whose tests
+/// could not run, is a failed test of its name.
+fn tests(document: Document) -> Vec<TestCase> {
     let mut cases: Vec<TestCase> = Vec::new();
     // The tests of a file run again with each file that uses it: once here, failed if it
     // failed once.
@@ -177,7 +269,7 @@ pub fn parse(text: &str) -> Result<Vec<TestCase>, String> {
             message: Some(message),
         });
     }
-    Ok(cases)
+    cases
 }
 
 #[cfg(test)]
@@ -225,6 +317,76 @@ mod tests {
         );
     }
 
+    /// What Rythme 5.2.0 says of the promises of a project of three files.
+    const VERIFIED: &str = include_str!("../tests/rythme-5.2.0-verify.json");
+
+    #[test]
+    fn a_report_of_rythme_verify_is_read() {
+        assert!(is(VERIFIED));
+        let cases = parse(VERIFIED).unwrap();
+        let read: Vec<(String, Outcome, &str)> = cases
+            .iter()
+            .map(|c| (c.key(), c.outcome, c.message.as_deref().unwrap_or("")))
+            .collect();
+        let passed = |key: &str| (key.to_owned(), Outcome::Passed, "");
+        let other = |key: &str, outcome, why| (key.to_owned(), outcome, why);
+        use Outcome::{Failed, Skipped};
+        assert_eq!(
+            read,
+            [
+                passed("src/main.ry::requires n >= 0"),
+                other(
+                    "src/numbers.ry::requires n >= 0",
+                    Skipped,
+                    "checked while the program runs: nothing uses it in this file [src/numbers.ry:2:12]"
+                ),
+                passed("src/numbers.ry::ensures result * 2 <= n"),
+                other(
+                    "src/numbers.ry::ensures result > 0",
+                    Failed,
+                    "false with less(0) [src/numbers.ry:8:11]"
+                ),
+                // The same one, of another function.
+                other(
+                    "src/numbers.ry::requires n >= 0 (2)",
+                    Skipped,
+                    "checked while the program runs: nothing uses it in this file [src/numbers.ry:15:12]"
+                ),
+                passed("src/numbers.ry::invariant total <= n"),
+                other(
+                    "src/numbers.ry::where value >= 0",
+                    Skipped,
+                    "checked while the program runs: nothing uses it in this file [src/numbers.ry:24:34]"
+                ),
+                other(
+                    "src/numbers.ry::ensures result == (len(x) > 3)",
+                    Skipped,
+                    "checked while the program runs: the type of `x` is not written: `x: Int`? [src/numbers.ry:26:11]"
+                ),
+                passed("src/numbers.ry::ensures result > 0 (2)"),
+                // Not proved: true for the 16 cases tried.
+                passed("src/numbers.ry::ensures result >= 1"),
+                // Of the divisions and the indexes, those that are false.
+                other(
+                    "src/numbers.ry::index the index or the key exists",
+                    Failed,
+                    "false each time [src/numbers.ry:46:3]"
+                ),
+                other(
+                    "src/numbers.ry::division the divisor is not 0",
+                    Failed,
+                    "false each time [src/numbers.ry:46:11]"
+                ),
+                passed("tests/n_test.ry::requires n >= 0"),
+                passed("tests/n_test.ry::requires n > 0"),
+            ]
+        );
+        assert_eq!(
+            parse(&VERIFIED.replacen("\"version\":1", "\"version\":2", 1)).unwrap_err(),
+            "a report of `rythme verify` in version 2 of its format: this RUNIX reads version 1"
+        );
+    }
+
     #[test]
     fn the_values_of_a_failure_are_on_one_line() {
         let error = Diagnostic {
@@ -254,11 +416,11 @@ mod tests {
         );
         assert_eq!(
             other("\"command\":\"test\"", "\"command\":\"check\""),
-            "not a report of `rythme test --format json`: the document of `rythme check`"
+            "not a report of `rythme test` or `rythme verify` (`--format json`): the document of `rythme check`"
         );
         let e = parse("{\"tests\": 3}").unwrap_err();
         assert!(
-            e.starts_with("not a report of `rythme test --format json`: "),
+            e.starts_with("not a report of `rythme test` or `rythme verify` (`--format json`): "),
             "{e}"
         );
         assert!(!is("{\"command\": \"test\"}") && !is("[]") && !is(""));

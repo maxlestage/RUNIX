@@ -222,7 +222,7 @@ fn the_latest_release_of_its_site_is_installed_once_under_the_version_it_says() 
         "{e}"
     );
     let e = ensure(&home, "rythme", "lts").unwrap_err();
-    assert!(e.contains("a whole one (4.0.0), or latest"), "{e}");
+    assert!(e.contains("a whole one (5.2.0), or latest"), "{e}");
     for dir in [home, other] {
         let _ = std::fs::remove_dir_all(dir);
     }

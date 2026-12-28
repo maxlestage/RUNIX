@@ -64,7 +64,7 @@ pub(crate) fn ensure(releases: &str, dir: &Path, wanted: &str) -> Result<(String
         return fetch(dir, release);
     }
     if !matches!(wanted, "latest" | "stable") && !partial(wanted) {
-        return Err("not a version of Rythme: a whole one (4.0.0), or latest".to_owned());
+        return Err("not a version of Rythme: a whole one (5.2.0), or latest".to_owned());
     }
     let newest = || kept(dir, wanted).into_iter().rfind(|v| whole(v));
     let haste = Haste::when(newest().is_some());
