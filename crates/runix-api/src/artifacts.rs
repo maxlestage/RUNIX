@@ -442,9 +442,8 @@ pub(crate) fn unsigned(
     }
 }
 
-/// A file of an artifact of a job, checked, as a download.
 /// Whether the client takes gzip (`Accept-Encoding`, its weight not zero).
-fn accepts_gzip(headers: &HeaderMap) -> bool {
+pub(crate) fn accepts_gzip(headers: &HeaderMap) -> bool {
     headers
         .get_all(header::ACCEPT_ENCODING)
         .iter()
@@ -462,6 +461,7 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
         })
 }
 
+/// A file of an artifact of a job, checked, as a download.
 pub(crate) async fn download(
     server: &crate::Server,
     request: &HeaderMap,
@@ -495,6 +495,15 @@ pub(crate) async fn download(
     if let Some(refusal) = refusal {
         return refuse(StatusCode::CONFLICT, format!("policy: {refusal}")).into_response();
     }
+    serve(server, request, &file).await
+}
+
+/// A file of an artifact, checked, as a download.
+pub(crate) async fn serve(
+    server: &crate::Server,
+    request: &HeaderMap,
+    file: &StoredFile,
+) -> Response {
     let store = server.store.clone();
     let sha256 = file.sha256.clone();
     let checked = tokio::task::spawn_blocking(move || store.checked(&sha256)).await;

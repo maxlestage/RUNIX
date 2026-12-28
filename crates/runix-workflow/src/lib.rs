@@ -20,6 +20,7 @@
 
 pub mod condition;
 pub mod cron;
+mod downloads;
 mod filled;
 pub mod include;
 pub mod model;
@@ -219,6 +220,11 @@ pub fn parse(source: &str) -> Result<Workflow, Error> {
     if let Some(trigger) = &workflow.trigger {
         trigger::check(trigger, &mut problems);
     }
+    // The artifacts its jobs download are told apart once its matrices are laid out.
+    let downloads = |job: &Job| job.steps.iter().any(|s| matches!(s, Step::Download(_)));
+    if problems.is_empty() && workflow.jobs.values().any(downloads) {
+        problems = downloads::check(&plan::plan(&workflow, &Context::default()).jobs);
+    }
     if problems.is_empty() {
         Ok(workflow)
     } else {
@@ -343,6 +349,11 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
                 texts.push(&a.artifact.upload);
                 texts.push(&a.artifact.name);
             }
+            Step::Download(d) => {
+                texts.push(&d.artifact.download);
+                texts.extend(d.artifact.from.as_deref());
+                texts.extend(d.artifact.to.as_deref());
+            }
             Step::Tests(t) => {
                 texts.push(&t.tests);
                 texts.extend(t.artifact.as_deref());
@@ -378,7 +389,7 @@ const WRITTEN: [(&str, &str); 7] = [
     ),
     (
         "artifact",
-        "`artifact: { upload: FILE_OR_FOLDER, name: NAME }`, with `expire_in` and `when` when needed",
+        "`artifact: { upload: FILE_OR_FOLDER, name: NAME }`, with `expire_in` and `when` when needed, or `artifact: { download: NAME }`, with `from` and `to` when needed",
     ),
     (
         "tests",
@@ -786,6 +797,27 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                         Err(e) => say(format!("step {n}: expire_in: {e}")),
                         Ok(0) => say(format!("step {n}: expire_in: `{text}` is no time at all")),
                         Ok(_) => {}
+                    }
+                }
+                Step::Download(d) => {
+                    let d = &d.artifact;
+                    if d.download.trim().is_empty() {
+                        say(format!("step {n}: download: the name of an artifact"));
+                    }
+                    let to = d.to.as_deref().unwrap_or(&d.download);
+                    if to.trim().is_empty()
+                        || to.starts_with(['/', '\\'])
+                        || to.contains(char::is_control)
+                        || to.split(['/', '\\']).any(|p| p == ".." || p.ends_with(':'))
+                    {
+                        say(match &d.to {
+                            Some(_) => format!(
+                                "step {n}: to: a folder inside the working directory, not `{to}`"
+                            ),
+                            None => format!(
+                                "step {n}: download: `{to}` cannot be the name of a folder: say where its files go with `to:`"
+                            ),
+                        });
                     }
                 }
                 Step::Tests(t) if t.artifact.as_deref().is_some_and(|a| a.trim().is_empty()) => {

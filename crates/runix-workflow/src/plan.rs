@@ -51,6 +51,20 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "When::is_success")]
         when: When,
     },
+    /// An artifact an earlier job of the pipeline kept, brought into the workspace.
+    Download {
+        name: String,
+        /// The job of the plan that keeps it (its `id`); as its workflow says it when
+        /// none does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        /// The folder its files come into.
+        to: String,
+        /// The pipeline of that job, for one that runs alone in another (built again, or
+        /// to be debugged).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pipeline: Option<u64>,
+    },
     /// A test report to read (JUnit XML, or the JSON of `rythme test` or
     /// `rythme verify`): a file, or a folder of them.
     Tests {
@@ -534,6 +548,18 @@ fn action(step: &Step, values: &IndexMap<String, String>) -> Option<Action> {
                 .and_then(When::named)
                 .unwrap_or_default(),
         },
+        Step::Download(d) => {
+            let name = fill(&d.artifact.download, values);
+            Action::Download {
+                from: d.artifact.from.as_ref().map(|f| fill(f, values)),
+                to: match &d.artifact.to {
+                    Some(to) => fill(to, values),
+                    None => name.clone(),
+                },
+                name,
+                pipeline: None,
+            }
+        }
         Step::Tests(t) => Action::Tests {
             report: fill(&t.tests, values),
             artifact: t.artifact.as_ref().map(|a| fill(a, values)),
@@ -636,6 +662,15 @@ fn step_text(step: &Step, values: &IndexMap<String, String>) -> String {
                 _ => String::new(),
             }
         ),
+        Step::Download(d) => {
+            let (d, fill) = (&d.artifact, |text: &str| fill(text, values));
+            format!(
+                "artifact download {}{} into {}",
+                fill(&d.download),
+                (d.from.as_deref()).map_or(String::new(), |from| format!(" of {}", fill(from))),
+                fill(d.to.as_deref().unwrap_or(&d.download)),
+            )
+        }
         Step::Tests(t) => match &t.artifact {
             Some(artifact) => format!(
                 "tests {}, kept as {}",
@@ -863,6 +898,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
     for (i, job) in jobs.iter().enumerate() {
         stages[job.stage].push(i);
     }
+    crate::downloads::resolve(&mut jobs, &stages);
     Plan {
         context: context.clone(),
         name: workflow.name.clone(),

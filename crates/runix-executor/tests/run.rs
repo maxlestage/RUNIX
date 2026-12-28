@@ -1466,3 +1466,154 @@ fn a_step_gives_variables_to_those_after_it() {
     assert!(!lines.iter().any(|(_, l)| l == "unreached"), "{lines:#?}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// `build` keeps a program and a text in `out`; what the other jobs do.
+fn chain(build: &str, rest: &str) -> String {
+    format!(
+        "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: {build}\n      - artifact: {{ upload: out, name: app }}\n{rest}"
+    )
+}
+
+const BUILD: &str = "mkdir -p out/bin && printf '#!/bin/sh\\necho it runs\\n' > out/bin/app && chmod +x out/bin/app && echo one > out/text";
+
+#[cfg(unix)]
+#[test]
+fn a_job_works_on_what_an_earlier_one_built() {
+    let dir = project("downloads");
+    let workflow = chain(
+        BUILD,
+        "  test:\n    runner: linux\n    depends_on: [build]\n    steps:\n      - artifact: { download: app }\n      - run: app/bin/app && cat app/text\n  deploy:\n    runner: linux\n    depends_on: [test]\n    steps:\n      - run: mkdir -p bin && echo old > text && echo mine > bin/other\n      - artifact: { download: app, from: build, to: . }\n      - run: bin/app && cat text bin/other\n",
+    );
+    let (report, lines) = go(&dir, &workflow, |_| {});
+    let of = |id: &str| -> Vec<&str> {
+        let mine = lines.iter().filter(|(job, _)| job == id);
+        mine.map(|(_, line)| line.as_str()).collect()
+    };
+    assert_eq!(report.outcome, Outcome::Passed, "{lines:?}");
+    assert_eq!(of("test"), ["it runs", "one"]);
+    // Among what is there: only the files of the same name are replaced.
+    assert_eq!(of("deploy"), ["it runs", "one", "mine"]);
+    let log = notes(&report, "test");
+    assert!(log.contains("$ artifact download app into app"), "{log}");
+    assert!(
+        log.contains("2 files of job build, 27 bytes, in app/"),
+        "{log}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn what_is_downloaded_is_what_was_kept_or_the_job_fails() {
+    let dir = project("downloads-refused");
+    let elsewhere = project("downloads-elsewhere");
+    let kept = dir.join(".runix/artifacts/1/build/app/text");
+    let after = |steps: &str| {
+        format!(
+            "  meddle:\n    runner: linux\n    depends_on: [build]\n    steps:\n      - run: 'true'\n{steps}      - run: echo went on\n"
+        )
+    };
+    // The files of an earlier job, changed since.
+    let changed = chain(
+        BUILD,
+        &after(&format!(
+            "      - run: echo two > {}\n      - artifact: {{ download: app }}\n",
+            kept.display()
+        )),
+    );
+    let (report, lines) = go(&dir, &changed, |_| {});
+    assert!(matches!(
+        status(&report, "meddle"),
+        Status::Failed { step: 3, .. }
+    ));
+    let log = notes(&report, "meddle");
+    assert!(
+        log.contains("artifact failed: text is not what job build kept (SHA-256 "),
+        "{log}"
+    );
+    assert!(!lines.iter().any(|(_, l)| l == "went on"), "{lines:?}");
+
+    // Through a link to a folder out of the workspace: nothing is written there.
+    let link = chain(
+        BUILD,
+        &after(&format!(
+            "      - run: ln -s {} app\n      - artifact: {{ download: app }}\n",
+            elsewhere.display()
+        )),
+    );
+    let (report, _) = go(&dir, &link, |_| {});
+    let log = notes(&report, "meddle");
+    assert!(log.contains("is a link in the workspace"), "{log}");
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+
+    // A job allowed to fail, that failed before it kept anything.
+    let none = chain("exit 3", &after("      - artifact: { download: app }\n")).replacen(
+        "    steps:",
+        "    allow_failure: true\n    steps:",
+        1,
+    );
+    let (report, _) = go(&dir, &none, |_| {});
+    let log = notes(&report, "meddle");
+    assert!(
+        log.contains("artifact failed: job build kept no artifact `app`"),
+        "{log}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(elsewhere);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_retry_and_the_cache_know_what_a_job_downloads() {
+    let dir = project("downloads-again");
+    let (fixed, text) = (dir.join("fixed"), dir.join("text"));
+    std::fs::write(&text, "one\n").unwrap();
+    let workflow = chain(
+        &format!("mkdir out && cp {} out/text", text.display()),
+        &format!(
+            "  test:\n    runner: linux\n    depends_on: [build]\n    cache: {{ inputs: ['src/**'] }}\n    steps:\n      - artifact: {{ download: app }}\n      - run: test -f {} && cat app/text\n",
+            fixed.display()
+        ),
+    );
+    let (first, _) = go(&dir, &workflow, |_| {});
+    assert_eq!(first.outcome, Outcome::Failed);
+    std::fs::write(&fixed, "").unwrap();
+    // The job that passed does not run again: what it kept is still given.
+    let (retry, lines) = go(&dir, &workflow, |o| o.retry = Some(first.clone()));
+    assert_eq!(*status(&retry, "build"), Status::Reused(1));
+    assert_eq!(*status(&retry, "test"), Status::Passed);
+    assert_eq!(lines, [("test".into(), "one".into())]);
+    // Nor again after that.
+    std::fs::remove_file(&fixed).unwrap();
+    let mut failed = retry.clone();
+    failed.jobs[1].status = Status::Failed {
+        step: 2,
+        code: Some(1),
+    };
+    std::fs::write(&fixed, "").unwrap();
+    let (again, _) = go(&dir, &workflow, |o| o.retry = Some(failed));
+    assert_eq!(*status(&again, "build"), Status::Reused(1));
+    // The same files: its result is reused.
+    assert_eq!(*status(&again, "test"), Status::Reused(2));
+
+    // Built again, the same: reused. Built again, another: it runs, and says why.
+    let (same, _) = go(&dir, &workflow, |_| {});
+    assert_eq!(*status(&same, "test"), Status::Reused(2));
+    std::fs::write(&text, "two\n").unwrap();
+    let (other, lines) = go(&dir, &workflow, |_| {});
+    assert_eq!(*status(&other, "test"), Status::Passed);
+    assert_eq!(lines, [("test".into(), "two".into())]);
+    let log = notes(&other, "test");
+    assert!(
+        log.contains("cache miss: artifact app of build: text changed"),
+        "{log}"
+    );
+    // Without running: it cannot be known.
+    let plan = plan(&parse(&workflow).unwrap(), &Context::default());
+    let said = runix_executor::cache_verdict(&plan.jobs[1], &dir).unwrap();
+    assert_eq!(
+        said.unwrap_err(),
+        "it works on the artifact app of job build: known once that job ran"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

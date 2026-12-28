@@ -718,7 +718,54 @@ the same name, those that run after a failure too; the log says their names, nev
 values. The file is read, then removed, when each step ends. A line that is no variable
 fails the step, as do a name starting with `RUNIX`, one of the job's `secrets`, and more
 than 64 KB at once. A value made from a secret is not hidden in the log as the secret is.
-The other jobs have none of them: give them an [artifact](#steps).
+The other jobs have none of them: give them an [artifact](#from-one-job-to-another).
+
+### From one job to another
+
+Each job starts from nothing, on any machine: what one makes and another needs is an
+artifact. What is tested, then deployed, is the very file that was built:
+
+```yaml
+jobs:
+  build:
+    runner: linux
+    steps:
+      - checkout
+      - run: cargo build --release
+      - artifact: { upload: target/release/app, name: app }
+  test:
+    runner: linux
+    depends_on: [build]
+    steps:
+      - artifact: { download: app }           # app/app
+      - run: app/app --version
+  deploy:
+    runner: linux
+    depends_on: [test]
+    manual: true
+    steps:
+      - artifact: { download: app, to: bin }  # bin/app
+      - run: ./deploy.sh bin/app
+```
+
+The artifact is that of a job this one depends on, directly or through another; the
+workflow is refused when there is none, with the job to add to `depends_on`. The jobs of a
+matrix each keep their own under a name of theirs (`name: "app-${{ matrix.os }}"`,
+`download: "app-${{ matrix.os }}"`), or `from: "build (alpine)"` says which one. The reports
+of a `tests:` step kept with `artifact: NAME` are downloaded the same way.
+
+The files are where they were in the artifact, programs still run, and those already in the
+folder stay, but the ones of the same name. Each is checked against the SHA-256 it had when
+it was kept: the step fails if it changed, as it does if the job kept nothing (it failed and
+is `allow_failure`). On a server, the agent asks for them before the steps of the job and is
+given nothing else; with `require_signed_artifacts`, only an artifact whose signature holds.
+
+An artifact does not expire while a job of a running pipeline is still to download it. One
+that waits for an approval finds it as long as its `expire_in`, or the retention of the
+server, lets it. A `cache:` compares the files downloaded as it does the inputs of the job; a
+job run again alone (`runix pipeline replay 12 --job test`), or opened in a shell, works on those of its first
+pipeline. A job that downloads what a [simulated job](#machines-that-are-not-there) would have
+made is simulated too.
 
 ### Parameters
 
@@ -1141,6 +1188,7 @@ on Windows.
 | `checkout` | The built-in action: the source of the pipeline, at its commit, with its [submodules and its files of Git LFS](operations.md#submodules-and-git-lfs) |
 | `run: COMMAND` | A shell command, with optional `with:` parameters (given as `RUNIX_WITH_*` variables) and an optional `name:` (one line, `Install the tools`), said in its log and wherever the job is told to have failed (`failed at step 2 "Install the tools"`: its page, `runix job diagnose`, the notifications, the summary on the pull request); a failure stops the job with its exit code. `when:` says after which steps it runs: `success` (while every step before it passed: by default), `failure` (only once one failed, as Travis CI's `after_failure`) or `always` (`after_script`); see below |
 | `artifact: { upload: PATH, name: NAME, expire_in: 7d }` | Keeps files of the job; on a server, they are sent to it (by SHA-256, each file once) and can be downloaded until they expire: after `expire_in` (`d`, `h`, `m`, `s`), or the retention of the server. `when:` as for `run`: with `failure` or `always`, kept from a job that failed too (its diagnostics); see below |
+| `artifact: { download: NAME }` | Brings into the workspace the files a job it depends on kept, in the folder `NAME`, or `to: FOLDER` (`.`: the workspace itself); `from: JOB` when several keep an artifact of this name. See [From one job to another](#from-one-job-to-another) |
 | `tests: PATH` | A JUnit XML report, or that of `rythme test` or `rythme verify` with `--format json` (or a folder of them), read even when a step before it failed: the tests, the failed ones, the slowest, the flaky ones and how each evolved over the commits (and, with `coverage:`, whether the coverage dropped since the run before, and where), which tests to run first and which may be useless, how long the tests would take on the next run, and how many shards they would split into with a real gain. With `artifact: NAME` beside it, the reports are kept too, as an artifact of that name, whether the job passes or fails |
 | `coverage: PATH` | A coverage report, LCOV (cargo-llvm-cov, grcov, Istanbul/Jest, c8) or Cobertura XML (coverage.py, cargo-llvm-cov, Istanbul), read even when a step before it failed: the lines that ran, file by file; several reports of a job add up |
 | `sarif: PATH` | What an analysis of the code found, in SARIF, the format most tools write (Semgrep, CodeQL, Bandit, Ruff, gosec, ESLint, Clippy through `clippy-sarif`…), read even when a step before it failed; `fail_on: high` (or `critical`, `medium`, `low`) fails the job on a finding that serious, or more (see [Analysis of the code](#analysis-of-the-code)) |

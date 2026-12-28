@@ -339,6 +339,11 @@ pub fn play(
                     "$ federate {workflow} to {peer} (simulated: nothing submitted)"
                 ));
             }
+            Action::Download { name, to, .. } => {
+                say(format!(
+                    "$ artifact download {name} into {to} (simulated: nothing brought)"
+                ));
+            }
             Action::Artifact { upload, name, .. } => {
                 say(format!(
                     "$ artifact upload {upload} as {name} (nothing kept: simulated)"

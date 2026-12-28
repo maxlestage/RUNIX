@@ -50,7 +50,7 @@ fn megabytes(bytes: u64) -> String {
 /// What `of` tells for each item, in their order, several at once; the first error. With
 /// `pace`, for requests to the server: not too many a second, and one more try, later,
 /// of what a server that restarts or has too much to do did not answer.
-fn each<I: Sync, T: Send>(
+pub(crate) fn each<I: Sync, T: Send>(
     items: &[I],
     pace: bool,
     of: impl Fn(&I) -> Result<T, Error> + Sync,

@@ -21,12 +21,14 @@ mod inside;
 pub mod leftovers;
 pub mod pieces;
 mod process;
+mod received;
 pub mod rule;
 
 /// How a command of the agent itself is run.
 pub use process::{End, on_path, run_quietly, run_read};
 /// What the shell of a job run to be debugged reads (see [`Single::input`]).
 pub use process::{Input, Shell};
+pub use received::{Received, ReceivedFile, wanted};
 /// Removes a folder a job may have made read-only in part.
 pub use runix_sandbox::remove;
 mod services;
@@ -440,6 +442,8 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                 })
                 .collect()
         },
+        // Of each job, once those it needs are done.
+        received: Vec::new(),
         // Nobody types in a local run.
         input: None,
         internal: options.internal.clone(),
@@ -461,13 +465,21 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                 }
                 let decided = decide(i, &results, plan, options, docker.as_ref());
                 if let Some(status) = decided {
+                    // A job that passed before, its artifacts too: those after it may
+                    // work on them.
+                    let before = match (&status, &options.retry) {
+                        (Status::Reused(_), Some(previous)) => {
+                            previous.jobs.iter().find(|j| j.id == job.id)
+                        }
+                        _ => None,
+                    };
                     let result = JobResult {
                         id: job.id.clone(),
                         status,
                         attempts: 0,
                         duration: Duration::ZERO,
                         log: None,
-                        artifacts: Vec::new(),
+                        artifacts: before.map_or_else(Vec::new, |j| j.artifacts.clone()),
                         tests: Vec::new(),
                         coverage: None,
                         findings: None,
@@ -535,6 +547,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
             let job = job.clone();
             let context = RunContext {
                 cancel: stops[i].clone(),
+                received: received_from(&job, &results),
                 ..(*context).clone()
             };
             let tx = done_tx.clone();
@@ -639,6 +652,22 @@ pub fn history(project: &Path) -> Vec<Report> {
 
 fn fate(plan: &Plan, i: usize, results: &[Option<JobResult>]) -> Fate {
     rule::fate(plan, i, |n| results[n].as_ref().map(|r| &r.status))
+}
+
+/// The artifacts `job` downloads, as the jobs of this run kept them.
+fn received_from(job: &PlannedJob, results: &[Option<JobResult>]) -> Vec<Received> {
+    let kept = |from: &str, name: &str| {
+        let result = results.iter().flatten().find(|r| r.id == from)?;
+        let artifact = result.artifacts.iter().find(|a| a.name == name)?;
+        Some(ReceivedFile::of(artifact))
+    };
+    received::wanted(job)
+        .map(|(from, name)| Received {
+            job: from.to_owned(),
+            name: name.to_owned(),
+            files: kept(from, name).ok_or_else(|| format!("job {from} kept no artifact `{name}`")),
+        })
+        .collect()
 }
 
 /// The status of a job that will not run, once that is known.
@@ -778,6 +807,8 @@ pub struct Single {
     pub source: Option<(String, String)>,
     /// The peers its `federate` steps may use, given by the server.
     pub peers: Vec<federation::PeerAccess>,
+    /// The artifacts of earlier jobs its steps download.
+    pub received: Vec<Received>,
     /// What the person who debugs it types, line by line, for a job run to be debugged
     /// (`debug`): its shell reads it.
     pub input: Option<Arc<process::Input>>,
@@ -857,6 +888,7 @@ pub fn run_one(job: &PlannedJob, single: &Single) -> JobResult {
             .unwrap_or_else(|| single.project.join(runix_cache::DIR)),
         source: single.source.clone(),
         peers: single.peers.clone(),
+        received: single.received.clone(),
         input: single.input.clone(),
         internal: single.internal.clone(),
         private: single.private.clone(),
@@ -888,6 +920,8 @@ struct RunContext {
     /// The repository and the commit of the job, for a peer.
     source: Option<(String, String)>,
     peers: Vec<federation::PeerAccess>,
+    /// The artifacts of earlier jobs its job downloads.
+    received: Vec<Received>,
     /// What the shell of a job run to be debugged reads.
     input: Option<Arc<process::Input>>,
     /// The addresses and networks inside its jobs may reach (`network: restricted`).
@@ -1090,7 +1124,14 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
     let mut caching = None;
     let mut note = None;
     if let Some(rule) = &job.cache {
-        match look_up(job, &given, rule, &context.project, &context.cache) {
+        match look_up(
+            job,
+            &given,
+            rule,
+            &context.project,
+            &context.cache,
+            &context.received,
+        ) {
             Ok((verdict, entry, key, signature, inputs)) => {
                 let decision = match &verdict {
                     Ok((run, saved)) => runix_cache::Decision::Hit {
@@ -1279,8 +1320,14 @@ pub type CacheVerdict = (
 /// for a job that keeps no cache.
 pub fn cache_verdict(job: &PlannedJob, project: &Path) -> Option<Result<CacheVerdict, String>> {
     let rule = job.cache.as_ref()?;
+    if let Some((from, name)) = received::wanted(job).next() {
+        return Some(Err(format!(
+            "it works on the artifact {name} of job {from}: known once that job ran"
+        )));
+    }
     Some(given(job, project).and_then(|(job, given)| {
-        look_up(&job, &given, rule, project, &project.join(runix_cache::DIR))
+        let cache = project.join(runix_cache::DIR);
+        look_up(&job, &given, rule, project, &cache, &[])
             .map(|(verdict, entry, ..)| (verdict, entry))
     }))
 }
@@ -1355,11 +1402,13 @@ fn look_up(
     rule: &runix_workflow::CacheRule,
     project: &Path,
     cache: &Path,
+    received: &[Received],
 ) -> Result<LookUp, String> {
     let arch = runix_workflow::normalize_arch(std::env::consts::ARCH);
     let key = runix_cache::Cache::key(&job.id, std::env::consts::OS, &arch);
     let files = checkout::files(project);
-    let inputs = runix_cache::inputs(project, &files, &rule.inputs)?;
+    let mut inputs = runix_cache::inputs(project, &files, &rule.inputs)?;
+    inputs.extend(received::inputs(job, received)?);
     // What the job does: its steps (whatever they are called), its image, its matrix
     // values, its variables.
     let mut actions = job.actions.clone();
@@ -1988,8 +2037,14 @@ fn run_attempt(
             }
             _ => {}
         }
-        // To be debugged: only its checkouts; the shell does the rest.
-        if job.debug && !matches!(action, Action::Builtin { name } if name == "checkout") {
+        // To be debugged: only its checkouts, and the artifacts it works on; the shell
+        // does the rest.
+        let brings = match action {
+            Action::Builtin { name } => name == "checkout",
+            Action::Download { .. } => true,
+            _ => false,
+        };
+        if job.debug && !brings {
             continue;
         }
         match action {
@@ -2420,6 +2475,28 @@ fn run_attempt(
                         if result.is_none() {
                             result = Some(Attempt::Failed { step, code: None });
                         }
+                    }
+                }
+            }
+            Action::Download { name, from, to, .. } => {
+                output.line(
+                    Stream::Runix,
+                    &format!("$ artifact download {name} into {to}"),
+                );
+                let from = from.as_deref().unwrap_or_default();
+                let brought = received::bring(
+                    &context.received,
+                    (from, name, to),
+                    &workdir,
+                    container.as_ref(),
+                    (deadline, dated),
+                    output,
+                );
+                match brought {
+                    Ok(said) => output.line(Stream::Runix, &said),
+                    Err(e) => {
+                        output.line(Stream::Runix, &format!("artifact failed: {e}"));
+                        result = Some(Attempt::Failed { step, code: None });
                     }
                 }
             }

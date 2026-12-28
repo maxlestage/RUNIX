@@ -404,6 +404,7 @@ pub(crate) fn again(original: &Pipeline, asked: Rebuild) -> Pipeline {
     if let Some(job) = asked.job {
         let mut alone = plan.jobs.swap_remove(job);
         alone.needs.clear();
+        crate::received::apart(&mut alone, original.id);
         alone.stage = 0;
         plan.jobs = vec![alone];
         plan.stages = vec![vec![0]];

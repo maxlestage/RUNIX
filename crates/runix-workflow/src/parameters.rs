@@ -351,6 +351,11 @@ fn texts(job: &mut Job) -> Vec<&mut String> {
                 texts.push(&mut a.artifact.upload);
                 texts.push(&mut a.artifact.name);
             }
+            Step::Download(d) => {
+                texts.push(&mut d.artifact.download);
+                texts.extend(d.artifact.from.as_mut());
+                texts.extend(d.artifact.to.as_mut());
+            }
             Step::Tests(t) => {
                 texts.push(&mut t.tests);
                 texts.extend(t.artifact.as_mut());

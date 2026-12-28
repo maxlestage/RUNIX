@@ -633,6 +633,7 @@ fn an_image_that_never_comes_ends_with_the_job() {
         cache: None,
         source: None,
         peers: Vec::new(),
+        received: Vec::new(),
         input: None,
         internal: Vec::new(),
         private: None,
@@ -688,6 +689,7 @@ fn go_apart(name: &str, apart: docker::Apart, workflow: &str) -> (Status, Vec<St
         cache: None,
         source: None,
         peers: Vec::new(),
+        received: Vec::new(),
         input: None,
         internal: Vec::new(),
         private: None,
@@ -861,4 +863,50 @@ fn a_job_runs_under_gvisor() {
         said.contains("nameserver ") && !said.contains("127.0.0.11"),
         "{said}"
     );
+}
+
+#[test]
+fn what_a_container_built_is_downloaded_in_another() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = project("downloads");
+    // From a container to another, then to the machine itself.
+    let (report, lines) = go(
+        &dir,
+        &format!(
+            r##"jobs:
+  build:
+    runner: linux
+    container: {IMAGE}
+    steps:
+      - run: 'mkdir -p out/bin && printf "#!/bin/sh\necho it runs\n" > out/bin/app && chmod +x out/bin/app && echo one > out/text'
+      - artifact: {{ upload: out, name: app }}
+  inside:
+    runner: linux
+    container: {IMAGE}
+    depends_on: [build]
+    steps:
+      - run: 'mkdir -p dist && echo mine > dist/other && echo old > dist/text'
+      - artifact: {{ download: app, to: dist }}
+      - run: 'dist/bin/app && cat dist/text dist/other && echo more >> dist/text && ls -a'
+      - artifact: {{ upload: dist/text, name: text }}
+  outside:
+    runner: linux
+    depends_on: [inside]
+    steps:
+      - artifact: {{ download: app }}
+      - artifact: {{ download: text, to: . }}
+      - run: 'app/bin/app && cat text'
+"##
+        ),
+    );
+    assert_eq!(report.outcome, Outcome::Passed, "{lines:#?}");
+    let count = |what: &str| lines.iter().filter(|l| *l == what).count();
+    assert_eq!(count("it runs"), 2, "{lines:#?}");
+    assert_eq!(count("one"), 2, "{lines:#?}");
+    assert_eq!((count("mine"), count("more"), count("old")), (1, 1, 0));
+    // Nothing of what RUNIX copies through is left there.
+    assert_eq!(count(".runix-in"), 0, "{lines:#?}");
+    assert_eq!(count("runix: 2 files of job build, 27 bytes, in dist/"), 1);
 }

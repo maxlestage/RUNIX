@@ -41,7 +41,10 @@ pipeline:
       if: branch == "main" && event == "push"
       steps:
         - checkout
-        - run: cargo build --release
+        - name: Build it      # said in the log and when it fails
+          run: |
+            echo "VERSION=1.0.$RUNIX_RUN" >> "$RUNIX_ENV"   # a variable for the next steps
+            cargo build --release
         - artifact: { upload: target/release/app, name: app }
     deploy:
       runner: linux
@@ -50,4 +53,5 @@ pipeline:
       secrets: [DEPLOY_KEY] # by name only: a value is never written in a workflow
       steps:
         - checkout
-        - run: ./deploy.sh
+        - artifact: { download: app, to: bin }   # what a job it depends on kept: bin/app
+        - run: ./deploy.sh bin/app

@@ -128,6 +128,7 @@ fn given(dir: &Path, workflow: &str, most: Most) -> (JobResult, Vec<String>) {
         cache: None,
         source: None,
         peers: Vec::new(),
+        received: Vec::new(),
         input: None,
         internal: Vec::new(),
         private: None,

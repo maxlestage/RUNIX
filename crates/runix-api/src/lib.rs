@@ -72,6 +72,7 @@ mod projects;
 mod provenance;
 mod pypi;
 mod rebuild;
+mod received;
 mod recheck;
 mod registry;
 mod releases;
@@ -1844,6 +1845,18 @@ fn routes(server: Server) -> Router {
         .route(
             "/api/v1/agents/jobs/{pipeline}/{job}/folders/{sha256}",
             get(folders::file),
+        )
+        .route(
+            "/api/v1/agents/jobs/{pipeline}/{job}/artifacts",
+            get(received::list),
+        )
+        .route(
+            "/api/v1/agents/jobs/{pipeline}/{job}/artifacts/together",
+            post(received::together),
+        )
+        .route(
+            "/api/v1/agents/jobs/{pipeline}/{job}/artifacts/{sha256}",
+            get(received::file),
         )
         .route(
             "/api/v1/agents/jobs/{pipeline}/{job}/input",

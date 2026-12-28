@@ -286,6 +286,29 @@ pub fn folder_file(task: Task, sha256: &str) -> String {
     format!("{}/{sha256}", folders(task))
 }
 
+/// `GET`: the artifacts of earlier jobs the job of `task` downloads ([`ForJob`], one for
+/// each of its steps that does). Then their files: `GET` `/SHA256` for one, `POST` a list
+/// of SHA-256 to `/together` for several small ones in one answer.
+pub fn received(task: Task) -> String {
+    format!(
+        "/api/v1/agents/jobs/{}/{}/artifacts",
+        task.pipeline, task.job
+    )
+}
+
+/// An artifact of an earlier job, for the one that downloads it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForJob {
+    /// The job that kept it.
+    pub job: String,
+    pub name: String,
+    #[serde(default)]
+    pub files: Vec<StoredFile>,
+    /// Why it is not given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
 /// `POST`: lines of the log of a job the agent runs. Body: a list of [`Line`].
 pub fn lines(task: Task) -> String {
     format!("/api/v1/agents/jobs/{}/{}/lines", task.pipeline, task.job)
