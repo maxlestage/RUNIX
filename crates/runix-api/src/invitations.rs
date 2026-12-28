@@ -249,11 +249,22 @@ pub(crate) async fn revoke(
             return refuse(StatusCode::CONFLICT, format!("{id} is revoked already"))
                 .into_response();
         }
+        // Taken by nobody meanwhile, whether it is kept or not.
         invitation.info.revoked_at = Some(now());
         (invitation.info.clone(), invitation.hash)
     };
     if let Err(e) = keep(&server, &changed.0, &changed.1).await {
-        return refuse(StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
+        // Not kept, it is not done: asked again, it is done then.
+        if let Ok(mut all) = server.invitations.write()
+            && let Some(invitation) = all.iter_mut().find(|i| i.info.id == id)
+        {
+            invitation.info.revoked_at = None;
+        }
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("{id} is not revoked, ask again: the database does not answer ({e})"),
+        )
+        .into_response();
     }
     Json(changed.0).into_response()
 }
@@ -298,7 +309,7 @@ pub(crate) async fn accept(State(server): State<Shared>, Json(taken): Json<Accep
     });
     let made = match gone {
         Some(name) => Err(no_team(name)),
-        None => issue(&server, token).await,
+        None => issue(&server, token, Some(&invitation)).await,
     };
     let created = match made {
         Ok(c) => c,
@@ -307,8 +318,5 @@ pub(crate) async fn accept(State(server): State<Shared>, Json(taken): Json<Accep
             return refusal.into_response();
         }
     };
-    if let Err(e) = keep(&server, &invitation.0, &invitation.1).await {
-        return refuse(StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
-    }
     (StatusCode::CREATED, Json(created)).into_response()
 }

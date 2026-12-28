@@ -605,9 +605,10 @@ pub(crate) async fn change(
         None
     };
     let mut inner = server.inner.lock().await;
-    let Some(release) = inner.releases.iter_mut().find(|r| r.version == version) else {
+    let Some(place) = inner.releases.iter_mut().find(|r| r.version == version) else {
         return Err(refuse(StatusCode::NOT_FOUND, "no such release"));
     };
+    let mut release = place.clone();
     if publish {
         if release.simulated {
             return Err(refuse(
@@ -616,7 +617,7 @@ pub(crate) async fn change(
             ));
         }
         if release.state == ReleaseState::Published {
-            return Ok(release.clone());
+            return Ok(release);
         }
         if let Some(found) = found {
             release.checked = Some(Checked {
@@ -642,13 +643,14 @@ pub(crate) async fn change(
         }
         release.state = ReleaseState::Unpublished;
     }
-    let changed = release.clone();
+    // Not kept, it is not done: asked again, it is done then.
     if let Some(db) = &server.db {
-        db.save_release(&changed)
+        db.save_release(&release)
             .await
             .map_err(|e| refuse(StatusCode::SERVICE_UNAVAILABLE, format!("database: {e}")))?;
     }
-    Ok(changed)
+    *place = release.clone();
+    Ok(release)
 }
 
 /// `GET /api/v1/signing-key`.

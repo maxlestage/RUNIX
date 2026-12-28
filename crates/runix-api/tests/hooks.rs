@@ -531,3 +531,134 @@ fn a_pull_request_runs_only_what_its_changes_touch() {
     assert_eq!(code, 201, "{answer}");
     assert!(answer["affected"]["all"].is_string(), "{answer}");
 }
+
+/// Sends a webhook with those headers more; the status and the JSON answer.
+fn told(
+    server: &str,
+    headers: &[(&str, &str)],
+    body: &serde_json::Value,
+) -> (u16, serde_json::Value) {
+    let body = serde_json::to_vec(body).unwrap();
+    let signature = sign(SECRET, &body);
+    let mut request = http()
+        .post(format!("{server}/api/v1/hooks/git"))
+        .header("X-Hub-Signature-256", &signature)
+        .header("X-Hub-Signature", &signature)
+        .header("X-Gitlab-Token", SECRET)
+        .header("Content-Type", "application/json");
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let mut response = request.send(&body[..]).unwrap();
+    let code = response.status().as_u16();
+    let text = response.body_mut().read_to_string().unwrap_or_default();
+    (
+        code,
+        serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)),
+    )
+}
+
+#[test]
+fn a_delivery_sent_again_starts_nothing_twice() {
+    let server = start(Some(SECRET));
+    let repo = Repo::new("again");
+    let head = repo.commit(&[
+        (
+            ".runix/pipeline.yml",
+            &WORKFLOW.replace("{OS}", std::env::consts::OS),
+        ),
+        ("src/lib.txt", "version one\n"),
+    ]);
+    let github = push(&repo, "refs/heads/main", &head, &["src/lib.txt"]);
+    let url = repo.path().display().to_string();
+    let gitlab = serde_json::json!({
+        "ref": "refs/heads/main", "before": head, "after": head, "checkout_sha": head,
+        "project": { "id": 7, "path_with_namespace": "acme/app", "git_http_url": url, "web_url": "http://gitlab.test/acme/app" },
+        "commits": [{ "id": head, "modified": ["src/lib.txt"] }], "total_commits_count": 1,
+    });
+    let link = serde_json::json!({ "href": url });
+    let bitbucket = serde_json::json!({
+        "repository": { "full_name": "acme/app", "links": { "html": link, "self": link } },
+        "push": { "changes": [{
+            "new": { "type": "tag", "name": "v1", "target": { "hash": head } }, "old": null,
+        }] },
+    });
+    // What each forge says of a delivery, of the same one sent again, and of another.
+    type Said = [(&'static str, &'static str); 2];
+    let forges: [(&serde_json::Value, [Said; 3]); 4] = [
+        (
+            &github,
+            [
+                [("X-GitHub-Event", "push"), ("X-GitHub-Delivery", "d-1")],
+                [("X-GitHub-Event", "push"), ("X-GitHub-Delivery", "d-1")],
+                [("X-GitHub-Event", "push"), ("X-GitHub-Delivery", "d-2")],
+            ],
+        ),
+        (
+            &gitlab,
+            [
+                [("X-Gitlab-Event", "Push Hook"), ("Idempotency-Key", "k-1")],
+                [("X-Gitlab-Event", "Push Hook"), ("Idempotency-Key", "k-1")],
+                [("X-Gitlab-Event", "Push Hook"), ("Idempotency-Key", "k-2")],
+            ],
+        ),
+        (
+            &gitlab,
+            [
+                [("X-Gitlab-Event", "Push Hook"), ("webhook-id", "w-1")],
+                [("X-Gitlab-Event", "Push Hook"), ("webhook-id", "w-1")],
+                [("X-Gitlab-Event", "Push Hook"), ("webhook-id", "w-2")],
+            ],
+        ),
+        (
+            &bitbucket,
+            [
+                [("X-Event-Key", "repo:push"), ("X-Attempt-Number", "1")],
+                [("X-Event-Key", "repo:push"), ("X-Attempt-Number", "2")],
+                [("X-Event-Key", "repo:push"), ("X-Attempt-Number", "1")],
+            ],
+        ),
+    ];
+    let mut last = 0;
+    for (body, [first, again, other]) in forges {
+        let (code, made) = told(&server, &first, body);
+        assert_eq!(code, 201, "{made}");
+        let id = made["pipeline"].as_u64().unwrap();
+        assert_eq!(id, last + 1);
+        let (code, answer) = told(&server, &again, body);
+        assert_eq!(
+            (code, &answer["pipeline"]),
+            (200, &made["pipeline"]),
+            "{answer}"
+        );
+        assert_eq!(answer["received"], "before");
+        let (code, made) = told(&server, &other, body);
+        assert_eq!(
+            (code, made["pipeline"].as_u64()),
+            (201, Some(id + 1)),
+            "{made}"
+        );
+        last = id + 1;
+    }
+    // Sent again before the first is answered (the forge did not wait): one pipeline.
+    let answers: Vec<(u16, serde_json::Value)> = std::thread::scope(|scope| {
+        let send = || {
+            told(
+                &server,
+                &[("X-GitHub-Event", "push"), ("X-GitHub-Delivery", "d-3")],
+                &github,
+            )
+        };
+        let all: Vec<_> = (0..4).map(|_| scope.spawn(send)).collect();
+        all.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert_eq!(
+        answers.iter().filter(|a| a.0 == 201).count(),
+        1,
+        "{answers:?}"
+    );
+    assert!(
+        answers.iter().all(|a| a.1["pipeline"] == last + 1),
+        "{answers:?}"
+    );
+}

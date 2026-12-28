@@ -846,13 +846,13 @@ async fn policies_are_kept_and_changed() {
     let Some(postgres) = database() else { return };
     let db = Db::connect(&postgres.url).await.unwrap();
     assert!(db.policies().await.unwrap().is_empty());
-    db.save_policy("require_sbom", &serde_json::json!(true))
-        .await
-        .unwrap();
-    db.save_policy("block_vulnerabilities", &serde_json::json!("high"))
-        .await
-        .unwrap();
-    db.save_policy("require_sbom", &serde_json::json!(false))
+    db.save_policies(&[
+        ("require_sbom", serde_json::json!(true)),
+        ("block_vulnerabilities", serde_json::json!("high")),
+    ])
+    .await
+    .unwrap();
+    db.save_policies(&[("require_sbom", serde_json::json!(false))])
         .await
         .unwrap();
     assert_eq!(

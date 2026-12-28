@@ -301,6 +301,23 @@ impl Drop for Turn {
     }
 }
 
+/// The turn of what is done once, whoever asks: held until dropped.
+pub(crate) struct Held {
+    // Given back before the turn looks whether anyone waits for it.
+    _lock: tokio::sync::OwnedMutexGuard<()>,
+    _turn: Turn,
+}
+
+/// Waits for the turn of `name`.
+pub(crate) async fn turn(server: &Shared, name: &Name) -> Option<Held> {
+    let turn = Turn::of(&server.idempotent, name)?;
+    let lock = turn.lock.clone().lock_owned().await;
+    Some(Held {
+        _lock: lock,
+        _turn: turn,
+    })
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

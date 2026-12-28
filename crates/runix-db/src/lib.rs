@@ -1139,17 +1139,22 @@ impl Db {
             .collect()
     }
 
-    /// Creates or updates a manifest of the container registry.
-    pub async fn save_image(&self, image: &runix_registry::oci::Stored) -> Result<(), Error> {
-        sqlx::query(
-            "INSERT INTO images (repository, digest, body) VALUES ($1, $2, $3)
-             ON CONFLICT (repository, digest) DO UPDATE SET body = $3, updated_at = now()",
-        )
-        .bind(&image.repository)
-        .bind(&image.digest)
-        .bind(Json(image))
-        .execute(&self.pool)
-        .await?;
+    /// Creates or updates manifests of the container registry: all of them, or none (a tag
+    /// that moves leaves one for another).
+    pub async fn save_images(&self, images: &[runix_registry::oci::Stored]) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+        for image in images {
+            sqlx::query(
+                "INSERT INTO images (repository, digest, body) VALUES ($1, $2, $3)
+                 ON CONFLICT (repository, digest) DO UPDATE SET body = $3, updated_at = now()",
+            )
+            .bind(&image.repository)
+            .bind(&image.digest)
+            .bind(Json(image))
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1585,15 +1590,20 @@ impl Db {
 
     /// Creates or updates a named token, by the SHA-256 of its value.
     pub async fn save_token(&self, info: &runix_auth::TokenInfo, hash: &[u8]) -> Result<(), Error> {
-        sqlx::query(
-            "INSERT INTO tokens (name, hash, body) VALUES ($1, $2, $3)
-             ON CONFLICT (name) DO UPDATE SET body = $3, updated_at = now()",
-        )
-        .bind(&info.name)
-        .bind(hash)
-        .bind(Json(info))
-        .execute(&self.pool)
-        .await?;
+        upsert_token(&self.pool, info, hash).await
+    }
+
+    /// A named token given for the code of an invitation: it is kept and the invitation is
+    /// taken, both or neither.
+    pub async fn redeem(
+        &self,
+        token: (&runix_auth::TokenInfo, &[u8]),
+        invitation: (&runix_auth::InvitationInfo, &[u8]),
+    ) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+        upsert_token(&mut *tx, token.0, token.1).await?;
+        upsert_invitation(&mut *tx, invitation.0, invitation.1).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1633,16 +1643,20 @@ impl Db {
             .collect()
     }
 
-    /// Sets a security policy, by its name.
-    pub async fn save_policy(&self, name: &str, value: &serde_json::Value) -> Result<(), Error> {
-        sqlx::query(
-            "INSERT INTO policies (name, value) VALUES ($1, $2)
-             ON CONFLICT (name) DO UPDATE SET value = $2, updated_at = now()",
-        )
-        .bind(name)
-        .bind(Json(value))
-        .execute(&self.pool)
-        .await?;
+    /// Sets security policies, by their names: all of them, or none.
+    pub async fn save_policies(&self, policies: &[(&str, serde_json::Value)]) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+        for (name, value) in policies {
+            sqlx::query(
+                "INSERT INTO policies (name, value) VALUES ($1, $2)
+                 ON CONFLICT (name) DO UPDATE SET value = $2, updated_at = now()",
+            )
+            .bind(name)
+            .bind(Json(value))
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -2280,6 +2294,23 @@ async fn upsert_agent(on: impl sqlx::PgExecutor<'_>, agent: &AgentRow) -> Result
     .bind(agent.certificate.as_ref().map(|c| c.as_slice()))
     .bind(Json(&agent.projects))
     .bind(Json(&agent.settings))
+    .execute(on)
+    .await?;
+    Ok(())
+}
+
+async fn upsert_token(
+    on: impl sqlx::PgExecutor<'_>,
+    info: &runix_auth::TokenInfo,
+    hash: &[u8],
+) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO tokens (name, hash, body) VALUES ($1, $2, $3)
+             ON CONFLICT (name) DO UPDATE SET body = $3, updated_at = now()",
+    )
+    .bind(&info.name)
+    .bind(hash)
+    .bind(Json(info))
     .execute(on)
     .await?;
     Ok(())

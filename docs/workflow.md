@@ -77,6 +77,9 @@ week; `*`, values, ranges `1-5`, steps `*/15`, lists `1,15`, the names `jan`–`
 schedules of the workflow it brings (a push whose workflow has none forgets them); when
 one comes due, the server starts a pipeline at the commit the branch is at then (asked
 of the repository), with the event `cron` (`if: event == "cron"`), every job running.
+What came due while the server was stopped is started when it is back, if it is within a
+day: once, however many times it came due. A server killed as it starts one does not lose
+it, nor start it twice.
 `runix schedules` (or `GET /api/v1/schedules`) lists them with their next minute and
 what the last one started; the audit trail says each one (actor `cron`).
 

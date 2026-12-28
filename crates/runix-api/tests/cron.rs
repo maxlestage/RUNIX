@@ -330,3 +330,93 @@ fn the_schedules_outlive_their_server() {
     assert_eq!(after[0].commit, first);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_schedule_missed_while_no_server_ran_is_started_once() {
+    let postgres = match runix_db::scratch::Postgres::start() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL in Docker here ({e})");
+            return;
+        }
+    };
+    let dir = std::env::temp_dir().join(format!("runix-cron-missed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".runix")).unwrap();
+    git(&dir, &["init", "--quiet", "--initial-branch=main"]);
+    // Due every day, two hours ago today.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let due = (now - 2 * 3600) / 60 * 60;
+    let at = format!("\"{} {} * * *\"", due / 60 % 60, due / 3600 % 24);
+    let nightly = SCHEDULED.replace("\"* * * * *\", \"0 3 * * mon-fri\"", &at);
+    let head = commit(&dir, &nightly, "one\n");
+
+    let (address, running) = start_on("127.0.0.1:0", &postgres.url);
+    let server = format!("http://{address}");
+    let (code, answer) = push(&server, &dir, &head);
+    assert_eq!(code, 201, "{answer}");
+    let schedule = |server: &str| -> ScheduleView {
+        get::<Vec<ScheduleView>>(server, protocol::SCHEDULES, TOKEN).remove(0)
+    };
+    let pipelines = || {
+        postgres
+            .psql("SELECT count(*) FROM pipelines")
+            .unwrap()
+            .trim()
+            .parse::<u64>()
+            .unwrap()
+    };
+    // The server stopped, what it knows changed, and another one started: what it says of
+    // the schedule once `ready`.
+    let mut running = Some(running);
+    let mut again = |sql: &str, ready: &dyn Fn(&ScheduleView) -> bool| -> ScheduleView {
+        running.take().unwrap().send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(1_300));
+        postgres.psql(sql).unwrap();
+        running = Some(start_on(&address, &postgres.url).1);
+        let started = std::time::Instant::now();
+        loop {
+            let said = schedule(&server);
+            if ready(&said) {
+                return said;
+            }
+            assert!(started.elapsed() < Duration::from_secs(30), "{said:?}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+
+    // Scheduled since it came due: nothing was missed.
+    std::thread::sleep(Duration::from_secs(6));
+    assert_eq!((schedule(&server).last, pipelines()), (None, 1));
+    // Scheduled for long, and no server when it came due: started, for that minute.
+    let missed = again(
+        &format!(
+            "UPDATE schedules SET body = body || '{{\"since\": {}}}'",
+            now - 3 * 86_400
+        ),
+        &|s| s.pipeline.is_some(),
+    );
+    assert_eq!(pipelines(), 2);
+    assert_ne!(missed.next, missed.last);
+
+    // Killed once its pipeline was there, before that was kept: it is known, not made again.
+    let kept = again(
+        "UPDATE schedules SET body = body || '{\"pipeline\": null}'",
+        &|s| s.pipeline.is_some(),
+    );
+    assert_eq!((&kept, pipelines()), (&missed, 2));
+    // Killed before it was there: it is started.
+    let unknown = again(
+        &format!(
+            "UPDATE schedules SET body = body || '{{\"pipeline\": null, \"last\": {}}}'",
+            due + 60
+        ),
+        &|s| s.pipeline.is_some(),
+    );
+    assert_ne!(unknown.pipeline, missed.pipeline);
+    assert_eq!(pipelines(), 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}

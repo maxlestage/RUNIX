@@ -85,8 +85,9 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   starts the next.
 - **A database out of reach**: what cannot be written is not said to be done. The server
   answers 503 (`the database does not answer`): an agent keeps the lines and the result it
-  reports and sends them again, no job is handed out, and an approval, a cancellation or a
-  pause is undone (ask again). The time the server waited for its database is not counted
+  reports and sends them again, no job is handed out, and what someone asked (an approval,
+  a pause, a token revoked, a release published, an image pushed) is as it was: ask again.
+  The time the server waited for its database is not counted
   as a silence of the agents. No file is deleted by a collection that could not write what
   it expired.
 - **A server killed** as it gave a job, before its agent had it: the job goes back to the
@@ -201,7 +202,12 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   pipeline only when its trigger has no `paths:`. A pull request gives its commit
   abbreviated: the server finds the whole one. A forge that fails for a moment when the
   server reads the repository (a 502, a connection cut) is asked again, for some forty
-  seconds.
+  seconds. A delivery sent again (the forge had no answer in time, or someone asked it to)
+  starts nothing a second time: its answer is `200` with the pipeline it started the first
+  time (`"received": "before"`). GitHub, Gitea and Forgejo name their deliveries
+  (`X-GitHub-Delivery`), GitLab too (`webhook-id`, or `Idempotency-Key`, from 17.4);
+  Bitbucket counts its attempts (`X-Attempt-Number`), told apart by what they hold. To run
+  a commit once more, replay its pipeline (`runix pipeline replay`).
 - **Status checks**: with a token of the forge allowed to set commit statuses
   (`RUNIX_FORGE_TOKEN`, or `--forge-token`), a pipeline started by a webhook reports
   `pending` on its commit when it is created, then `success`, `failure` (naming the

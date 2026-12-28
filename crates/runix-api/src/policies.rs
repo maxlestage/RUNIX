@@ -391,12 +391,10 @@ pub(crate) async fn set(State(server): State<Shared>, Json(set): Json<SetPolicie
             return refuse(StatusCode::BAD_REQUEST, e).into_response();
         }
     }
-    if let Some(db) = &server.db {
-        for (name, value) in &named {
-            if let Err(e) = db.save_policy(name, value).await {
-                return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-            }
-        }
+    if let Some(db) = &server.db
+        && let Err(e) = db.save_policies(&named).await
+    {
+        return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
     }
     if let Ok(mut now) = server.rules.write() {
         *now = rules.clone();

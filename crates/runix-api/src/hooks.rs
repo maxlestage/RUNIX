@@ -22,6 +22,7 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
@@ -155,6 +156,79 @@ pub(crate) async fn git(State(server): State<Shared>, headers: HeaderMap, body: 
     response
 }
 
+/// What a forge delivers, known by what it says of it: sent again (it had no answer in
+/// time, or someone asked it to), it starts nothing a second time. A pipeline keeps the
+/// delivery it comes from, written with it.
+struct Delivery {
+    forge: &'static str,
+    id: String,
+    /// It may have been received before.
+    again: bool,
+}
+
+impl Delivery {
+    fn of(headers: &HeaderMap, body: &[u8]) -> Option<Delivery> {
+        let get = |name: &str| {
+            let value = headers.get(name)?.to_str().ok()?;
+            (1..=255).contains(&value.len()).then(|| value.to_owned())
+        };
+        let (forge, id, again) = if headers.contains_key("x-gitlab-event") {
+            let id = get("webhook-id").or_else(|| get("idempotency-key"))?;
+            ("(gitlab)", id, true)
+        } else if headers.contains_key("x-event-key") {
+            // It does not say that the name of a delivery stays: it counts how often it
+            // sends one, the same each time.
+            let again = get("x-attempt-number").is_some_and(|n| n != "1");
+            ("(bitbucket)", runix_artifacts::sha256_of_bytes(body), again)
+        } else {
+            let id = get("x-github-delivery").or_else(|| get("x-gitea-delivery"))?;
+            ("(github)", id, true)
+        };
+        Some(Delivery { forge, id, again })
+    }
+
+    /// What names, in a pipeline, that delivery and the branch or the tag it tells of. No
+    /// token has such a name.
+    fn name(&self, reference: &str) -> crate::idempotency::Name {
+        (self.forge.to_owned(), format!("{} {reference}", self.id))
+    }
+}
+
+/// The pipeline this delivery started for that branch or tag, when it was received before.
+async fn received(
+    server: &Shared,
+    delivery: Option<&Delivery>,
+    reference: &str,
+) -> Option<Response> {
+    let name = delivery.filter(|d| d.again)?.name(reference);
+    let (id, jobs) = (server.inner.lock().await.pipelines.iter().rev())
+        .find(|p| p.asked.as_deref() == Some(&name))
+        .map(|p| (p.id, p.jobs.len()))?;
+    tracing::info!("a delivery for {reference} received again: pipeline {id} is that of it");
+    let mut response = answer(
+        StatusCode::OK,
+        serde_json::json!({ "pipeline": id, "jobs": jobs, "received": "before" }),
+    );
+    response.headers_mut().insert(
+        crate::idempotency::REPLAYED,
+        axum::http::HeaderValue::from_static("true"),
+    );
+    Some(response)
+}
+
+/// A delivery, and its turn: sent again while it is still answered, it waits for it.
+async fn turn(
+    server: &Shared,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> (Option<Delivery>, Option<crate::idempotency::Held>) {
+    let Some(delivery) = Delivery::of(headers, body) else {
+        return (None, None);
+    };
+    let held = crate::idempotency::turn(server, &delivery.name("")).await;
+    (Some(delivery), held)
+}
+
 async fn deliver(server: &Shared, headers: HeaderMap, body: Bytes) -> Response {
     let server = server.clone();
     let Some(secret) = server.config.webhook_secret.as_deref() else {
@@ -169,9 +243,11 @@ async fn deliver(server: &Shared, headers: HeaderMap, body: Bytes) -> Response {
         if !same(secret, token) {
             return refuse(StatusCode::UNAUTHORIZED, "invalid token").into_response();
         }
+        let (delivery, _held) = turn(&server, &headers, &body).await;
+        let delivery = delivery.as_ref();
         return match event.to_str().unwrap_or("") {
-            "Push Hook" | "Tag Push Hook" => gitlab_push(&server, &body).await,
-            "Merge Request Hook" => gitlab_merge_request(&server, &body).await,
+            "Push Hook" | "Tag Push Hook" => gitlab_push(&server, &body, delivery).await,
+            "Merge Request Hook" => gitlab_merge_request(&server, &body, delivery).await,
             other => answer(
                 StatusCode::OK,
                 serde_json::json!({ "ignored": format!("`{other}` events are not handled yet") }),
@@ -183,16 +259,18 @@ async fn deliver(server: &Shared, headers: HeaderMap, body: Bytes) -> Response {
         if !signed(secret, &body, signature) {
             return refuse(StatusCode::UNAUTHORIZED, "invalid signature").into_response();
         }
+        let (delivery, _held) = turn(&server, &headers, &body).await;
+        let delivery = delivery.as_ref();
         return match event.to_str().unwrap_or("") {
             "diagnostics:ping" => answer(StatusCode::OK, serde_json::json!({ "pong": true })),
-            "repo:push" => bitbucket_push(&server, &body).await,
+            "repo:push" => bitbucket_push(&server, &body, delivery).await,
             "pullrequest:created"
             | "pullrequest:updated"
             | "pullrequest:fulfilled"
             | "pullrequest:rejected" => {
                 let closed = !event.as_bytes().ends_with(b"created")
                     && !event.as_bytes().ends_with(b"updated");
-                bitbucket_pull_request(&server, &body, closed).await
+                bitbucket_pull_request(&server, &body, closed, delivery).await
             }
             other => answer(
                 StatusCode::OK,
@@ -211,10 +289,12 @@ async fn deliver(server: &Shared, headers: HeaderMap, body: Bytes) -> Response {
         .or_else(|| headers.get("x-gitea-event"))
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
+    let (delivery, _held) = turn(&server, &headers, &body).await;
+    let delivery = delivery.as_ref();
     match event {
         "ping" => answer(StatusCode::OK, serde_json::json!({ "pong": true })),
-        "push" => push(&server, &body).await,
-        "pull_request" => pull_request(&server, &body).await,
+        "push" => push(&server, &body, delivery).await,
+        "pull_request" => pull_request(&server, &body, delivery).await,
         other => answer(
             StatusCode::OK,
             serde_json::json!({ "ignored": format!("`{other}` events are not handled yet") }),
@@ -252,7 +332,7 @@ fn message_of(commits: &[Commit], after: &str) -> Option<String> {
         .map(|c| c.message.clone())
 }
 
-async fn push(server: &Shared, body: &[u8]) -> Response {
+async fn push(server: &Shared, body: &[u8], delivery: Option<&Delivery>) -> Response {
     let push: Push = match serde_json::from_slice(body) {
         Ok(p) => p,
         Err(e) => {
@@ -272,6 +352,7 @@ async fn push(server: &Shared, body: &[u8]) -> Response {
         .or_else(|| message_of(&push.commits, &push.after));
     pushed(
         server,
+        delivery,
         Pushed {
             reference: push.reference,
             before: push.before,
@@ -294,7 +375,7 @@ fn zeros(sha: &str) -> bool {
     sha.is_empty() || sha.bytes().all(|b| b == b'0')
 }
 
-async fn pushed(server: &Shared, push: Pushed) -> Response {
+async fn pushed(server: &Shared, delivery: Option<&Delivery>, push: Pushed) -> Response {
     if push.deleted {
         return answer(
             StatusCode::OK,
@@ -320,6 +401,9 @@ async fn pushed(server: &Shared, push: Pushed) -> Response {
                 "commit": push.after,
             }),
         );
+    }
+    if let Some(response) = received(server, delivery, &push.reference).await {
+        return response;
     }
     // What changed is known for an ordinary push to a branch; for a new branch, a forced
     // push or a tag, it is not, and every job runs.
@@ -390,7 +474,7 @@ async fn pushed(server: &Shared, push: Pushed) -> Response {
         );
     };
     let origin = Origin {
-        asked: None,
+        asked: delivery.map(|d| Arc::new(d.name(&push.reference))),
         status_url: push.status_url,
         fallback: push.default_branch,
         ..Origin::default()
@@ -449,7 +533,7 @@ struct SideRepository {
 /// A pull request opened or updated: its pipeline runs at its head commit, from the
 /// repository it comes from. From a fork, no secret is given to its jobs, and under
 /// `--isolate-forks` they run only in a container.
-async fn pull_request(server: &Shared, body: &[u8]) -> Response {
+async fn pull_request(server: &Shared, body: &[u8], delivery: Option<&Delivery>) -> Response {
     let event: PullRequestEvent = match serde_json::from_slice(body) {
         Ok(e) => e,
         Err(e) => {
@@ -492,6 +576,7 @@ async fn pull_request(server: &Shared, body: &[u8]) -> Response {
     });
     proposed(
         server,
+        delivery,
         Proposed {
             action,
             number: pr.number,
@@ -539,7 +624,7 @@ struct Proposed {
     comments_url: Option<String>,
 }
 
-async fn proposed(server: &Shared, pr: Proposed) -> Response {
+async fn proposed(server: &Shared, delivery: Option<&Delivery>, pr: Proposed) -> Response {
     match pr.action {
         Proposal::Ignored(why) => {
             return answer(StatusCode::OK, serde_json::json!({ "ignored": why }));
@@ -554,6 +639,9 @@ async fn proposed(server: &Shared, pr: Proposed) -> Response {
             );
         }
         Proposal::Changed => {}
+    }
+    if let Some(response) = received(server, delivery, &pr.head_reference).await {
+        return response;
     }
     // What it changes since it left the branch it targets; unknown when Git cannot
     // tell, and then every path and every package counts as touched.
@@ -601,7 +689,7 @@ async fn proposed(server: &Shared, pr: Proposed) -> Response {
     };
     let paths = changes.as_ref().map(crate::changes::Changes::paths);
     let origin = Origin {
-        asked: None,
+        asked: delivery.map(|d| Arc::new(d.name(&pr.head_reference))),
         pull_request: Some(pr.number),
         fallback: Some(pr.target.clone()),
         fork: pr.fork,
@@ -719,7 +807,7 @@ struct BitbucketTarget {
 
 /// A push, as Bitbucket tells it: one change per branch or tag, each started on its
 /// own; what changed is read with Git.
-async fn bitbucket_push(server: &Shared, body: &[u8]) -> Response {
+async fn bitbucket_push(server: &Shared, body: &[u8], delivery: Option<&Delivery>) -> Response {
     let event: BitbucketPushEvent = match serde_json::from_slice(body) {
         Ok(e) => e,
         Err(e) => {
@@ -729,6 +817,7 @@ async fn bitbucket_push(server: &Shared, body: &[u8]) -> Response {
     };
     let mut answers = Vec::new();
     let mut created = false;
+    let mut failed = None;
     for change in event.push.changes {
         let pushed_one = match change.new {
             None => Pushed {
@@ -766,30 +855,27 @@ async fn bitbucket_push(server: &Shared, body: &[u8]) -> Response {
                 diff: true,
             },
         };
-        let response = pushed(server, pushed_one).await;
+        let response = pushed(server, delivery, pushed_one).await;
         created |= response.status() == StatusCode::CREATED;
+        // It is sent again then: what this one started is not started twice.
+        if response.status().is_server_error() {
+            failed = Some(response.status());
+        }
         let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
             .await
             .unwrap_or_default();
         answers.push(serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null));
     }
+    let code = failed.unwrap_or(if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    });
     // One change (the usual push): its answer as it is.
     if answers.len() == 1 {
-        let code = if created {
-            StatusCode::CREATED
-        } else {
-            StatusCode::OK
-        };
         return answer(code, answers.remove(0));
     }
-    answer(
-        if created {
-            StatusCode::CREATED
-        } else {
-            StatusCode::OK
-        },
-        serde_json::json!({ "changes": answers }),
-    )
+    answer(code, serde_json::json!({ "changes": answers }))
 }
 
 #[derive(Deserialize)]
@@ -823,7 +909,12 @@ struct BitbucketBranch {
 
 /// A pull request, as Bitbucket tells it (its commit abbreviated): created or updated,
 /// its pipeline runs; merged (`fulfilled`) or declined (`rejected`), its previews go.
-async fn bitbucket_pull_request(server: &Shared, body: &[u8], closed: bool) -> Response {
+async fn bitbucket_pull_request(
+    server: &Shared,
+    body: &[u8],
+    closed: bool,
+    delivery: Option<&Delivery>,
+) -> Response {
     let event: BitbucketPullRequestEvent = match serde_json::from_slice(body) {
         Ok(e) => e,
         Err(e) => {
@@ -849,6 +940,7 @@ async fn bitbucket_pull_request(server: &Shared, body: &[u8], closed: bool) -> R
     let api = event.repository.api();
     proposed(
         server,
+        delivery,
         Proposed {
             action: if closed {
                 Proposal::Closed
@@ -909,7 +1001,7 @@ struct GitLabPush {
 
 /// A push or a tag, as GitLab tells it: a deleted branch or tag comes with a commit
 /// of zeros; it says up to 20 of its commits.
-async fn gitlab_push(server: &Shared, body: &[u8]) -> Response {
+async fn gitlab_push(server: &Shared, body: &[u8], delivery: Option<&Delivery>) -> Response {
     let push: GitLabPush = match serde_json::from_slice(body) {
         Ok(p) => p,
         Err(e) => {
@@ -925,6 +1017,7 @@ async fn gitlab_push(server: &Shared, body: &[u8]) -> Response {
     let message = message_of(&push.commits, &push.after);
     pushed(
         server,
+        delivery,
         Pushed {
             deleted: zeros(&push.after),
             rewritten: false,
@@ -978,7 +1071,11 @@ struct GitLabSource {
 
 /// A merge request, as GitLab tells it: opened, reopened, or updated with new commits,
 /// its pipeline runs; closed or merged, its previews go; anything else is ignored.
-async fn gitlab_merge_request(server: &Shared, body: &[u8]) -> Response {
+async fn gitlab_merge_request(
+    server: &Shared,
+    body: &[u8],
+    delivery: Option<&Delivery>,
+) -> Response {
     let event: GitLabMergeRequestEvent = match serde_json::from_slice(body) {
         Ok(e) => e,
         Err(e) => {
@@ -999,6 +1096,7 @@ async fn gitlab_merge_request(server: &Shared, body: &[u8]) -> Response {
     let api = event.project.api();
     proposed(
         server,
+        delivery,
         Proposed {
             action,
             number: mr.iid,

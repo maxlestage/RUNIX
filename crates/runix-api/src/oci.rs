@@ -333,52 +333,45 @@ async fn put_manifest(
     }
     let tag = oci::valid_tag(reference).then(|| reference.to_owned());
     let mut inner = server.inner.lock().await;
-    let mut changed = Vec::new();
-    if let Some(tag) = &tag {
-        for other in inner
-            .images
-            .iter_mut()
-            .filter(|i| i.repository == name && i.digest != digest)
-        {
-            if other.tags.contains(tag) {
-                other.tags.retain(|t| t != tag);
-                changed.push(other.clone());
-            }
-        }
+    // What changes: the manifests the tag leaves, and the one pushed.
+    let mut changed: Vec<Stored> = (inner.images.iter())
+        .filter(|i| i.repository == name && i.digest != digest)
+        .filter(|i| tag.as_ref().is_some_and(|tag| i.tags.contains(tag)))
+        .cloned()
+        .collect();
+    for other in &mut changed {
+        other.tags.retain(|t| Some(t) != tag.as_ref());
     }
-    let image = match inner
-        .images
-        .iter_mut()
+    let mut image = (inner.images.iter())
         .find(|i| i.repository == name && i.digest == digest)
+        .cloned()
+        .unwrap_or_else(|| Stored {
+            repository: name.to_owned(),
+            digest: digest.clone(),
+            media_type: manifest.media_type,
+            size: bytes.len() as u64,
+            tags: Vec::new(),
+            by: by.to_owned(),
+            at: now(),
+        });
+    if let Some(tag) = tag
+        && !image.tags.contains(&tag)
     {
-        Some(existing) => {
-            if let Some(tag) = &tag
-                && !existing.tags.contains(tag)
-            {
-                existing.tags.push(tag.clone());
-            }
-            existing.clone()
-        }
-        None => {
-            let image = Stored {
-                repository: name.to_owned(),
-                digest: digest.clone(),
-                media_type: manifest.media_type,
-                size: bytes.len() as u64,
-                tags: tag.into_iter().collect(),
-                by: by.to_owned(),
-                at: now(),
-            };
-            inner.images.push(image.clone());
-            image
-        }
-    };
+        image.tags.push(tag);
+    }
     changed.push(image);
-    if let Some(db) = &server.db {
-        for image in &changed {
-            if let Err(e) = db.save_image(image).await {
-                return error(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", e.to_string());
-            }
+    // Kept, then seen: refused, nothing changed.
+    if let Some(db) = &server.db
+        && let Err(e) = db.save_images(&changed).await
+    {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", e.to_string());
+    }
+    for image in changed {
+        let place = (inner.images.iter_mut())
+            .find(|i| i.repository == image.repository && i.digest == image.digest);
+        match place {
+            Some(place) => *place = image,
+            None => inner.images.push(image),
         }
     }
     drop(inner);
@@ -408,25 +401,26 @@ async fn delete_manifest(server: &Shared, name: &str, reference: &str) -> Respon
             format!("no manifest {name}:{reference}"),
         );
     };
-    let result = if oci::valid_digest(reference) {
-        let image = inner.images.remove(at);
-        match &server.db {
-            Some(db) => db.delete_image(&image.repository, &image.digest).await,
-            None => Ok(()),
+    // A tag: only the tag goes. Kept, then seen, as above.
+    let mut image = inner.images[at].clone();
+    let whole = oci::valid_digest(reference);
+    image.tags.retain(|t| t != reference);
+    if let Some(db) = &server.db {
+        let kept = if whole {
+            db.delete_image(&image.repository, &image.digest).await
+        } else {
+            db.save_images(std::slice::from_ref(&image)).await
+        };
+        if let Err(e) = kept {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", e.to_string());
         }
-    } else {
-        // A tag: only the tag goes.
-        inner.images[at].tags.retain(|t| t != reference);
-        let image = inner.images[at].clone();
-        match &server.db {
-            Some(db) => db.save_image(&image).await,
-            None => Ok(()),
-        }
-    };
-    match result {
-        Ok(()) => StatusCode::ACCEPTED.into_response(),
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", e.to_string()),
     }
+    if whole {
+        inner.images.remove(at);
+    } else {
+        inner.images[at] = image;
+    }
+    StatusCode::ACCEPTED.into_response()
 }
 
 async fn get_blob(server: &Shared, digest: &str, head: bool) -> Response {

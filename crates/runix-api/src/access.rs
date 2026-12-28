@@ -504,7 +504,7 @@ pub(crate) async fn create(
         projects: new.projects.clone(),
         team: new.team.clone(),
     };
-    match issue(&server, info).await {
+    match issue(&server, info, None).await {
         Ok(created) => (StatusCode::CREATED, Json(created)).into_response(),
         Err(r) => r.into_response(),
     }
@@ -562,8 +562,13 @@ pub(crate) fn grant(
     Ok(role)
 }
 
-/// A new named token of `info`, kept (by its SHA-256): its value, shown this once.
-pub(crate) async fn issue(server: &Shared, info: TokenInfo) -> Result<Created, crate::Refusal> {
+/// A new named token of `info`, kept (by its SHA-256), with the invitation taken for it, if
+/// it comes from one: its value, shown this once.
+pub(crate) async fn issue(
+    server: &Shared,
+    info: TokenInfo,
+    invitation: Option<&(runix_auth::InvitationInfo, [u8; 32])>,
+) -> Result<Created, crate::Refusal> {
     let token = runix_auth::generate().map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let hash = crate::hash(&token);
     {
@@ -584,9 +589,12 @@ pub(crate) async fn issue(server: &Shared, info: TokenInfo) -> Result<Created, c
             hash,
         });
     }
-    if let Some(db) = &server.db
-        && let Err(e) = db.save_token(&info, &hash).await
-    {
+    let kept = match (&server.db, invitation) {
+        (None, _) => Ok(()),
+        (Some(db), None) => db.save_token(&info, &hash).await,
+        (Some(db), Some((taken, code))) => db.redeem((&info, &hash), (taken, code)).await,
+    };
+    if let Err(e) = kept {
         if let Ok(mut named) = server.named.write() {
             named.retain(|t| t.info.name != info.name);
         }
@@ -618,13 +626,13 @@ pub(crate) async fn withdraw(
     name: &str,
 ) -> Result<TokenInfo, crate::Refusal> {
     let info = {
-        let Ok(mut named) = server.named.write() else {
+        let Ok(named) = server.named.read() else {
             return Err(refuse(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "the tokens are unreadable",
             ));
         };
-        let Some(token) = named.iter_mut().find(|t| t.info.name == name) else {
+        let Some(token) = named.iter().find(|t| t.info.name == name) else {
             return Err(refuse(
                 StatusCode::NOT_FOUND,
                 format!("no token named {name}"),
@@ -647,15 +655,26 @@ pub(crate) async fn withdraw(
                 format!("{name} is revoked already"),
             ));
         }
-        token.info.revoked_at = Some(now());
-        (token.info.clone(), token.hash)
+        let mut info = token.info.clone();
+        info.revoked_at = Some(now());
+        (info, token.hash)
     };
-    crate::ui::end_sessions(&mut *server.inner.lock().await, name);
+    // Kept first: revoked here only, it would open the server again once it restarts, and
+    // asked again, it would be said revoked already.
     if let Some(db) = &server.db
         && let Err(e) = db.save_token(&info.0, &info.1).await
     {
-        return Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+        return Err(refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("{name} is not revoked, ask again: the database does not answer ({e})"),
+        ));
     }
+    if let Ok(mut named) = server.named.write()
+        && let Some(token) = named.iter_mut().find(|t| t.info.name == name)
+    {
+        token.info.revoked_at = info.0.revoked_at;
+    }
+    crate::ui::end_sessions(&mut *server.inner.lock().await, name);
     Ok(info.0)
 }
 
