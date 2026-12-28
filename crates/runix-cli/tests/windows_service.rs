@@ -98,6 +98,13 @@ fn agent(server: &str, online: bool) -> AgentView {
     })
 }
 
+/// What GitHub Actions says of what it tests: the account of the service clones that very
+/// commit, over the network, as it would any.
+fn said_by_ci(name: &str) -> String {
+    std::env::var(format!("GITHUB_{name}"))
+        .unwrap_or_else(|_| panic!("GITHUB_{name}: this test is for a job of GitHub Actions"))
+}
+
 /// Runs a workflow and gives the log of each of its jobs, with whether it passed.
 fn runs(server: &str, workflow: &str) -> Vec<(bool, String)> {
     let mut answer = http()
@@ -106,8 +113,12 @@ fn runs(server: &str, workflow: &str) -> Vec<(bool, String)> {
         .send_json(Submit {
             workflow: workflow.to_owned(),
             source: Source {
-                repository: "https://git.example.org/acme/app.git".into(),
-                revision: "1".repeat(40),
+                repository: format!(
+                    "{}/{}.git",
+                    said_by_ci("SERVER_URL"),
+                    said_by_ci("REPOSITORY")
+                ),
+                revision: said_by_ci("SHA"),
             },
             branch: Some("main".into()),
             tag: None,
