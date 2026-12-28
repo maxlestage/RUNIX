@@ -1108,6 +1108,7 @@ struct Inner {
     environments: Vec<runix_deploy::Environment>,
     /// The journal of the deployments, the oldest first.
     deployments: Vec<runix_deploy::Deployment>,
+    deploys_asked: deploys::Asked,
     /// The incidents of the deployments, the oldest first.
     incidents: Vec<runix_deploy::Incident>,
     /// Environments, deployments or incidents changed since they were written to the
@@ -1452,6 +1453,9 @@ async fn open_with(
         .collect();
     inner.environments = db.environments().await?;
     inner.deployments = db.deployments().await?;
+    inner.deploys_asked = (db.deployments_asked().await?.into_iter())
+        .map(|(id, asked)| (id, Arc::new(asked)))
+        .collect();
     inner.incidents = db.incidents().await?;
     inner.deploys_written = deploys::Written::all(&inner);
     inner.alerts = db.alerts().await?.into();
@@ -2492,6 +2496,11 @@ impl Server {
                 Err(e) => failed = Some(e),
             }
         }
+        // Those the database does not have: a deployment is written with its pipeline.
+        let mut missing = std::collections::HashSet::new();
+        if inner.deploys_changed {
+            missing.extend(inner.pipelines.iter().filter(|p| !p.stored).map(|p| p.id));
+        }
         for pipeline in &mut inner.pipelines {
             if self.retired() || failed.as_ref().is_some_and(runix_db::away) {
                 return failed;
@@ -2507,7 +2516,33 @@ impl Server {
             let mut whole = true;
             if !pipeline.stored {
                 let rows: Vec<JobRow> = pipeline.jobs.iter().map(Job::row).collect();
-                match db.add_pipeline(&pipeline.row(), &rows).await {
+                let row = pipeline.row();
+                let deploys = inner.deploys_changed
+                    && (inner.deployments.iter().rev()).any(|d| d.pipeline == Some(pipeline.id));
+                missing.remove(&pipeline.id);
+                let new = deploys.then(|| {
+                    deploys::Unwritten::of(
+                        &inner.deploys_written,
+                        &inner.environments,
+                        &inner.deployments,
+                        &inner.incidents,
+                        &inner.deploys_asked,
+                        &missing,
+                    )
+                });
+                let added = match new {
+                    Some(new) => match db.add_deploying(&row, &rows, &new.journal).await {
+                        Ok(()) => {
+                            new.wrote(&mut inner.deploys_written);
+                            Ok(())
+                        }
+                        Err(e) if runix_db::away(&e) => Err(e),
+                        // Something of the journal is refused as it is: not the pipeline.
+                        Err(_) => db.add_pipeline(&row, &rows).await,
+                    },
+                    None => db.add_pipeline(&row, &rows).await,
+                };
+                match added {
                     Ok(()) => {
                         pipeline.stored = true;
                         pipeline.proven_saved = true;
@@ -2517,6 +2552,7 @@ impl Server {
                         }
                     }
                     Err(e) => {
+                        missing.insert(pipeline.id);
                         failed = Some(e);
                         continue;
                     }
@@ -2616,35 +2652,25 @@ impl Server {
             }
         }
         if inner.deploys_changed && !failed.as_ref().is_some_and(runix_db::away) {
-            let mut ok = true;
-            // Only those that are not as they were written: the journal of years is long, and
-            // every request waits for this.
-            let written = &mut inner.deploys_written;
-            for env in &inner.environments {
-                let Some(print) = written.environments.other(&env.name, env) else {
-                    continue;
-                };
-                match db.save_environment(env).await {
-                    Ok(()) => written.environments.wrote(&env.name, print),
-                    Err(e) => (failed, ok) = (Some(e), false),
-                }
-            }
-            for d in &inner.deployments {
-                let Some(print) = written.deployments.other(&d.id, d) else {
-                    continue;
-                };
-                match db.save_deployment(d).await {
-                    Ok(()) => written.deployments.wrote(&d.id, print),
-                    Err(e) => (failed, ok) = (Some(e), false),
-                }
-            }
-            for i in &inner.incidents {
-                let Some(print) = written.incidents.other(&i.id, i) else {
-                    continue;
-                };
-                match db.save_incident(i).await {
-                    Ok(()) => written.incidents.wrote(&i.id, print),
-                    Err(e) => (failed, ok) = (Some(e), false),
+            let new = deploys::Unwritten::of(
+                &inner.deploys_written,
+                &inner.environments,
+                &inner.deployments,
+                &inner.incidents,
+                &inner.deploys_asked,
+                &missing,
+            );
+            let mut ok = !new.waits;
+            match db.save_journal(&new.journal).await {
+                Ok(()) => new.wrote(&mut inner.deploys_written),
+                Err(e) if runix_db::away(&e) => (failed, ok) = (Some(e), false),
+                Err(_) => {
+                    for one in new.apart() {
+                        match db.save_journal(&one.journal).await {
+                            Ok(()) => one.wrote(&mut inner.deploys_written),
+                            Err(e) => (failed, ok) = (Some(e), false),
+                        }
+                    }
                 }
             }
             inner.deploys_changed = !ok;

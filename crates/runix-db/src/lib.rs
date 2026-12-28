@@ -127,6 +127,53 @@ pub struct PipelineRow {
     pub asked: Option<(String, String)>,
 }
 
+/// Environments, deployments and incidents to write together, all of them or none.
+#[derive(Default)]
+pub struct Journal<'a> {
+    pub environments: Vec<&'a runix_deploy::Environment>,
+    /// Each with whose request made it and the `Idempotency-Key` it had, if any.
+    pub deployments: Vec<(&'a runix_deploy::Deployment, Option<&'a (String, String)>)>,
+    pub incidents: Vec<&'a runix_deploy::Incident>,
+}
+
+impl Journal<'_> {
+    async fn write(&self, connection: &mut sqlx::PgConnection) -> Result<(), Error> {
+        for env in &self.environments {
+            sqlx::query(
+                "INSERT INTO environments (name, body) VALUES ($1, $2)
+                 ON CONFLICT (name) DO UPDATE SET body = $2, updated_at = now()",
+            )
+            .bind(&env.name)
+            .bind(Json(env))
+            .execute(&mut *connection)
+            .await?;
+        }
+        for (d, asked) in &self.deployments {
+            sqlx::query(
+                "INSERT INTO deployments (id, body, asked_by, asked_key) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (id) DO UPDATE SET body = $2, updated_at = now()",
+            )
+            .bind(int(d.id))
+            .bind(Json(d))
+            .bind(asked.map(|(by, _)| by))
+            .bind(asked.map(|(_, key)| key))
+            .execute(&mut *connection)
+            .await?;
+        }
+        for i in &self.incidents {
+            sqlx::query(
+                "INSERT INTO incidents (id, body) VALUES ($1, $2)
+                 ON CONFLICT (id) DO UPDATE SET body = $2, updated_at = now()",
+            )
+            .bind(int(i.id))
+            .bind(Json(i))
+            .execute(&mut *connection)
+            .await?;
+        }
+        Ok(())
+    }
+}
+
 /// A job of a pipeline, as it is kept.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct JobRow {
@@ -565,6 +612,19 @@ impl Db {
 
     /// A new pipeline and its jobs, in one transaction.
     pub async fn add_pipeline(&self, pipeline: &PipelineRow, jobs: &[JobRow]) -> Result<(), Error> {
+        self.add_deploying(pipeline, jobs, &Journal::default())
+            .await
+    }
+
+    /// A new pipeline that deploys, its jobs, and what the journal says of it, in one
+    /// transaction: a server killed meanwhile leaves neither a deployment that runs and
+    /// that the journal does not know, nor one there whose pipeline is not.
+    pub async fn add_deploying(
+        &self,
+        pipeline: &PipelineRow,
+        jobs: &[JobRow],
+        journal: &Journal<'_>,
+    ) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO pipelines (id, name, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork, status_url, comments_url, tag, workflow, held, proven, attested, rebuild, proposal, untold_status, untold_comment, asked_by, asked_key)
@@ -607,6 +667,7 @@ impl Db {
         for some in jobs.chunks(AT_ONCE) {
             upsert_jobs(&mut *tx, pipeline.id, some).await?;
         }
+        journal.write(&mut tx).await?;
         tx.commit().await
     }
 
@@ -1410,17 +1471,20 @@ impl Db {
             .collect()
     }
 
+    /// What the deployments changed, all of it or nothing.
+    pub async fn save_journal(&self, journal: &Journal<'_>) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+        journal.write(&mut tx).await?;
+        tx.commit().await
+    }
+
     /// Creates or updates an environment.
     pub async fn save_environment(&self, env: &runix_deploy::Environment) -> Result<(), Error> {
-        sqlx::query(
-            "INSERT INTO environments (name, body) VALUES ($1, $2)
-             ON CONFLICT (name) DO UPDATE SET body = $2, updated_at = now()",
-        )
-        .bind(&env.name)
-        .bind(Json(env))
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        self.save_journal(&Journal {
+            environments: vec![env],
+            ..Journal::default()
+        })
+        .await
     }
 
     pub async fn environments(&self) -> Result<Vec<runix_deploy::Environment>, Error> {
@@ -1434,15 +1498,28 @@ impl Db {
 
     /// Creates or updates a deployment of the journal.
     pub async fn save_deployment(&self, d: &runix_deploy::Deployment) -> Result<(), Error> {
-        sqlx::query(
-            "INSERT INTO deployments (id, body) VALUES ($1, $2)
-             ON CONFLICT (id) DO UPDATE SET body = $2, updated_at = now()",
+        self.save_journal(&Journal {
+            deployments: vec![(d, None)],
+            ..Journal::default()
+        })
+        .await
+    }
+
+    /// Of the deployments asked for with an `Idempotency-Key`, whose request it was and its
+    /// key, by their number.
+    pub async fn deployments_asked(&self) -> Result<Vec<(u64, (String, String))>, Error> {
+        let rows = sqlx::query(
+            "SELECT id, asked_by, asked_key FROM deployments
+             WHERE asked_by IS NOT NULL AND asked_key IS NOT NULL",
         )
-        .bind(int(d.id))
-        .bind(Json(d))
-        .execute(&self.pool)
+        .fetch_all(&self.pool)
         .await?;
-        Ok(())
+        rows.into_iter()
+            .map(|row| {
+                let id = u64::try_from(row.try_get::<i64, _>("id")?).unwrap_or_default();
+                Ok((id, (row.try_get("asked_by")?, row.try_get("asked_key")?)))
+            })
+            .collect()
     }
 
     /// The journal, the oldest first.
@@ -1457,15 +1534,11 @@ impl Db {
 
     /// Creates or updates an incident of the deployments.
     pub async fn save_incident(&self, i: &runix_deploy::Incident) -> Result<(), Error> {
-        sqlx::query(
-            "INSERT INTO incidents (id, body) VALUES ($1, $2)
-             ON CONFLICT (id) DO UPDATE SET body = $2, updated_at = now()",
-        )
-        .bind(int(i.id))
-        .bind(Json(i))
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        self.save_journal(&Journal {
+            incidents: vec![i],
+            ..Journal::default()
+        })
+        .await
     }
 
     /// The incidents, the oldest first.

@@ -25,6 +25,7 @@ pub(crate) async fn start(
     State(server): State<Shared>,
     headers: HeaderMap,
     Path((id, job)): Path<(u64, usize)>,
+    with_key: Option<axum::Extension<crate::idempotency::Asked>>,
     body: Option<Json<DebugRequest>>,
 ) -> Response {
     if let Err(refusal) = server.user(&headers) {
@@ -102,7 +103,7 @@ pub(crate) async fn start(
         sealed: false,
         proven_saved: false,
         untold: Default::default(),
-        asked: None,
+        asked: with_key.map(|k| k.0.0),
     };
     settle(&mut pipeline);
     inner.keep(pipeline);

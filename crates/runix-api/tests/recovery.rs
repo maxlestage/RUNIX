@@ -1031,13 +1031,13 @@ async fn a_request_begun_before_the_server_stopped_is_not_done_again() {
         request.update(body);
         request.finalize().into()
     };
-    let cancel = "/api/v1/pipelines/1/cancel";
+    let retry = "/api/v1/pipelines/1/jobs/0/retry";
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
     for (key, request) in [
-        ("cut-1", begun(cancel, b"{}")),
+        ("cut-1", begun(retry, b"{}")),
         ("cut-2", begun(protocol::PIPELINES, &a_pipeline())),
     ] {
         db.save_idempotent_answer(&runix_db::IdempotentAnswer {
@@ -1056,7 +1056,7 @@ async fn a_request_begun_before_the_server_stopped_is_not_done_again() {
 
     let (address, server) = start_at("127.0.0.1:0", Some(&postgres.url));
     let url = format!("http://{address}");
-    let (status, body, replayed) = keyed(&url, "post", cancel, "cut-1", serde_json::json!({}));
+    let (status, body, replayed) = keyed(&url, "post", retry, "cut-1", serde_json::json!({}));
     assert_eq!((status, replayed), (409, false), "{body}");
     assert!(
         body.contains("begun with the Idempotency-Key `cut-1` before the server stopped")
@@ -1175,4 +1175,200 @@ fn a_secret_is_removed_once_with_a_key() {
     assert_eq!(remove(), (204, false));
     // Sent again, it is the answer it had, not a 404.
     assert_eq!(remove(), (204, true));
+}
+
+/// A release and an environment it can go to, in the database before any server.
+async fn a_release(db: &runix_db::Db) {
+    let release = serde_json::from_value(serde_json::json!({
+        "version": "1.0.0",
+        "state": "draft",
+        "simulated": false,
+        "notes": "",
+        "assets": [],
+        "provenance": {
+            "repository": "https://github.com/acme/app.git",
+            "commit": "0123456789012345678901234567890123456789",
+            "pipeline": 1,
+            "pipeline_name": "app",
+            "jobs": [],
+            "outcome": "Passed",
+        },
+        "created_at": 1,
+        "published_at": null,
+    }));
+    db.save_release(&release.unwrap()).await.unwrap();
+    let environment = serde_json::from_value(serde_json::json!({
+        "name": "production",
+        "strategy": "rolling",
+        "instances": 1,
+        "deploy": "./deploy.sh",
+        "runner": "linux",
+    }));
+    db.save_environment(&environment.unwrap()).await.unwrap();
+}
+
+/// Its request begun, and its answer lost with the server.
+const LOST: &str = "UPDATE idempotent_answers SET status = NULL, body = '', object = NULL";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deployment_and_its_pipeline_are_there_together_or_not_at_all() {
+    let postgres = match runix_db::scratch::Postgres::start() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL in Docker here ({e})");
+            return;
+        }
+    };
+    let db = runix_db::Db::connect(&postgres.url).await.unwrap();
+    a_release(&db).await;
+    let count = |what: &str| {
+        let count = postgres.psql(&format!("SELECT count(*) FROM {what}"));
+        count.unwrap().parse::<usize>().unwrap()
+    };
+    let deploy = "/api/v1/environments/production/deploy";
+    let version = serde_json::json!({ "version": "1.0.0" });
+
+    // Killed as it writes the deployment, which waits for its table: neither the deployment
+    // nor its pipeline, which would have deployed without anyone knowing.
+    let (address, server) = start_at("127.0.0.1:0", Some(&postgres.url));
+    let held = postgres.hold("deployments").unwrap();
+    let asking = {
+        let (url, version) = (format!("http://{address}{deploy}"), version.clone());
+        std::thread::spawn(move || {
+            let http: ureq::Agent = ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .timeout_global(Some(Duration::from_secs(5)))
+                .build()
+                .into();
+            http.post(url)
+                .header("Authorization", format!("Bearer {TOKEN}"))
+                .header("Idempotency-Key", "deploy-1")
+                .send_json(version)
+                .map(|answer| answer.status().as_u16())
+        })
+    };
+    let waiting = "pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%deployments%'";
+    let started = Instant::now();
+    while count(waiting) == 0 {
+        assert!(started.elapsed() < PATIENT, "nothing waits for the table");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(server);
+    assert!(asking.join().unwrap().is_err(), "it had an answer");
+    drop(held);
+    while count("pg_stat_activity WHERE state = 'idle in transaction'") > 0 {
+        assert!(started.elapsed() < PATIENT, "its transaction stays open");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!((count("pipelines"), count("deployments")), (0, 0));
+
+    // Sent again to the server that comes back: done, once.
+    let (address, server) = start_at("127.0.0.1:0", Some(&postgres.url));
+    let url = format!("http://{address}");
+    let (status, body, replayed) = keyed(&url, "post", deploy, "deploy-1", version.clone());
+    assert_eq!((status, replayed), (201, false), "{body}");
+    assert_eq!((count("pipelines"), count("deployments")), (1, 1));
+    // Its answer lost with the server, it is known to be done: the same answer.
+    drop(server);
+    postgres.psql(LOST).unwrap();
+    let (address, server) = start_at("127.0.0.1:0", Some(&postgres.url));
+    let url = format!("http://{address}");
+    let (status, again, replayed) = keyed(&url, "post", deploy, "deploy-1", version.clone());
+    assert_eq!((status, &again, replayed), (201, &body, true));
+    // With another key, it is another request: refused, one runs.
+    let (status, said, _) = keyed(&url, "post", deploy, "deploy-2", version);
+    assert_eq!(status, 409, "{said}");
+    assert_eq!((count("pipelines"), count("deployments")), (1, 1));
+    drop(server);
+
+    // The same for going back to the version before.
+    postgres
+        .psql(
+            "UPDATE deployments SET body = jsonb_set(body, '{state}', '\"succeeded\"');
+             UPDATE environments SET body = jsonb_set(body, '{active}', '\"2.0.0\"')",
+        )
+        .unwrap();
+    let (address, server) = start_at("127.0.0.1:0", Some(&postgres.url));
+    let url = format!("http://{address}");
+    let back = "/api/v1/environments/production/rollback";
+    let nothing = || serde_json::json!({});
+    let (status, body, replayed) = keyed(&url, "post", back, "back-1", nothing());
+    assert_eq!((status, replayed), (200, false), "{body}");
+    drop(server);
+    postgres.psql(LOST).unwrap();
+    let (address, _server) = start_at("127.0.0.1:0", Some(&postgres.url));
+    let url = format!("http://{address}");
+    let (status, again, replayed) = keyed(&url, "post", back, "back-1", nothing());
+    assert_eq!((status, &again, replayed), (200, &body, true));
+    assert_eq!((count("pipelines"), count("deployments")), (2, 2));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_can_be_repeated_is_done_when_its_answer_was_lost() {
+    let postgres = match runix_db::scratch::Postgres::start() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL in Docker here ({e})");
+            return;
+        }
+    };
+    let db = runix_db::Db::connect(&postgres.url).await.unwrap();
+    a_release(&db).await;
+    let (address, server) = start_at("127.0.0.1:0", Some(&postgres.url));
+    let url = format!("http://{address}");
+    let (status, body, _) = send_with_key(&url, "made-1", PATIENT).unwrap();
+    assert_eq!(status, 200, "{body}");
+    let nothing = || serde_json::json!({});
+    let (debug, cancel) = (
+        "/api/v1/pipelines/1/jobs/0/debug",
+        "/api/v1/pipelines/1/cancel",
+    );
+    let team = serde_json::json!({ "role": "developer", "projects": ["acme/*"] });
+    let requests = [
+        ("post", debug, "again-1", nothing(), 201),
+        ("post", cancel, "again-2", nothing(), 200),
+        ("put", "/api/v1/teams/core", "again-3", team, 200),
+        (
+            "post",
+            "/api/v1/environments/production/lock",
+            "again-4",
+            nothing(),
+            200,
+        ),
+    ];
+    let mut answers = Vec::new();
+    for (method, path, key, body, expected) in &requests {
+        let (status, said, _) = keyed(&url, method, path, key, body.clone());
+        assert!(
+            status == *expected || status == 201,
+            "{path}: {status} {said}"
+        );
+        answers.push(said);
+    }
+    drop(server);
+    postgres.psql(LOST).unwrap();
+
+    let (address, _server) = start_at("127.0.0.1:0", Some(&postgres.url));
+    let url = format!("http://{address}");
+    for ((method, path, key, body, _), before) in requests.iter().zip(&answers) {
+        // Twice: what is known now stays known.
+        for turn in 0..2 {
+            let (status, said, replayed) = keyed(&url, method, path, key, body.clone());
+            if *path == cancel {
+                // Done the first time, it is refused now: it says what that may mean.
+                assert_eq!((status, replayed), (409, false), "{said}");
+                assert!(
+                    said.contains("pipeline #1 is done")
+                        && said.contains("before the server stopped: it may have been done then"),
+                    "{said}"
+                );
+            } else {
+                assert!((200..300).contains(&status), "{path}: {status} {said}");
+                assert_eq!(replayed, turn == 1 || *path == debug, "{path}");
+                assert_eq!(&said, before, "{path}");
+            }
+        }
+    }
+    // Debugged once: the pipeline it made, and the first one.
+    assert_eq!(pipelines(&url), 2);
 }

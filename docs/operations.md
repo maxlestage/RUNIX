@@ -743,10 +743,13 @@ answer it gave (`Idempotent-Replayed: true`), refuses the key for another reques
 sends a key of its own and, when the server cannot be reached, sends the same request
 again after 1 s, then 2 s, with that key. A client that goes away before its answer
 stops nothing: what it asked is done to its end. A server killed as it takes a pipeline
-writes it whole, with that key, or not at all: started again, it answers with the
-pipeline it made, or makes it. For any other request it was stopped in the middle of, it
-does not know whether it was done: it answers the same key with 409 rather than do it
-twice; look at what is there before sending it again with a new key.
+or a deployment writes it whole, with that key, or not at all: started again, it answers
+with what it made, or makes it. A deployment is never there without its pipeline, nor its
+pipeline without it: none deploys that the journal does not know. A request that changes
+nothing more when it is done twice (a pause, a quota, a team removed, an approval) is done
+again. Only for a job retried and for lines typed in the shell of a job does it not know: it
+answers the same key with 409 rather than do it twice; look at what is there before sending
+it again with a new key.
 
 What a job run on the machine itself (not in a container) can reach of its agent: it
 runs as the user of the agent, and reads the files that user reads. It is never given

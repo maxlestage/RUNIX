@@ -49,12 +49,20 @@ beyond 10 000 keys or 64 MiB, the oldest of that token go. A client that goes aw
 before its answer changes nothing: the request is done to its end, and its answer waits
 for the same key. The key is written in PostgreSQL before the request is done: when that
 cannot be, nothing is done (503 with `Retry-After`). A server stopped in the middle of
-a request does not know, once started again, whether it was done: the same key gets 409,
-which says so, and it is for the caller to look before sending it again with a new key
-(so does the key of an answer larger than 1 MiB, which is not kept). But for a pipeline
-submitted or replayed: the key is written with it, all or nothing, so the server knows.
-The pipeline is there, and the same key gets the answer that was lost; or it is not, and
-the request is done. An answer given
+a request, once started again and sent the same one with the same key:
+- a pipeline (submitted, replayed, debugged) or a deployment (`deploy`, `rollback`): the
+  key is written with it, all or nothing, so the server knows. It is there, and the same
+  key gets the answer that was lost; or it is not, and the request is done;
+- a request that changes nothing more when it is done twice (every `PUT` and `DELETE`,
+  pause, resume, lock, cancel, approve, publish…): it is done. Refused then, because it was
+  done the first time or for any other reason, its answer ends with `this request was begun
+  before the server stopped: it may have been done then`;
+- a job retried, or lines typed in the shell of a job: the server does not know whether it
+  was done, and says so (409); it is for the caller to look before sending it again with a
+  new key.
+
+The key of an answer larger than 1 MiB, which is not kept, is as that of a request whose
+answer was lost. An answer given
 again is in the audit trail as `ACTION.replayed` (`pipeline.create.replayed`), on the
 same object. A simulation and an explanation change nothing: they are done again, and
 nothing of them is kept.
