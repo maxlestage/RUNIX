@@ -45,6 +45,8 @@ pub(crate) fn diagnose(
             );
             (format!("did not run: {why}"), None, None)
         }
+        // By somebody: there is no more to say than that.
+        Status::Cancelled(why) if why == "cancelled" => (why.clone(), None, None),
         Status::Cancelled(why) => (format!("cancelled: {why}"), None, None),
         Status::Skipped(why) if why.contains("did not pass") => {
             hints.push("It did not run: look at the job it waited for.".to_owned());

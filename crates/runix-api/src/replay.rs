@@ -35,6 +35,7 @@ pub(crate) fn describe(status: &Status) -> String {
         Status::Unavailable(why) => format!("unavailable ({why})"),
         Status::WaitingApproval => "waiting for approval".into(),
         Status::Reused(run) => format!("reused from #{run}"),
+        Status::Cancelled(why) if why == "cancelled" => why.clone(),
         Status::Cancelled(why) => format!("cancelled ({why})"),
     }
 }
