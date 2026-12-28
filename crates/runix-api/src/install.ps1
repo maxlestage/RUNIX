@@ -59,7 +59,12 @@
         else {
             Invoke-WebRequest -UseBasicParsing -Uri $from -OutFile $new
         }
-        $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $new).Hash
+        # Not `Get-FileHash`: a Windows PowerShell started from a PowerShell 7 looks for its
+        # modules among those of the other, and has it no more.
+        $file = [IO.File]::OpenRead($new)
+        try { $hash = [Security.Cryptography.SHA256]::Create().ComputeHash($file) }
+        finally { $file.Dispose() }
+        $got = [BitConverter]::ToString($hash).Replace('-', '').ToLowerInvariant()
         if ($got -ne $sum) {
             throw "$from is not the one the server announced (SHA-256 $got, not $sum)"
         }
@@ -71,7 +76,9 @@
         Get-ChildItem -LiteralPath $dir -Filter '.runix.*.old' -Force |
             Remove-Item -Force -ErrorAction SilentlyContinue
         if (Test-Path -LiteralPath $runix) {
-            # Who opens it opens the new one: the account of the service.
+            # Who opens it opens the new one: the account of the service. By its path: the
+            # module of this PowerShell, not that of another.
+            Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Security"
             Get-Acl -LiteralPath $runix | Set-Acl -LiteralPath $new -ErrorAction SilentlyContinue
             Move-Item -LiteralPath $runix -Destination $old
         }

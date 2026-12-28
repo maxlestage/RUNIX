@@ -45,7 +45,18 @@ fn powershell(script: &str) -> Command {
         "-Command",
         script,
     ]);
-    command.env_remove("RUNIX_TOKEN");
+    // With its own modules, whatever started the test.
+    command.env_remove("RUNIX_TOKEN").env_remove("PSModulePath");
+    command
+}
+
+/// The same, as started from a PowerShell 7: it is told of the modules of that one.
+fn from_powershell_7(script: &str) -> Command {
+    let folder = std::env::var("ProgramFiles").unwrap() + "\\PowerShell\\7\\Modules";
+    let system = std::env::var("SystemRoot").unwrap();
+    let own = format!("{system}\\System32\\WindowsPowerShell\\v1.0\\Modules");
+    let mut command = powershell(script);
+    command.env("PSModulePath", format!("{folder};{own}"));
     command
 }
 
@@ -169,7 +180,7 @@ fn a_windows_machine_is_an_agent_in_one_command_then_a_server() {
 
     // The command alone, for whoever has no token: the very program of the server.
     let script = format!("irm {server}/install.ps1 | iex");
-    let text = passes(powershell(&script).env("RUNIX_INSTALL_DIR", &bin));
+    let text = passes(from_powershell_7(&script).env("RUNIX_INSTALL_DIR", &bin));
     assert!(text.contains("is not in the PATH"), "{text}");
     assert!(
         text.contains(&format!("agent install --server {server} --start")),
@@ -315,7 +326,7 @@ fn a_windows_machine_is_an_agent_in_one_command_then_a_server() {
     assert_eq!(agent(&server, true).id, first.id);
 
     // Put there again while it runs, as after an upgrade of the server.
-    passes(powershell(&script).env("RUNIX_INSTALL_DIR", &bin));
+    passes(from_powershell_7(&script).env("RUNIX_INSTALL_DIR", &bin));
     assert!(same());
 
     // Stopped, all of it, then started.
