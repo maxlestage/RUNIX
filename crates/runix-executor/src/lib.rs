@@ -445,7 +445,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
         private: options.private.clone(),
         cloned: false,
         most: Most::default(),
-        runtime: None,
+        apart: docker::Apart::default(),
         unlimited: false,
     });
 
@@ -791,9 +791,9 @@ pub struct Single {
     pub cloned: bool,
     /// The most the owner of its machine gives a job, and each of its services.
     pub most: Most,
-    /// The runtime of its containers, when the owner of the machine chose one
-    /// ([`docker::runtime`]): one that keeps them further apart from it than Docker does.
-    pub runtime: Option<String>,
+    /// How its containers are kept further apart from the machine than Docker does, when
+    /// its owner chose so.
+    pub apart: docker::Apart,
 }
 
 /// `job`, given no more than `most`: what it does not limit itself is limited to it.
@@ -861,7 +861,7 @@ pub fn run_one(job: &PlannedJob, single: &Single) -> JobResult {
         private: single.private.clone(),
         cloned: single.cloned,
         most,
-        runtime: single.runtime.clone(),
+        apart: single.apart.clone(),
         unlimited: job.resources.is_none(),
     };
     let result = run_job(&held, &context);
@@ -897,8 +897,8 @@ struct RunContext {
     cloned: bool,
     /// What each of its services gets at most.
     most: Most,
-    /// The runtime of its containers.
-    runtime: Option<String>,
+    /// How its containers are kept apart from the machine.
+    apart: docker::Apart,
     /// Its job sets no `resources` itself: those it has are what the owner of its machine
     /// gives it at most.
     unlimited: bool,
@@ -1706,7 +1706,7 @@ fn run_attempt(
             job.container.is_some(),
             &context.most,
             &volumes,
-            context.runtime.as_deref(),
+            &context.apart,
             deadline,
             output,
         ) {
@@ -1729,7 +1729,7 @@ fn run_attempt(
                 running_services.as_ref(),
                 &volumes.options(&job.volumes),
                 &context.internal,
-                context.runtime.as_deref(),
+                &context.apart,
                 deadline,
                 output,
             ) {

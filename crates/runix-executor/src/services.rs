@@ -80,13 +80,14 @@ impl Services {
     /// Starts them, and waits until each one is ready. `prefix` names their containers
     /// and their network; `in_container` says whether the steps run in a container
     /// (which then joins their network).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start(
         services: &[PlannedService],
         prefix: &str,
         in_container: bool,
         most: &Most,
         volumes: &docker::Shared,
-        runtime: Option<&str>,
+        apart: &docker::Apart,
         deadline: Option<Instant>,
         output: &Output,
     ) -> Result<Services, String> {
@@ -112,7 +113,7 @@ impl Services {
                 in_container,
                 most,
                 volumes,
-                runtime,
+                apart,
                 deadline,
                 output,
             )?;
@@ -131,7 +132,7 @@ impl Services {
         in_container: bool,
         most: &Most,
         volumes: &docker::Shared,
-        runtime: Option<&str>,
+        apart: &docker::Apart,
         deadline: Option<Instant>,
         output: &Output,
     ) -> Result<(), String> {
@@ -140,7 +141,7 @@ impl Services {
         let mut run = docker();
         run.args(["run", "--detach", "--name", &name])
             .args(["--label", "runix=service"])
-            .args(docker::held(docker::SERVICE_PIDS_LIMIT, runtime))
+            .args(docker::held(docker::SERVICE_PIDS_LIMIT, apart))
             .args(docker::given(most.cpus, most.memory))
             .args(crate::leftovers::labels())
             .args(["--network", &self.network])
@@ -169,7 +170,7 @@ impl Services {
             ));
         }
         self.containers.push(name.clone());
-        if runtime.is_some_and(docker::names_itself) {
+        if (apart.runtime.as_deref()).is_some_and(docker::names_itself) {
             let address = docker::address(&name, &self.network)
                 .map_err(|e| format!("service {}: {e}", service.name))?;
             self.hosts.push((service.name.clone(), address));

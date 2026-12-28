@@ -559,7 +559,7 @@ fn an_image_that_never_comes_ends_with_the_job() {
         run: 1,
         pipeline: "never".into(),
         variables: Vec::new(),
-        runtime: None,
+        apart: Default::default(),
         project: dir.clone(),
         dir,
         keep: false,
@@ -593,6 +593,15 @@ fn an_image_that_never_comes_ends_with_the_job() {
 
 /// A job of that workflow, on a machine whose owner chose `runtime` for its containers.
 fn go_by(name: &str, runtime: &str, workflow: &str) -> (Status, Vec<String>) {
+    let apart = docker::Apart {
+        runtime: Some(runtime.into()),
+        ..Default::default()
+    };
+    go_apart(name, apart, workflow)
+}
+
+/// The same, on a machine whose owner keeps its containers further apart from it.
+fn go_apart(name: &str, apart: docker::Apart, workflow: &str) -> (Status, Vec<String>) {
     let dir = project(name);
     std::fs::write(dir.join("given.txt"), "from the project\n").unwrap();
     let lines = Arc::new(Mutex::new(Vec::new()));
@@ -601,7 +610,7 @@ fn go_by(name: &str, runtime: &str, workflow: &str) -> (Status, Vec<String>) {
         run: 1,
         pipeline: name.into(),
         variables: Vec::new(),
-        runtime: Some(runtime.into()),
+        apart,
         project: dir.clone(),
         dir,
         keep: false,
@@ -678,6 +687,61 @@ fn the_containers_of_a_job_have_the_runtime_of_the_machine() {
         );
         assert!(lines.iter().any(|l| l.contains(why)), "{lines:#?}");
         assert!(!lines.iter().any(|l| l == "ran"), "{lines:#?}");
+    }
+}
+
+/// The containers of a job, and its services, are held by the profile of AppArmor the owner
+/// of the machine chose, or do not start.
+#[test]
+fn the_containers_of_a_job_are_held_by_the_profile_of_the_machine() {
+    if !docker_runs() {
+        return;
+    }
+    for wrong in ["", "-x", "a b", "a,b", "unconfined"] {
+        assert!(docker::apparmor(wrong).is_err(), "{wrong}");
+    }
+    if let Err(why) = docker::apparmor("docker-default") {
+        assert!(why.contains("this Docker has no AppArmor"), "{why}");
+        eprintln!("skipped: {why}");
+        return;
+    }
+    let by = |profile: &str| docker::Apart {
+        apparmor: Some(profile.into()),
+        ..Default::default()
+    };
+    let workflow = format!(
+        "jobs:\n  a:\n    runner: linux\n    container: {IMAGE}\n    services: {{ idle: {{ image: '{IMAGE}' }} }}\n    steps: [{{ run: cat /proc/self/attr/current }}]\n"
+    );
+    let boxed = workflow.replace(
+        &format!("    services: {{ idle: {{ image: '{IMAGE}' }} }}\n"),
+        "",
+    );
+    let (status, lines) = go_apart("apparmor", by("docker-default"), &boxed);
+    let said = lines.join("\n");
+    assert_eq!(status, Status::Passed, "{said}");
+    assert!(
+        said.contains("under the AppArmor profile docker-default"),
+        "{said}"
+    );
+    assert!(said.contains("docker-default (enforce)"), "{said}");
+    // One the kernel does not have: nothing runs, rather than under another.
+    for (name, workflow, why) in [
+        (
+            "apparmor-box",
+            &boxed,
+            "cannot start a container of alpine:3",
+        ),
+        (
+            "apparmor-service",
+            &workflow,
+            "service idle: cannot start alpine:3",
+        ),
+    ] {
+        let (status, lines) = go_apart(name, by("runix-nothing-such"), workflow);
+        let said = lines.join("\n");
+        assert!(matches!(status, Status::Failed { .. }), "{said}");
+        assert!(said.contains(why), "{said}");
+        assert!(!said.contains("(enforce)"), "{said}");
     }
 }
 

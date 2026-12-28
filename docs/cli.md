@@ -291,6 +291,7 @@ runix agent run --server http://ci.example.org:7878 --projects 'acme/mobile/*'
 runix agent run --server http://ci.example.org:7878 --tags gpu,eu-west
 runix agent run --server http://ci.example.org:7878 --isolate
 runix agent run --server http://ci.example.org:7878 --container-runtime runsc --tags strong
+runix agent run --server http://ci.example.org:7878 --container-apparmor ci-jobs
 runix agent run --server http://ci.example.org:7878 --capacity 4 --job-cpus 2 --job-memory 4GB --job-disk 20GB
 runix agent register --server http://ci.example.org:7878 --job-memory 4GB --work /var/lib/runix-agent
 runix agent run --server http://ci.example.org:7878 --work /var/lib/runix-agent

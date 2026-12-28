@@ -778,12 +778,12 @@ fn a_restricted_network_names_the_hosts_it_may_reach() {
     assert_eq!(hosts.deny, ["gist.github.com"]);
 
     let found = problems(
-        "jobs:\n  a:\n    runner: linux\n    resources:\n      network: full\n      hosts:\n        allow: [\"https://github.com\", \"github.com:443\", \"*.10.0.0.7\"]\n    steps:\n      - run: \"true\"\n",
+        "jobs:\n  a:\n    runner: linux\n    resources:\n      network: full\n      hosts:\n        allow: [\"https://github.com\", \"github.com:https\", \"*.10.0.0.7\"]\n    steps:\n      - run: \"true\"\n",
     );
     for text in [
         "job `a`: resources: hosts: only with `network: restricted`",
         "job `a`: resources: hosts: `https://github.com` is not a host",
-        "job `a`: resources: hosts: `github.com:443` is not a host",
+        "job `a`: resources: hosts: `github.com:https`: a port is a number",
         "job `a`: resources: hosts: `*.10.0.0.7`: an address has no hosts under it",
     ] {
         assert!(

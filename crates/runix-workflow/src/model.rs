@@ -382,7 +382,10 @@ pub struct RunnerSpec {
 
 /// `container: rust:1`, or `container: { image: rust:1 }`.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    expecting = "container: takes an image (rust:1), or { image: rust:1, volumes: { data: /srv/data } }"
+)]
 pub enum Container {
     Image(String),
     Spec(ContainerSpec),
@@ -682,7 +685,8 @@ impl Hosts {
     pub fn valid(pattern: &str) -> Result<(), String> {
         let bare = pattern.parse::<std::net::Ipv6Addr>().is_ok();
         let named = match pattern.rsplit_once(':') {
-            Some((named, port)) if !bare => {
+            // The address of a page is told as such, not as a wrong port.
+            Some((named, port)) if !bare && !pattern.contains('/') => {
                 if !matches!(port.parse::<u16>(), Ok(1..)) || port.starts_with('+') {
                     return Err(format!(
                         "`{pattern}`: a port is a number from 1 to 65535 (`github.com:443`), and an address of IPv6 is in brackets before it (`[2001:db8::7]:443`)"

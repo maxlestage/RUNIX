@@ -2661,6 +2661,11 @@ pub(crate) enum AgentCommand {
         /// agent does not start where Docker does not have it.
         #[arg(long)]
         container_runtime: Option<String>,
+        /// Hold the containers of its jobs, services included, by this profile of AppArmor
+        /// rather than that of Docker (Linux): one the owner of the machine wrote and
+        /// loaded there. The agent does not start where Docker has no AppArmor.
+        #[arg(long, value_name = "PROFILE")]
+        container_apparmor: Option<String>,
         /// Ephemeral: registered with the token, it takes one job, runs it in a folder
         /// of its own, reports it, removes that folder and leaves the server, which
         /// refuses its secret from then on. No identity is kept.
@@ -2757,6 +2762,11 @@ pub(crate) enum AgentCommand {
         /// agent does not start where Docker does not have it.
         #[arg(long)]
         container_runtime: Option<String>,
+        /// Hold the containers of its jobs, services included, by this profile of AppArmor
+        /// rather than that of Docker (Linux): one the owner of the machine wrote and
+        /// loaded there. The agent does not start where Docker has no AppArmor.
+        #[arg(long, value_name = "PROFILE")]
+        container_apparmor: Option<String>,
         /// A service of the system (Linux, as root) rather than of the user.
         #[arg(long)]
         system: bool,
@@ -5635,6 +5645,7 @@ fn main() -> ExitCode {
                     most,
                     isolate,
                     container_runtime,
+                    container_apparmor,
                     system,
                     start,
                 },
@@ -5652,6 +5663,7 @@ fn main() -> ExitCode {
                 most,
                 isolate,
                 container_runtime,
+                container_apparmor,
                 system,
                 start,
             },
@@ -5681,6 +5693,7 @@ fn main() -> ExitCode {
                     most,
                     isolate,
                     container_runtime,
+                    container_apparmor,
                     ephemeral,
                 },
         } => remote::agent_run(
@@ -5697,6 +5710,7 @@ fn main() -> ExitCode {
                 most,
                 isolate,
                 container_runtime,
+                container_apparmor,
                 ephemeral,
             },
             &paint,
@@ -5728,6 +5742,7 @@ fn main() -> ExitCode {
                 most,
                 isolate: false,
                 container_runtime: None,
+                container_apparmor: None,
                 ephemeral: false,
             },
             &paint,

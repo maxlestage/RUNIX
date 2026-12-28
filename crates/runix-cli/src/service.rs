@@ -109,6 +109,7 @@ pub struct Install {
     /// Its jobs are kept apart from the machine.
     pub isolate: bool,
     pub container_runtime: Option<String>,
+    pub container_apparmor: Option<String>,
     /// A unit of the system (Linux, as root) rather than of the user.
     pub system: bool,
     /// Started now (and at every start of the machine, or session).
@@ -244,6 +245,9 @@ fn arguments(install: &Install, exe: &Path) -> Vec<String> {
     }
     if let Some(runtime) = &install.container_runtime {
         out.extend(["--container-runtime".into(), runtime.clone()]);
+    }
+    if let Some(profile) = &install.container_apparmor {
+        out.extend(["--container-apparmor".into(), profile.clone()]);
     }
     out
 }
@@ -724,6 +728,7 @@ fn enrol(
             tags: install.tags.clone(),
             isolate: install.isolate,
             container_runtime: install.container_runtime.clone(),
+            container_apparmor: install.container_apparmor.clone(),
             most: install.most.clone(),
             ephemeral: false,
         },
@@ -756,6 +761,11 @@ pub fn install(mut install: Install, paint: &Paint) -> ExitCode {
         && let Err(e) = runix_executor::docker::runtime(name)
     {
         return fail(format!("--container-runtime: {e}"));
+    }
+    if let Some(name) = &install.container_apparmor
+        && let Err(e) = runix_executor::docker::apparmor(name)
+    {
+        return fail(format!("--container-apparmor: {e}"));
     }
     if !(install.server.starts_with("http://") || install.server.starts_with("https://")) {
         return fail(format!(
@@ -1085,6 +1095,7 @@ mod tests {
             },
             isolate: true,
             container_runtime: Some("runsc".into()),
+            container_apparmor: Some("ci-jobs".into()),
             system: false,
             start: false,
         }
@@ -1102,7 +1113,7 @@ mod tests {
         assert!(text.contains(
             "ExecStart=\"/usr/local/bin/runix\" \"agent\" \"run\" \"--server\" \"https://ci.example.org\" \
              \"--capacity\" \"2\" \"--name\" \"mac mini \\\"2\\\"\" \"--work\" \"/var/runix 100%%\" \"--keep\" \
-             \"--organisations\" \"acme,other\" \"--projects\" \"third/app\" \"--tags\" \"gpu\" \"--job-memory\" \"4GB\" \"--isolate\" \"--container-runtime\" \"runsc\"\n"
+             \"--organisations\" \"acme,other\" \"--projects\" \"third/app\" \"--tags\" \"gpu\" \"--job-memory\" \"4GB\" \"--isolate\" \"--container-runtime\" \"runsc\" \"--container-apparmor\" \"ci-jobs\"\n"
         ), "{text}");
         assert!(text.contains("EnvironmentFile=/home/me/.config/runix/agent.env\n"));
         assert!(text.contains("WantedBy=default.target\n"));

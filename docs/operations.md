@@ -916,6 +916,24 @@ of your Docker: the resolver Docker gives the containers of a network does not a
 kernel that is not that of the machine, and it is on seeing this option that RUNIX names the
 services to the job itself and gives it the resolvers of the machine.
 
+### A profile of AppArmor for its containers
+
+Where the kernel of a Linux machine has [AppArmor](https://apparmor.net/) (Ubuntu, Debian),
+Docker holds each container by its profile `docker-default`. With `--container-apparmor
+PROFILE` (of `agent run` and `agent install`), the containers of the jobs of this agent,
+services included, are held by yours instead, written for what your jobs do:
+
+```sh
+sudo apparmor_parser --replace /etc/apparmor.d/ci-jobs
+runix agent run --server https://ci.example.org --container-apparmor ci-jobs
+```
+
+The agent says why and does not start where its Docker has no AppArmor, and `unconfined` is
+refused. Which profiles are loaded, only root may read: a job whose profile is not there
+fails, with what Docker says of it, rather than run under another. The log of the job names
+it: `container … started from alpine:3 under the AppArmor profile ci-jobs`. This is about
+containers; a job on the machine itself is kept apart from it by `--isolate`.
+
 ### A machine in one command
 
 A new machine needs neither Rust nor a copy of `runix`: its server gives it. On any

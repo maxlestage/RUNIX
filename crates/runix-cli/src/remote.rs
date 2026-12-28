@@ -692,6 +692,7 @@ pub struct AgentRun {
     /// Its jobs are kept apart from the machine.
     pub isolate: bool,
     pub container_runtime: Option<String>,
+    pub container_apparmor: Option<String>,
     /// The most a job gets.
     pub most: crate::JobMost,
     /// One job, then it leaves.
@@ -825,6 +826,12 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
         eprintln!("{} --container-runtime: {why}", paint.err("✗"));
         return ExitCode::FAILURE;
     }
+    if let Some(name) = &options.container_apparmor
+        && let Err(why) = runix_executor::docker::apparmor(name)
+    {
+        eprintln!("{} --container-apparmor: {why}", paint.err("✗"));
+        return ExitCode::FAILURE;
+    }
     let mut profile = runix_runner_agent::detect(&work);
     profile.tags = match runix_runner_agent::tags(&options.tags) {
         Ok(tags) => tags,
@@ -934,10 +941,18 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
     if let Some(name) = &options.container_runtime {
         say(&format!("the containers of its jobs are run by {name}"));
     }
+    if let Some(name) = &options.container_apparmor {
+        say(&format!(
+            "the containers of its jobs are held by the AppArmor profile {name}"
+        ));
+    }
     let play = runix_runner::real(
         options.isolate.then_some(besides),
         profile.most,
-        options.container_runtime,
+        runix_executor::docker::Apart {
+            runtime: options.container_runtime,
+            apparmor: options.container_apparmor,
+        },
     );
     let served = if options.ephemeral {
         runix_runner::serve_once_with(&config, &profile, &stop, &say, play)

@@ -121,6 +121,27 @@ fn an_agent_runs_the_containers_of_its_jobs_by_the_runtime_it_was_given() {
         "{why}"
     );
 
+    // Nor under a profile of AppArmor where there is none, nor under one that holds nothing.
+    let there = runix_executor::docker::apparmor("docker-default").is_ok();
+    for (profile, why) in [
+        ("unconfined", "`unconfined` is no profile"),
+        ("docker-default", "this Docker has no AppArmor"),
+    ] {
+        if there && profile != "unconfined" {
+            continue;
+        }
+        let refused = agent("runc")
+            .args(["--container-apparmor", profile])
+            .output()
+            .unwrap();
+        assert!(!refused.status.success(), "{refused:?}");
+        let said = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            said.contains("--container-apparmor: ") && said.contains(why),
+            "{said}"
+        );
+    }
+
     let said = done(&mut agent("io.containerd.runc.v2"));
     assert!(
         said.contains("the containers of its jobs are run by io.containerd.runc.v2"),

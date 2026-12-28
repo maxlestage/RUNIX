@@ -1230,7 +1230,7 @@ mod services {
             ("github.com:+80", "a port is"),
             ("github.com:65536", "a port is"),
             ("github.com:https", "a port is"),
-            ("https://github.com", "a port is"),
+            ("https://github.com", "is not a host"),
             (":443", "is not a host"),
             ("a:b:443", "is not a host"),
             ("2001:db8::zz:443", "is not a host"),
@@ -1280,7 +1280,7 @@ mod services {
             ("{ a: /proc/x }", "`/proc` is not the place of a volume"),
             ("{ a: /workspace }", "`/workspace` is not the place"),
             ("{ a: /x, b: /x }", "`/x` is already that of `a`"),
-            ("{ a: [x] }", "a volume takes its path"),
+            ("{ a: { at: /x } }", "container: takes an image"),
         ] {
             let e = of(volumes).unwrap_err().to_string();
             assert!(e.contains(why), "{volumes}: {e}");

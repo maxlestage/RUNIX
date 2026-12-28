@@ -94,6 +94,42 @@ pub fn runtime(name: &str) -> Result<(), String> {
     }
 }
 
+/// How the containers of jobs are kept further apart than Docker does, as the owner of the
+/// machine chose.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Apart {
+    /// The runtime that runs them ([`runtime`]): the usual one when none.
+    pub runtime: Option<String>,
+    /// The profile of AppArmor that holds them ([`apparmor`]): that of Docker when none.
+    pub apparmor: Option<String>,
+}
+
+/// Whether this Docker can hold the containers of jobs by the profile `name` of AppArmor,
+/// or why not. Whether the kernel has that profile, only root may read: a container says so
+/// when it starts, and does not.
+pub fn apparmor(name: &str) -> Result<(), String> {
+    let known = |c: char| c.is_ascii_alphanumeric() || "._-/".contains(c);
+    if name.is_empty() || name.starts_with('-') || !name.chars().all(known) {
+        return Err(format!("`{name}` is not the name of a profile"));
+    }
+    if name == "unconfined" {
+        return Err("`unconfined` is no profile: it takes that of Docker away".into());
+    }
+    let said = docker()
+        .args(["info", "--format", "{{json .SecurityOptions}}"])
+        .output()
+        .map_err(|e| format!("docker: {e}"))?;
+    if !said.status.success() {
+        return Err(reason(&said));
+    }
+    let options: Vec<String> = serde_json::from_slice(&said.stdout).unwrap_or_default();
+    if (options.iter()).any(|o| o.split(',').any(|part| part == "name=apparmor")) {
+        Ok(())
+    } else {
+        Err("this Docker has no AppArmor (nor has its kernel, or it is not turned on)".into())
+    }
+}
+
 /// What gVisor needs told to share the files of its containers with Docker.
 const SHARES: [&str; 2] = ["--overlay2=none", "--file-access=shared"];
 
@@ -262,11 +298,12 @@ fn resolve_itself(name: &str) -> Result<(), String> {
         .ok_or_else(|| reason(&out))
 }
 
-/// The `docker run` options that hold any container of a job, its services included; with
-/// the runtime the owner of the machine chose.
-pub(crate) fn held(processes: &str, runtime: Option<&str>) -> Vec<String> {
-    let runtime = runtime.map(|name| format!("--runtime={name}"));
-    let mut args = Vec::from_iter(runtime);
+/// The `docker run` options that hold any container of a job, its services included; as the
+/// owner of the machine chose.
+pub(crate) fn held(processes: &str, apart: &Apart) -> Vec<String> {
+    let runtime = (apart.runtime.iter()).map(|name| format!("--runtime={name}"));
+    let profile = (apart.apparmor.iter()).map(|name| format!("--security-opt=apparmor={name}"));
+    let mut args = Vec::from_iter(runtime.chain(profile));
     args.extend([
         "--pids-limit".to_owned(),
         processes.to_owned(),
@@ -987,10 +1024,11 @@ impl Container {
         services: Option<&crate::services::Services>,
         volumes: &[String],
         internal: &[String],
-        runtime: Option<&str>,
+        apart: &Apart,
         deadline: Option<Instant>,
         output: &Output,
     ) -> Result<Container, String> {
+        let runtime = apart.runtime.as_deref();
         pull(image, arch, deadline, output)?;
         let (args, notes) = limits(resources);
         for note in notes {
@@ -1024,7 +1062,7 @@ impl Container {
         // the disk of the machine (its steps are heard through `docker exec`).
         run.args(["--detach", "--name", name, "--label", "runix=job"])
             .args(["--log-driver", "none"])
-            .args(held(PIDS_LIMIT, runtime))
+            .args(held(PIDS_LIMIT, apart))
             .args(crate::leftovers::labels())
             .args(["--workdir", WORKSPACE])
             .args(arch.map(|a| format!("--platform=linux/{}", architecture(a))))
@@ -1042,8 +1080,11 @@ impl Container {
         output.line(
             Stream::Runix,
             &format!(
-                "container {name} started from {image}{}{}",
+                "container {name} started from {image}{}{}{}",
                 runtime.map_or(String::new(), |r| format!(" by {r}")),
+                (apart.apparmor.as_deref()).map_or(String::new(), |p| format!(
+                    " under the AppArmor profile {p}"
+                )),
                 if args.is_empty() {
                     String::new()
                 } else {
@@ -1477,7 +1518,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("--network none"), "{text}");
-        let text = held(PIDS_LIMIT, None).join(" ");
+        let text = held(PIDS_LIMIT, &Apart::default()).join(" ");
         assert!(text.starts_with("--pids-limit 1024 --security-opt no-new-privileges"));
         assert!(text.contains("--cap-drop ALL --cap-add CHOWN"), "{text}");
         assert!(!text.contains("NET_RAW"), "{text}");
