@@ -944,6 +944,192 @@ fn a_pipeline_is_started_with_its_parameters() {
     assert_eq!(pipelines(&server), made + 1);
 }
 
+/// The page of the interface that starts one: where, then a field for each parameter.
+#[test]
+fn a_pipeline_is_started_from_the_interface() {
+    let server = start(Some(SECRET));
+    let repo = Repo::new("start-page");
+    let workflow = |trigger: &str| {
+        format!(
+            "parameters:\n  target: {{ options: [staging, production], default: staging }}\n  dry_run: true\n  count: 3\n  note: draft\n  version: {{ description: The <version> to publish }}\npipeline:\n  name: ship\n  trigger: {{ {trigger} }}\n  jobs:\n    ship:\n      runner: linux\n      steps: [{{ run: 'true' }}]\n"
+        )
+    };
+    repo.commit(&[(".runix/pipeline.yml", &workflow("manual: true"))]);
+    let head = repo.commit(&[("README.md", "later\n")]);
+    repo.git(&["branch", "closed"]);
+    repo.git(&["checkout", "--quiet", "closed"]);
+    repo.commit(&[(".runix/pipeline.yml", &workflow("manual: false"))]);
+    repo.git(&["checkout", "--quiet", "main"]);
+
+    let still: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .build()
+        .into();
+    let token = |name: &str, role: &str, projects: &[&str]| -> String {
+        let mut made = http()
+            .post(format!("{server}{}", protocol::TOKENS))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_json(serde_json::json!({ "name": name, "role": role, "projects": projects }))
+            .unwrap();
+        let text = made.body_mut().read_to_string().unwrap();
+        let said: serde_json::Value = serde_json::from_str(&text).unwrap();
+        said["token"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{text}"))
+            .to_owned()
+    };
+    let session = |token: &str| -> String {
+        let signed = still
+            .post(format!("{server}/login"))
+            .send_form([("token", token)])
+            .unwrap();
+        let cookie = signed
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        cookie.split(';').next().unwrap().to_owned()
+    };
+    // The code, where it leads, and the page.
+    let read = |mut r: ureq::http::Response<ureq::Body>| {
+        let to = r
+            .headers()
+            .get("location")
+            .map(|v| v.to_str().unwrap().to_owned());
+        let text = r.body_mut().read_to_string().unwrap();
+        (r.status().as_u16(), to.unwrap_or_default(), text)
+    };
+    let get = |cookie: &str, query: &[(&str, &str)]| {
+        let asked = still
+            .get(format!("{server}/start"))
+            .header("Cookie", cookie);
+        read(asked.query_pairs(query.iter().copied()).call().unwrap())
+    };
+    let send = |cookie: &str, fields: &[(&str, &str)]| {
+        let asked = still
+            .post(format!("{server}/start"))
+            .header("Cookie", cookie);
+        read(asked.send_form(fields.iter().copied()).unwrap())
+    };
+    let path = repo.path().display().to_string();
+
+    // Nobody without a session, nor who may only read.
+    assert_eq!(get("", &[]).1, "/login");
+    assert_eq!(send("", &[("repository", &path)]).1, "/login");
+    let reader = session(&token("reader", "viewer", &[]));
+    let (code, _, page) = get(&reader, &[("repository", &path)]);
+    assert_eq!(code, 403, "{page}");
+    assert!(
+        page.contains("reader (viewer) may not start a pipeline"),
+        "{page}"
+    );
+    assert_eq!(send(&reader, &[("repository", &path)]).0, 403);
+
+    let owner = session(TOKEN);
+    let (code, _, page) = get(&owner, &[]);
+    assert_eq!(code, 200);
+    assert!(page.contains("name=\"repository\""), "{page}");
+    // A field for each: a choice, yes or no, a number, a text, and one that is needed.
+    let (code, _, page) = get(&owner, &[("repository", &path)]);
+    assert_eq!(code, 200, "{page}");
+    for field in [
+        "<select id=\"p-target\" name=\"parameter.target\"><option selected>staging</option><option>production</option></select>",
+        "<select id=\"p-dry_run\" name=\"parameter.dry_run\"><option selected>true</option><option>false</option></select>",
+        "name=\"parameter.count\" type=\"number\" step=\"any\" value=\"3\">",
+        "name=\"parameter.note\" type=\"text\" value=\"draft\">",
+        "version · The &lt;version&gt; to publish</label>",
+        "name=\"parameter.version\" type=\"text\" value=\"\" required>",
+    ] {
+        assert!(page.contains(field), "{field}: {page}");
+    }
+    // What is wrong is said on the page, with what was written; nothing starts.
+    for (query, why) in [
+        (("ref", "gone"), "no branch and no tag gone in "),
+        (("ref", "closed"), "the trigger has no `manual: true`"),
+        (("ref", "--upload-pack=x"), "no branch and no tag "),
+    ] {
+        let (code, _, page) = get(&owner, &[("repository", &path), query]);
+        assert_eq!(code, 422, "{page}");
+        assert!(page.contains(why), "{page}");
+        assert!(page.contains(&format!("value=\"{}\"", query.1)), "{page}");
+    }
+    let fields = |version, target| {
+        [
+            ("repository", path.as_str()),
+            ("ref", "main"),
+            ("parameter.target", target),
+            ("parameter.dry_run", "false"),
+            ("parameter.count", ""),
+            ("parameter.note", ""),
+            ("parameter.version", version),
+        ]
+    };
+    for (version, target, why) in [
+        (
+            "",
+            "production",
+            "parameter `version` (The &lt;version&gt; to publish) has no value",
+        ),
+        (
+            "7\"7",
+            "moon",
+            "it is one of staging, production, not `moon`",
+        ),
+    ] {
+        let (code, _, page) = send(&owner, &fields(version, target));
+        assert_eq!(code, 422, "{page}");
+        assert!(page.contains(why), "{page}");
+        let kept = format!("value=\"{}\" required>", version.replace('"', "&quot;"));
+        assert!(page.contains(&kept), "{page}");
+        assert!(page.contains("<option selected>false</option>"), "{page}");
+    }
+    assert_eq!(pipelines(&server), 0);
+
+    let (code, to, page) = send(&owner, &fields("1.2", "production"));
+    assert_eq!((code, to.as_str()), (303, "/pipelines/1"), "{page}");
+    let v = view(&server, 1);
+    assert_eq!(v.source.revision, head);
+    let given: Vec<_> = v
+        .parameters
+        .iter()
+        .map(|(n, v)| (n.as_str(), v.as_str()))
+        .collect();
+    // A text left empty is empty; a number is its default.
+    assert_eq!(
+        given,
+        [
+            ("count", "3"),
+            ("dry_run", "false"),
+            ("note", ""),
+            ("target", "production"),
+            ("version", "1.2")
+        ]
+    );
+
+    // Someone of one project: there, and nowhere else.
+    let project = runix_auth::project_of(&path);
+    let theirs = token("one", "developer", &[&project]);
+    let other = token("other", "developer", &["acme/app"]);
+    let one = session(&theirs);
+    assert_eq!(send(&one, &fields("2", "staging")).1, "/pipelines/2");
+    let (code, _, page) = get(&session(&other), &[("repository", &path)]);
+    assert_eq!(code, 403, "{page}");
+    assert!(page.contains("is not one of them"), "{page}");
+    for (token, code) in [(&theirs, 200), (&other, 403)] {
+        let asked = serde_json::json!({ "repository": path, "parameters": { "version": "3" } });
+        let mut answer = http()
+            .post(format!("{server}{}", protocol::START))
+            .header("Authorization", format!("Bearer {token}"))
+            .send_json(asked)
+            .unwrap();
+        let said = answer.body_mut().read_to_string();
+        assert_eq!(answer.status(), code, "{said:?}");
+    }
+    assert_eq!(pipelines(&server), 3);
+}
+
 /// Sends a webhook with those headers more; the status and the JSON answer.
 fn told(
     server: &str,

@@ -84,6 +84,7 @@ mod teams;
 pub use assistant::{Assistant, LINES as ASSISTANT_LINES};
 mod secrets;
 mod simulate;
+mod startpage;
 mod starts;
 mod structured;
 mod system;
@@ -1990,6 +1991,7 @@ fn routes(server: Server) -> Router {
         .route("/pipelines/{pipeline}", get(ui::pipeline))
         .route("/pipelines/{pipeline}/replay", post(ui::replay))
         .route("/tests", get(ui::tests))
+        .route("/start", get(startpage::form).post(startpage::start))
         .route("/analytics", get(ui::analytics))
         .route(protocol::ADVICE, get(advice::list))
         .route("/advice", get(advice::page))

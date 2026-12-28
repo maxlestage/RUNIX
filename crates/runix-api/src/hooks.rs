@@ -1717,7 +1717,7 @@ pub(crate) async fn start(
 }
 
 /// What a commit holds: its workflow, its packages, and its whole hash.
-type Found = (Whole, Result<runix_monorepo::Graph, String>, String);
+pub(crate) type Found = (Whole, Result<runix_monorepo::Graph, String>, String);
 
 /// A temporary repository for `work`, removed after it.
 pub(crate) fn scratch<T>(work: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
@@ -1732,7 +1732,7 @@ pub(crate) fn scratch<T>(work: impl FnOnce(&Path) -> Result<T, String>) -> Resul
 
 /// The workflow file of the repository at the commit: fetched into a temporary
 /// repository, read, then removed.
-fn workflow_at(
+pub(crate) fn workflow_at(
     source: &Source,
     reference: &str,
     credential: Option<&GitCredential>,

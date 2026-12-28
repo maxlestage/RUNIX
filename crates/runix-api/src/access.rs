@@ -148,6 +148,7 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
         "/api/v1/pipelines/{pipeline}/jobs/{job}/explain" => Run,
         protocol::PIPELINES
         | protocol::START
+        | "/start"
         | "/api/v1/pipelines/{pipeline}/replay"
         | "/api/v1/pipelines/{pipeline}/cancel"
         | "/api/v1/pipelines/{pipeline}/pause"
@@ -372,7 +373,12 @@ async fn beyond(
         // The machines and the groups reserved to its projects, for who manages runners.
         _ if manages(route) => true,
         protocol::AGENTS => who.role.can(Permission::Runners),
-        protocol::PIPELINES | protocol::SECRETS | protocol::PROJECTS | protocol::CACHES => true,
+        protocol::PIPELINES
+        | protocol::START
+        | "/start"
+        | protocol::SECRETS
+        | protocol::PROJECTS
+        | protocol::CACHES => true,
         "/api/v1/secrets/{name}" | "/api/v1/projects/{*name}" => true,
         // The analytics count the pipelines of its projects only.
         // The events of the pipelines of its projects only; their artifacts too.

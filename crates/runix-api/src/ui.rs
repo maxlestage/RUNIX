@@ -103,7 +103,7 @@ form.filters{display:grid;gap:10px;margin:8px 0 0}@media (min-width:720px){form.
 .env{margin:0;display:grid;grid-template-columns:minmax(0,1fr);gap:2px 14px;font-family:var(--mono);font-size:.85rem}.env dt{color:var(--teal);overflow-wrap:anywhere}.env dd{margin:0 0 8px;overflow-wrap:anywhere;white-space:pre-wrap}
 @media(min-width:640px){.env{grid-template-columns:minmax(0,16rem) minmax(0,1fr);gap:6px 14px}.env dd{margin:0}}
 .log .runix{color:var(--teal)}.log .err{color:var(--red)}
-form.login{display:grid;gap:12px;max-width:420px;margin:12vh auto 0}
+form.login{display:grid;gap:12px;max-width:420px;margin:12vh auto 0}form.fields{display:grid;gap:10px;max-width:560px;margin:18px 0}form.fields button{margin-top:8px;justify-self:start}.meta a.start{color:var(--teal)}
 label{color:var(--muted);font-size:.9rem}
 input{width:100%;padding:12px 14px;border:1px solid #27353e;border-radius:12px;background:var(--panel);color:var(--fg);font:inherit}
 button{padding:10px 16px;border:0;border-radius:12px;background:var(--green);color:#02130c;font:inherit;font-weight:600;cursor:pointer}
@@ -1488,6 +1488,11 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
         );
     } else {
         let _ = write!(body, "<p class=\"sub\">{} submitted</p>", ours.len());
+    }
+    if who.role.can(runix_auth::Permission::Run) {
+        body.push_str(
+            "<p class=\"meta\"><a class=\"start\" href=\"/start\">Start a pipeline</a></p>",
+        );
     }
     // The overview: where the pipelines stand, how often they pass and how long they
     // take; for whoever sees everything, the machines, what is wrong and the latest

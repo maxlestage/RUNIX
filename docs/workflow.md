@@ -68,8 +68,8 @@ branch does (or those whose `push:` takes that branch), whatever the paths it ch
 its message say: the queue waits for their checks. Their event is `merge_group` (`if:
 event != "merge_group"` for a job that has nothing to do there).
 
-`manual: true` lets somebody start it at a branch or a tag (`runix pipeline start`, or
-`POST /api/v1/pipelines/start`), `webhook: true` another system, with the secret of the
+`manual: true` lets somebody start it at a branch or a tag (`runix pipeline start`, the
+page "Start a pipeline", or `POST /api/v1/pipelines/start`), `webhook: true` another system, with the secret of the
 webhooks (see [operations](operations.md)): both with the values of its
 [parameters](#parameters), and the events `manual` and `webhook`. A workflow without
 `trigger:` is started by hand too, not by another system.
@@ -657,7 +657,9 @@ runix pipeline start --repository https://git.example.org/acme/app.git --ref mai
 ```
 
 `runix pipeline start` runs the workflow the repository has at a branch or a tag (its
-default branch otherwise), on a server; `runix pipeline submit` and `simulate` take
+default branch otherwise), on a server; "Start a pipeline", in its web interface, does the
+same with a field for each parameter (a list when its values are known) and says there what
+is wrong with one. `runix pipeline submit` and `simulate` take
 `--parameter` too. A value has at most 4096 bytes, and no line break. A retry and a replay
 have the same values. They are not secrets: the page of the pipeline shows them, and the
 [provenance](provenance.md) of what it built holds them; a secret goes in `secrets:`.

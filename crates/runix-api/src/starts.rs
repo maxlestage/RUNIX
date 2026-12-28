@@ -13,7 +13,8 @@ use runix_runner::credentials::GitCredential;
 use runix_runner::protocol::{Source, Start, Submitted};
 use runix_workflow::{Context, GitEvent};
 
-use crate::hooks::{fetch_within, hash};
+use crate::hooks::{WORKFLOW, fetch_within, hash, workflow_at};
+use crate::includes::Reader;
 use crate::{Origin, Shared, access, idempotency, refuse};
 
 /// How long Git may take to name the branches and the tags.
@@ -102,6 +103,29 @@ pub(crate) async fn of(
         },
     )
     .await
+}
+
+/// The workflow a repository has at a branch or a tag, its own files included.
+pub(crate) async fn workflow(
+    server: &Shared,
+    repository: &str,
+    reference: Option<&str>,
+) -> Result<runix_workflow::Workflow, String> {
+    let credential = crate::hooks::credential_for(server, repository);
+    let reader = Reader::new(server, false);
+    let (repository, reference) = (repository.to_owned(), reference.map(str::to_owned));
+    let read = move || {
+        let (revision, reference) = place(&repository, reference.as_deref(), credential.as_ref())?;
+        let source = Source {
+            repository,
+            revision,
+        };
+        let (text, _, _) = workflow_at(&source, &reference, credential.as_ref(), &reader)
+            .map_err(|e| format!("cannot read {WORKFLOW} at {reference}: {e}"))?;
+        let text = text.map_err(|problems| problems.join("\n"))?;
+        runix_workflow::parse(&text).map_err(|e| e.problems().join("\n"))
+    };
+    (tokio::task::spawn_blocking(read).await).unwrap_or_else(|e| Err(e.to_string()))
 }
 
 /// The commit of a branch or of a tag, and its whole name: a tag first, as Git reads it;

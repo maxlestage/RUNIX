@@ -210,7 +210,9 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   a commit once more, replay its pipeline (`runix pipeline replay`). The merge queue of
   GitHub needs its `push` events and nothing else: see [workflows](workflow.md). For
   `release: true`, tick the releases among the events the forge tells (`Releases`, the
-  *Releases events* of GitLab; Bitbucket has none).
+  *Releases events* of GitLab; Bitbucket has none): one published while the server was
+  stopped, that the forge does not deliver again, starts nothing; start it by hand, at its
+  tag (`manual: true`).
 - **Another system starts a pipeline** (`webhook: true` in the trigger of its workflow):
   the same address and the same secret, with `X-Runix-Event: start` and a JSON body: the
   repository, the branch or the tag (`ref`; the default branch otherwise) and the values
