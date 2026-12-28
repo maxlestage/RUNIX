@@ -23,7 +23,7 @@ mod process;
 pub mod rule;
 
 /// How a command of the agent itself is run.
-pub use process::{End, run_quietly, run_read};
+pub use process::{End, on_path, run_quietly, run_read};
 /// What the shell of a job run to be debugged reads (see [`Single::input`]).
 pub use process::{Input, Shell};
 /// Removes a folder a job may have made read-only in part.

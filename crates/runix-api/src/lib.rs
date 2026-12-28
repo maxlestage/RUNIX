@@ -4000,6 +4000,7 @@ async fn hand_out(
                         secrets: given,
                         peers,
                         git,
+                        fork: pipeline.fork,
                         cache: shared,
                         folders_key: planned
                             .folders

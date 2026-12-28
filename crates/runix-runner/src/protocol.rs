@@ -556,6 +556,10 @@ pub struct Assignment {
     /// What opens its repository, when it is private: for its clone only.
     #[serde(default)]
     pub git: Option<crate::credentials::GitCredential>,
+    /// Of a pull request from a fork: its submodules come from the host of its
+    /// repository alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fork: bool,
     /// The shared cache: the last result of this job recorded on a machine of this
     /// system and architecture, which it reuses when its steps and inputs are the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1475,6 +1475,25 @@ agents, as Git always does. `runix server install -- --git-credentials
 /etc/runix/git.yml` takes the path from `/`, and keeps the tokens and keys with the
 other secrets of the service.
 
+## Submodules and Git LFS
+
+The jobs of a repository have its submodules, and theirs, each at the commit it names;
+the log of the job says which. One of the same host written over SSH
+(`git@git.example.org:acme/lib.git`) in a repository cloned over HTTPS is asked for over
+HTTPS too, with the credential of the repository when its `url` covers it: no credential
+but that one is ever used for a submodule. One that cannot be fetched fails the job; one
+its repository marks `update = none` in `.gitmodules` is left empty, as Git does.
+
+The address of a submodule is chosen by whoever writes the repository. A pull request
+from a fork gets those of the host of its repository alone, and only what anyone may read
+there: Git is not told what the user of the agent has of their own (configuration,
+helpers of credentials, `.netrc`). With any other, its job fails, and the other host is
+never asked.
+
+The files a repository keeps in Git LFS are fetched when the agent's machine has
+`git-lfs` (`git lfs install` need not have been run there). Without it, the jobs get their
+pointers, and their log warns.
+
 ## Federation
 
 `runix server --peers peers.yml` declares the other RUNIX that the `federate` steps of

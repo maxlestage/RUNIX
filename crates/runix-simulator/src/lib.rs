@@ -473,6 +473,7 @@ mod tests {
             secrets: Vec::new(),
             peers: Vec::new(),
             git: None,
+            fork: false,
             cache: None,
         }
     }
