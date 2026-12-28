@@ -223,6 +223,36 @@ pub enum Isolation {
 /// AppContainer ([`launched`]): the AppContainer, the Job Object and the command line.
 pub const LAUNCH: &str = "RUNIX_SANDBOX_LAUNCH";
 
+/// A program and all it starts (Windows): they stop when this is dropped, or with the
+/// process that holds it.
+#[cfg(windows)]
+pub struct Together(#[allow(dead_code)] imp::JobObject);
+
+#[cfg(windows)]
+impl Together {
+    /// Holds a program just started.
+    pub fn with(child: &std::process::Child) -> Result<Together, String> {
+        imp::together(child).map(Together)
+    }
+}
+
+/// The folders of the administrators of a machine (Windows).
+#[cfg(windows)]
+pub mod administrators {
+    use std::path::Path;
+
+    /// Makes a folder of theirs, which only they and the system open, what is made in it
+    /// included, from the instant it is there. An error when something has that name.
+    pub fn make(path: &Path) -> std::io::Result<()> {
+        super::imp::make_theirs(path)
+    }
+
+    /// Whether they, or the system, are its owner.
+    pub fn own(path: &Path) -> std::io::Result<bool> {
+        super::imp::is_theirs(path)
+    }
+}
+
 /// When this program was run again by a sandbox to launch a command of a job in its
 /// AppContainer (Windows): launches it there and waits for it, and gives its exit code,
 /// for the program to end with. Otherwise `None`: the program goes on as usual. The
@@ -1811,21 +1841,24 @@ mod imp {
         CloseHandle, GENERIC_ALL, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation,
     };
     use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
-        NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW,
-        TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE,
+        SDDL_REVISION_1, SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID,
+        TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::Isolation::{
         CreateAppContainerProfile, DeleteAppContainerProfile,
         DeriveAppContainerSidFromAppContainerName, GetAppContainerFolderPath,
     };
     use windows_sys::Win32::Security::{
-        ACL, DACL_SECURITY_INFORMATION, FreeSid, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
-        SECURITY_CAPABILITIES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        ACL, DACL_SECURITY_INFORMATION, FreeSid, IsWellKnownSid, NO_INHERITANCE,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+        SECURITY_CAPABILITIES, SUB_CONTAINERS_AND_OBJECTS_INHERIT, WinBuiltinAdministratorsSid,
+        WinLocalSystemSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        DDD_EXACT_MATCH_ON_REMOVE, DDD_NO_BROADCAST_SYSTEM, DDD_REMOVE_DEFINITION,
-        DefineDosDeviceW, QueryDosDeviceW,
+        CreateDirectoryW, DDD_EXACT_MATCH_ON_REMOVE, DDD_NO_BROADCAST_SYSTEM,
+        DDD_REMOVE_DEFINITION, DefineDosDeviceW, QueryDosDeviceW,
     };
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::System::Console::{
@@ -2556,6 +2589,77 @@ mod imp {
             CloseHandle(process.hProcess);
             Ok(code as i32)
         }
+    }
+
+    /// A Job Object of its own for a program just started: it stops with it.
+    pub(super) fn together(child: &std::process::Child) -> Result<JobObject, String> {
+        use std::os::windows::io::AsRawHandle as _;
+        let made = JobObject::new(None)?;
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        made.set(JobObjectExtendedLimitInformation, &info)?;
+        if unsafe { AssignProcessToJobObject(made.job, child.as_raw_handle()) } == 0 {
+            return Err(format!(
+                "its Job Object: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(made)
+    }
+
+    /// The owner: the administrators; the access: theirs and that of the system, whole, for
+    /// what is in it too, and nothing of the folder above.
+    const THEIRS: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+    pub(super) fn make_theirs(path: &Path) -> std::io::Result<()> {
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let read = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide(THEIRS).as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            )
+        };
+        if read == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let access = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        let made = match unsafe { CreateDirectoryW(wide(path).as_ptr(), &access) } {
+            0 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        };
+        unsafe { LocalFree(descriptor) };
+        made
+    }
+
+    pub(super) fn is_theirs(path: &Path) -> std::io::Result<bool> {
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let got = unsafe {
+            GetNamedSecurityInfoW(
+                wide(path).as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        if got != 0 {
+            return Err(std::io::Error::from_raw_os_error(got as i32));
+        }
+        let theirs = [WinBuiltinAdministratorsSid, WinLocalSystemSid]
+            .into_iter()
+            .any(|of| unsafe { IsWellKnownSid(owner, of) } != 0);
+        unsafe { LocalFree(descriptor) };
+        Ok(theirs)
     }
 
     /// A command of the job started: into its Job Object.

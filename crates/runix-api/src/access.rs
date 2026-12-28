@@ -118,6 +118,7 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
             | "/badge.svg"
             // The `runix` command itself, for a machine that has no token yet.
             | "/install"
+            | "/install.ps1"
             | "/install/{program}"
             // A public key: for whoever checks what the server built.
             | protocol::SIGNING_KEY_PEM

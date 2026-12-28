@@ -276,7 +276,9 @@ runix server uninstall
 again whenever it stops: on Linux, a unit of systemd of the user
 (`~/.config/systemd/user/runix-server.service`; with `--system`, as root, one of the
 system), on a Mac a LaunchAgent (`~/Library/LaunchAgents/org.runix.server.plist`, its
-output in `~/Library/Logs/runix-server.log`). It runs this `runix` with `--listen`, its
+output in `~/Library/Logs/runix-server.log`), on Windows a service of its manager, under
+an account of its own ([as for an agent](#a-windows-machine); its folder is
+`C:\ProgramData\RUNIX\server`). It runs this `runix` with `--listen`, its
 folder (`--data`; by default `~/.local/share/runix`, `~/Library/Application
 Support/RUNIX` on a Mac, `/var/lib/runix` with `--system`, created readable by its owner
 only) and the other options of `runix server` given after `--`, checked first. Its
@@ -832,6 +834,12 @@ runix invite create --role runner --expires 1h --server https://ci.example.org
 curl -fsSL https://ci.example.org/install | RUNIX_TOKEN=rnxi_… sh
 ```
 
+On Windows, in PowerShell opened as administrator:
+
+```powershell
+$env:RUNIX_TOKEN = 'rnxi_…'; irm https://ci.example.org/install.ps1 | iex
+```
+
 The script (`sh`, on Linux and macOS; it needs `curl` or `wget`) takes the `runix` of the
 server for the system and the processor of the machine, checks it against the SHA-256 the
 server gave, runs it once, puts it in `~/.local/bin` (`/usr/local/bin` for root; elsewhere
@@ -843,10 +851,15 @@ former: `runix agent stop`, then `runix agent start`, and the agent runs it. The
 comes from the server too: it is its `https://` that says the server is yours. With an
 authority of your own, `curl --cacert ca.pem … | RUNIX_TLS_CA=ca.pem sh`.
 
+That of Windows does the same with its `runix.exe`, in `C:\Program Files\RUNIX`
+(`%LOCALAPPDATA%\Programs\RUNIX` for who is no administrator and only wants the command).
+Its options are given so: `& ([scriptblock]::Create((irm https://…/install.ps1)))
+--capacity 2 --tags gpu`.
+
 A server has the program it runs itself. For machines of another system or processor, put
 theirs in the folder `programs` of its data (`--data`), named as the system and the
-processor are: `runix-linux-aarch64`, `runix-macos-aarch64`, `runix-macos-x86_64`. The
-script says which there are when it has none for the machine. No token is asked for these
+processor are: `runix-linux-aarch64`, `runix-macos-aarch64`, `runix-macos-x86_64`,
+`runix-windows-x86_64.exe`. The script says which there are when it has none for the machine. No token is asked for these
 addresses: a machine that joins has none, and what is given is the program, nothing the
 server holds.
 
@@ -897,6 +910,27 @@ installed (`systemctl start`/`stop`, or `launchctl bootstrap`/`bootout`), which 
 installed and starts again with its machine; what its manager refuses is said, and the
 command fails. `runix agent uninstall` stops it and removes its files; its working folder
 stays, with its identity: installed again, it is the same agent.
+
+### A Windows machine
+
+`runix agent install`, in a terminal opened as administrator, makes the agent a service of
+Windows, `runix-agent`: started with the machine, nobody logged in, and again when it
+stops. `runix agent start`, `stop` and `uninstall` are those of an administrator too.
+
+- **Its account** is its own: `NT SERVICE\runix-agent`, which Windows makes with the
+  service, without a password. It is no administrator, and its jobs, which run under it,
+  read nothing of the users of the machine. The tools they need are installed for the
+  machine, not for a user (Rust in `C:\Users\me\.cargo` is out of its reach); the
+  service keeps the `PATH` of the terminal it was installed from. To give it a folder:
+  `icacls D:\sdk /grant "NT SERVICE\runix-agent:(OI)(CI)RX"`.
+- **Its folder** is `C:\ProgramData\RUNIX\agent`, which only the administrators, the system
+  and that account open: `work` (its identity, the jobs), `service.json` (what it runs, its
+  environment, and its token when one is kept) and `log\agent.log` (what it says; past
+  10 MB, it is set aside as `agent.log.1` when the agent starts). A folder given with
+  `--work` is opened to the account, and keeps the access it has: made there if it is not.
+- **Stopped**, everything it started stops with it, as when its machine stops.
+- **Its jobs have no screen**: what needs a desktop (the tests of a graphical interface) needs
+  an agent run in the session of a user, `runix agent run`.
 
 ### Your own Mac
 

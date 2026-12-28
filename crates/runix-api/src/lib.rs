@@ -1879,6 +1879,7 @@ fn routes(server: Server) -> Router {
         )
         .route("/health", get(|| async { "ok" }))
         .route("/install", get(install::install))
+        .route("/install.ps1", get(install::powershell))
         .route("/install/{program}", get(install::program))
         .route("/badge.svg", get(badge::badge))
         .route(

@@ -1951,4 +1951,14 @@ fn a_machine_takes_runix_from_its_server_and_becomes_an_agent() {
     assert!(!curl("/install/notes.txt").0 && !curl("/install/..%2Fsecrets.key").0);
     let now = String::from_utf8(curl("/install").1).unwrap();
     assert!(now.contains("linux-riscv64) sum=") && !now.contains("notes"));
+
+    // The script of Windows: its programs, where it is asked, and nothing before its end
+    // (tests/windows_service.rs runs it on a real one).
+    std::fs::write(data.join("programs/runix-windows-x86_64.exe"), "a program").unwrap();
+    let (ok, script) = curl("/install.ps1");
+    let script = String::from_utf8(script).unwrap();
+    let sum = runix_artifacts::sha256_of_bytes(b"a program");
+    assert!(ok && script.contains(&format!("'windows-x86_64' = '{sum}'")));
+    assert!(script.contains(&format!("$server = '{url}'")) && script.ends_with("\n} @args\n"));
+    assert!(script.is_ascii() && !script.contains("@SUMS@") && !script.contains("@HAS@"));
 }

@@ -50,6 +50,9 @@ ureq = { version = "3", features = ["json", "socks-proxy"] }
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8.1"
+
 [dev-dependencies]
 flate2 = "1.1"
 tar = "0.4"

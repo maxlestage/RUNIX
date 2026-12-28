@@ -530,9 +530,9 @@ pub(crate) async fn invite(
             // A machine takes its own by registering.
             let taken = if invited.info.role == runix_auth::Role::Runner {
                 let at = crate::install::address(&headers).unwrap_or_else(|| "…".into());
+                let at = ui::esc(&at);
                 format!(
-                    "curl -fsSL {}/install | RUNIX_TOKEN={code} sh",
-                    ui::esc(&at)
+                    "curl -fsSL {at}/install | RUNIX_TOKEN={code} sh</code></p><p>or, on Windows, in PowerShell opened as administrator</p><p><code>$env:RUNIX_TOKEN = &#39;{code}&#39;; irm {at}/install.ps1 | iex"
                 )
             } else {
                 format!("runix invite accept {code} --name NAME --server …")

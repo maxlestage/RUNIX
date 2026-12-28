@@ -1203,7 +1203,8 @@ enum ServerCommand {
     },
     /// Install the server as a service of this machine, started with it and again when
     /// it stops: a unit of systemd on Linux (of the user; of the system with --system),
-    /// a LaunchAgent of launchd on a Mac. Its token (RUNIX_TOKEN) and, when they are
+    /// a LaunchAgent of launchd on a Mac, a service on Windows (from a terminal opened as
+    /// administrator). Its token (RUNIX_TOKEN) and, when they are
     /// set, RUNIX_DATABASE_URL and the other secrets of the server go in a file only you
     /// read; the other options of `runix server` come after `--`.
     Install {
@@ -1211,7 +1212,8 @@ enum ServerCommand {
         #[arg(long, default_value = "127.0.0.1:7878")]
         listen: String,
         /// Its folder (by default ~/.local/share/runix, ~/Library/Application
-        /// Support/RUNIX on a Mac, /var/lib/runix with --system).
+        /// Support/RUNIX on a Mac, C:\ProgramData\RUNIX\server\work on Windows,
+        /// /var/lib/runix with --system).
         #[arg(long)]
         data: Option<PathBuf>,
         /// A service of the system (Linux, as root) rather than of the user.
@@ -2686,7 +2688,8 @@ pub(crate) enum AgentCommand {
     /// Install the agent as a service of this machine, started with it and again when it
     /// stops: a unit of systemd on Linux (of the user; of the system with --system), a
     /// LaunchAgent of launchd on a Mac (in the session of the user, where Xcode and the
-    /// simulators are). The token goes in a file only you read (RUNIX_TOKEN).
+    /// simulators are), a service on Windows (under an account of its own, from a terminal
+    /// opened as administrator). The token goes in a file only you read (RUNIX_TOKEN).
     Install {
         /// The server, e.g. https://ci.example.org.
         #[arg(long, default_value = profile::server(), required = profile::required())]
@@ -5192,6 +5195,10 @@ fn main() -> ExitCode {
     // Run again by the sandbox of a job, to start one of its commands (Windows).
     if let Some(code) = runix_sandbox::launched() {
         std::process::exit(code);
+    }
+    // Started by the manager of the services of Windows, as the agent or the server.
+    if let Some(code) = service::hosted() {
+        return code;
     }
     let cli = Cli::parse();
     let paint = Paint::new();

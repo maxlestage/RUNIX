@@ -4697,6 +4697,9 @@ pub fn invitations(command: crate::InviteCommand, paint: &Paint) -> ExitCode {
                     eprintln!(
                         "  a Linux machine or a Mac becomes an agent with it: curl -fsSL {server}/install | RUNIX_TOKEN=… sh"
                     );
+                    eprintln!(
+                        "  a Windows one, in PowerShell opened as administrator: $env:RUNIX_TOKEN = '…'; irm {server}/install.ps1 | iex"
+                    );
                 }
                 println!("{}", i.code);
             })

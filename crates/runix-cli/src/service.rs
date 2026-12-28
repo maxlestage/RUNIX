@@ -2,16 +2,67 @@
 //! the server, as a service of the machine, started with it and started again when it
 //! stops. On Linux, a unit of systemd (of the user, or of the system with `--system`);
 //! on a Mac, a LaunchAgent of launchd, in the session of the user (where Xcode and the
-//! simulators are, for an agent).
+//! simulators are, for an agent); on Windows, a service of its manager, under an account
+//! of its own ([`windows`]).
 //!
 //! A secret (the token, the address of the database) is never in the command line of
 //! the service: in a file only its owner reads (the environment file of the unit, or
-//! the property list of the LaunchAgent).
+//! the property list of the LaunchAgent, or what the service of Windows reads).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::Paint;
+
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod windows;
+
+/// Where there is no Windows: never called, as `cfg!(windows)` is asked first.
+#[cfg(not(windows))]
+mod windows {
+    use super::Kind;
+    use std::path::{Path, PathBuf};
+
+    const NONE: &str = "this is not Windows";
+
+    pub fn administrator() -> String {
+        NONE.into()
+    }
+    pub fn allowed() -> Result<(), String> {
+        Err(NONE.into())
+    }
+    pub fn folder(_: Kind) -> PathBuf {
+        PathBuf::new()
+    }
+    pub fn own_folder(_: &Path) -> Result<(), String> {
+        Err(NONE.into())
+    }
+    pub fn install(_: Kind, _: &Path, _: &Path, _: &Path) -> Result<(), String> {
+        Err(NONE.into())
+    }
+    pub fn start(_: Kind, _: &Path) -> Result<(), String> {
+        Err(NONE.into())
+    }
+    pub fn stop(_: Kind) -> Result<(), String> {
+        Err(NONE.into())
+    }
+    pub fn remove(_: Kind) -> Result<(), String> {
+        Err(NONE.into())
+    }
+    pub fn state(_: Kind) -> String {
+        NONE.into()
+    }
+    pub fn hosted() -> Option<std::process::ExitCode> {
+        None
+    }
+}
+
+/// When the manager of the services of Windows started this program: the service, until it
+/// is told to stop.
+pub fn hosted() -> Option<ExitCode> {
+    windows::hosted()
+}
 
 /// Which part of RUNIX runs as the service.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,7 +144,7 @@ struct Files {
     definition: PathBuf,
     /// The environment file of the unit (Linux).
     environment: Option<PathBuf>,
-    /// Where it writes what it says (macOS).
+    /// Where it writes what it says (macOS, Windows).
     log: Option<PathBuf>,
 }
 
@@ -121,9 +172,17 @@ fn files(kind: Kind, system: bool) -> Result<Files, String> {
             log: Some(home.join(format!("Library/Logs/runix-{word}.log"))),
         });
     }
+    if cfg!(windows) {
+        let own = windows::folder(kind);
+        return Ok(Files {
+            definition: own.join("service.json"),
+            environment: None,
+            log: Some(own.join("log").join(format!("{word}.log"))),
+        });
+    }
     if !cfg!(target_os = "linux") {
         return Err(format!(
-            "the {word} is installed as a service on Linux (systemd) and macOS (launchd); elsewhere, run it with `runix {}`",
+            "the {word} is installed as a service on Linux (systemd), macOS (launchd) and Windows; elsewhere, run it with `runix {}`",
             if kind == Kind::Agent {
                 "agent run"
             } else {
@@ -270,6 +329,25 @@ fn plist(kind: Kind, arguments: &[String], environment: &[(&str, String)], log: 
     out
 }
 
+/// What the service of Windows runs, and with which environment.
+fn definition(arguments: &[String], environment: &[(&str, String)]) -> String {
+    let environment: std::collections::BTreeMap<_, _> =
+        environment.iter().map(|(n, v)| (*n, v)).collect();
+    serde_json::json!({ "arguments": arguments, "environment": environment }).to_string()
+}
+
+/// The command line and the environment of a service of Windows, as [`definition`] wrote
+/// them.
+fn definition_parts(text: &str) -> (Vec<String>, Vec<(String, String)>) {
+    #[derive(Default, serde::Deserialize)]
+    struct Definition {
+        arguments: Vec<String>,
+        environment: std::collections::BTreeMap<String, String>,
+    }
+    let read: Definition = serde_json::from_str(text).unwrap_or_default();
+    (read.arguments, read.environment.into_iter().collect())
+}
+
 /// Writes `text` to `path`, readable by its owner only.
 fn private(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
@@ -345,7 +423,16 @@ fn token(given: Option<String>, what: &str) -> Result<String, String> {
 fn current_exe() -> Result<PathBuf, String> {
     std::env::current_exe()
         .and_then(|e| e.canonicalize())
+        .map(|e| plain(&e))
         .map_err(|e| format!("where this runix is: {e}"))
+}
+
+/// A path of Windows as everyone writes it: `C:\runix.exe`, not `\\?\C:\runix.exe`.
+fn plain(path: &Path) -> PathBuf {
+    match path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        Some(p) if p.as_bytes().get(1) == Some(&b':') => PathBuf::from(p),
+        _ => path.to_owned(),
+    }
 }
 
 /// How this shell gets out of its network: the service has the same way.
@@ -370,7 +457,11 @@ fn network() -> Vec<(&'static str, String)> {
         runix_runner::tls::KEY,
     ];
     let set = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-    let proxies = PROXIES.iter().filter_map(|n| Some((*n, set(n)?)));
+    // The names of Windows are the same in capitals or not.
+    let proxies = PROXIES
+        .iter()
+        .filter(|n| !cfg!(windows) || n.starts_with(|c: char| c.is_ascii_uppercase()))
+        .filter_map(|n| Some((*n, set(n)?)));
     let files = tls
         .iter()
         .chain(runix_sandbox::AUTHORITIES)
@@ -386,11 +477,12 @@ fn network() -> Vec<(&'static str, String)> {
     proxies.chain(files).collect()
 }
 
-/// Writes the service `kind` that runs `arguments` with `environment`, and starts it
-/// when asked.
+/// Writes the service `kind` that runs `arguments` with `environment` and works in
+/// `folder`, and starts it when asked.
 fn write(
     kind: Kind,
     arguments: &[String],
+    folder: &Path,
     mut environment: Vec<(&str, String)>,
     system: bool,
     start: bool,
@@ -428,6 +520,9 @@ fn write(
             private(file, &text)
                 .and_then(|()| private(&files.definition, &unit(kind, arguments, file, system)))
         }
+        (None, Some(_)) if cfg!(windows) => {
+            private(&files.definition, &definition(arguments, &environment))
+        }
         (None, Some(log)) => private(
             &files.definition,
             &plist(kind, arguments, &environment, log),
@@ -436,6 +531,11 @@ fn write(
     };
     if let Err(e) = written {
         return fail(format!("{}: {e}", files.definition.display()));
+    }
+    if cfg!(windows)
+        && let Err(e) = windows::install(kind, Path::new(&arguments[0]), &files.definition, folder)
+    {
+        return fail(e);
     }
     println!(
         "{} the {word} is installed: {}",
@@ -456,18 +556,25 @@ fn write(
         .collect();
     if !secrets.is_empty() {
         println!(
-            "  {} in {} (yours only)",
+            "  {} in {} ({} only)",
             secrets.join(", "),
             files
                 .environment
                 .as_ref()
-                .map_or_else(|| "it".to_owned(), |file| file.display().to_string())
+                .map_or_else(|| "it".to_owned(), |file| file.display().to_string()),
+            if cfg!(windows) {
+                "for administrators and its account"
+            } else {
+                "yours"
+            }
         );
     }
     let label = kind.label();
     let unit_name = kind.unit();
     if !start {
-        if cfg!(target_os = "macos") {
+        if cfg!(windows) {
+            println!("{}", paint.dim(&format!("start it: runix {word} start")));
+        } else if cfg!(target_os = "macos") {
             println!(
                 "{}",
                 paint.dim(&format!(
@@ -487,7 +594,10 @@ fn write(
         }
         return ExitCode::SUCCESS;
     }
-    let started = if cfg!(target_os = "macos") {
+    let started = if cfg!(windows) {
+        // One that runs is replaced by the new one.
+        windows::stop(kind).and_then(|()| windows::start(kind, Path::new(&arguments[0])))
+    } else if cfg!(target_os = "macos") {
         domain().and_then(|d| {
             // One loaded already is replaced by the new one.
             let _ = run("launchctl", &["bootout", &format!("{d}/{label}")]);
@@ -514,6 +624,9 @@ fn write(
 /// none: one that lasts, as its identity is there, and without a space in its path, which
 /// builds take badly.
 fn default_work(system: bool) -> Result<PathBuf, String> {
+    if cfg!(windows) {
+        return Ok(windows::folder(Kind::Agent).join("work"));
+    }
     if system {
         return Ok(PathBuf::from("/var/lib/runix-agent"));
     }
@@ -530,6 +643,9 @@ fn default_work(system: bool) -> Result<PathBuf, String> {
 
 /// Makes a folder of a service, its owner's only.
 fn own_folder(path: &Path) -> Result<(), String> {
+    if cfg!(windows) {
+        return windows::own_folder(path);
+    }
     // Only Unix narrows its permissions: elsewhere the closure does nothing more.
     #[cfg_attr(not(unix), allow(clippy::bind_instead_of_map))]
     std::fs::create_dir_all(path)
@@ -610,6 +726,17 @@ fn enrol(
     )
 }
 
+/// Whether a service can be installed here, by whoever asks.
+fn may(kind: Kind, system: bool) -> Result<(), String> {
+    files(kind, system)?;
+    if cfg!(windows) {
+        windows::allowed()?;
+        // Where its definition goes.
+        windows::own_folder(&windows::folder(kind))?;
+    }
+    Ok(())
+}
+
 /// `runix agent install`.
 pub fn install(mut install: Install, paint: &Paint) -> ExitCode {
     let fail = |why: String| {
@@ -632,7 +759,7 @@ pub fn install(mut install: Install, paint: &Paint) -> ExitCode {
     }
     crate::remote::warn_in_the_clear(&install.server, paint);
     // Not where no service can be: before anything is made.
-    if let Err(e) = files(Kind::Agent, install.system) {
+    if let Err(e) = may(Kind::Agent, install.system) {
         return fail(e);
     }
     let exe = match current_exe() {
@@ -642,6 +769,10 @@ pub fn install(mut install: Install, paint: &Paint) -> ExitCode {
     // Its folder, as the service will find it wherever it starts.
     let (work, taken) = match install.work.take() {
         Some(given) => match std::path::absolute(&given) {
+            Ok(work) if cfg!(windows) => match own_folder(&work) {
+                Ok(()) => (work, Ok(None)),
+                Err(e) => return fail(e),
+            },
             Ok(work) => (work, Ok(None)),
             Err(e) => return fail(format!("--work {}: {e}", given.display())),
         },
@@ -754,10 +885,11 @@ pub fn install(mut install: Install, paint: &Paint) -> ExitCode {
     install.name = install
         .name
         .or_else(|| Some(runix_runner_agent::host_name()));
-    install.work = Some(work);
+    install.work = Some(work.clone());
     write(
         Kind::Agent,
         &arguments(&install, &exe),
+        &work,
         environment,
         install.system,
         install.start,
@@ -767,6 +899,9 @@ pub fn install(mut install: Install, paint: &Paint) -> ExitCode {
 
 /// The folder of a server installed for the user, or for the system.
 fn default_data(system: bool) -> Result<PathBuf, String> {
+    if cfg!(windows) {
+        return Ok(windows::folder(Kind::Server).join("work"));
+    }
     if system {
         return Ok(PathBuf::from("/var/lib/runix"));
     }
@@ -789,6 +924,9 @@ pub fn install_server(install: ServerInstall, paint: &Paint) -> ExitCode {
         Ok(t) => t,
         Err(e) => return fail(e),
     };
+    if let Err(e) = may(Kind::Server, install.system) {
+        return fail(e);
+    }
     // The folder, as the service will find it wherever it starts.
     let data = match install
         .data
@@ -838,6 +976,7 @@ pub fn install_server(install: ServerInstall, paint: &Paint) -> ExitCode {
     write(
         Kind::Server,
         &arguments,
+        &data,
         environment,
         install.system,
         install.start,
@@ -855,6 +994,12 @@ pub fn uninstall(kind: Kind, system: bool, paint: &Paint) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if cfg!(windows)
+        && let Err(e) = windows::allowed()
+    {
+        eprintln!("{} {e}", paint.err("✗"));
+        return ExitCode::FAILURE;
+    }
     if !files.definition.exists() {
         println!(
             "{} no {word} is installed here ({})",
@@ -864,7 +1009,12 @@ pub fn uninstall(kind: Kind, system: bool, paint: &Paint) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     // Stopped if it runs; not running is not a failure.
-    if cfg!(target_os = "macos") {
+    if cfg!(windows) {
+        if let Err(e) = windows::remove(kind) {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    } else if cfg!(target_os = "macos") {
         if let Ok(d) = domain() {
             let _ = run("launchctl", &["bootout", &format!("{d}/{}", kind.label())]);
         }
@@ -882,7 +1032,7 @@ pub fn uninstall(kind: Kind, system: bool, paint: &Paint) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    if !cfg!(target_os = "macos") {
+    if cfg!(target_os = "linux") {
         let _ = systemctl(system, &["daemon-reload"]);
     }
     println!(
@@ -1067,8 +1217,15 @@ type Installed = (Files, Vec<String>, Vec<(String, String)>);
 /// The service installed here; none when it is not installed.
 fn installed(kind: Kind, system: bool) -> Result<Option<Installed>, String> {
     let files = files(kind, system)?;
-    let Ok(definition) = std::fs::read_to_string(&files.definition) else {
-        return Ok(None);
+    let definition = match std::fs::read_to_string(&files.definition) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && cfg!(windows) => {
+            return Err(windows::administrator());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(format!("{}: {e}", files.definition.display()));
+        }
+        Err(_) => return Ok(None),
     };
     let (arguments, environment) = match &files.environment {
         Some(file) => {
@@ -1082,6 +1239,7 @@ fn installed(kind: Kind, system: bool) -> Result<Option<Installed>, String> {
                 .map_err(|e| format!("{}: {e}", file.display()))?;
             (arguments, environment)
         }
+        None if cfg!(windows) => definition_parts(&definition),
         None => plist_parts(&definition),
     };
     Ok(Some((files, arguments, environment)))
@@ -1113,6 +1271,9 @@ fn listen_of(arguments: &[String]) -> String {
 /// The state its manager gives the service: `active`, `inactive`, `failed`…, or why
 /// none could be had.
 fn state(kind: Kind, system: bool) -> String {
+    if cfg!(windows) {
+        return windows::state(kind);
+    }
     let out = if cfg!(target_os = "macos") {
         match domain() {
             Ok(d) => std::process::Command::new("launchctl")
@@ -1165,7 +1326,9 @@ pub fn stop(kind: Kind, system: bool, paint: &Paint) -> ExitCode {
         Ok(None) => return fail(format!("no {word} is installed here: runix {word} install")),
         Err(e) => return fail(e),
     }
-    let stopped = if cfg!(target_os = "macos") {
+    let stopped = if cfg!(windows) {
+        windows::stop(kind)
+    } else if cfg!(target_os = "macos") {
         domain().and_then(|d| run("launchctl", &["bootout", &format!("{d}/{}", kind.label())]))
     } else {
         systemctl(system, &["stop", &kind.unit()])
@@ -1191,7 +1354,10 @@ pub fn start(kind: Kind, system: bool, paint: &Paint) -> ExitCode {
         }
         Err(e) => return fail(e),
     };
-    let started = if cfg!(target_os = "macos") {
+    let started = if cfg!(windows) {
+        let exe = arguments.first().map(PathBuf::from).unwrap_or_default();
+        windows::start(kind, &exe)
+    } else if cfg!(target_os = "macos") {
         domain().and_then(|d| {
             let target = format!("{d}/{}", kind.label());
             // Loaded already: started again.
@@ -1288,6 +1454,37 @@ mod reading {
             listen_of(&["--listen=10.0.0.1:9000".to_owned()]),
             "10.0.0.1:9000"
         );
+    }
+
+    #[test]
+    fn what_a_service_of_windows_runs_is_read_back() {
+        let arguments = [r"C:\Program Files\RUNIX\runix.exe", "agent", "a \"b\" é"]
+            .map(str::to_owned)
+            .to_vec();
+        let text = definition(
+            &arguments,
+            &[
+                ("RUNIX_TOKEN", "t".to_owned()),
+                ("PATH", r"C:\Windows;D:\a b".to_owned()),
+            ],
+        );
+        let (read, environment) = definition_parts(&text);
+        assert_eq!(read, arguments);
+        assert_eq!(
+            environment,
+            [
+                ("PATH".to_owned(), r"C:\Windows;D:\a b".to_owned()),
+                ("RUNIX_TOKEN".to_owned(), "t".to_owned())
+            ]
+        );
+        assert_eq!(definition_parts("not one"), Default::default());
+        for (long, short) in [
+            (r"\\?\C:\runix.exe", r"C:\runix.exe"),
+            (r"\\?\UNC\server\runix.exe", r"\\?\UNC\server\runix.exe"),
+            ("/usr/bin/runix", "/usr/bin/runix"),
+        ] {
+            assert_eq!(plain(Path::new(long)), Path::new(short));
+        }
     }
 
     #[test]
