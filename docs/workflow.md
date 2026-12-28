@@ -297,7 +297,7 @@ project that includes it starts from, and each says what is its own.
 | `defaults: false` | It takes nothing of the [defaults](#defaults) of the workflow |
 | `runner` | Where it runs: an operating system (`linux`, `macos`, `windows`), a tag its machine must have (`gpu`: any other word, so that a mistyped one waits and says so, and never runs elsewhere), or `{ os, arch, labels }`: `labels` are tags its machine must have, all of them (`labels: [gpu, eu-west]`, `${{ matrix.NAME }}` filled in), those its owner gave it with `runix agent run --tags`; a machine without them is never given the job, and says why (`gpu-less: no tag gpu (it has none)`). `arch` is `x86_64` (or `amd64`, `x64`) or `arm64` (or `aarch64`), and `linux-arm64`, `linux-amd64`, `macos-arm64`, `macos-x86_64` name both at once; without it, either (see [Architectures and pools](#architectures-and-pools)) |
 | `machine` | `{ os, execution, pool, architecture }`: `execution: simulated` for a machine that is not there (a Mac in RUNIX LAB); a simulated result is never presented as a real one; `pool` and `architecture`: see [Architectures and pools](#architectures-and-pools) |
-| `container` | An image (`rust:1`, or `{ image: rust:1 }`): the steps run in a new Linux container, destroyed afterwards; of the architecture the job names, if it names one |
+| `container` | An image (`rust:1`, or `{ image: rust:1 }`): the steps run in a new Linux container, destroyed afterwards; of the architecture the job names, if it names one; with `volumes`, those it shares with its [services](#services) |
 | `shell` | The shell its steps run in: `sh` (by default), `bash`, `pwsh`, `powershell` or `cmd` (below) |
 | `depends_on` (or `needs`) | The jobs that must pass first; the jobs form a DAG, run in stages |
 | `if` | A condition on `branch`, `tag`, `event` and the [parameters](#parameters) (`parameters.NAME`), with `==`, `!=`, `&&`, `\|\|`, `!` and parentheses |
@@ -312,7 +312,7 @@ project that includes it starts from, and each says what is its own.
 | `secrets` | The secrets it is given as environment variables, by name; their values are masked in its log |
 | `env` | Variables given to its steps, over those of the workflow (see [Variables](#variables)) |
 | `packages` | The packages of the monorepo it builds or tests: it runs only when a change touches one of them, or what they depend on |
-| `services` | Containers started before its steps and removed after them (a database, a queue, a search engine, any OCI image), by name: `image`, `env`, `ports`, `ready` (a command run in it until it succeeds), `timeout` (`60s` by default); the machine needs Docker |
+| `services` | Containers started before its steps and removed after them (a database, a queue, a search engine, any OCI image), by name: `image`, `env`, `ports`, `ready` (a command run in it until it succeeds), `timeout` (`60s` by default), `volumes` (shared with the job, or among them; see [below](#services)); the machine needs Docker |
 
 ```yaml
 pipeline:
@@ -1049,6 +1049,33 @@ pipeline:
         - run: PGPASSWORD=test psql -h "$RUNIX_SERVICE_DB_HOST" -p "$RUNIX_SERVICE_DB_PORT" -U postgres -d shop -f schema.sql
         - run: ./integration-tests.sh
 ```
+
+A container of the job and its services may share volumes, by their name; each says where
+the volume is in it, and may take it `read_only`:
+
+```yaml
+jobs:
+  pages:
+    runner: linux
+    container:
+      image: node:24
+      volumes: { site: /srv/site }
+    services:
+      web:
+        image: nginx:1
+        ports: [80]
+        volumes: { site: { path: /usr/share/nginx/html, read_only: true } }
+    steps:
+      - checkout
+      - run: npm ci && npm run build -- --out /srv/site
+      - run: curl --fail "http://$RUNIX_SERVICE_WEB_HOST:$RUNIX_SERVICE_WEB_PORT/"
+```
+
+A volume is made for the job, holds at first what the image that takes it first has there
+(those of the services, in their order, then that of the job), and is removed with the job:
+what is to be kept from one run to the next goes in its [cache](#ready-made-caches). It is never a
+folder of the machine: a workflow cannot name one. What is written in a volume the job
+itself has counts in its `disk`.
 
 ### What a job consumes
 

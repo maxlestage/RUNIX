@@ -132,6 +132,77 @@ pub(crate) fn hosts(named: &[(String, String)]) -> Vec<String> {
         .collect()
 }
 
+/// The volumes of a job, made empty for it and shared by its containers, removed once those
+/// are gone.
+pub(crate) struct Shared {
+    prefix: String,
+    names: Vec<String>,
+}
+
+impl Shared {
+    /// Those `job` and its services name, each made once; named after `prefix`.
+    pub(crate) fn make(job: &runix_workflow::PlannedJob, prefix: &str) -> Result<Shared, String> {
+        let mut this = Shared {
+            prefix: prefix.to_owned(),
+            names: Vec::new(),
+        };
+        let services = job.services.iter().flat_map(|s| &s.volumes);
+        for mount in job.volumes.iter().chain(services) {
+            let name = this.named(&mount.name);
+            if this.names.contains(&name) {
+                continue;
+            }
+            let out = docker()
+                .args(["volume", "create", "--label", "runix=job"])
+                .args(crate::leftovers::labels())
+                .arg(&name)
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(format!(
+                    "cannot create the volume {}: {}",
+                    mount.name,
+                    reason(&out)
+                ));
+            }
+            this.names.push(name);
+        }
+        Ok(this)
+    }
+
+    fn named(&self, volume: &str) -> String {
+        format!("{}-vol-{volume}", self.prefix)
+    }
+
+    /// The `docker run` options that give a container these of them.
+    pub(crate) fn options(&self, mounts: &[runix_workflow::Mount]) -> Vec<String> {
+        (mounts.iter())
+            .map(|m| {
+                let only = if m.read_only { ",readonly" } else { "" };
+                format!(
+                    "--mount=type=volume,source={},target={}{only}",
+                    self.named(&m.name),
+                    m.path
+                )
+            })
+            .collect()
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if self.names.is_empty() {
+            return;
+        }
+        let _ = docker()
+            .args(["volume", "rm", "--force"])
+            .args(&self.names)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
 /// The address of a container on a network.
 pub(crate) fn address(name: &str, network: &str) -> Result<String, String> {
     let format = format!("{{{{(index .NetworkSettings.Networks \"{network}\").IPAddress}}}}");
@@ -914,6 +985,7 @@ impl Container {
         name: &str,
         resources: Option<&Resources>,
         services: Option<&crate::services::Services>,
+        volumes: &[String],
         internal: &[String],
         runtime: Option<&str>,
         deadline: Option<Instant>,
@@ -956,6 +1028,7 @@ impl Container {
             .args(crate::leftovers::labels())
             .args(["--workdir", WORKSPACE])
             .args(arch.map(|a| format!("--platform=linux/{}", architecture(a))))
+            .args(volumes)
             .args(&args)
             .args(["--entrypoint", "sh", image, "-c"])
             .arg(WAIT_FOR_STEPS);

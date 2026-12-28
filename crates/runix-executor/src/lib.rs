@@ -1367,6 +1367,10 @@ fn look_up(
         serde_json::to_string(&(does, &job.env))
     }
     .map_err(|e| e.to_string())?;
+    if !job.volumes.is_empty() {
+        let volumes = serde_json::to_string(&job.volumes).map_err(|e| e.to_string())?;
+        said += &format!("\nvolumes {volumes}");
+    }
     // And what it does it with: a test that passed with a compiler says nothing of
     // another one.
     if let Some(shell) = &job.shell {
@@ -1683,6 +1687,15 @@ fn run_attempt(
         }
         output.line(Stream::Runix, &format!("note: {why}"));
     }
+    // What its containers share, removed after them.
+    let volumes = match docker::Shared::make(job, &boxed) {
+        Ok(volumes) => volumes,
+        Err(e) => {
+            output.line(Stream::Runix, &e);
+            let _ = runix_sandbox::remove(&workdir);
+            return not_begun(output, deadline);
+        }
+    };
     // Its services, ready, before its steps; removed when the attempt ends.
     let running_services = if job.services.is_empty() {
         None
@@ -1692,6 +1705,7 @@ fn run_attempt(
             &boxed,
             job.container.is_some(),
             &context.most,
+            &volumes,
             context.runtime.as_deref(),
             deadline,
             output,
@@ -1713,6 +1727,7 @@ fn run_attempt(
                 &boxed,
                 job.resources.as_ref(),
                 running_services.as_ref(),
+                &volumes.options(&job.volumes),
                 &context.internal,
                 context.runtime.as_deref(),
                 deadline,

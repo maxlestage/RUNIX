@@ -308,7 +308,7 @@ fn what_a_killed_agent_left_is_cleaned_by_the_next_one() {
     );
     if boxed {
         workflow.push_str(
-            "  boxed:\n    runner: linux\n    container: alpine:3\n    steps:\n      - run: sleep 3000\n",
+            "  boxed:\n    runner: linux\n    container: { image: alpine:3, volumes: { data: /data } }\n    steps:\n      - run: sleep 3000\n",
         );
     }
     let app = project(mess.dir.join("app"), &workflow);
@@ -389,6 +389,8 @@ fn what_a_killed_agent_left_is_cleaned_by_the_next_one() {
         assert_eq!(parts.len(), 5, "{owner}");
         assert_eq!(parts[3], killed.to_string(), "{owner}");
         parts[2] = "1";
+        let volumes = docker(&["volume", "ls", "-q", "--filter", &format!("name={mine}")]);
+        assert!(volumes.is_some_and(|v| v.ends_with("-vol-data")));
         mess.containers.push(elsewhere.clone());
         docker(&[
             "run",
@@ -427,6 +429,10 @@ fn what_a_killed_agent_left_is_cleaned_by_the_next_one() {
         // By this agent, or by another one of the machine that started meanwhile.
         assert_eq!(
             docker(&["ps", "-a", "-q", "--filter", &container]).as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            docker(&["volume", "ls", "-q", "--filter", &format!("name={mine}")]).as_deref(),
             Some("")
         );
         let beside = docker(&["ps", "-q", "--filter", &format!("name=^{elsewhere}")]);

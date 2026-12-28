@@ -296,6 +296,9 @@ pub struct Service {
     /// How long it may take to be ready (`60s` when not given).
     #[serde(default)]
     pub timeout: Option<String>,
+    /// The volumes it shares with the job, or with its other services, by name.
+    #[serde(default)]
+    pub volumes: IndexMap<String, Volume>,
 }
 
 /// The tools whose downloads a job can keep by their name alone (`cache: cargo`): the
@@ -389,6 +392,43 @@ pub enum Container {
 #[serde(deny_unknown_fields)]
 pub struct ContainerSpec {
     pub image: String,
+    /// The volumes it shares with the services of the job, by name.
+    #[serde(default)]
+    pub volumes: IndexMap<String, Volume>,
+}
+
+/// `volumes: { data: /srv/data }`, or `{ data: { path: /srv/data, read_only: true } }`:
+/// where a volume of the job is in a container of it. It is made empty for the job, and
+/// removed with it: never a folder of the machine.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(
+    untagged,
+    expecting = "a volume takes its path in the container (/srv/data), or { path: /srv/data, read_only: true }"
+)]
+pub enum Volume {
+    Path(String),
+    Spec(VolumeSpec),
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct VolumeSpec {
+    pub path: String,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+impl Volume {
+    pub fn path(&self) -> &str {
+        match self {
+            Volume::Path(path) => path,
+            Volume::Spec(spec) => &spec.path,
+        }
+    }
+
+    pub fn read_only(&self) -> bool {
+        matches!(self, Volume::Spec(spec) if spec.read_only)
+    }
 }
 
 impl Container {
@@ -396,6 +436,14 @@ impl Container {
         match self {
             Container::Image(image) => image,
             Container::Spec(spec) => &spec.image,
+        }
+    }
+
+    /// The volumes it names, none when only its image is given.
+    pub fn volumes(&self) -> Option<&IndexMap<String, Volume>> {
+        match self {
+            Container::Image(_) => None,
+            Container::Spec(spec) => Some(&spec.volumes),
         }
     }
 

@@ -197,6 +197,9 @@ pub struct PlannedJob {
     pub os: Option<String>,
     /// The image of the container its steps run in, if any.
     pub container: Option<String>,
+    /// The volumes of the job in that container.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<Mount>,
     /// The architecture it needs (`arm64`, `x86_64`), when it names one.
     pub arch: Option<String>,
     /// The pool of machines it runs in (`mac-native`…), when it names one.
@@ -259,6 +262,29 @@ pub struct PlannedService {
     pub ready: Option<String>,
     /// How long it may take to be ready, in seconds.
     pub timeout: u64,
+    /// The volumes of the job in it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<Mount>,
+}
+
+/// A volume of a job, in one of its containers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mount {
+    pub name: String,
+    /// Its path in the container.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+}
+
+fn mounts(volumes: &IndexMap<String, crate::model::Volume>) -> Vec<Mount> {
+    (volumes.iter())
+        .map(|(name, volume)| Mount {
+            name: name.clone(),
+            path: volume.path().to_owned(),
+            read_only: volume.read_only(),
+        })
+        .collect()
 }
 
 /// How long a service may take to be ready, when its workflow does not say.
@@ -643,6 +669,9 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                     .collect(),
                 os: os_of(&target),
                 container: job.container.as_ref().map(|c| fill(c.image(), &values)),
+                volumes: (job.container.as_ref())
+                    .and_then(|c| c.volumes())
+                    .map_or_else(Vec::new, mounts),
                 arch: match (&job.runner, &job.machine) {
                     (Some(Runner::Spec(spec)), _) => spec.arch.as_ref(),
                     (None, Some(machine)) => machine.architecture.as_ref(),
@@ -693,6 +722,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                             .as_deref()
                             .and_then(|t| crate::units::parse_duration(t).ok())
                             .unwrap_or(SERVICE_TIMEOUT),
+                        volumes: mounts(&service.volumes),
                     })
                     .collect(),
                 cache: match &job.cache {

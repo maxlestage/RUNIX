@@ -85,6 +85,7 @@ impl Services {
         prefix: &str,
         in_container: bool,
         most: &Most,
+        volumes: &docker::Shared,
         runtime: Option<&str>,
         deadline: Option<Instant>,
         output: &Output,
@@ -110,6 +111,7 @@ impl Services {
                 prefix,
                 in_container,
                 most,
+                volumes,
                 runtime,
                 deadline,
                 output,
@@ -128,6 +130,7 @@ impl Services {
         prefix: &str,
         in_container: bool,
         most: &Most,
+        volumes: &docker::Shared,
         runtime: Option<&str>,
         deadline: Option<Instant>,
         output: &Output,
@@ -142,6 +145,7 @@ impl Services {
             .args(crate::leftovers::labels())
             .args(["--network", &self.network])
             .args(["--network-alias", &service.name])
+            .args(volumes.options(&service.volumes))
             .args(docker::hosts(&self.hosts));
         // The names only: the values go through the environment of the docker command,
         // never its arguments (which any user of the machine can list).

@@ -38,8 +38,8 @@ pub use condition::Context;
 pub use model::{Execution, Job, Step};
 pub use model::{Priority, RetryReason};
 pub use plan::{
-    Action, CacheRule, FEDERATED_WORKFLOW, Folders, Plan, PlannedJob, PlannedService, RetryPolicy,
-    Skip, When, normalize_arch, plan,
+    Action, CacheRule, FEDERATED_WORKFLOW, Folders, Mount, Plan, PlannedJob, PlannedService,
+    RetryPolicy, Skip, When, normalize_arch, plan,
 };
 pub use trigger::{GitEvent, starts};
 
@@ -223,6 +223,49 @@ pub fn parse(source: &str) -> Result<Workflow, Error> {
     } else {
         Err(Error::Invalid(problems))
     }
+}
+
+/// What is wrong with the volumes of a container.
+fn volumes(named: &IndexMap<String, model::Volume>) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut taken: Vec<(&str, &str)> = Vec::new();
+    for (name, volume) in named {
+        let of = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+        if name.is_empty() || name.len() > 32 || !name.chars().all(of) {
+            problems.push(format!(
+                "volume `{name}`: its name has lowercase letters, digits and `-`, 32 at most (a folder of the machine cannot be given)"
+            ));
+        }
+        let path = volume.path();
+        let part = |p: &str| {
+            !matches!(p, "" | "." | "..")
+                && (p.chars()).all(|c| c.is_ascii_alphanumeric() || "._-+@".contains(c))
+        };
+        let parts: Vec<&str> = path
+            .strip_prefix('/')
+            .unwrap_or_default()
+            .split('/')
+            .collect();
+        if !parts.iter().all(|p| part(p)) {
+            problems.push(format!(
+                "volume `{name}`: `{path}` is not a path from the root of the container (`/srv/data`: letters, digits, `.`, `_`, `-`, `+` and `@`)"
+            ));
+            continue;
+        }
+        if ["proc", "sys", "dev", "workspace"].contains(&parts[0]) {
+            problems.push(format!(
+                "volume `{name}`: `/{}` is not the place of a volume",
+                parts[0]
+            ));
+        }
+        if let Some((other, _)) = taken.iter().find(|(_, p)| *p == path) {
+            problems.push(format!(
+                "volume `{name}`: `{path}` is already that of `{other}`"
+            ));
+        }
+        taken.push((name, path));
+    }
+    problems
 }
 
 /// Every `${{ matrix.NAME }}` of a text.
@@ -544,6 +587,9 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
             if image.is_empty() || image.starts_with('-') || bare.contains(char::is_whitespace) {
                 say(format!("container: `{image}` is not an image name"));
             }
+            for problem in container.volumes().into_iter().flat_map(volumes) {
+                say(format!("container: {problem}"));
+            }
             let os = match (&job.runner, &job.machine) {
                 (Some(model::Runner::Label(label)), _) => Some(label.as_str()),
                 (Some(model::Runner::Spec(spec)), _) => Some(spec.os.as_str()),
@@ -614,6 +660,7 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
         }
         for (name, service) in &job.services {
             let mut say = |m: String| say(format!("service `{name}`: {m}"));
+            volumes(&service.volumes).into_iter().for_each(&mut say);
             if name.is_empty()
                 || name.len() > 32
                 || !name.starts_with(|c: char| c.is_ascii_lowercase())
@@ -1193,6 +1240,50 @@ mod services {
         ] {
             let said = Hosts::valid(bad).unwrap_err();
             assert!(said.contains(why), "{bad}: {said}");
+        }
+    }
+
+    #[test]
+    fn a_job_and_its_services_share_volumes() {
+        let of = |volumes: &str| {
+            crate::parse(&format!(
+                "jobs:\n  a:\n    runner: linux\n    container: {{ image: alpine, volumes: {volumes} }}\n    services: {{ web: {{ image: nginx, volumes: {{ site: {{ path: /srv/site, read_only: true }} }} }} }}\n    steps: [checkout]\n"
+            ))
+        };
+        let planned = crate::plan(
+            &of("{ site: /out, more: /var/lib/more }").unwrap(),
+            &crate::Context::default(),
+        );
+        let job = &planned.jobs[0];
+        let mount = |name: &str, path: &str, read_only| crate::plan::Mount {
+            name: name.into(),
+            path: path.into(),
+            read_only,
+        };
+        assert_eq!(
+            job.volumes,
+            [
+                mount("site", "/out", false),
+                mount("more", "/var/lib/more", false)
+            ]
+        );
+        assert_eq!(job.services[0].volumes, [mount("site", "/srv/site", true)]);
+        for (volumes, why) in [
+            ("{ /etc: /etc }", "a folder of the machine cannot be given"),
+            ("{ Site: /a }", "its name has lowercase letters"),
+            ("{ a: / }", "is not a path from the root"),
+            ("{ a: b }", "is not a path from the root"),
+            ("{ a: /b/../c }", "is not a path from the root"),
+            ("{ a: '/b,readonly' }", "is not a path from the root"),
+            ("{ a: '/b:ro' }", "is not a path from the root"),
+            ("{ a: /b/ }", "is not a path from the root"),
+            ("{ a: /proc/x }", "`/proc` is not the place of a volume"),
+            ("{ a: /workspace }", "`/workspace` is not the place"),
+            ("{ a: /x, b: /x }", "`/x` is already that of `a`"),
+            ("{ a: [x] }", "a volume takes its path"),
+        ] {
+            let e = of(volumes).unwrap_err().to_string();
+            assert!(e.contains(why), "{volumes}: {e}");
         }
     }
 
