@@ -2230,20 +2230,13 @@ pub(crate) async fn retry(
     headers: HeaderMap,
     Path((id, index)): Path<(u64, usize)>,
 ) -> Response {
-    let mut inner = server.inner.lock().await;
-    if !signed_in(&server, &mut inner, &headers) {
+    let Some(who) = session(&server, &mut *server.inner.lock().await, &headers) else {
         return to_login();
-    }
-    let Some(pipeline) = inner.pipelines.iter_mut().find(|p| p.id == id) else {
-        return not_found("No such pipeline");
     };
-    if let Err(refusal) = crate::control::retry_job(pipeline, index) {
-        return refusal.into_response();
+    match crate::control::retried(&server, &who, id, index).await {
+        Ok(_) => Redirect::to(&format!("/pipelines/{id}/jobs/{index}")).into_response(),
+        Err(refusal) => refusal.into_response(),
     }
-    crate::settle(pipeline);
-    inner.explain();
-    server.persist(&mut inner).await;
-    Redirect::to(&format!("/pipelines/{id}/jobs/{index}")).into_response()
 }
 
 /// Lines of a log shown at once.
@@ -2850,7 +2843,12 @@ pub(crate) async fn job(
     ) {
         let _ = write!(
             body,
-            "<form class=\"actions\" method=\"post\" action=\"/pipelines/{id}/jobs/{index}/retry\"><button>Run again</button><p class=\"meta\">A new attempt of this job, then of the jobs left out because it did not pass.</p></form>"
+            "<form class=\"actions\" method=\"post\" action=\"/pipelines/{id}/jobs/{index}/retry\"><button>Run again</button><p class=\"meta\">A new attempt of this job, then of the jobs left out because it did not pass.{}</p></form>",
+            if planned.manual {
+                " It is manual: asked by someone who may not approve it, it waits for an approval again."
+            } else {
+                ""
+            }
         );
     }
     if matches!(
