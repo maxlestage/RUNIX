@@ -1180,8 +1180,9 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
     }
 }
 
-/// The tests of a report (JUnit XML, or the JSON of `rythme test`), or of every one of a
-/// folder: its `.xml` files, and those of its `.json` files that are of `rythme test`.
+/// The tests of a report (JUnit XML, or the JSON of `rythme test` or `rythme verify`), or of
+/// every one of a folder: its `.xml` files, and those of its `.json` files that are of
+/// Rythme.
 fn read_reports(
     base: &Path,
     relative: &Path,

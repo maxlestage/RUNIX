@@ -197,7 +197,7 @@ fn of_command(command: &str) -> Option<Phase> {
                 Some(Phase::Download)
             }
             "build" | "construire" | "check" | "verifier" | "vérifier" => Some(Phase::Build),
-            "test" | "tester" => Some(Phase::Test),
+            "test" | "tester" | "verify" | "prouver" => Some(Phase::Test),
             _ => None,
         },
         _ => None,
@@ -248,6 +248,7 @@ mod tests {
             ("rythme build -o dist/app", Phase::Build),
             ("rythme test --format json > tests.json", Phase::Test),
             ("rythme tester", Phase::Test),
+            ("rythme verify", Phase::Test),
             ("rythme src/main.ry", Phase::Other),
             ("mvn -B verify", Phase::Test),
             ("make check", Phase::Test),

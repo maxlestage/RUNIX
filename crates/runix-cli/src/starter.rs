@@ -130,8 +130,24 @@ pub fn pinned(template: Template, dir: &Path) -> Option<String> {
                 version(&pom[start..end])
             })
         }
-        // A `rythme.toml` says no version of Rythme.
-        Template::Rythme | Template::Generic => None,
+        // `rythme = "5.0"`: the oldest one that runs the project, and not the last 5.0:
+        // that very one, 5.0.0.
+        Template::Rythme => {
+            let toml = read(dir, "rythme.toml")?;
+            let oldest = toml
+                .lines()
+                .take_while(|line| !line.trim_start().starts_with('['))
+                .find_map(|line| {
+                    let (key, value) = line.split_once('=')?;
+                    (key.trim() == "rythme").then(|| value.split('#').next())?
+                })?;
+            let oldest = version(oldest)?;
+            let parts: Vec<&str> = oldest.split('.').collect();
+            let numbers = |n: &&str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+            (parts.len() <= 3 && parts.iter().all(numbers))
+                .then(|| format!("{oldest}{}", ".0".repeat(3 - parts.len())))
+        }
+        Template::Generic => None,
     }
 }
 
@@ -157,6 +173,45 @@ pub fn project_name(dir: &Path) -> String {
     } else {
         name
     }
+}
+
+/// Whether a program of `dir` in Rythme, its `src` or its `tests`, makes promises
+/// (`requires`, `ensures`…, since Rythme 5) that `rythme verify` can look at.
+fn promises(dir: &Path) -> bool {
+    /// Enough of a project to know, and not the whole of a large one.
+    const FILES: usize = 1000;
+    let mut folders = vec![dir.join("src"), dir.join("tests")];
+    let mut seen = 0;
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > FILES {
+                return false;
+            }
+            // A link is neither: it could lead out of the project, or back to it.
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                folders.push(path);
+            } else if kind.is_file() && path.extension().is_some_and(|x| x == "ry") {
+                let text = std::fs::read_to_string(path).unwrap_or_default();
+                let promised = |line: &str| {
+                    let (first, rest) = line.trim().split_once(' ').unwrap_or_default();
+                    ["requires", "ensures", "invariant"].contains(&first)
+                        && !rest.trim_start().starts_with('=')
+                };
+                if text.lines().any(promised) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// `toolchains:` for a job, when a version is pinned.
@@ -323,13 +378,12 @@ pub fn workflow(template: Template, dir: &Path) -> String {
                 "rythme",
                 &[run("rythme fmt --check"), install(), run("rythme check")],
             );
-            out += &job(
-                "tests",
-                Some("lint"),
-                None,
-                "rythme",
-                &[install(), run("rythme test")],
-            );
+            let mut tests = vec![install(), run("rythme test")];
+            // Fails when a promise is broken; those not proved are checked by the program.
+            if promises(dir) {
+                tests.push(run("rythme verify"));
+            }
+            out += &job("tests", Some("lint"), None, "rythme", &tests);
             // A package that is only used by others has no program.
             if exists("src/main.ry") {
                 out += &job(
@@ -489,6 +543,20 @@ mod tests {
         assert_eq!(detect(&dir), [(Template::Rythme, "rythme.toml")]);
         // The version there is that of the project.
         assert_eq!(pinned(Template::Rythme, &dir), None);
+        for (said, wanted) in [
+            ("rythme = \"5.0\"  # with promises", Some("5.0.0")),
+            ("rythme = \"5\"", Some("5.0.0")),
+            ("rythme = '4.1.0'", Some("4.1.0")),
+            ("rythme = \">=5\"", None),
+            ("rythme = \"5.\"", None),
+            ("rythme = \"5.0.0.1\"", None),
+            // A package of that name.
+            ("[dependencies]\nrythme = \"5.0\"", None),
+        ] {
+            let toml = format!("name = \"x\"\nversion = \"0.1.0\"\n{said}\n");
+            let dir = project("rythme-oldest", &[("rythme.toml", &toml)]);
+            assert_eq!(pinned(Template::Rythme, &dir).as_deref(), wanted, "{said}");
+        }
         let text = workflow(Template::Rythme, &dir);
         assert!(
             text.contains("- run: rythme install\n        - run: rythme test\n"),
@@ -497,7 +565,22 @@ mod tests {
         assert!(!text.contains("rythme build"), "{text}");
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("src/main.ry"), "print(1)\n").unwrap();
-        assert!(workflow(Template::Rythme, &dir).contains("- run: rythme build\n"));
+        let text = workflow(Template::Rythme, &dir);
+        assert!(text.contains("- run: rythme build\n"), "{text}");
+        assert!(!text.contains("rythme verify"), "{text}");
+        // A name of that word is no promise.
+        let half = |line: &str| {
+            let text = format!("fn half(n: Int) -> Int\n  {line}\n  n // 2\nend\n");
+            std::fs::create_dir_all(dir.join("src/math")).unwrap();
+            std::fs::write(dir.join("src/math/half.ry"), text).unwrap();
+            workflow(Template::Rythme, &dir)
+        };
+        assert!(!half("requires = 3").contains("rythme verify"));
+        let text = half("requires n % 2 == 0");
+        assert!(
+            text.contains("- run: rythme test\n        - run: rythme verify\n"),
+            "{text}"
+        );
 
         // What would break the YAML is no version.
         assert_eq!(version("22\"; rm -rf /"), None);

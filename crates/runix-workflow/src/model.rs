@@ -388,7 +388,7 @@ pub enum Step {
     /// `artifact: { upload: target/release, name: release-build }`.
     Artifact(ArtifactStep),
     /// `tests: target/nextest/ci/junit.xml`: a test report (JUnit XML, or the JSON of
-    /// `rythme test`), read even when a step before it failed.
+    /// `rythme test` or `rythme verify`), read even when a step before it failed.
     Tests(TestsStep),
     /// `coverage: lcov.info`: a coverage report (LCOV or Cobertura XML), read even when
     /// a step before it failed.

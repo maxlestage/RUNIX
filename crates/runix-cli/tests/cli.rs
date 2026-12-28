@@ -6852,6 +6852,36 @@ fn init_writes_the_workflow_of_a_rythme_project_and_it_runs() {
     let (passed, said) = run();
     assert!(!passed, "{said}");
     assert!(said.contains("adds"), "{said}");
+
+    // With promises, for the oldest Rythme the project says: they are verified by it.
+    write(
+        "rythme.toml",
+        "name = \"sum\"\nversion = \"0.1.0\"\nrythme = \"5.0\"\n",
+    );
+    let sum = |body: &str| {
+        write(
+            "src/numbers.ry",
+            &format!("fn sum(a: Int b: Int) -> Int\n  ensures result == a + b\n  {body}\nend\n"),
+        );
+    };
+    sum("a + b");
+    std::fs::remove_file(dir.join(".runix/pipeline.yml")).unwrap();
+    assert!(runix(&dir, &["init"]).status.success());
+    let workflow = std::fs::read_to_string(dir.join(".runix/pipeline.yml")).unwrap();
+    assert!(workflow.contains("- run: rythme verify\n"), "{workflow}");
+    let with = workflow.replace(
+        "runner: linux",
+        &format!("runner: {}", std::env::consts::OS),
+    );
+    write(".runix/pipeline.yml", &with);
+    let (passed, said) = run();
+    assert!(passed, "{said}");
+    assert!(said.contains("toolchain rythme 5.0.0"), "{said}");
+    // Its test passes: 2 and 3 are not what breaks the promise.
+    sum("if a > 40 then a else a + b");
+    let (passed, said) = run();
+    assert!(!passed, "{said}");
+    assert!(said.contains("BROKEN"), "{said}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

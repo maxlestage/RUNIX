@@ -1180,7 +1180,8 @@ fn the_test_reports_are_kept_as_an_artifact() {
 }
 
 /// The report of `rythme test --format json` (that of Rythme 4.0.0, kept with the crate
-/// that reads it), alone and in a folder that holds others and JSON files that are none.
+/// that reads it), alone and in a folder that holds others, one of `rythme verify`, and JSON
+/// files that are none.
 #[test]
 fn the_report_of_rythme_is_read_as_the_others() {
     let dir = project("rythme-report");
@@ -1188,6 +1189,8 @@ fn the_report_of_rythme_is_read_as_the_others() {
     std::fs::create_dir_all(dir.join("reports")).unwrap();
     std::fs::write(dir.join("rythme.json"), text).unwrap();
     std::fs::write(dir.join("reports/rythme.json"), text).unwrap();
+    let verified = include_str!("../../runix-tests/tests/rythme-5.2.0-verify.json");
+    std::fs::write(dir.join("reports/verify.json"), verified).unwrap();
     std::fs::write(dir.join("reports/summary.json"), "{\"total\": 5}").unwrap();
     std::fs::write(dir.join("reports/bytes.json"), [0xff, 0xfe]).unwrap();
     std::fs::write(
@@ -1229,11 +1232,20 @@ fn the_report_of_rythme_is_read_as_the_others() {
         assert!(file.contains(said), "{file}");
     }
     assert_eq!(job("folder").status, Status::Passed, "{}", log("folder"));
-    assert_eq!(job("folder").tests.len(), 6);
+    assert_eq!(job("folder").tests.len(), 6 + 14);
+    let folder = log("folder");
+    for said in [
+        "tests: 9 passed, 7 failed, 4 skipped",
+        "failed: src/numbers.ry::ensures result > 0 (false with less(0) [src/numbers.ry:8:11])",
+    ] {
+        assert!(folder.contains(said), "{folder}");
+    }
     // Named itself, a file that is no report is an error.
     let other = log("other");
     assert!(
-        other.contains("summary.json: not a report of `rythme test --format json`: "),
+        other.contains(
+            "summary.json: not a report of `rythme test` or `rythme verify` (`--format json`): "
+        ),
         "{other}"
     );
     let _ = std::fs::remove_dir_all(dir);

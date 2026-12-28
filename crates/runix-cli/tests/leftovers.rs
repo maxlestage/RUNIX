@@ -114,16 +114,23 @@ fn runix(dir: &Path, args: &[&str]) -> (bool, String) {
 
 /// The processes whose command line has `word`.
 fn running(word: &str) -> Vec<u32> {
+    processes(|line| line.contains(word))
+}
+
+/// Whether this command itself runs: not only the shell that is to start it, which has
+/// it in its own line before it did what comes first.
+fn reached(command: &str) -> bool {
+    !processes(|line| line.starts_with(command)).is_empty()
+}
+
+fn processes(which: impl Fn(&str) -> bool) -> Vec<u32> {
     std::fs::read_dir("/proc")
         .unwrap()
         .flatten()
         .filter_map(|e| {
             let pid: u32 = e.file_name().to_str()?.parse().ok()?;
             let line = std::fs::read(e.path().join("cmdline")).ok()?;
-            String::from_utf8_lossy(&line)
-                .replace('\0', " ")
-                .contains(word)
-                .then_some(pid)
+            which(&String::from_utf8_lossy(&line).replace('\0', " ")).then_some(pid)
         })
         .collect()
 }
@@ -345,9 +352,7 @@ fn what_a_killed_agent_left_is_cleaned_by_the_next_one() {
             .spawn()
             .unwrap(),
     );
-    until("the step never started", || {
-        (!running(&hangs).is_empty()).then_some(())
-    });
+    until("the step never started", || reached(&hangs).then_some(()));
     let interrupted = mess.left(&format!("runix-{}-", run.0.id()));
     assert_eq!(interrupted.len(), 1, "{interrupted:?}");
     drop(run);
@@ -359,8 +364,8 @@ fn what_a_killed_agent_left_is_cleaned_by_the_next_one() {
     let (ok, said) = runix(&app, &["pipeline", "submit", "--server", &address]);
     assert!(ok, "{said}");
     until("the jobs never started", || {
-        (!running(&held).is_empty()
-            && !running(&behind).is_empty()
+        (reached(&held)
+            && reached(&behind)
             && view(&address)?.jobs[1].state == JobState::Done(Status::Passed))
         .then_some(())
     });
@@ -406,8 +411,8 @@ fn what_a_killed_agent_left_is_cleaned_by_the_next_one() {
     // one its shell waited for), and its folders are there.
     drop(first);
     std::thread::sleep(Duration::from_millis(500));
-    assert!(!running(&behind).is_empty());
-    assert!(!running(&held).is_empty());
+    assert!(reached(&behind));
+    assert!(reached(&held));
     assert!(!mess.left(&mine).is_empty());
 
     // The next agent cleans, says so, and runs the job the server gives again.
@@ -499,7 +504,7 @@ fn what_the_agent_of_a_container_left_is_cleaned_when_it_starts_again_in_place()
     let filter = format!("name=^{container}");
     let ids = || docker(&["ps", "-a", "-q", "--filter", &filter]).filter(|ids| !ids.is_empty());
     until("the jobs never started", || {
-        (!running(&held).is_empty() && (!boxed || ids().is_some())).then_some(())
+        (reached(&held) && (!boxed || ids().is_some())).then_some(())
     });
     let left = mess.left("runix-1-");
     assert!(!left.is_empty());
@@ -604,14 +609,12 @@ fn the_clone_of_a_killed_agent_and_its_key_do_not_outlive_it_for_long() {
         ],
     );
     assert!(ok, "{said}");
-    until("its clone never started", || {
-        (!running(&held).is_empty()).then_some(())
-    });
+    until("its clone never started", || reached(&held).then_some(()));
     assert_eq!(mess.left("runix-ssh-").len(), 1);
 
     drop(first);
     std::thread::sleep(Duration::from_millis(500));
-    assert!(!running(&held).is_empty());
+    assert!(reached(&held));
     assert_eq!(mess.left("runix-ssh-").len(), 1);
 
     let (second, said) = agent(&mess, &address, Some(&bin));
@@ -655,9 +658,7 @@ fn what_a_job_kept_apart_had_goes_with_its_killed_agent() {
     let (first, _said) = agent(&mess, &address, None);
     let (ok, said) = runix(&app, &["pipeline", "submit", "--server", &address]);
     assert!(ok, "{said}");
-    until("the job never started", || {
-        (!running(&held).is_empty()).then_some(())
-    });
+    until("the job never started", || reached(&held).then_some(()));
     assert_eq!(mess.left("runix-apart-").len(), 1);
     assert!(mess.dir.join("work/p1-0-apart/source/.git").exists());
     drop(first);

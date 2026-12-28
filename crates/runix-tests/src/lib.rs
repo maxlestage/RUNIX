@@ -3,8 +3,9 @@
 //! A job declares its test reports (`- tests: target/nextest/ci/junit.xml`); they are
 //! read after its steps, whatever wrote them, as long as it speaks JUnit XML (the
 //! common language of cargo-nextest, pytest, jest, go-junit-report, xcodebuild through
-//! xcbeautify…), or the JSON of `rythme test` ([`rythme`]). Every test is then kept with the run: its suite, its name, its result,
-//! its duration and, when it failed, why.
+//! xcbeautify…), or the JSON of `rythme test` and `rythme verify`
+//! ([`rythme`]). Every test is then kept with the run: its suite, its name, its result, its
+//! duration and, when it failed, why.
 //!
 //! From that memory, across runs:
 //! - **flaky** tests: with the same code (the same commit, nothing uncommitted), they
@@ -27,7 +28,7 @@
 pub mod coverage;
 pub mod rythme;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use quick_xml::Reader;
@@ -50,7 +51,8 @@ pub struct TestCase {
     pub name: String,
     pub outcome: Outcome,
     pub duration: Duration,
-    /// Why it failed (the message of the report), when it did.
+    /// Why it failed (the message of the report), when it did; or why it was skipped, when
+    /// its report says so.
     #[serde(default)]
     pub message: Option<String>,
 }
@@ -84,7 +86,7 @@ fn seconds(text: Option<String>) -> Duration {
         .unwrap_or_default()
 }
 
-/// The tests of a report, JUnit XML or the JSON of `rythme test`.
+/// The tests of a report, JUnit XML or the JSON of `rythme test` or `rythme verify`.
 pub fn parse(text: &str) -> Result<Vec<TestCase>, String> {
     if text.trim_start().starts_with('{') {
         rythme::parse(text)
@@ -261,57 +263,53 @@ pub struct Flakiness {
 /// How each flaky test of `runs` (the latest first) evolved: those that failed the
 /// most lately first (the fewest runs passed since), then the most often failed.
 pub fn flakiness(runs: &[Run]) -> Vec<Flakiness> {
-    let found = flaky(runs);
-    let mut tests: Vec<&str> = found.iter().map(|f| f.test.as_str()).collect();
-    tests.sort_unstable();
-    tests.dedup();
-    let mut out: Vec<Flakiness> = tests
-        .into_iter()
-        .map(|test| {
-            let flaky_on: Vec<&str> = found
-                .iter()
-                .filter(|f| f.test == test)
-                .map(|f| f.commit.as_str())
-                .collect();
-            let mut commits: Vec<String> = Vec::new();
-            let (mut ran, mut failures) = (0, 0);
-            let (mut last_failure, mut passed_since) = (None, 0);
-            for run in runs {
-                let outcomes = run
-                    .cases
-                    .iter()
-                    .filter(|c| c.key() == test && c.outcome != Outcome::Skipped);
-                for case in outcomes {
-                    let failed = case.outcome == Outcome::Failed;
-                    if last_failure.is_none() {
-                        if failed {
-                            last_failure = Some(run.run);
-                        } else {
-                            passed_since += 1;
-                        }
-                    }
-                    if let Some(commit) = run.commit.as_deref()
-                        && flaky_on.contains(&commit)
-                    {
-                        ran += 1;
-                        failures += usize::from(failed);
-                        if !commits.iter().any(|c| c == commit) {
-                            commits.push(commit.to_owned());
-                        }
-                    }
+    // The commits each flaky test passed and failed on.
+    let mut flaky_on: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for found in flaky(runs) {
+        flaky_on.entry(found.test).or_default().insert(found.commit);
+    }
+    if flaky_on.is_empty() {
+        return Vec::new();
+    }
+    let mut evolved: BTreeMap<&str, (Flakiness, bool)> = BTreeMap::new();
+    for run in runs {
+        for case in run.cases.iter().filter(|c| c.outcome != Outcome::Skipped) {
+            let Some((test, on)) = flaky_on.get_key_value(&case.key()) else {
+                continue;
+            };
+            let failed = case.outcome == Outcome::Failed;
+            // Whether its latest failure was found: a flaky test failed at least once.
+            let (told, found) = evolved.entry(test).or_insert_with(|| {
+                let none = Flakiness {
+                    test: test.clone(),
+                    commits: Vec::new(),
+                    runs: 0,
+                    failures: 0,
+                    last_failure: 0,
+                    passed_since: 0,
+                };
+                (none, false)
+            });
+            if !*found {
+                if failed {
+                    told.last_failure = run.run;
+                    *found = true;
+                } else {
+                    told.passed_since += 1;
                 }
             }
-            Flakiness {
-                test: test.to_owned(),
-                commits,
-                runs: ran,
-                failures,
-                // A flaky test failed at least once.
-                last_failure: last_failure.unwrap_or_default(),
-                passed_since,
+            if let Some(commit) = &run.commit
+                && on.contains(commit)
+            {
+                told.runs += 1;
+                told.failures += usize::from(failed);
+                if !told.commits.contains(commit) {
+                    told.commits.push(commit.clone());
+                }
             }
-        })
-        .collect();
+        }
+    }
+    let mut out: Vec<Flakiness> = evolved.into_values().map(|(told, _)| told).collect();
     out.sort_by(|a, b| {
         a.passed_since
             .cmp(&b.passed_since)
@@ -356,18 +354,21 @@ pub fn regressions(runs: &[Run]) -> Vec<Regression> {
     let Some((latest, earlier)) = runs.split_first() else {
         return Vec::new();
     };
+    // Gone through once, however many tests there are.
+    let mut took: BTreeMap<String, Vec<Duration>> = BTreeMap::new();
+    for case in earlier.iter().flat_map(|r| &r.cases) {
+        if case.outcome == Outcome::Passed {
+            took.entry(case.key()).or_default().push(case.duration);
+        }
+    }
+    let before: BTreeMap<String, Duration> = took
+        .into_iter()
+        .filter_map(|(key, durations)| Some((key, median(durations)?)))
+        .collect();
     let mut out = Vec::new();
     for case in latest.cases.iter().filter(|c| c.outcome == Outcome::Passed) {
         let key = case.key();
-        let before = median(
-            earlier
-                .iter()
-                .flat_map(|r| &r.cases)
-                .filter(|c| c.outcome == Outcome::Passed && c.key() == key)
-                .map(|c| c.duration)
-                .collect(),
-        );
-        if let Some(before) = before
+        if let Some(&before) = before.get(&key)
             && case.duration.as_secs_f64() >= before.as_secs_f64() * 1.5
             && case.duration >= before + Duration::from_millis(100)
         {
@@ -551,20 +552,21 @@ pub struct First {
 /// most [`MAX_FIRST`]: those that failed lately and the new ones, the most likely to
 /// fail first, then the fastest. A test that always passed is not among them.
 pub fn first(runs: &[Run]) -> Vec<First> {
+    // The runs each one failed in, the latest first, by their rank and their number.
+    let mut failures: BTreeMap<String, Vec<(usize, u32)>> = BTreeMap::new();
+    for (rank, run) in runs.iter().enumerate() {
+        for case in run.cases.iter().filter(|c| c.outcome == Outcome::Failed) {
+            let failed = failures.entry(case.key()).or_default();
+            if failed.last().is_none_or(|(last, _)| *last != rank) {
+                failed.push((rank, run.run));
+            }
+        }
+    }
     let mut out: Vec<First> = usual(runs)
         .into_iter()
         .filter_map(|(case, _, _, count)| {
             let key = case.key();
-            let failed: Vec<(usize, u32)> = runs
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| {
-                    r.cases
-                        .iter()
-                        .any(|c| c.outcome == Outcome::Failed && c.key() == key)
-                })
-                .map(|(i, r)| (i, r.run))
-                .collect();
+            let failed = failures.get(&key).cloned().unwrap_or_default();
             let new = count == 1 && runs.len() > 1 && failed.is_empty();
             let score = failed
                 .iter()
@@ -625,43 +627,57 @@ pub struct Unneeded {
 
 /// The tests of the latest of `runs` (the latest first) that may be useless: never
 /// run (skipped in every run they appear in, [`SKIPPED_RUNS`] at least), or reported
-/// twice or more in the latest run. RUNIX only says so: removing one is a decision.
+/// twice or more in the latest run. One whose report says why it is skipped is not: that is
+/// known. RUNIX only says so: removing one is a decision.
 pub fn unneeded(runs: &[Run]) -> Vec<Unneeded> {
     let Some(latest) = runs.first() else {
         return Vec::new();
     };
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    // How many times each is reported, and whether its report says why it is skipped.
+    let mut counts: BTreeMap<String, (usize, bool)> = BTreeMap::new();
     for case in &latest.cases {
-        *counts.entry(case.key()).or_default() += 1;
+        let (times, explained) = counts.entry(case.key()).or_default();
+        *times += 1;
+        *explained |= case.message.is_some();
+    }
+    // Those skipped: in how many runs, and since which; and those that ran once.
+    let mut skipped: BTreeMap<String, (usize, u32)> = BTreeMap::new();
+    let mut ran: BTreeSet<String> = BTreeSet::new();
+    for run in runs {
+        let mut here: BTreeSet<String> = BTreeSet::new();
+        for case in &run.cases {
+            let key = case.key();
+            if !counts.contains_key(&key) {
+                continue;
+            }
+            if case.outcome == Outcome::Skipped {
+                here.insert(key);
+            } else {
+                ran.insert(key);
+            }
+        }
+        for key in here {
+            let (times, since) = skipped.entry(key).or_default();
+            *times += 1;
+            *since = run.run;
+        }
     }
     let mut out = Vec::new();
-    for (key, times) in counts {
+    for (key, (times, explained)) in counts {
         if times > 1 {
             out.push(Unneeded {
                 test: key.clone(),
                 why: Why::Duplicate { times },
             });
         }
-        let appearances: Vec<(u32, Outcome)> = runs
-            .iter()
-            .filter_map(|r| {
-                r.cases
-                    .iter()
-                    .filter(|c| c.key() == key)
-                    .map(|c| c.outcome)
-                    .reduce(|a, b| if a == Outcome::Skipped { b } else { a })
-                    .map(|o| (r.run, o))
-            })
-            .collect();
-        if appearances.len() >= SKIPPED_RUNS
-            && appearances.iter().all(|(_, o)| *o == Outcome::Skipped)
+        if let Some(&(runs, since)) = skipped.get(&key)
+            && runs >= SKIPPED_RUNS
+            && !explained
+            && !ran.contains(&key)
         {
             out.push(Unneeded {
                 test: key,
-                why: Why::Skipped {
-                    runs: appearances.len(),
-                    since: appearances.last().map_or(latest.run, |a| a.0),
-                },
+                why: Why::Skipped { runs, since },
             });
         }
     }
@@ -1111,6 +1127,13 @@ more</error></testcase></testsuite></testsuites>"#;
         );
         assert_eq!(analyze(&runs, 3).unneeded, found);
         assert!(unneeded(&[]).is_empty());
+        // Its report says why it is skipped: nothing to find out.
+        let mut runs = runs;
+        for case in runs[0].cases.iter_mut().filter(|c| c.name == "never") {
+            case.message = Some("checked while the program runs".into());
+        }
+        let left: Vec<String> = unneeded(&runs).into_iter().map(|u| u.test).collect();
+        assert_eq!(left, ["s::twice"]);
     }
 
     #[test]

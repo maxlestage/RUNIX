@@ -1,13 +1,15 @@
 //! Rythme (`.ry`): one program per system, on the site of its releases, in a folder for
 //! each version (`v4.0.0`) and one for the last one published (`latest`), each with its
-//! `SHA256SUMS`. The site lists no versions, and `latest` does not say which one it is:
+//! `SHA256SUMS`; and `versions.txt`, the list of these versions, one on each line. `latest`
+//! does not say which one it is, and a site may have no list:
 //!
 //! - the version of `latest` is the one its program says, once its SHA-256 is checked and
 //!   before it is kept. That program is kept under this version only if the folder of the
 //!   version publishes the same one, or is not there: `4.0.0` is the same program on every
 //!   machine, whichever way it came;
-//! - a partial version (`4`, `4.0`) is `latest` when it matches, else the newest one kept
-//!   that does, else an error;
+//! - a partial version (`4`, `4.0`) is the newest one of the list that matches. Without a
+//!   list, it is `latest` when it matches, else the newest one kept that does, else an
+//!   error;
 //! - `latest` is known by its SHA-256: it is downloaded only when no version kept has it.
 
 use std::path::Path;
@@ -16,11 +18,15 @@ use std::time::{Duration, Instant};
 
 use crate::again::{Fault, Haste, patiently};
 use crate::{
-    Holds, How, MARK, Platform, Release, agent, here, install, installed, kept, matches, whole,
+    Holds, How, MARK, Platform, Release, agent, here, install, installed, kept, matches, numbers,
+    whole,
 };
 
 /// Where Rythme publishes its releases, as its own `install.sh` reads them.
 pub(crate) const RELEASES: &str = "https://pub-557c67d3ac8344c8a14acaf22f106562.r2.dev/releases";
+
+/// The list of the versions published.
+const VERSIONS: &str = "versions.txt";
 
 /// The folder of the last version published.
 const LATEST: &str = "latest";
@@ -56,18 +62,31 @@ pub(crate) fn ensure(releases: &str, dir: &Path, wanted: &str) -> Result<(String
         if installed(dir, wanted) {
             return Ok((wanted.to_owned(), How::Kept));
         }
-        let release = published(releases, &format!("v{wanted}"), here()?)?.ok_or_else(|| {
-            format!(
-                "not published: {releases}/v{wanted}/SHA256SUMS answers 404; `latest` is the last version published"
-            )
-        })?;
-        return fetch(dir, release);
+        return named(releases, dir, wanted);
     }
     if !matches!(wanted, "latest" | "stable") && !partial(wanted) {
-        return Err("not a version of Rythme: a whole one (4.0.0), or latest".to_owned());
+        return Err("not a version of Rythme: a whole one (5.2.0), or latest".to_owned());
     }
     let newest = || kept(dir, wanted).into_iter().rfind(|v| whole(v));
     let haste = Haste::when(newest().is_some());
+    if partial(wanted) {
+        let mut listed = match listed(releases) {
+            Ok(listed) => listed,
+            Err(e) => return newest().map(|v| (v, How::KeptOffline(e.clone()))).ok_or(e),
+        };
+        // Without a list, what `latest` is and what is kept.
+        if let Some(last) = listed.last().cloned() {
+            listed.retain(|v| matches(v, wanted));
+            let version = listed.pop().ok_or_else(|| {
+                format!("not published: {releases}/{VERSIONS} names no such version, and {last} is the last one")
+            })?;
+            if installed(dir, &version) {
+                return Ok((version, How::Kept));
+            }
+            return named(releases, dir, &version)
+                .or_else(|e| newest().map(|v| (v, How::KeptOffline(e.clone()))).ok_or(e));
+        }
+    }
     let last = published(releases, LATEST, here()?)
         .and_then(|r| r.ok_or_else(|| format!("{releases}/latest/SHA256SUMS answers 404")));
     drop(haste);
@@ -93,6 +112,31 @@ pub(crate) fn ensure(releases: &str, dir: &Path, wanted: &str) -> Result<(String
             ))
         }
     }
+}
+
+/// The versions of the list of `releases`, but those published before their time
+/// (`4.1.0-beta.1`), the newest last; none without a list.
+fn listed(releases: &str) -> Result<Vec<String>, String> {
+    let url = format!("{releases}/{VERSIONS}");
+    let list = text(&url)?.unwrap_or_default();
+    let mut versions: Vec<String> = list
+        .lines()
+        .map(|line| line.trim().trim_start_matches('v'))
+        .filter(|version| whole(version))
+        .map(str::to_owned)
+        .collect();
+    versions.sort_by_key(|v| numbers(v));
+    Ok(versions)
+}
+
+/// The whole version `version`, downloaded from its folder.
+fn named(releases: &str, dir: &Path, version: &str) -> Result<(String, How), String> {
+    let release = published(releases, &format!("v{version}"), here()?)?.ok_or_else(|| {
+        format!(
+            "not published: {releases}/v{version}/SHA256SUMS answers 404; `latest` is the last version published"
+        )
+    })?;
+    fetch(dir, release)
 }
 
 /// The last version published: kept already when a version kept is this very program.
@@ -146,6 +190,18 @@ fn fetch(dir: &Path, release: Release) -> Result<(String, How), String> {
     ))
 }
 
+/// The text at `url`; none when nothing is there.
+fn text(url: &str) -> Result<Option<String>, String> {
+    patiently(|| match agent().get(url).call() {
+        Ok(mut answer) => {
+            let text = answer.body_mut().read_to_string();
+            text.map(Some).map_err(|e| Fault::cut(url, &e))
+        }
+        Err(ureq::Error::StatusCode(404)) => Ok(None),
+        Err(e) => Err(Fault::asked(url, &e)),
+    })
+}
+
 /// What the folder `tag` of `releases` publishes for a platform; none when there is no
 /// such folder.
 pub(crate) fn published(
@@ -156,15 +212,7 @@ pub(crate) fn published(
     let (os, arch) = platform.names("rythme");
     let file = format!("rythme-{os}-{arch}.tar.gz");
     let url = format!("{releases}/{tag}/SHA256SUMS");
-    let sums = patiently(|| match agent().get(&url).call() {
-        Ok(mut answer) => {
-            let sums = answer.body_mut().read_to_string();
-            sums.map(Some).map_err(|e| Fault::cut(&url, &e))
-        }
-        Err(ureq::Error::StatusCode(404)) => Ok(None),
-        Err(e) => Err(Fault::asked(&url, &e)),
-    })?;
-    let Some(sums) = sums else {
+    let Some(sums) = text(&url)? else {
         return Ok(None);
     };
     let sha256 = sums

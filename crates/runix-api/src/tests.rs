@@ -133,11 +133,19 @@ pub(crate) fn coverages(
     found
 }
 
-/// What the memory says for `filter`: the tests, and the coverage.
-pub(crate) fn report(inner: &Inner, filter: &Filter, slow: usize) -> runix_tests::Report {
-    let mut report = runix_tests::analyze(&memory(inner, filter), slow);
-    report.coverage = runix_tests::coverage_trend(&coverages(inner, filter));
-    report
+/// What the memory says for `filter`: the tests, and the coverage. Thousands of tests over
+/// hundreds of runs take a while to compare: without the lock of the server, nobody waits.
+pub(crate) async fn report(server: &Shared, filter: &Filter, slow: usize) -> runix_tests::Report {
+    let (runs, coverages) = {
+        let inner = server.inner.lock().await;
+        (memory(&inner, filter), coverages(&inner, filter))
+    };
+    crate::aside(move || {
+        let mut report = runix_tests::analyze(&runs, slow);
+        report.coverage = runix_tests::coverage_trend(&coverages);
+        report
+    })
+    .await
 }
 
 /// `GET /api/v1/tests?branch=&runner=&platform=&runs=`.
@@ -149,6 +157,5 @@ pub(crate) async fn api(
     if let Err(refusal) = server.user(&headers) {
         return refusal.into_response();
     }
-    let inner = server.inner.lock().await;
-    Json(report(&inner, &filter, 5)).into_response()
+    Json(report(&server, &filter, 5).await).into_response()
 }

@@ -396,7 +396,9 @@ jobs:
       - checkout
       - run: rythme install
       - run: rythme test --format json > tests.json
+      - run: rythme verify --format json > promises.json
       - tests: tests.json
+      - tests: promises.json
 ```
 
 | Tool | What is kept | Its key | Variables |
@@ -509,17 +511,19 @@ job fails; when a version that matches is on the machine, the job uses it withou
 | `rust` | `stable`, `beta`, `nightly`, `"1.84"` (the latest 1.84.x), `1.84.1` | static.rust-lang.org: its installer, run into the cache (`rustc`, `cargo`, the standard library) |
 | `python` | `"3.13"` (the latest 3.13.x), `latest`, `3.13.1` | python-build-standalone (the builds `uv` uses; python.org has none for Linux) |
 | `java` | `21` (the latest Java 21), `lts`, `latest` | Eclipse Temurin (api.adoptium.net); `JAVA_HOME` is set for the steps |
-| `rythme` | `latest`, `4.0.0`; `4` or `"4.0"` under a condition (below) | the site of its releases (`pub-557c67d3ac8344c8a14acaf22f106562.r2.dev`) |
+| `rythme` | `"5.2"` (the latest 5.2.x), `latest`, `5.2.0` (see below) | the site of its releases (`pub-557c67d3ac8344c8a14acaf22f106562.r2.dev`) |
 
-Rythme publishes no index of its versions, and its `latest` does not say which one it is:
+The versions of Rythme are those its site lists in `versions.txt`, when it does, and its
+`latest` does not say which one it is:
 
 - `latest` is kept under the version its program says once its SHA-256 is checked, and
-  only when the folder of that version (`releases/v4.0.0`) does not publish another
+  only when the folder of that version (`releases/v5.2.0`) does not publish another
   program. It is downloaded again only when it changed. When it changes while it is
   downloaded, it is read again, whole;
-- `4` or `"4.0"` is `latest` when it matches, else the newest one kept on the machine that
-  does, which the log says; else the job fails and says to name a whole version. Name one
-  (`4.0.0`) for the same version on every machine;
+- `5` or `"5.2"` is the newest one of the list that matches. Without a list, it is
+  `latest` when it matches, else the newest one kept on the machine that does, which the
+  log says; else the job fails and says to name a whole version. Name one (`5.2.0`) for
+  the same version on every machine;
 - a version that is not published fails the job, and says so.
 
 The downloads honour `SSL_CERT_FILE`, as curl does: behind a proxy that inspects TLS,
@@ -822,7 +826,7 @@ on Windows.
 | `checkout` | The built-in action: the source of the pipeline, at its commit |
 | `run: COMMAND` | A shell command (with optional `name:` and `with:` parameters, given as `RUNIX_WITH_*` variables); a failure stops the job with its exit code. `when:` says after which steps it runs: `success` (while every step before it passed: by default), `failure` (only once one failed, as Travis CI's `after_failure`) or `always` (`after_script`); see below |
 | `artifact: { upload: PATH, name: NAME, expire_in: 7d }` | Keeps files of the job; on a server, they are sent to it (by SHA-256, each file once) and can be downloaded until they expire: after `expire_in` (`d`, `h`, `m`, `s`), or the retention of the server. `when:` as for `run`: with `failure` or `always`, kept from a job that failed too (its diagnostics); see below |
-| `tests: PATH` | A JUnit XML report, or that of `rythme test --format json` (or a folder of them), read even when a step before it failed: the tests, the failed ones, the slowest, the flaky ones and how each evolved over the commits (and, with `coverage:`, whether the coverage dropped since the run before, and where), which tests to run first and which may be useless, how long the tests would take on the next run, and how many shards they would split into with a real gain. With `artifact: NAME` beside it, the reports are kept too, as an artifact of that name, whether the job passes or fails |
+| `tests: PATH` | A JUnit XML report, or that of `rythme test` or `rythme verify` with `--format json` (or a folder of them), read even when a step before it failed: the tests, the failed ones, the slowest, the flaky ones and how each evolved over the commits (and, with `coverage:`, whether the coverage dropped since the run before, and where), which tests to run first and which may be useless, how long the tests would take on the next run, and how many shards they would split into with a real gain. With `artifact: NAME` beside it, the reports are kept too, as an artifact of that name, whether the job passes or fails |
 | `coverage: PATH` | A coverage report, LCOV (cargo-llvm-cov, grcov, Istanbul/Jest, c8) or Cobertura XML (coverage.py, cargo-llvm-cov, Istanbul), read even when a step before it failed: the lines that ran, file by file; several reports of a job add up |
 | `plugin: NAME` | A plugin (below), `NAME` or `NAME@1.2` for the versions it takes, with its inputs under `with:` |
 | `federate: { peer: NAME }` | A pipeline run by another RUNIX, a peer (below), at the same commit: the step waits for it and passes when it passes; with `artifacts: [NAME]`, its artifacts come into the workspace |
@@ -844,6 +848,13 @@ jobs:
           name: app
           expire_in: 14d
 ```
+
+In the report of `rythme verify` (Rythme 5 and later), each promise of the code
+(`requires`, `ensures`, `invariant`, `where`) is a test: it passes when it is proved, or
+true for every case Rythme tried; it fails when it is broken, with the call that breaks it
+(`false with less(0)`). Neither proved nor tried, it is skipped, and its report says why: it
+is only checked while the program runs. A division by zero or an index out of range that
+Rythme finds is a failed test too. Such a step fails by itself when a promise is broken.
 
 A pipeline that stops before the release when a credential leaked into the history, or
 a dependency has a critical vulnerability:
