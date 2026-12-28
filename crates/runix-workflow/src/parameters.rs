@@ -202,6 +202,7 @@ fn alone(trigger: &Trigger) -> Option<&'static str> {
         ("merge_request", trigger.merge_request.is_some()),
         ("tag", trigger.tag.is_some()),
         ("release", trigger.release == Some(true)),
+        ("pipeline", !trigger.pipeline.is_empty()),
         ("cron", !trigger.cron.is_empty()),
     ]
     .into_iter()

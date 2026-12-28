@@ -21,6 +21,7 @@ mod artifacts;
 mod assistant;
 pub mod backups;
 mod badge;
+mod chains;
 mod changes;
 mod cluster;
 mod compliance;
@@ -1029,6 +1030,8 @@ pub(crate) struct Origin {
     pub(crate) asked: Option<Arc<idempotency::Name>>,
     /// The values its parameters were given.
     pub(crate) parameters: std::collections::BTreeMap<String, String>,
+    /// The pipeline whose end started it.
+    pub(crate) upstream: Option<chains::Upstream>,
 }
 
 impl Pipeline {
@@ -5033,6 +5036,7 @@ fn view(p: &Pipeline) -> PipelineView {
         parameters: (p.plan.parameters.iter())
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect(),
+        after: chains::started_by(p),
         source: p.source.clone(),
         branch: p.branch.clone(),
         outcome: outcome(p),

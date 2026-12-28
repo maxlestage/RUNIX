@@ -249,6 +249,7 @@ mod tests {
             held: false,
             left_ms: None,
             parameters: Default::default(),
+            after: None,
             priority: Default::default(),
             branch: None,
         }

@@ -8,6 +8,7 @@
 //!   filter matches the target branch.
 //! - Somebody starts it when `manual:` is on, or when it has no `trigger:`; another system,
 //!   when `webhook:` is on.
+//! - The end of a pipeline of another repository starts it when `pipeline:` names it.
 //! - A release published at the forge starts it when `release:` is on.
 //! - A workflow without `trigger:` runs for every push and every tag.
 //!
@@ -16,7 +17,7 @@
 
 use globset::{GlobBuilder, GlobMatcher};
 
-use crate::model::{Filter, Switch, Trigger};
+use crate::model::{After, Ended, Filter, Switch, Trigger};
 
 /// What happened in the repository.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +51,11 @@ pub enum GitEvent {
     Manual,
     /// Another system that starts it, with the secret of the webhooks.
     Webhook,
+    /// A pipeline it waits for ended.
+    Pipeline {
+        /// The branch it runs at.
+        branch: String,
+    },
     /// A schedule of `cron:` that came due, for the head of a branch.
     Cron {
         branch: String,
@@ -67,6 +73,7 @@ impl GitEvent {
             GitEvent::Release { .. } => "release",
             GitEvent::Manual => "manual",
             GitEvent::Webhook => "webhook",
+            GitEvent::Pipeline { .. } => "pipeline",
             GitEvent::Cron { .. } => "cron",
         }
     }
@@ -103,6 +110,16 @@ pub(crate) fn check(trigger: &Trigger, problems: &mut Vec<String>) {
             problems.push(format!("trigger: cron: {e}"));
         }
     }
+    for after in &trigger.pipeline {
+        if after.repository.trim().is_empty() || after.repository.starts_with('-') {
+            problems.push("trigger: pipeline: `repository` is the address of a repository".into());
+        }
+        for pattern in &after.branches {
+            if let Err(e) = glob(pattern) {
+                problems.push(format!("trigger: pipeline: {e}"));
+            }
+        }
+    }
     for filter in filters {
         for pattern in filter
             .branches
@@ -114,6 +131,21 @@ pub(crate) fn check(trigger: &Trigger, problems: &mut Vec<String>) {
                 problems.push(format!("trigger: {e}"));
             }
         }
+    }
+}
+
+impl After {
+    /// Whether it is that pipeline, of that name, for that branch, which ended so (`passed`,
+    /// `failed`, `cancelled`).
+    pub fn accepts(&self, name: &str, branch: Option<&str>, result: &str) -> bool {
+        let ended = match self.when {
+            Ended::Passed => result == "passed",
+            Ended::Failed => result == "failed",
+            Ended::Ended => true,
+        };
+        ended
+            && self.name.as_deref().is_none_or(|n| n == name)
+            && (self.branches.is_empty() || branch.is_some_and(|b| any(&self.branches, b)))
     }
 }
 
@@ -198,6 +230,9 @@ pub fn starts(trigger: Option<&Trigger>, event: &GitEvent) -> Result<(), String>
             GitEvent::Webhook => {
                 Err("the workflow has no trigger: no other system starts it".into())
             }
+            GitEvent::Pipeline { .. } => {
+                Err("the workflow has no trigger: no other pipeline starts it".into())
+            }
             GitEvent::Cron { .. } => Err("the workflow has no trigger: no `cron:`".into()),
         };
     };
@@ -279,6 +314,10 @@ pub fn starts(trigger: Option<&Trigger>, event: &GitEvent) -> Result<(), String>
                 _ => Err(why),
             })
         }
+        GitEvent::Pipeline { .. } if trigger.pipeline.is_empty() => {
+            Err("the trigger has no `pipeline:`".into())
+        }
+        GitEvent::Pipeline { .. } => Ok(()),
         GitEvent::Cron { .. } if trigger.cron.is_empty() => {
             Err("the trigger has no `cron:`".into())
         }
@@ -319,6 +358,40 @@ mod tests {
         assert!(why.contains("feature"), "{why}");
         let why = starts(Some(&t), &push("main", &["README.md", "docs/a.md"])).unwrap_err();
         assert!(why.contains("no changed file"), "{why}");
+    }
+
+    #[test]
+    fn the_end_of_another_pipeline() {
+        let t = trigger(
+            "    pipeline:\n      - { repository: https://git.example.org/acme/lib.git, name: main, branches: [main, 'v*'] }\n      - { repository: https://git.example.org/acme/tool.git, when: ended }",
+        );
+        let event = GitEvent::Pipeline {
+            branch: "main".into(),
+        };
+        assert!(starts(Some(&t), &event).is_ok());
+        assert!(starts(Some(&trigger("    push: true")), &event).is_err());
+        assert!(starts(Some(&t), &push("main", &["a"])).is_err());
+        let (lib, tool) = (&t.pipeline[0], &t.pipeline[1]);
+        assert!(lib.accepts("main", Some("v2"), "passed"));
+        assert!(!lib.accepts("main", Some("dev"), "passed"));
+        assert!(!lib.accepts("main", None, "passed"));
+        assert!(!lib.accepts("nightly", Some("main"), "passed"));
+        assert!(!lib.accepts("main", Some("main"), "failed"));
+        assert!(tool.accepts("anything", None, "cancelled"));
+
+        let wrong = |yaml: &str| {
+            crate::parse(&format!(
+                "pipeline:\n  trigger: {{ pipeline: {yaml} }}\n  jobs:\n    a:\n      runner: linux\n      steps: [{{ run: 'true' }}]\n"
+            ))
+            .unwrap_err()
+            .to_string()
+        };
+        let why = wrong("{ repository: a/b, when: sometimes }");
+        assert!(why.contains("when: passed | failed | ended"), "{why}");
+        let why = wrong("{ repository: '' }");
+        assert!(why.contains("the address of a repository"), "{why}");
+        let why = wrong("{ repository: a/b, branches: ['['] }");
+        assert!(why.contains("pattern `[`"), "{why}");
     }
 
     #[test]

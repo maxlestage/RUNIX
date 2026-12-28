@@ -1867,9 +1867,12 @@ pub(crate) async fn pipeline(
     badge(&mut body, outcome_badge(v.outcome));
     let _ = write!(
         body,
-        "</div><p class=\"sub\">{} @ {}{}{}</p>{}{}<h2>Graph</h2>{}<h2>Jobs</h2><ul class=\"list\">",
+        "</div><p class=\"sub\">{} @ {}{}{}{}</p>{}{}<h2>Graph</h2>{}<h2>Jobs</h2><ul class=\"list\">",
         esc(&v.source.repository),
         esc(short(&v.source.revision)),
+        v.after.map_or_else(String::new, |id| format!(
+            " · after <a href=\"/pipelines/{id}\">#{id}</a>"
+        )),
         // Said only when it is not the usual one.
         if v.priority == runix_workflow::Priority::Normal {
             String::new()

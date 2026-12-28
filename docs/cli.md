@@ -665,7 +665,8 @@ runix schedules --repository acme/app --json --server http://127.0.0.1:7878
 `runix schedules` lists the schedules of `trigger: cron:` the server keeps, by
 repository and branch (those of the workflow of the last push the webhook received):
 their expressions, the next minute one comes due (UTC), and what the last one started
-(its pipeline, or why none) ([`GET /api/v1/schedules`](api.md)).
+(its pipeline, or why none) ([`GET /api/v1/schedules`](api.md)); and the pipelines of other
+repositories a branch waits for (`trigger: pipeline:`).
 
 `runix lock` writes `.runix/lock.toml`, the exact version and the SHA-256 of each toolchain
 of the workflow and the digest of each image, which its jobs then get on every machine

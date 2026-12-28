@@ -1701,6 +1701,9 @@ pub struct ScheduleView {
     pub branch: String,
     /// Its cron expressions, as the workflow says them.
     pub cron: Vec<String>,
+    /// The pipelines whose end starts one (`trigger: pipeline:`), as the workflow says them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<runix_workflow::model::After>,
     /// The commit whose workflow they come from (the last push received).
     pub commit: String,
     /// The next minute one of them comes due (`2026-12-09T03:00:00Z`).
@@ -2015,6 +2018,9 @@ pub struct PipelineView {
     /// Its parameters, and their values.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parameters: BTreeMap<String, String>,
+    /// The pipeline whose end started it (`trigger: pipeline:`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<u64>,
 }
 
 /// `GET`: what would make the pipelines faster ([`crate::advice::Advice`]), what saves the

@@ -34,7 +34,7 @@ use crate::{Origin, Server, Shared};
 /// How often the schedules are looked at.
 const TICK: Duration = Duration::from_secs(5);
 /// How late a schedule missed is started, in seconds: a day.
-const LATE: u64 = 24 * 3600;
+pub(crate) const LATE: u64 = 24 * 3600;
 
 /// The schedules of a branch, and what the last of them started.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +42,12 @@ pub(crate) struct Entry {
     pub(crate) repository: String,
     pub(crate) branch: String,
     pub(crate) cron: Vec<String>,
+    /// The pipelines whose end starts one of its own ([`crate::chains`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) after: Vec<runix_workflow::model::After>,
+    /// Since when it waits for these: those that ended before start nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) waits_since: Option<u64>,
     /// The commit whose workflow they come from.
     pub(crate) commit: String,
     /// Since when it is scheduled so: what was due before is not missed.
@@ -141,16 +147,20 @@ pub(crate) async fn remember(
         .into_iter()
         .filter(|c| Schedule::parse(c).is_ok())
         .collect();
+    let after = (workflow.trigger.as_ref())
+        .map(|t| t.pipeline.clone())
+        .unwrap_or_default();
     let key = (repository.to_owned(), branch.to_owned());
     let changed = {
         let Ok(mut schedules) = server.schedules.lock() else {
             return;
         };
-        if cron.is_empty() {
+        if cron.is_empty() && after.is_empty() {
             schedules.remove(&key).map(|_| None)
         } else {
             let old = schedules.get(&key).cloned();
             let same = old.as_ref().is_some_and(|o| o.cron == cron);
+            let waits = old.as_ref().is_some_and(|o| o.after == after);
             let entry = Entry {
                 since: (old.as_ref().filter(|_| same))
                     .and_then(|o| o.since)
@@ -158,6 +168,10 @@ pub(crate) async fn remember(
                 repository: repository.to_owned(),
                 branch: branch.to_owned(),
                 cron,
+                waits_since: (old.as_ref().filter(|_| waits))
+                    .and_then(|o| o.waits_since)
+                    .or_else(|| (!after.is_empty()).then(crate::seconds_now)),
+                after,
                 commit: commit.to_owned(),
                 last: old.as_ref().and_then(|o| o.last),
                 pipeline: old.as_ref().and_then(|o| o.pipeline),
@@ -172,8 +186,12 @@ pub(crate) async fn remember(
     match changed {
         Some(Some(entry)) => {
             tracing::info!(
-                "schedules of {repository} {branch}: {}",
-                entry.cron.join(", ")
+                "schedules of {repository} {branch}: {}; after pipelines of: {}",
+                entry.cron.join(", "),
+                (entry.after.iter())
+                    .map(|a| a.repository.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             );
             save(server, &entry).await;
         }
@@ -196,6 +214,7 @@ pub(crate) fn schedule(server: Weak<Server>) {
     };
     runtime.spawn(async move {
         let mut looked = None;
+        let mut told = Default::default();
         loop {
             tokio::time::sleep(TICK).await;
             let Some(server) = crate::there(&server) else {
@@ -203,6 +222,7 @@ pub(crate) fn schedule(server: Weak<Server>) {
             };
             let minute = crate::seconds_now() / 60 * 60;
             tick(&server, looked, minute).await;
+            crate::chains::tick(&server, &mut told).await;
             looked = Some(minute);
         }
     });
@@ -447,6 +467,7 @@ pub(crate) async fn list(
             repository: e.repository,
             branch: e.branch,
             cron: e.cron,
+            after: e.after,
             commit: e.commit,
             pipeline: e.pipeline,
             skipped: e.skipped,
@@ -468,6 +489,8 @@ mod tests {
             repository: "r".into(),
             branch: "main".into(),
             cron: vec!["0 3 * * *".into()],
+            after: Vec::new(),
+            waits_since: None,
             commit: "c".into(),
             since: Some(since),
             last,

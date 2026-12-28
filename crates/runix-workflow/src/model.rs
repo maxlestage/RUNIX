@@ -73,7 +73,7 @@ pub struct PipelineSection {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Trigger {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "push")]
     pub push: Option<Filter>,
     #[serde(default)]
     pub pull_request: Option<Switch>,
@@ -90,6 +90,62 @@ pub struct Trigger {
     /// Cron schedules, e.g. `"0 3 * * *"`.
     #[serde(default)]
     pub cron: Vec<String>,
+    /// The pipelines of other repositories whose end starts one.
+    #[serde(default, deserialize_with = "one_or_more_after")]
+    pub pipeline: Vec<After>,
+}
+
+/// `push: true` is a filter that refuses nothing.
+fn push<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<Filter>, D::Error> {
+    Ok(match Option::<Switch>::deserialize(from)? {
+        None | Some(Switch::On(false)) => None,
+        Some(Switch::On(true)) => Some(Filter::default()),
+        Some(Switch::Filter(filter)) => Some(filter),
+    })
+}
+
+/// Pipelines of another repository, for `trigger: pipeline:`.
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct After {
+    /// As `git clone` takes it.
+    pub repository: String,
+    /// The name of the pipeline; any when it is not said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Those of these branches (patterns); of any branch or tag when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branches: Vec<String>,
+    /// How it ended.
+    #[serde(default)]
+    pub when: Ended,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Ended {
+    #[default]
+    Passed,
+    Failed,
+    /// However it did.
+    Ended,
+}
+
+/// `pipeline: { repository: … }`, or a list of them.
+fn one_or_more_after<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<After>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(
+        untagged,
+        expecting = "pipeline: takes { repository: URL, name, branches, when: passed | failed | ended }, or a list of them"
+    )]
+    enum Written {
+        One(After),
+        More(Vec<After>),
+    }
+    Ok(match Written::deserialize(from)? {
+        Written::One(one) => vec![one],
+        Written::More(more) => more,
+    })
 }
 
 /// Branches, tags and paths that a trigger is limited to.
@@ -106,7 +162,10 @@ pub struct Filter {
 
 /// `true`, `false`, or a filter.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    expecting = "a trigger takes true, false, or { branches, tags, paths }"
+)]
 pub enum Switch {
     On(bool),
     Filter(Filter),

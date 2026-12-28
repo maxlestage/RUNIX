@@ -952,6 +952,7 @@ async fn propose(server: &Shared, delivery: Option<&Delivery>, pr: Proposed) -> 
         // Read at the commit, by `start`.
         proven: None,
         parameters: Default::default(),
+        upstream: None,
     };
     let context = Context {
         branch: Some(pr.head_reference.clone()),
@@ -1637,7 +1638,10 @@ pub(crate) async fn start(
     };
     // What it schedules (`cron:`), from the workflow a push or a schedule brings to the
     // branch: kept, or forgotten.
-    if let GitEvent::Push { branch, .. } | GitEvent::Cron { branch } = &event {
+    if let GitEvent::Push { branch, .. }
+    | GitEvent::Cron { branch }
+    | GitEvent::Pipeline { branch } = &event
+    {
         crate::cron::remember(
             server,
             &source.repository,
@@ -1652,6 +1656,14 @@ pub(crate) async fn start(
     }
     if let Err(problems) = runix_workflow::parameters::give(&mut workflow, &origin.parameters) {
         return refuse(StatusCode::UNPROCESSABLE_ENTITY, problems.join("\n")).into_response();
+    }
+    for (name, value) in (origin.upstream.iter()).flat_map(|u| u.variables()) {
+        for job in workflow.jobs.values_mut() {
+            job.env.insert(
+                name.into(),
+                runix_workflow::model::Scalar::Text(value.clone()),
+            );
+        }
     }
     // Monorepo: only the jobs whose packages the change touches (conservatively).
     let affected = match &graph {

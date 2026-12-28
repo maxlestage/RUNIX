@@ -101,6 +101,43 @@ it, nor start it twice.
 `runix schedules` (or `GET /api/v1/schedules`) lists them with their next minute and
 what the last one started; the audit trail says each one (actor `cron`).
 
+`pipeline` starts one when a pipeline of another repository ends, as an application is
+built again when its library is:
+
+```yaml
+pipeline:
+  trigger:
+    push: true
+    pipeline:
+      - repository: https://git.example.org/acme/lib.git
+        name: main
+        branches: [main]
+        when: passed
+  jobs:
+    build:
+      runner: linux
+      steps:
+        - checkout
+        - run: ./build.sh --with-lib "$RUNIX_UPSTREAM_COMMIT"
+```
+
+`name` is that of the pipeline (any, when it is not said), `branches` those it ran for
+(patterns; any branch or tag otherwise), `when` how it ended: `passed` (when it is not
+written), `failed`, or `ended` for both and for one that was cancelled. The server learns
+what a branch waits for as it learns its schedules, from the workflow a push brings, and
+starts a pipeline at the commit the branch is at then, with the event `pipeline`, every
+job running. Its steps have `RUNIX_UPSTREAM_PIPELINE` (its number),
+`RUNIX_UPSTREAM_REPOSITORY` (`acme/lib`), `RUNIX_UPSTREAM_BRANCH`, `RUNIX_UPSTREAM_COMMIT`
+and `RUNIX_UPSTREAM_RESULT` (`passed`, `failed`, `cancelled`).
+
+- Only between repositories of the same owner on the same host: nobody learns, nor is
+  started by, what the pipelines of others do. The pipelines of pull requests, and replays,
+  start none.
+- One that ended while the server was stopped starts them when it is back, within a day,
+  and none twice; run again and passed after it failed, it starts those that wait for that.
+- Repositories that start each other go round once: a branch does not start again from
+  what it started. The log of the server names the circle.
+
 `priority` is `high`, `normal` (when it is not written) or `low`. When the machines
 are scarce, the server hands out the jobs of `high` pipelines first and those of `low`
 ones last; between pipelines of the same priority, the oldest first. The page of the

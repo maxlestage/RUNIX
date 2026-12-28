@@ -3388,7 +3388,7 @@ pub fn schedules(
     if schedules.is_empty() {
         println!(
             "{}",
-            paint.dim("no schedule: no push brought a `cron:` yet")
+            paint.dim("no schedule: no push brought a `cron:` or a `pipeline:` yet")
         );
     }
     for s in &schedules {
@@ -3398,6 +3398,13 @@ pub fn schedules(
             s.branch,
             s.cron.join(" · ")
         );
+        for after in &s.after {
+            let named = after.name.as_deref().unwrap_or("any pipeline");
+            println!("  after {named} of {}", after.repository);
+        }
+        if s.cron.is_empty() {
+            continue;
+        }
         let next = s.next.as_deref().unwrap_or("never");
         let last = match (&s.last, s.pipeline, &s.skipped) {
             (Some(at), Some(id), _) => format!("last {at}: pipeline {id}"),
