@@ -149,11 +149,14 @@ fn one_or_more_after<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<Af
     enum Written {
         #[serde(deserialize_with = "keyed")]
         One(After),
-        More(Vec<After>),
+        More(Vec<Keyed>),
     }
+    #[derive(Deserialize)]
+    #[serde(transparent)]
+    struct Keyed(#[serde(deserialize_with = "keyed")] After);
     Ok(match Written::deserialize(from)? {
         Written::One(one) => vec![one],
-        Written::More(more) => more,
+        Written::More(more) => more.into_iter().map(|Keyed(after)| after).collect(),
     })
 }
 
@@ -601,6 +604,7 @@ pub struct RunStep {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct FederateStep {
+    #[serde(deserialize_with = "keyed")]
     pub federate: Federate,
 }
 
@@ -667,6 +671,7 @@ pub struct TestsStep {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ArtifactStep {
+    #[serde(deserialize_with = "keyed")]
     pub artifact: Artifact,
 }
 
