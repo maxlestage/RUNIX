@@ -226,6 +226,7 @@ fn secrets_are_scoped_given_by_name_and_masked() {
             tag: None,
             event: Some("push".into()),
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap()
         .body_mut()
@@ -389,6 +390,7 @@ fn a_temporary_secret_is_given_until_its_time_is_up() {
                 tag: None,
                 event: Some("push".into()),
                 approve: Vec::new(),
+                parameters: Default::default(),
             })
             .unwrap()
             .body_mut()
@@ -517,6 +519,7 @@ fn a_secret_of_an_organisation_goes_to_all_its_repositories() {
                 tag: None,
                 event: Some("push".into()),
                 approve: Vec::new(),
+                parameters: Default::default(),
             })
             .unwrap()
             .body_mut()
@@ -604,6 +607,7 @@ fn a_secret_kept_for_some_jobs_is_kept_from_the_others() {
             tag: None,
             event: Some("push".into()),
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap()
         .body_mut()
@@ -733,6 +737,7 @@ fn a_secret_kept_for_approved_jobs_waits_for_a_person() {
                 tag: None,
                 event: Some("push".into()),
                 approve,
+                parameters: Default::default(),
             })
             .unwrap();
         let code = response.status().as_u16();
@@ -919,6 +924,7 @@ fn a_secret_kept_for_some_pipelines_is_kept_from_the_others() {
                 tag: None,
                 event: Some("push".into()),
                 approve: Vec::new(),
+                parameters: Default::default(),
             })
             .unwrap()
             .body_mut()
@@ -985,7 +991,7 @@ struct Container(String);
 impl Drop for Container {
     fn drop(&mut self) {
         let _ = Command::new("docker")
-            .args(["rm", "--force", &self.0])
+            .args(["rm", "--force", "--volumes", &self.0])
             .output();
     }
 }
@@ -1168,6 +1174,7 @@ fn a_secret_kept_in_vault_follows_its_value_there() {
                 tag: None,
                 event: Some("push".into()),
                 approve: Vec::new(),
+                parameters: Default::default(),
             })
             .unwrap()
             .body_mut()
@@ -1448,6 +1455,7 @@ fn a_dynamic_secret_is_issued_for_each_job_and_revoked_after_it() {
                 tag: None,
                 event: Some("push".into()),
                 approve: Vec::new(),
+                parameters: Default::default(),
             })
             .unwrap()
             .body_mut()

@@ -361,8 +361,8 @@ fn bitbucket_starts_pipelines_and_is_told_their_results() {
     assert_eq!(code, 201, "{answer}");
     assert!(answer["changes"][0]["pipeline"].is_u64(), "{answer}");
     assert_eq!(
-        answer["changes"][1]["ignored"],
-        "the branch or tag was deleted"
+        answer["changes"][1]["skipped"],
+        "no `branch_deleted:` takes `old`: its end does not start this pipeline"
     );
     let (_, answer) = hook(&server, "repo:commit_status_created", HOOK, &json!({}));
     assert!(

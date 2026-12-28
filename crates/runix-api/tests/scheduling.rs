@@ -73,6 +73,7 @@ fn submit(server: &str) -> u64 {
             tag: None,
             event: Some("push".into()),
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap();
     assert_eq!(response.status(), 200);
@@ -149,6 +150,7 @@ fn passed() -> runix_executor::JobResult {
         artifacts: Vec::new(),
         tests: Vec::new(),
         coverage: None,
+        findings: None,
         cache: None,
         usage: None,
         toolchains: Vec::new(),
@@ -268,6 +270,7 @@ fn submit_workflow(server: &str, workflow: &str) -> u64 {
             tag: None,
             event: Some("push".into()),
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap();
     assert_eq!(response.status(), 200);

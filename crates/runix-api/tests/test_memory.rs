@@ -144,6 +144,7 @@ fn flaky_tests_are_found_across_pipelines_of_the_same_commit() {
                 tag: None,
                 event: None,
                 approve: Vec::new(),
+                parameters: Default::default(),
             })
             .unwrap()
             .body_mut()

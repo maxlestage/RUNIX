@@ -30,7 +30,9 @@ pub(crate) struct Looking {
     /// The tools that did not answer the last time, though they did before: gone at the
     /// second. A loaded machine misses one.
     missed: HashMap<String, u32>,
-    doing: Option<Aside<Found>>,
+    /// Each on its own: a tool that is slow to answer does not hide that Docker stopped.
+    looking_at_docker: Option<Aside<Found>>,
+    looking_at_tools: Option<Aside<Found>>,
 }
 
 impl Looking {
@@ -52,16 +54,20 @@ impl Looking {
             docker_at: Instant::now() + docker_every,
             tools_at: Instant::now() + TOOLS,
             missed: HashMap::new(),
-            doing: None,
+            looking_at_docker: None,
+            looking_at_tools: None,
         })
     }
 
     /// Looks at what is due, on a thread of its own; all of it only while the machine is
     /// `idle`. What changed is said.
     pub(crate) fn look(&mut self, idle: bool, bell: &Arc<Bell>, say: &dyn Fn(&str)) {
-        if let Some(done) = self.doing.take_if(|d| d.is_over())
-            && let Ok((found, simulators)) = done.join()
-        {
+        let over = [&mut self.looking_at_docker, &mut self.looking_at_tools]
+            .map(|doing| doing.take_if(|d| d.is_over()));
+        for done in over.into_iter().flatten() {
+            let Ok((found, simulators)) = done.join() else {
+                continue;
+            };
             let all = simulators.is_some();
             let sure = self.take(found, say);
             if let Some(simulators) = simulators
@@ -79,22 +85,20 @@ impl Looking {
                 }
             }
         }
-        if self.doing.is_some() {
-            return;
-        }
         let now = Instant::now();
-        if idle && now >= self.tools_at {
+        if idle && now >= self.tools_at && self.looking_at_tools.is_none() {
             self.tools_at = now + TOOLS;
             let platform = self.platform.clone();
-            self.doing = Some(Aside::start(bell, move || {
+            self.looking_at_tools = Some(Aside::start(bell, move || {
                 let (mut found, simulators) = tools::detect(&platform);
                 // Looked at on its own, more often.
                 found.retain(|c| c.name != tools::DOCKER);
                 (found, Some(simulators))
             }));
-        } else if now >= self.docker_at {
+        }
+        if now >= self.docker_at && self.looking_at_docker.is_none() {
             self.docker_at = now + self.docker_every;
-            self.doing = Some(Aside::start(bell, || (vec![tools::docker()], None)));
+            self.looking_at_docker = Some(Aside::start(bell, || (vec![tools::docker()], None)));
         }
     }
 
@@ -173,6 +177,23 @@ mod tests {
             available,
             detail: detail.into(),
         }
+    }
+
+    #[test]
+    fn docker_is_looked_at_while_a_tool_is_slow_to_answer() {
+        let profile = runix_runner_agent::detect(&std::env::temp_dir());
+        let mut looking = Looking::at(&profile, Duration::from_secs(1)).unwrap();
+        let bell = Arc::new(Bell::default());
+        let (answers, slow) = std::sync::mpsc::channel::<()>();
+        looking.looking_at_tools = Some(Aside::start(&bell, move || {
+            let _ = slow.recv();
+            (Vec::new(), Some(Vec::new()))
+        }));
+        looking.docker_at = Instant::now();
+        looking.look(true, &bell, &|_| {});
+        assert!(looking.looking_at_docker.is_some());
+        assert!(looking.looking_at_tools.is_some());
+        let _ = answers.send(());
     }
 
     #[test]

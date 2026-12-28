@@ -53,6 +53,7 @@ fn job(state: JobState) -> JobRow {
         tools: Vec::new(),
         tests: Vec::new(),
         coverage: None,
+        findings: None,
         received: 0,
         queued_at: None,
         started_at: None,
@@ -171,6 +172,19 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
             covered: 3,
             lines: 4,
             files: vec![("src/lib.rs".into(), 3, 4)],
+        }),
+        findings: Some(runix_tests::sarif::Findings {
+            tools: ["Semgrep".to_owned()].into(),
+            counts: [(runix_tests::sarif::Severity::High, 1)].into(),
+            accepted: 2,
+            list: vec![runix_tests::sarif::Finding {
+                severity: runix_tests::sarif::Severity::High,
+                tool: "Semgrep".into(),
+                rule: "no-eval".into(),
+                message: "eval of x".into(),
+                path: Some("src/run.py".into()),
+                line: Some(4),
+            }],
         }),
         received: 2,
         // Milliseconds since 1970: they come back to the millisecond.
@@ -846,13 +860,13 @@ async fn policies_are_kept_and_changed() {
     let Some(postgres) = database() else { return };
     let db = Db::connect(&postgres.url).await.unwrap();
     assert!(db.policies().await.unwrap().is_empty());
-    db.save_policy("require_sbom", &serde_json::json!(true))
-        .await
-        .unwrap();
-    db.save_policy("block_vulnerabilities", &serde_json::json!("high"))
-        .await
-        .unwrap();
-    db.save_policy("require_sbom", &serde_json::json!(false))
+    db.save_policies(&[
+        ("require_sbom", serde_json::json!(true)),
+        ("block_vulnerabilities", serde_json::json!("high")),
+    ])
+    .await
+    .unwrap();
+    db.save_policies(&[("require_sbom", serde_json::json!(false))])
         .await
         .unwrap();
     assert_eq!(

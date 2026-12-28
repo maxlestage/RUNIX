@@ -72,6 +72,8 @@ runix cache inspect --branch main --event push --json
 runix job logs test
 runix job logs "test (linux, stable)" --run 3
 runix job explain 12 test --server https://ci.example.org
+runix pipeline summary 12 --server https://ci.example.org
+runix pipeline write "test on stable and beta" --server https://ci.example.org
 runix job debug 12 test --server https://ci.example.org --time 45m
 runix job approve 12 deploy --server https://ci.example.org
 runix job retry 12 test --server https://ci.example.org
@@ -102,6 +104,7 @@ runix vulns --sbom bom.cdx.json --fail-on high
 runix licenses
 runix licenses --deny GPL-3.0-only,AGPL-3.0-only
 runix licenses --allow MIT,Apache-2.0,ISC --json
+runix licenses --allow MIT --known "pkg:pypi/packaging@24.0=Apache-2.0 OR BSD-2-Clause"
 runix outdated
 runix outdated --fail-on breaking --json
 runix risky
@@ -176,15 +179,34 @@ asked of OSV in the advisories of its release (`Alpine:v3.19`, `Debian:13`,
 `Ubuntu:24.04:LTS`), with the versions of that release that fix it.
 `runix licenses` gives the licence of every package of the lockfiles, as an SPDX
 expression (`MIT OR Apache-2.0`, `(MIT OR Apache-2.0) AND Unicode-3.0`; the old
-`MIT/Apache-2.0` of Cargo reads as an `OR`): from `package-lock.json` for npm, and for
-a crate from its `Cargo.toml` as Cargo unpacked it (its registry, or the checkout of its
-Git repository), else from crates.io (`--crates-io` or `RUNIX_CRATES_URL` for another
-address; one request a second, as crates.io asks of programs). A crate whose licence is
-only a file (`license-file`) has no SPDX expression and is listed as such. With
-`--deny` (licences refused) or `--allow` (the only ones accepted, a package without an
-SPDX licence then refused too), a package is refused when no way its expression allows
+`MIT/Apache-2.0` of Cargo reads as an `OR`). It is read first on this machine, else in
+the registry of the package:
+
+| Packages | On this machine | Else |
+|---|---|---|
+| crates | the `Cargo.toml` of the crate as Cargo unpacked it (its registry, or the checkout of its Git repository) | crates.io (`--crates-io` or `RUNIX_CRATES_URL`), one request a second, as it asks of programs |
+| npm, pnpm, yarn | `package-lock.json`, `node_modules` | the npm registry (`--npm-registry` or `RUNIX_NPM_REGISTRY`) |
+| uv, poetry | the virtual environment (`.venv`, `venv` or `VIRTUAL_ENV`) | PyPI (`--pypi` or `RUNIX_PYPI_URL`), then the licence file of the sources it has |
+| Go | the licence file of the module, in the module cache | deps.dev (`--deps-dev` or `RUNIX_DEPS_DEV_URL`) |
+
+A package that names no licence, or one that may be several (`BSD License` on PyPI), is
+known by the text of its licence file, when it is word for word that of a common licence
+(MIT, BSD, ISC, Apache, MPL, GPL…) and holds nothing more: a licence with a condition
+added is told as unknown, never as the one it looks like. A package of another registry
+than the public one is not asked of it, nor a Go module that is private (`GOPRIVATE`,
+`GONOPROXY`): their names do not leave the machine.
+
+With `--deny` (licences refused) or `--allow` (the only ones accepted, a package without
+an SPDX licence then refused too), a package is refused when no way its expression allows
 avoids the refused licences (one side of an `OR`, every side of an `AND`), and the exit
-code is 1.
+code is 1. `GPL-2.0` and `GPL-2.0+`, the old names, are taken as `GPL-2.0-only` and
+`GPL-2.0-or-later`. The licence of a package that says none for sure can be given with
+`--known`, once somebody read it: a package URL, with its version or for all of them, and
+an SPDX expression. `runix sbom --licenses` takes the same options.
+
+`runix licenses`, `vulns`, `outdated` and `risky` honour `SSL_CERT_FILE`, as curl does:
+behind a proxy that inspects TLS, they trust the authorities of that bundle.
+
 `runix outdated` gives the packages of the lockfiles behind their latest version, as
 their clients find it: for a crate of crates.io, the latest version of its file in the
 sparse index (`--crates-index` or `RUNIX_CRATES_INDEX`), yanked ones left out, as
@@ -270,6 +292,8 @@ runix agent run --server http://ci.example.org:7878 --projects acme/api
 runix agent run --server http://ci.example.org:7878 --projects 'acme/mobile/*'
 runix agent run --server http://ci.example.org:7878 --tags gpu,eu-west
 runix agent run --server http://ci.example.org:7878 --isolate
+runix agent run --server http://ci.example.org:7878 --container-runtime runsc --tags strong
+runix agent run --server http://ci.example.org:7878 --container-apparmor ci-jobs
 runix agent run --server http://ci.example.org:7878 --capacity 4 --job-cpus 2 --job-memory 4GB --job-disk 20GB
 runix agent register --server http://ci.example.org:7878 --job-memory 4GB --work /var/lib/runix-agent
 runix agent run --server http://ci.example.org:7878 --work /var/lib/runix-agent
@@ -332,6 +356,7 @@ runix server --audit-retention 365d --audit-addresses masked
 runix server --require-sbom --block-vulnerabilities critical --block-leaks
 runix server --allow-licenses MIT,Apache-2.0,BSD-3-Clause --deny-licenses GPL-3.0-only
 runix server --min-tests 25 --min-coverage 80
+runix server --block-findings high
 runix server --runner-capabilities docker,git --min-agent-version 0.2.0
 runix server --offline-jobs 'test*,lint'
 runix server --require-signed-artifacts
@@ -346,6 +371,8 @@ runix policy list --server http://127.0.0.1:7878
 runix policy set --require-sbom on --block-vulnerabilities high --server http://127.0.0.1:7878
 runix policy set --allow-licenses MIT,Apache-2.0 --deny-licenses none --server http://127.0.0.1:7878
 runix policy set --min-tests 0 --min-coverage 70 --server http://127.0.0.1:7878
+runix policy set --block-findings medium --server http://127.0.0.1:7878
+runix pipeline findings 42 --severity medium --server http://127.0.0.1:7878
 runix policy set --approve-forks off --server http://127.0.0.1:7878
 runix policy set --runner-capabilities docker --min-agent-version off --server http://127.0.0.1:7878
 runix policy set --offline-jobs none --server http://127.0.0.1:7878
@@ -579,6 +606,7 @@ forgets those of its projects only.
 ```sh
 runix pipeline submit --server http://127.0.0.1:7878 --wait
 runix pipeline submit ci/pipeline.yml --server http://127.0.0.1:7878 --branch main --event push --approve all
+runix pipeline start --repository https://git.example.org/acme/app.git --ref v1.2.0 --parameter target=production --server http://127.0.0.1:7878
 runix pipeline simulate --server http://127.0.0.1:7878
 runix pipeline simulate ci/pipeline.yml --server http://127.0.0.1:7878 --branch main --event push --json
 runix pipeline replay 12 --server http://127.0.0.1:7878 --wait
@@ -644,7 +672,8 @@ runix schedules --repository acme/app --json --server http://127.0.0.1:7878
 `runix schedules` lists the schedules of `trigger: cron:` the server keeps, by
 repository and branch (those of the workflow of the last push the webhook received):
 their expressions, the next minute one comes due (UTC), and what the last one started
-(its pipeline, or why none) ([`GET /api/v1/schedules`](api.md)).
+(its pipeline, or why none) ([`GET /api/v1/schedules`](api.md)); and the pipelines of other
+repositories a branch waits for (`trigger: pipeline:`).
 
 `runix lock` writes `.runix/lock.toml`, the exact version and the SHA-256 of each toolchain
 of the workflow and the digest of each image, which its jobs then get on every machine
@@ -732,8 +761,9 @@ once the job has ended (passed, failed, cancelled or given back), within 5 secon
 user is dropped. Without a field, each field of the answer is given as `NAME_FIELD`
 (`DB_USERNAME`, `DB_PASSWORD`); with one, that field as `NAME`. The values are masked
 in the log like any other. The server issues one when it is set, to see that it can,
-and revokes it at once; a job it cannot issue one for ends unavailable. A lease the
-server could not revoke (it stopped meanwhile) ends at its time in Vault.
+and revokes it at once; a job it cannot issue one for ends unavailable. Vault not
+answering, it is asked again every 30 seconds; the server stopped meanwhile, the next one
+on its database revokes it (without a database, it ends at its time in Vault).
 
 With `--pipeline` (a glob on the name of the pipelines, `pipeline: name:` in the
 workflow, `main` when it names none; again for each), a secret is kept for those
@@ -780,6 +810,7 @@ runix release unpublish 1.2.0 --server http://127.0.0.1:7878
 runix release list --server http://127.0.0.1:7878
 runix release list --package pkg:npm/chalk@5.6.1 --server http://127.0.0.1:7878
 runix release show 1.2.0 --server http://127.0.0.1:7878
+runix release summary 1.2.0 --server http://127.0.0.1:7878
 runix release key --server http://127.0.0.1:7878
 runix release key --pem --server http://127.0.0.1:7878 > runix.pem
 runix artifacts provenance --pipeline 12 --output app.sigstore.json --server http://127.0.0.1:7878

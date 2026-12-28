@@ -14,6 +14,9 @@
 //!     steps: [checkout, { run: cargo test }]
 //! ```
 //!
+//! `defaults:` is what every job has unless it, or its templates, say otherwise: a template
+//! all extend, under the others, but for a job that says `defaults: false`.
+//!
 //! What the job says takes the place of what its template says; only `env`, `toolchains`
 //! and `services` are put together, name by name.
 
@@ -32,6 +35,7 @@ const MOST_NESTED: usize = 50;
 pub(crate) fn extend(
     jobs: &mut Jobs,
     templates: &Jobs,
+    defaults: Option<&Job>,
     copied: &mut size::Copied,
     problems: &mut Vec<String>,
 ) -> Result<(), Error> {
@@ -40,6 +44,27 @@ pub(crate) fn extend(
         let mut way = Vec::new();
         template(name, templates, &mut whole, &mut way, copied, problems)?;
     }
+    let mut defaults = defaults.cloned();
+    if let Some(defaults) = &mut defaults {
+        for (key, said) in [
+            ("defaults", defaults.defaults.is_some()),
+            ("depends_on", !defaults.depends_on.is_empty()),
+            ("steps", !defaults.steps.is_empty()),
+        ] {
+            if said {
+                problems.push(format!(
+                    "`defaults:` is what every job has: `{key}` is that of a job, or of a template"
+                ));
+            }
+        }
+        for name in std::mem::take(&mut defaults.extends).into_iter().rev() {
+            match whole.get(&name) {
+                Some(template) => under(defaults, template, copied)?,
+                None if templates.contains_key(&name) => {}
+                None => problems.push(format!("`defaults:`: {}", unknown(&name, templates))),
+            }
+        }
+    }
     for (id, job) in jobs {
         for name in std::mem::take(&mut job.extends).into_iter().rev() {
             match whole.get(&name) {
@@ -47,6 +72,11 @@ pub(crate) fn extend(
                 None if templates.contains_key(&name) => {}
                 None => problems.push(format!("job `{id}`: {}", unknown(&name, templates))),
             }
+        }
+        if let Some(defaults) = &defaults
+            && job.defaults != Some(false)
+        {
+            under(job, defaults, copied)?;
         }
     }
     Ok(())
@@ -116,6 +146,16 @@ fn template(
     Ok(())
 }
 
+/// Puts the defaults of a file under those of another; the templates they extend, before
+/// its own.
+pub(crate) fn put(own: &mut Job, before: &Job, copied: &mut size::Copied) -> Result<(), Error> {
+    let mut extends = before.extends.clone();
+    extends.append(&mut own.extends);
+    under(own, before, copied)?;
+    own.extends = extends;
+    Ok(())
+}
+
 /// Fills in what `job` does not say with what `template` says.
 fn under(job: &mut Job, template: &Job, copied: &mut size::Copied) -> Result<(), Error> {
     if !copied.fits(template) {
@@ -124,6 +164,7 @@ fn under(job: &mut Job, template: &Job, copied: &mut size::Copied) -> Result<(),
     // Every field is named: a new one is not forgotten here.
     let Job {
         extends: _,
+        defaults,
         runner,
         machine,
         container,
@@ -164,6 +205,7 @@ fn under(job: &mut Job, template: &Job, copied: &mut size::Copied) -> Result<(),
         job.runner.clone_from(runner);
         job.machine.clone_from(machine);
     }
+    option(&mut job.defaults, defaults);
     option(&mut job.container, container);
     list(&mut job.depends_on, depends_on);
     option(&mut job.condition, condition);
@@ -188,6 +230,72 @@ fn under(job: &mut Job, template: &Job, copied: &mut size::Copied) -> Result<(),
 #[cfg(test)]
 mod tests {
     use crate::{model::Scalar, parse};
+
+    #[test]
+    fn every_job_has_the_defaults_unless_it_says_otherwise() {
+        let workflow = parse(
+            r#"
+env: { A: workflow, B: workflow }
+defaults:
+  extends: base
+  timeout: 10m
+  retry: { max: 2 }
+  env: { A: defaults, C: defaults }
+templates:
+  base: { runner: linux, shell: bash }
+  slow: { timeout: 2h }
+  apart: { defaults: false, runner: windows }
+jobs:
+  usual: { steps: [checkout] }
+  slow: { extends: slow, env: { C: job }, steps: [checkout] }
+  own: { timeout: 1m, runner: macos, steps: [checkout] }
+  none: { defaults: false, runner: macos, steps: [checkout] }
+  apart: { extends: apart, steps: [checkout] }
+"#,
+        )
+        .unwrap();
+        let of = |id: &str| {
+            let job = &workflow.jobs[id];
+            let env: Vec<String> = (job.env.iter()).map(|(k, v)| format!("{k}={v}")).collect();
+            (
+                job.timeout.clone(),
+                job.shell.clone(),
+                job.retry.is_some(),
+                env.join(" "),
+            )
+        };
+        let (ten, bash) = (Some("10m".to_owned()), Some("bash".to_owned()));
+        // The variables of the workflow go before those of the defaults.
+        let env = "A=workflow C=defaults B=workflow".to_owned();
+        assert_eq!(of("usual"), (ten, bash.clone(), true, env.clone()));
+        assert_eq!(
+            of("slow"),
+            (
+                Some("2h".into()),
+                bash.clone(),
+                true,
+                "A=workflow C=job B=workflow".into()
+            )
+        );
+        assert_eq!(of("own"), (Some("1m".into()), bash, true, env));
+        let nothing = (None, None, false, "A=workflow B=workflow".to_owned());
+        assert_eq!(of("none"), nothing);
+        assert_eq!(of("apart"), nothing);
+    }
+
+    #[test]
+    fn what_defaults_cannot_say_is_refused() {
+        let said = |defaults: &str| {
+            let text =
+                format!("defaults: {defaults}\njobs:\n  a: {{ runner: linux, steps: [checkout] }}");
+            parse(&text).unwrap_err().to_string()
+        };
+        assert!(said("{ steps: [checkout] }").contains("`steps` is that of a job"));
+        assert!(said("{ depends_on: [a] }").contains("`depends_on` is that of a job"));
+        assert!(said("{ defaults: false }").contains("`defaults` is that of a job"));
+        assert!(said("{ extends: x }").contains("`defaults:`: it extends `x`"));
+        assert!(said("{ timeouts: 1m }").contains("timeouts"));
+    }
 
     #[test]
     fn a_job_has_what_its_templates_say_and_what_it_says_itself_first() {

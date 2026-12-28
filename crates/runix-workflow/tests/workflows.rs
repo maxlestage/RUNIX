@@ -778,12 +778,12 @@ fn a_restricted_network_names_the_hosts_it_may_reach() {
     assert_eq!(hosts.deny, ["gist.github.com"]);
 
     let found = problems(
-        "jobs:\n  a:\n    runner: linux\n    resources:\n      network: full\n      hosts:\n        allow: [\"https://github.com\", \"github.com:443\", \"*.10.0.0.7\"]\n    steps:\n      - run: \"true\"\n",
+        "jobs:\n  a:\n    runner: linux\n    resources:\n      network: full\n      hosts:\n        allow: [\"https://github.com\", \"github.com:https\", \"*.10.0.0.7\"]\n    steps:\n      - run: \"true\"\n",
     );
     for text in [
         "job `a`: resources: hosts: only with `network: restricted`",
         "job `a`: resources: hosts: `https://github.com` is not a host",
-        "job `a`: resources: hosts: `github.com:443` is not a host",
+        "job `a`: resources: hosts: `github.com:https`: a port is a number",
         "job `a`: resources: hosts: `*.10.0.0.7`: an address has no hosts under it",
     ] {
         assert!(
@@ -1020,4 +1020,42 @@ fn a_plan_does_not_depend_on_the_order_of_the_jobs() {
             "j6 3 None 1",
         ]
     );
+}
+
+#[test]
+fn what_is_written_in_another_shape_is_told_with_the_right_one() {
+    let job = |inside: &str| format!("jobs:\n  a:\n    {inside}\n");
+    for (written, told) in [
+        (
+            job("runner: [linux]\n    steps: [checkout]"),
+            "runner: takes a system",
+        ),
+        (
+            job("runner: linux\n    steps: [[checkout]]"),
+            "a step is `checkout`, or",
+        ),
+        (
+            job("runner: linux\n    matrix: { rust: stable }\n    steps: [checkout]"),
+            "an axis of a matrix takes a list",
+        ),
+        (
+            job("runner: linux\n    matrix: { db: { image: postgres } }\n    steps: [checkout]"),
+            "an axis of a matrix takes a list",
+        ),
+        (
+            job("runner: linux\n    container: [rust]\n    steps: [checkout]"),
+            "container: takes an image",
+        ),
+        (
+            format!(
+                "parameters: {{ to: {{ default: [a] }} }}\n{}",
+                job("runner: linux\n    steps: [checkout]")
+            ),
+            "",
+        ),
+    ] {
+        let found = problems(&written).join("\n");
+        assert!(found.contains(told), "{written}: {found}");
+        assert!(!found.contains("untagged"), "{written}: {found}");
+    }
 }

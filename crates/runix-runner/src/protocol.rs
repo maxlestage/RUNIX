@@ -8,6 +8,8 @@
 //! SHA-256). The requests of people and tools (submit a pipeline, read it) carry a
 //! token of the server.
 
+use std::collections::BTreeMap;
+
 pub use runix_artifacts::{StoredArtifact, StoredFile};
 use runix_executor::{JobResult, Outcome, Status, Stream};
 use runix_runner_agent::Profile;
@@ -32,6 +34,9 @@ pub const PIPELINES: &str = "/api/v1/pipelines";
 /// `POST`: a pipeline simulated before it runs, on the server as it is now. Body
 /// [`Submit`], answer [`Simulation`]; nothing is queued, nothing runs.
 pub const SIMULATE: &str = "/api/v1/pipelines/simulate";
+/// `POST` [`Start`]: starts the workflow of a repository, whose `trigger:` says
+/// `manual: true`, with the event `manual`; answer [`Submitted`].
+pub const START: &str = "/api/v1/pipelines/start";
 
 /// A pipeline simulated before it runs: its plan, where each job would go among the
 /// machines of the server, how long it usually takes there, what would stop it, and
@@ -543,6 +548,9 @@ pub struct Assignment {
     pub task: Task,
     /// The name of the pipeline.
     pub pipeline: String,
+    /// What it runs for, as variables of its steps (`RUNIX_BRANCH`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variables: Vec<(String, String)>,
     pub source: Source,
     pub job: PlannedJob,
     /// Which attempt this is: more than 1 when the agent that ran it before was lost.
@@ -556,6 +564,10 @@ pub struct Assignment {
     /// What opens its repository, when it is private: for its clone only.
     #[serde(default)]
     pub git: Option<crate::credentials::GitCredential>,
+    /// Of a pull request from a fork: its submodules come from the host of its
+    /// repository alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fork: bool,
     /// The shared cache: the last result of this job recorded on a machine of this
     /// system and architecture, which it reuses when its steps and inputs are the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -650,6 +662,33 @@ pub struct Submit {
     /// Jobs approved in advance (`manual: true`), by name or id; `all` approves them all.
     #[serde(default)]
     pub approve: Vec<String>,
+    /// The values of its `parameters:`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(deserialize_with = "given")]
+    pub parameters: BTreeMap<String, String>,
+}
+
+/// `POST /api/v1/pipelines/start`: the workflow a repository has, as it is there.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Start {
+    /// As `git clone` takes it.
+    pub repository: String,
+    /// The branch or the tag it runs at (`main`, `v1.0.0`, or whole:
+    /// `refs/tags/v1.0.0`); its default branch when none is named.
+    #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(deserialize_with = "given")]
+    pub parameters: BTreeMap<String, String>,
+}
+
+/// The values of parameters: `true` and `3` are written as well as `"true"` and `"3"`.
+fn given<'de, D: serde::Deserializer<'de>>(from: D) -> Result<BTreeMap<String, String>, D::Error> {
+    let values = BTreeMap::<String, runix_workflow::model::Scalar>::deserialize(from)?;
+    Ok((values.into_iter())
+        .map(|(name, value)| (name, value.to_string()))
+        .collect())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -690,6 +729,9 @@ pub struct JobView {
     /// Its code coverage, from its reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage: Option<runix_tests::coverage::Coverage>,
+    /// What the analysis of its code found, from its reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findings: Option<runix_tests::sarif::Findings>,
     /// What its cache decided, when it keeps one: reused (from this machine or
     /// another), or what invalidated it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1384,6 +1426,39 @@ pub struct Explanation {
     pub lines: usize,
 }
 
+/// A pipeline, a pull request or a release, as the assistant of the server sums it up.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Summary {
+    pub summary: String,
+    /// The model that answered.
+    pub model: String,
+    /// The facts it was sent, whole.
+    pub sent: String,
+}
+
+/// `POST` a [`Wish`]: a workflow the assistant of the server writes. Answer [`Written`].
+pub const WRITE: &str = "/api/v1/assistant/workflow";
+
+/// What a workflow should do, in a few words.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Wish {
+    pub wish: String,
+    /// The workflow to change; a new one otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
+}
+
+/// A workflow the assistant wrote: RUNIX reads it, and started nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Written {
+    pub workflow: String,
+    /// The model that wrote it.
+    pub model: String,
+    /// How many it wrote before one without a problem.
+    pub tries: usize,
+}
+
 /// What a collection of the artifacts did.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Collection {
@@ -1443,6 +1518,9 @@ pub struct Policies {
     /// Nor with a known vulnerability at or above this level (`low`, `medium`, `high`,
     /// `critical`); none: not checked.
     pub block_vulnerabilities: Option<String>,
+    /// Nor with a finding this serious, or more, in the analysis of its code (`sarif:`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_findings: Option<String>,
     /// Nor with a credential of a known service in its files.
     pub block_leaks: bool,
     /// An artifact is served, and a release published, only signed by the server.
@@ -1501,6 +1579,9 @@ pub struct SetPolicies {
     /// A level, or `off`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_vulnerabilities: Option<String>,
+    /// A level, or `off`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_findings: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_leaks: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1665,6 +1746,9 @@ pub struct ScheduleView {
     pub branch: String,
     /// Its cron expressions, as the workflow says them.
     pub cron: Vec<String>,
+    /// The pipelines whose end starts one (`trigger: pipeline:`), as the workflow says them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<runix_workflow::model::After>,
     /// The commit whose workflow they come from (the last push received).
     pub commit: String,
     /// The next minute one of them comes due (`2026-12-09T03:00:00Z`).
@@ -1976,6 +2060,12 @@ pub struct PipelineView {
     /// do and find a machine at once; none when there is too little to tell from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_ms: Option<u64>,
+    /// Its parameters, and their values.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parameters: BTreeMap<String, String>,
+    /// The pipeline whose end started it (`trigger: pipeline:`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<u64>,
 }
 
 /// `GET`: what would make the pipelines faster ([`crate::advice::Advice`]), what saves the

@@ -284,6 +284,121 @@ impl Written {
     }
 }
 
+/// What the database does not have yet of them.
+pub(crate) struct Unwritten<'a> {
+    pub(crate) journal: runix_db::Journal<'a>,
+    /// Their prints, in the same order.
+    environments: Vec<[u8; 32]>,
+    deployments: Vec<[u8; 32]>,
+    incidents: Vec<[u8; 32]>,
+    /// A deployment waits for its pipeline to be written: it goes with it.
+    pub(crate) waits: bool,
+}
+
+impl<'a> Unwritten<'a> {
+    /// Only those that are not as they were written: the journal of years is long, and
+    /// every request waits for this. Without the deployments whose pipeline is one of
+    /// `missing`, which the database does not have.
+    pub(crate) fn of(
+        written: &Written,
+        environments: &'a [Environment],
+        deployments: &'a [Deployment],
+        incidents: &'a [Incident],
+        asked: &'a Asked,
+        missing: &std::collections::HashSet<u64>,
+    ) -> Unwritten<'a> {
+        let mut new = Unwritten {
+            journal: runix_db::Journal::default(),
+            environments: Vec::new(),
+            deployments: Vec::new(),
+            incidents: Vec::new(),
+            waits: false,
+        };
+        for env in environments {
+            if let Some(print) = written.environments.other(&env.name, env) {
+                new.journal.environments.push(env);
+                new.environments.push(print);
+            }
+        }
+        for d in deployments {
+            let Some(print) = written.deployments.other(&d.id, d) else {
+                continue;
+            };
+            if d.pipeline.is_some_and(|p| missing.contains(&p)) {
+                new.waits = true;
+                continue;
+            }
+            let asked = asked.get(&d.id).map(|name| &**name);
+            new.journal.deployments.push((d, asked));
+            new.deployments.push(print);
+        }
+        for i in incidents {
+            if let Some(print) = written.incidents.other(&i.id, i) {
+                new.journal.incidents.push(i);
+                new.incidents.push(print);
+            }
+        }
+        new
+    }
+
+    /// The database has them all.
+    pub(crate) fn wrote(self, written: &mut Written) {
+        let Unwritten { journal, .. } = &self;
+        for (env, print) in journal.environments.iter().zip(&self.environments) {
+            written.environments.wrote(&env.name, *print);
+        }
+        for ((d, _), print) in journal.deployments.iter().zip(&self.deployments) {
+            written.deployments.wrote(&d.id, *print);
+        }
+        for (i, print) in journal.incidents.iter().zip(&self.incidents) {
+            written.incidents.wrote(&i.id, *print);
+        }
+    }
+
+    /// Each of them alone: one the database refuses as it is keeps no other from being
+    /// written.
+    pub(crate) fn apart(self) -> Vec<Unwritten<'a>> {
+        let one = |journal, environments, deployments, incidents| Unwritten {
+            journal,
+            environments,
+            deployments,
+            incidents,
+            waits: false,
+        };
+        let empty = runix_db::Journal::default;
+        let mut all = Vec::new();
+        for (env, print) in self.journal.environments.into_iter().zip(self.environments) {
+            let mut journal = empty();
+            journal.environments.push(env);
+            all.push(one(journal, vec![print], Vec::new(), Vec::new()));
+        }
+        for (d, print) in self.journal.deployments.into_iter().zip(self.deployments) {
+            let mut journal = empty();
+            journal.deployments.push(d);
+            all.push(one(journal, Vec::new(), vec![print], Vec::new()));
+        }
+        for (i, print) in self.journal.incidents.into_iter().zip(self.incidents) {
+            let mut journal = empty();
+            journal.incidents.push(i);
+            all.push(one(journal, Vec::new(), Vec::new(), vec![print]));
+        }
+        all
+    }
+}
+
+/// The deployments asked for with an `Idempotency-Key`: whose request it was and its key,
+/// by their number.
+pub(crate) type Asked = std::collections::BTreeMap<u64, std::sync::Arc<crate::idempotency::Name>>;
+
+/// The answer to the request that made a deployment, were it lost with the server that
+/// made it: as the deployment is now.
+pub(crate) fn made(inner: &Inner, name: &crate::idempotency::Name) -> Option<Vec<u8>> {
+    let mut newest = inner.deploys_asked.iter().rev();
+    let (id, _) = newest.find(|(_, asked)| ***asked == *name)?;
+    let d = inner.deployments.iter().find(|d| d.id == *id)?;
+    serde_json::to_vec(&deployment_view(inner, d)).ok()
+}
+
 /// Rows of the database, by key, each as the SHA-256 of what was written: told from what
 /// is there now, whoever changed it.
 #[derive(Default)]
@@ -995,6 +1110,7 @@ pub(crate) async fn deploy_route(
     State(server): State<Shared>,
     headers: HeaderMap,
     Path(name): Path<String>,
+    with_key: Option<axum::Extension<crate::idempotency::Asked>>,
     Json(request): Json<DeployRequest>,
 ) -> Response {
     if let Err(r) = server.user(&headers) {
@@ -1002,6 +1118,9 @@ pub(crate) async fn deploy_route(
     }
     let mut inner = server.inner.lock().await;
     let result = deploy(&mut inner, &name, &request.version);
+    if let (Ok(d), Some(asked)) = (&result, with_key) {
+        inner.deploys_asked.insert(d.id, asked.0.0);
+    }
     server.persist(&mut inner).await;
     match result {
         Ok(d) => (StatusCode::CREATED, Json(deployment_view(&inner, &d))).into_response(),
@@ -1041,6 +1160,7 @@ pub(crate) async fn action(
     State(server): State<Shared>,
     headers: HeaderMap,
     Path((name, action)): Path<(String, String)>,
+    with_key: Option<axum::Extension<crate::idempotency::Asked>>,
 ) -> Response {
     if let Err(r) = server.user(&headers) {
         return r.into_response();
@@ -1048,7 +1168,11 @@ pub(crate) async fn action(
     let mut inner = server.inner.lock().await;
     let result = match action.as_str() {
         "rollback" => {
-            rollback(&mut inner, &name).map(|d| Json(deployment_view(&inner, &d)).into_response())
+            let result = rollback(&mut inner, &name);
+            if let (Ok(d), Some(asked)) = (&result, with_key) {
+                inner.deploys_asked.insert(d.id, asked.0.0);
+            }
+            result.map(|d| Json(deployment_view(&inner, &d)).into_response())
         }
         "lock" | "unlock" => match inner.environments.iter_mut().find(|e| e.name == name) {
             Some(env) => {

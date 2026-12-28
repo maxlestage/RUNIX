@@ -156,6 +156,7 @@ fn a_plugin_of_the_server_gets_the_notifications_it_asked_for() {
                 tag: None,
                 event: None,
                 approve: Vec::new(),
+                parameters: Default::default(),
             })
             .unwrap()
             .body_mut()

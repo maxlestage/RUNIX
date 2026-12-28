@@ -64,6 +64,7 @@ fn submit(server: &str, workflow: &str, source: Source) -> u64 {
             tag: None,
             event: Some("push".into()),
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap();
     assert_eq!(response.status(), 200);
@@ -386,6 +387,7 @@ jobs:
             artifacts: Vec::new(),
             tests: Vec::new(),
             coverage: None,
+            findings: None,
             cache: None,
             usage: None,
             toolchains: Vec::new(),
@@ -420,6 +422,7 @@ jobs:
                 artifacts: Vec::new(),
                 tests: Vec::new(),
                 coverage: None,
+                findings: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
@@ -576,6 +579,7 @@ fn a_server_that_restarts_carries_on_where_it_was() {
         artifacts: Vec::new(),
         tests: Vec::new(),
         coverage: None,
+        findings: None,
         cache: None,
         usage: None,
         toolchains: Vec::new(),

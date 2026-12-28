@@ -25,12 +25,21 @@ pub struct Document {
     pub pipeline: Option<PipelineSection>,
     #[serde(default)]
     pub jobs: Option<IndexMap<String, Job>>,
+    /// Other files, whose templates and jobs are its own ([`crate::include`]).
+    #[serde(default)]
+    pub include: Option<crate::include::Includes>,
     /// Jobs that do not run by themselves: what others take with `extends:`.
     #[serde(default)]
     pub templates: IndexMap<String, Job>,
+    /// What every job has unless it, or a template of it, says otherwise.
+    #[serde(default)]
+    pub defaults: Option<Box<Job>>,
     /// The pipeline ends once its jobs that must pass are done (with `jobs:` at the top).
     #[serde(default)]
     pub fast_finish: Option<bool>,
+    /// Values given when a pipeline is started ([`crate::parameters`]).
+    #[serde(default)]
+    pub parameters: IndexMap<String, Option<crate::parameters::Written>>,
     /// Variables given to the steps of every job (with `jobs:` at the top).
     #[serde(default)]
     pub env: IndexMap<String, Scalar>,
@@ -56,6 +65,9 @@ pub struct PipelineSection {
     /// Variables given to the steps of every job.
     #[serde(default)]
     pub env: IndexMap<String, Scalar>,
+    /// Values given when it is started ([`crate::parameters`]).
+    #[serde(default)]
+    pub parameters: IndexMap<String, Option<crate::parameters::Written>>,
     #[serde(default)]
     pub jobs: IndexMap<String, Job>,
 }
@@ -64,7 +76,7 @@ pub struct PipelineSection {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Trigger {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "push")]
     pub push: Option<Filter>,
     #[serde(default)]
     pub pull_request: Option<Switch>,
@@ -74,6 +86,11 @@ pub struct Trigger {
     pub tag: Option<Switch>,
     #[serde(default)]
     pub release: Option<bool>,
+    /// The push that makes a branch, and the end of one: any, or those of `branches:`.
+    #[serde(default)]
+    pub branch_created: Option<Switch>,
+    #[serde(default)]
+    pub branch_deleted: Option<Switch>,
     #[serde(default)]
     pub manual: Option<bool>,
     #[serde(default)]
@@ -81,6 +98,66 @@ pub struct Trigger {
     /// Cron schedules, e.g. `"0 3 * * *"`.
     #[serde(default)]
     pub cron: Vec<String>,
+    /// The pipelines of other repositories whose end starts one.
+    #[serde(default, deserialize_with = "one_or_more_after")]
+    pub pipeline: Vec<After>,
+}
+
+/// `push: true` is a filter that refuses nothing.
+fn push<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<Filter>, D::Error> {
+    Ok(match Option::<Switch>::deserialize(from)? {
+        None | Some(Switch::On(false)) => None,
+        Some(Switch::On(true)) => Some(Filter::default()),
+        Some(Switch::Filter(filter)) => Some(filter),
+    })
+}
+
+/// Pipelines of another repository, for `trigger: pipeline:`.
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct After {
+    /// As `git clone` takes it.
+    pub repository: String,
+    /// The name of the pipeline; any when it is not said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Those of these branches (patterns); of any branch or tag when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branches: Vec<String>,
+    /// How it ended.
+    #[serde(default)]
+    pub when: Ended,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Ended {
+    #[default]
+    Passed,
+    Failed,
+    /// However it did.
+    Ended,
+}
+
+/// `pipeline: { repository: … }`, or a list of them.
+fn one_or_more_after<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<After>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(
+        untagged,
+        expecting = "pipeline: takes { repository: URL, name, branches, when: passed | failed | ended }, or a list of them"
+    )]
+    enum Written {
+        #[serde(deserialize_with = "keyed")]
+        One(After),
+        More(Vec<Keyed>),
+    }
+    #[derive(Deserialize)]
+    #[serde(transparent)]
+    struct Keyed(#[serde(deserialize_with = "keyed")] After);
+    Ok(match Written::deserialize(from)? {
+        Written::One(one) => vec![one],
+        Written::More(more) => more.into_iter().map(|Keyed(after)| after).collect(),
+    })
 }
 
 /// Branches, tags and paths that a trigger is limited to.
@@ -97,14 +174,18 @@ pub struct Filter {
 
 /// `true`, `false`, or a filter.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    expecting = "a trigger takes true, false, or { branches, tags, paths }"
+)]
 pub enum Switch {
     On(bool),
+    #[serde(deserialize_with = "keyed")]
     Filter(Filter),
 }
 
 /// At most `limit` pipelines of the same `group` at a time.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Concurrency {
     pub group: String,
@@ -136,6 +217,9 @@ pub struct Job {
     /// empty once the workflow is read.
     #[serde(default, deserialize_with = "one_or_more")]
     pub extends: Vec<String>,
+    /// `false`: it takes nothing of the `defaults:` of the workflow.
+    #[serde(default)]
+    pub defaults: Option<bool>,
     #[serde(default)]
     pub runner: Option<Runner>,
     #[serde(default)]
@@ -217,6 +301,9 @@ pub struct Service {
     /// How long it may take to be ready (`60s` when not given).
     #[serde(default)]
     pub timeout: Option<String>,
+    /// The volumes it shares with the job, or with its other services, by name.
+    #[serde(default)]
+    pub volumes: IndexMap<String, Volume>,
 }
 
 /// The tools whose downloads a job can keep by their name alone (`cache: cargo`): the
@@ -237,6 +324,7 @@ pub enum Cache {
     On(bool),
     Tool(String),
     Tools(Vec<String>),
+    #[serde(deserialize_with = "keyed")]
     Spec(CacheSpec),
 }
 
@@ -280,11 +368,37 @@ pub struct CacheSpec {
     pub key: Vec<String>,
 }
 
+/// What is written with its keys, and only so: read otherwise, a list would give its values
+/// to the keys in their order (`runner: [macos, gpu]`, a Mac whose architecture is `gpu`).
+pub(crate) fn keyed<'de, D, T>(from: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Keys<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Keys<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("keys and their values")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    from.deserialize_map(Keys(std::marker::PhantomData))
+}
+
 /// `runner: linux`, or `runner: { os: linux }`.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    expecting = "runner: takes a system (linux, macos, windows), or { os: linux, arch: arm64, labels: [gpu] }"
+)]
 pub enum Runner {
     Label(String),
+    #[serde(deserialize_with = "keyed")]
     Spec(RunnerSpec),
 }
 
@@ -300,9 +414,13 @@ pub struct RunnerSpec {
 
 /// `container: rust:1`, or `container: { image: rust:1 }`.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    expecting = "container: takes an image (rust:1), or { image: rust:1, volumes: { data: /srv/data } }"
+)]
 pub enum Container {
     Image(String),
+    #[serde(deserialize_with = "keyed")]
     Spec(ContainerSpec),
 }
 
@@ -310,6 +428,44 @@ pub enum Container {
 #[serde(deny_unknown_fields)]
 pub struct ContainerSpec {
     pub image: String,
+    /// The volumes it shares with the services of the job, by name.
+    #[serde(default)]
+    pub volumes: IndexMap<String, Volume>,
+}
+
+/// `volumes: { data: /srv/data }`, or `{ data: { path: /srv/data, read_only: true } }`:
+/// where a volume of the job is in a container of it. It is made empty for the job, and
+/// removed with it: never a folder of the machine.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(
+    untagged,
+    expecting = "a volume takes its path in the container (/srv/data), or { path: /srv/data, read_only: true }"
+)]
+pub enum Volume {
+    Path(String),
+    #[serde(deserialize_with = "keyed")]
+    Spec(VolumeSpec),
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct VolumeSpec {
+    pub path: String,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+impl Volume {
+    pub fn path(&self) -> &str {
+        match self {
+            Volume::Path(path) => path,
+            Volume::Spec(spec) => &spec.path,
+        }
+    }
+
+    pub fn read_only(&self) -> bool {
+        matches!(self, Volume::Spec(spec) if spec.read_only)
+    }
 }
 
 impl Container {
@@ -317,6 +473,21 @@ impl Container {
         match self {
             Container::Image(image) => image,
             Container::Spec(spec) => &spec.image,
+        }
+    }
+
+    /// The volumes it names, none when only its image is given.
+    pub fn volumes(&self) -> Option<&IndexMap<String, Volume>> {
+        match self {
+            Container::Image(_) => None,
+            Container::Spec(spec) => Some(&spec.volumes),
+        }
+    }
+
+    pub(crate) fn image_mut(&mut self) -> &mut String {
+        match self {
+            Container::Image(image) => image,
+            Container::Spec(spec) => &mut spec.image,
         }
     }
 }
@@ -379,24 +550,37 @@ impl fmt::Display for Execution {
 
 /// A step of a job.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    expecting = "a step is `checkout`, or an entry such as `run: cargo test`"
+)]
 pub enum Step {
     /// A built-in action, e.g. `checkout`.
     Action(String),
     /// `run: cargo test`, with optional parameters.
+    #[serde(deserialize_with = "keyed")]
     Run(RunStep),
     /// `artifact: { upload: target/release, name: release-build }`.
+    #[serde(deserialize_with = "keyed")]
     Artifact(ArtifactStep),
     /// `tests: target/nextest/ci/junit.xml`: a test report (JUnit XML, or the JSON of
     /// `rythme test` or `rythme verify`), read even when a step before it failed.
+    #[serde(deserialize_with = "keyed")]
     Tests(TestsStep),
     /// `coverage: lcov.info`: a coverage report (LCOV or Cobertura XML), read even when
     /// a step before it failed.
+    #[serde(deserialize_with = "keyed")]
     Coverage(CoverageStep),
+    /// `sarif: report.sarif`: what an analysis of the code found, read even when a step
+    /// before it failed.
+    #[serde(deserialize_with = "keyed")]
+    Sarif(SarifStep),
     /// `plugin: greet@1.2`, with its inputs under `with:`.
+    #[serde(deserialize_with = "keyed")]
     Plugin(PluginStep),
     /// `federate: { peer: eu, workflow: ci/release.yml }`: a pipeline run by another
     /// RUNIX, at the same commit, waited for.
+    #[serde(deserialize_with = "keyed")]
     Federate(FederateStep),
     /// Anything else: reported by the validation, with its keys.
     Unknown(IndexMap<String, IgnoredAny>),
@@ -420,6 +604,7 @@ pub struct RunStep {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct FederateStep {
+    #[serde(deserialize_with = "keyed")]
     pub federate: Federate,
 }
 
@@ -463,6 +648,17 @@ pub struct CoverageStep {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
+pub struct SarifStep {
+    /// A report file in the working directory.
+    pub sarif: String,
+    /// The job fails on a finding this serious (`critical`, `high`, `medium`, `low`), or
+    /// more.
+    #[serde(default)]
+    pub fail_on: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct TestsStep {
     /// A report file, or a folder of `.xml` reports, in the working directory.
     pub tests: String,
@@ -475,6 +671,7 @@ pub struct TestsStep {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ArtifactStep {
+    #[serde(deserialize_with = "keyed")]
     pub artifact: Artifact,
 }
 
@@ -517,7 +714,8 @@ pub struct Resources {
 
 /// The hosts a job whose network is `restricted` may reach (`allow`), and those it may
 /// not even so (`deny`): each a host (`github.com`), an address, or `*.` and a domain
-/// (`*.crates.io`, the hosts under it).
+/// (`*.crates.io`, the hosts under it), and `:` and a port for that one only
+/// (`github.com:443`, `[2001:db8::7]:5432`).
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hosts {
@@ -529,11 +727,27 @@ pub struct Hosts {
 
 impl Hosts {
     /// Whether `pattern` is what a list may hold: a host, an address, or `*.` and a
-    /// domain.
+    /// domain, with a port or without.
     pub fn valid(pattern: &str) -> Result<(), String> {
-        let host = pattern.strip_prefix("*.").unwrap_or(pattern);
-        if host.parse::<std::net::IpAddr>().is_ok() {
-            return if host.len() == pattern.len() {
+        let bare = pattern.parse::<std::net::Ipv6Addr>().is_ok();
+        let named = match pattern.rsplit_once(':') {
+            // The address of a page is told as such, not as a wrong port.
+            Some((named, port)) if !bare && !pattern.contains('/') => {
+                if !matches!(port.parse::<u16>(), Ok(1..)) || port.starts_with('+') {
+                    return Err(format!(
+                        "`{pattern}`: a port is a number from 1 to 65535 (`github.com:443`), and an address of IPv6 is in brackets before it (`[2001:db8::7]:443`)"
+                    ));
+                }
+                match named.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
+                    Some(v6) if v6.parse::<std::net::Ipv6Addr>().is_ok() => return Ok(()),
+                    _ => named,
+                }
+            }
+            _ => pattern,
+        };
+        let host = named.strip_prefix("*.").unwrap_or(named);
+        if host.parse::<std::net::Ipv4Addr>().is_ok() || bare {
+            return if host.len() == named.len() {
                 Ok(())
             } else {
                 Err(format!("`{pattern}`: an address has no hosts under it"))
@@ -548,7 +762,7 @@ impl Hosts {
         };
         if host.is_empty() || host.len() > 253 || !host.split('.').all(label) {
             return Err(format!(
-                "`{pattern}` is not a host (`github.com`), an address, nor `*.` and a domain (`*.crates.io`)"
+                "`{pattern}` is not a host (`github.com`), an address, nor `*.` and a domain (`*.crates.io`), with a port or without"
             ));
         }
         Ok(())
@@ -624,7 +838,10 @@ pub const TOOLCHAINS: [&str; 6] = ["node", "go", "rust", "python", "java", "ryth
 impl<'de> Deserialize<'de> for Matrix {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
-        #[serde(untagged)]
+        #[serde(
+            untagged,
+            expecting = "an axis of a matrix takes a list of values ([stable, beta]); `include`, `exclude` and `allow_failures`, a list of combinations ([{ rust: beta }])"
+        )]
         enum Entry {
             Values(Vec<Scalar>),
             Combinations(Vec<IndexMap<String, Scalar>>),
@@ -664,7 +881,7 @@ impl<'de> Deserialize<'de> for Matrix {
 
 /// A value of a matrix or of a parameter: text, a number or a boolean.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(untagged)]
+#[serde(untagged, expecting = "a value is a text, a number, true or false")]
 pub enum Scalar {
     Bool(bool),
     Int(i64),

@@ -21,6 +21,7 @@ mod artifacts;
 mod assistant;
 pub mod backups;
 mod badge;
+mod chains;
 mod changes;
 mod cluster;
 mod compliance;
@@ -37,8 +38,10 @@ mod forge;
 mod generic;
 mod groups;
 mod guard;
+mod helm;
 mod hooks;
 mod idempotency;
+mod includes;
 mod install;
 mod invitations;
 mod joblog;
@@ -46,11 +49,14 @@ mod keys;
 mod lab;
 mod levels;
 mod maven;
+mod missed;
 mod notify;
 mod npm;
+mod nuget;
 mod observe;
 mod oci;
 mod oidc;
+mod proposals;
 pub use oidc::Oidc;
 mod github;
 pub use github::GitHubLogin;
@@ -75,17 +81,21 @@ mod room;
 mod rubygems;
 mod runners;
 mod teams;
-pub use assistant::{Assistant, LINES as ASSISTANT_LINES};
+pub use assistant::{About as AssistantAbout, Assistant, LINES as ASSISTANT_LINES};
 mod secrets;
 mod simulate;
+mod startpage;
+mod starts;
 mod structured;
 mod system;
 mod telemetry;
 mod tests;
 pub mod tls;
+mod turns;
 mod ui;
 mod upkeep;
 mod waits;
+mod writepage;
 
 pub use cluster::{Node, node};
 pub use forge::Forge;
@@ -162,6 +172,9 @@ pub struct Policy {
     /// Nor with a known vulnerability at or above this level (checked against OSV,
     /// from its SBOM, when it is published).
     pub block_vulnerabilities: Option<runix_security::vulns::Severity>,
+    /// Nor with a finding at or above this level in the analysis of its code (`sarif:`),
+    /// nor without one.
+    pub block_findings: Option<runix_tests::sarif::Severity>,
     /// The OSV API.
     pub osv: String,
     /// How often the releases in service are checked again, under that policy.
@@ -200,7 +213,7 @@ pub struct Policy {
     /// The badges of the branches (`/badge.svg`) are served to everybody, without a
     /// token: for a public repository.
     pub public_badges: bool,
-    /// The assistant that explains failed jobs, and what it may be sent: none, unless
+    /// The assistant that explains failed jobs and sums up, and what it may be sent: none, unless
     /// the server is told.
     pub assistant: Option<Assistant>,
     /// The other RUNIX the `federate` steps of the jobs may run pipelines on, and for
@@ -321,6 +334,7 @@ impl Default for Policy {
         Policy {
             require_sbom: false,
             block_vulnerabilities: None,
+            block_findings: None,
             osv: "https://api.osv.dev".into(),
             recheck_every: Duration::from_secs(86_400),
             block_leaks: false,
@@ -670,6 +684,8 @@ struct Job {
     tests: Vec<runix_tests::TestCase>,
     /// Its code coverage, from its reports.
     coverage: Option<runix_tests::coverage::Coverage>,
+    /// What the analysis of its code found.
+    findings: Option<runix_tests::sarif::Findings>,
     /// What its cache decided, when it keeps one.
     cache: Option<runix_cache::Note>,
     /// What its steps consumed on their machine, when it was measured.
@@ -753,6 +769,7 @@ impl Job {
             tools: self.tools.to_vec(),
             tests: self.tests.clone(),
             coverage: self.coverage.clone(),
+            findings: self.findings.clone(),
             cache: self.cache.clone(),
             usage: self.usage,
             toolchains: self.toolchains.clone(),
@@ -1022,9 +1039,25 @@ pub(crate) struct Origin {
     pub(crate) changes: Option<crate::changes::Changes>,
     /// The request it is made for, when it has an `Idempotency-Key`.
     pub(crate) asked: Option<Arc<idempotency::Name>>,
+    /// The values its parameters were given.
+    pub(crate) parameters: std::collections::BTreeMap<String, String>,
+    /// The pipeline whose end started it.
+    pub(crate) upstream: Option<chains::Upstream>,
 }
 
 impl Pipeline {
+    /// What it runs for, as variables of the steps of its jobs.
+    fn variables(&self) -> Vec<(String, String)> {
+        let project = runix_auth::project_of(&self.source.repository);
+        let mut all = vec![("RUNIX_PROJECT".to_owned(), project)];
+        all.extend(self.plan.context.variables());
+        if let Some(number) = self.pull_request {
+            all.push(("RUNIX_PULL_REQUEST".into(), number.to_string()));
+            all.extend(self.base.clone().map(|b| ("RUNIX_TARGET_BRANCH".into(), b)));
+        }
+        all
+    }
+
     /// One of the jobs of another built again alone: it stands for none of its branch.
     fn alone(&self) -> bool {
         self.rebuild.as_ref().is_some_and(|r| r.job.is_some())
@@ -1077,12 +1110,20 @@ impl Pipeline {
 }
 
 /// A lease of Vault under which a dynamic secret was issued for a job, at an attempt:
-/// revoked once that attempt is no longer running.
+/// revoked once that attempt is no longer running, by this server or by the next one on
+/// its database ([`LEASES`]).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Lease {
     task: Task,
     attempt: u32,
     id: String,
+    /// Vault did not answer: when it is asked again.
+    #[serde(skip)]
+    again: Option<Instant>,
 }
+
+/// Where the leases are kept among what the server remembers.
+const LEASES: &str = "leases";
 
 #[derive(Default)]
 struct Inner {
@@ -1108,6 +1149,7 @@ struct Inner {
     environments: Vec<runix_deploy::Environment>,
     /// The journal of the deployments, the oldest first.
     deployments: Vec<runix_deploy::Deployment>,
+    deploys_asked: deploys::Asked,
     /// The incidents of the deployments, the oldest first.
     incidents: Vec<runix_deploy::Incident>,
     /// Environments, deployments or incidents changed since they were written to the
@@ -1137,6 +1179,8 @@ struct Inner {
     maven: maven::Files,
     /// The gems of the RubyGems repository, the oldest first.
     gems: Vec<runix_registry::rubygems::Stored>,
+    /// The packages of the NuGet feed, the oldest first.
+    nuget: Vec<runix_registry::nuget::Stored>,
     /// How long the jobs took when they passed, machine by machine.
     history: runix_scheduler::History,
     /// The shared cache: the last result of each job that keeps a cache, by repository,
@@ -1206,6 +1250,8 @@ struct Server {
     /// The files of the registries (`data/registry`), in the bucket too when there is
     /// one.
     registry_files: runix_artifacts::Mirror,
+    /// The charts among the images.
+    charts: helm::Known,
     /// Held while a package is published, and while a file that may be replaced is read
     /// or repaired: a bucket that hangs makes the registries wait, never the state of the
     /// server. Taken before `inner`.
@@ -1316,6 +1362,7 @@ pub fn router(config: Config) -> Router {
         layers: Default::default(),
         registry_files,
         publishing: Mutex::default(),
+        charts: Default::default(),
         vault: runix_secrets::Vault::open(&config.data.join("secrets.key")),
         external: external::Vault::from_env(),
         schedules: Default::default(),
@@ -1399,6 +1446,7 @@ async fn open_with(
     inner.pypi = db.pypi_files().await?;
     inner.generic = db.generic_files().await?;
     inner.gems = db.gems().await?;
+    inner.nuget = db.nuget_packages().await?;
     for run in db.durations().await? {
         inner.history.record(
             runix_scheduler::JobKey {
@@ -1452,6 +1500,9 @@ async fn open_with(
         .collect();
     inner.environments = db.environments().await?;
     inner.deployments = db.deployments().await?;
+    inner.deploys_asked = (db.deployments_asked().await?.into_iter())
+        .map(|(id, asked)| (id, Arc::new(asked)))
+        .collect();
     inner.incidents = db.incidents().await?;
     inner.deploys_written = deploys::Written::all(&inner);
     inner.alerts = db.alerts().await?.into();
@@ -1467,6 +1518,9 @@ async fn open_with(
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default(),
     );
+    inner.leases = (states.remove(LEASES))
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
     // The policies changed while it ran win over those it starts with.
     let mut rules = policies::Rules::of(&config.policy);
     policies::kept(&mut rules, db.policies().await?);
@@ -1480,6 +1534,7 @@ async fn open_with(
             jobs.map(|j| usize::try_from(j).unwrap_or(usize::MAX)),
         );
     }
+    inner.sessions = ui::kept(&config, db.web_sessions().await?);
     let mut invited = Vec::new();
     for (info, stored) in db.invitations().await? {
         if let Ok(hash) = <[u8; 32]>::try_from(stored.as_slice()) {
@@ -1562,6 +1617,7 @@ async fn open_with(
                     artifacts: row.artifacts,
                     tests: row.tests,
                     coverage: row.coverage,
+                    findings: row.findings,
                     cache: row.cache,
                     usage: row.usage,
                     toolchains: row.toolchains,
@@ -1645,6 +1701,7 @@ async fn open_with(
         layers: Default::default(),
         registry_files,
         publishing: Mutex::default(),
+        charts: Default::default(),
         vault,
         external: external::Vault::from_env(),
         schedules: std::sync::Mutex::new(schedules),
@@ -1750,6 +1807,7 @@ fn routes(server: Server) -> Router {
     notify::schedule(Arc::downgrade(&server));
     alerts::schedule(Arc::downgrade(&server));
     cron::schedule(Arc::downgrade(&server));
+    missed::schedule(Arc::downgrade(&server));
     forge::follow(Arc::downgrade(&server));
     notify::follow(Arc::downgrade(&server));
     secrets::schedule(Arc::downgrade(&server));
@@ -1809,6 +1867,7 @@ fn routes(server: Server) -> Router {
         .route(protocol::LATEST_ARTIFACT, get(latest_artifact))
         .route(protocol::LATEST_ARTIFACT_FILE, get(latest_artifact_file))
         .route(protocol::SIMULATE, post(simulate::simulate))
+        .route(protocol::START, post(starts::start))
         .route("/api/v1/pipelines/{pipeline}", get(pipeline))
         .route("/api/v1/pipelines/{pipeline}/replay", post(replay::replay))
         .route("/api/v1/pipelines/{pipeline}/cancel", post(control::cancel))
@@ -1856,6 +1915,21 @@ fn routes(server: Server) -> Router {
             "/api/v1/pipelines/{pipeline}/jobs/{job}/explain",
             post(assistant::explain),
         )
+        .route(
+            "/api/v1/pipelines/{pipeline}/summary",
+            post(assistant::pipeline),
+        )
+        .route(
+            "/api/v1/releases/{version}/summary",
+            post(assistant::release),
+        )
+        .route(protocol::WRITE, post(assistant::workflow))
+        .route(
+            "/pipelines/{pipeline}/jobs/{job}/explain",
+            post(ui::explain),
+        )
+        .route("/pipelines/{pipeline}/summary", post(ui::pipeline_summary))
+        .route("/releases/{version}/summary", post(ui::release_summary))
         .route(protocol::BLOBS_MISSING, post(artifacts::missing))
         .route(
             protocol::BLOBS_TOGETHER,
@@ -1875,6 +1949,7 @@ fn routes(server: Server) -> Router {
         )
         .route("/health", get(|| async { "ok" }))
         .route("/install", get(install::install))
+        .route("/install.ps1", get(install::powershell))
         .route("/install/{program}", get(install::program))
         .route("/badge.svg", get(badge::badge))
         .route(
@@ -1952,6 +2027,8 @@ fn routes(server: Server) -> Router {
         .route("/pipelines/{pipeline}", get(ui::pipeline))
         .route("/pipelines/{pipeline}/replay", post(ui::replay))
         .route("/tests", get(ui::tests))
+        .route("/start", get(startpage::form).post(startpage::start))
+        .route("/write", get(writepage::form).post(writepage::write))
         .route("/analytics", get(ui::analytics))
         .route(protocol::ADVICE, get(advice::list))
         .route("/advice", get(advice::page))
@@ -2105,6 +2182,32 @@ fn routes(server: Server) -> Router {
                 runix_registry::rubygems::MAX_FILE as usize,
             )),
         )
+        .route("/registry/helm/{*path}", get(helm::any))
+        .route("/registry/nuget/index.json", get(nuget::index))
+        .route(
+            "/registry/nuget/v3-flatcontainer/{id}/index.json",
+            get(nuget::versions),
+        )
+        .route(
+            "/registry/nuget/v3-flatcontainer/{id}/{version}/{file}",
+            get(nuget::content),
+        )
+        .route(
+            "/registry/nuget/registration/{id}/{file}",
+            get(nuget::registration),
+        )
+        .route("/registry/nuget/query", get(nuget::search))
+        .route("/registry/nuget/autocomplete", get(nuget::complete))
+        .route(
+            "/registry/nuget/package/",
+            axum::routing::put(nuget::push).layer(axum::extract::DefaultBodyLimit::max(
+                runix_registry::nuget::MAX_FILE + 1024 * 1024,
+            )),
+        )
+        .route(
+            "/registry/nuget/package/{id}/{version}",
+            axum::routing::delete(nuget::listed).post(nuget::listed),
+        )
         .route("/registry/pypi/simple/", get(pypi::index))
         .route("/registry/pypi/simple/{project}/", get(pypi::project))
         .route("/registry/pypi/files/{filename}", get(pypi::file))
@@ -2253,6 +2356,10 @@ fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
 /// to a container registry (whatever the user name).
 fn bearer(headers: &HeaderMap) -> Option<std::borrow::Cow<'_, str>> {
     use base64::Engine;
+    // `dotnet nuget push` sends its API key, and what it reads the source with beside it.
+    if let Some(key) = headers.get("x-nuget-apikey") {
+        return key.to_str().ok().map(Into::into);
+    }
     let value = headers.get("authorization")?.to_str().ok()?;
     if let Some(token) = value.strip_prefix("Bearer ") {
         return Some(token.into());
@@ -2492,6 +2599,11 @@ impl Server {
                 Err(e) => failed = Some(e),
             }
         }
+        // Those the database does not have: a deployment is written with its pipeline.
+        let mut missing = std::collections::HashSet::new();
+        if inner.deploys_changed {
+            missing.extend(inner.pipelines.iter().filter(|p| !p.stored).map(|p| p.id));
+        }
         for pipeline in &mut inner.pipelines {
             if self.retired() || failed.as_ref().is_some_and(runix_db::away) {
                 return failed;
@@ -2507,7 +2619,33 @@ impl Server {
             let mut whole = true;
             if !pipeline.stored {
                 let rows: Vec<JobRow> = pipeline.jobs.iter().map(Job::row).collect();
-                match db.add_pipeline(&pipeline.row(), &rows).await {
+                let row = pipeline.row();
+                let deploys = inner.deploys_changed
+                    && (inner.deployments.iter().rev()).any(|d| d.pipeline == Some(pipeline.id));
+                missing.remove(&pipeline.id);
+                let new = deploys.then(|| {
+                    deploys::Unwritten::of(
+                        &inner.deploys_written,
+                        &inner.environments,
+                        &inner.deployments,
+                        &inner.incidents,
+                        &inner.deploys_asked,
+                        &missing,
+                    )
+                });
+                let added = match new {
+                    Some(new) => match db.add_deploying(&row, &rows, &new.journal).await {
+                        Ok(()) => {
+                            new.wrote(&mut inner.deploys_written);
+                            Ok(())
+                        }
+                        Err(e) if runix_db::away(&e) => Err(e),
+                        // Something of the journal is refused as it is: not the pipeline.
+                        Err(_) => db.add_pipeline(&row, &rows).await,
+                    },
+                    None => db.add_pipeline(&row, &rows).await,
+                };
+                match added {
                     Ok(()) => {
                         pipeline.stored = true;
                         pipeline.proven_saved = true;
@@ -2517,6 +2655,7 @@ impl Server {
                         }
                     }
                     Err(e) => {
+                        missing.insert(pipeline.id);
                         failed = Some(e);
                         continue;
                     }
@@ -2616,35 +2755,25 @@ impl Server {
             }
         }
         if inner.deploys_changed && !failed.as_ref().is_some_and(runix_db::away) {
-            let mut ok = true;
-            // Only those that are not as they were written: the journal of years is long, and
-            // every request waits for this.
-            let written = &mut inner.deploys_written;
-            for env in &inner.environments {
-                let Some(print) = written.environments.other(&env.name, env) else {
-                    continue;
-                };
-                match db.save_environment(env).await {
-                    Ok(()) => written.environments.wrote(&env.name, print),
-                    Err(e) => (failed, ok) = (Some(e), false),
-                }
-            }
-            for d in &inner.deployments {
-                let Some(print) = written.deployments.other(&d.id, d) else {
-                    continue;
-                };
-                match db.save_deployment(d).await {
-                    Ok(()) => written.deployments.wrote(&d.id, print),
-                    Err(e) => (failed, ok) = (Some(e), false),
-                }
-            }
-            for i in &inner.incidents {
-                let Some(print) = written.incidents.other(&i.id, i) else {
-                    continue;
-                };
-                match db.save_incident(i).await {
-                    Ok(()) => written.incidents.wrote(&i.id, print),
-                    Err(e) => (failed, ok) = (Some(e), false),
+            let new = deploys::Unwritten::of(
+                &inner.deploys_written,
+                &inner.environments,
+                &inner.deployments,
+                &inner.incidents,
+                &inner.deploys_asked,
+                &missing,
+            );
+            let mut ok = !new.waits;
+            match db.save_journal(&new.journal).await {
+                Ok(()) => new.wrote(&mut inner.deploys_written),
+                Err(e) if runix_db::away(&e) => (failed, ok) = (Some(e), false),
+                Err(_) => {
+                    for one in new.apart() {
+                        match db.save_journal(&one.journal).await {
+                            Ok(()) => one.wrote(&mut inner.deploys_written),
+                            Err(e) => (failed, ok) = (Some(e), false),
+                        }
+                    }
                 }
             }
             inner.deploys_changed = !ok;
@@ -2924,6 +3053,7 @@ impl Inner {
     fn explain_from(&mut self, first: usize) {
         let sidelined: Vec<bool> = (0..self.agents.len()).map(|i| self.sidelined(i)).collect();
         let running = running_by_organisation(&self.pipelines);
+        let held = turns::held(&self.pipelines);
         let taken = room::taken(&self.agents, &self.pipelines);
         let claims = room::claims(self, &sidelined, &taken, &running);
         let slots = |simulated: bool| -> (Vec<Slot>, Vec<&Agent>) {
@@ -2949,12 +3079,12 @@ impl Inner {
             } else {
                 String::new()
             };
-            if pipeline.paused {
-                let why = if pipeline.held {
-                    HELD
-                } else {
-                    "the pipeline is paused"
-                };
+            let why = match (pipeline.paused, pipeline.held) {
+                (true, true) => Some(HELD),
+                (true, false) => Some("the pipeline is paused"),
+                (false, _) => held.get(&pipeline.id).map(String::as_str),
+            };
+            if let Some(why) = why {
                 for i in 0..pipeline.jobs.len() {
                     if ready(pipeline, i) {
                         pipeline.jobs.waits(i, Some(why.into()));
@@ -3690,6 +3820,7 @@ async fn hand_out(
         .map(|i| inner.sidelined(i))
         .collect();
     let running = running_by_organisation(&inner.pipelines);
+    let held = turns::held(&inner.pipelines);
     let taken = room::taken(&inner.agents, &inner.pipelines);
     let claims = room::claims(inner, &sidelined, &taken, &running);
     let slots: Vec<Slot> = order
@@ -3705,10 +3836,14 @@ async fn hand_out(
     // A need already placed in this request is placed once, with the same knowledge (for
     // each project, with a machine reserved to some organisations or projects).
     let mut placed: Vec<(Need, runix_scheduler::Known, String, usize, Placement)> = Vec::new();
-    // A pipeline whose every job is done, or paused, has nothing to hand out. The
+    // A pipeline whose every job is done, or paused, or whose turn has not come, has
+    // nothing to hand out. The
     // pipelines of a higher priority first; between equals, the oldest first.
     let mut by_priority: Vec<usize> = (0..inner.pipelines.len())
-        .filter(|&p| !inner.pipelines[p].done && !inner.pipelines[p].paused)
+        .filter(|&p| {
+            let p = &inner.pipelines[p];
+            !p.done && !p.paused && !held.contains_key(&p.id)
+        })
         .collect();
     by_priority.sort_by_key(|&p| std::cmp::Reverse(inner.pipelines[p].plan.priority));
     for p in by_priority {
@@ -3865,6 +4000,7 @@ async fn hand_out(
                     // What was measured decided against another machine: said in its log.
                     let moved = runix_scheduler::moved(&need, slots, &known, names, 0);
                     let agent = &mut inner.agents[me];
+                    let variables = pipeline.variables();
                     let job = &mut pipeline.jobs[i];
                     job.state = JobState::Running;
                     job.agent = Some(agent.name.clone());
@@ -3952,12 +4088,14 @@ async fn hand_out(
                     let assignment = Assignment {
                         task,
                         pipeline: pipeline.plan.name.clone(),
+                        variables,
                         source: pipeline.source.clone(),
                         job: lab::faulted(&faults, planned.clone()),
                         attempt: job.attempts,
                         secrets: given,
                         peers,
                         git,
+                        fork: pipeline.fork,
                         cache: shared,
                         folders_key: planned
                             .folders
@@ -4047,9 +4185,14 @@ async fn issue(
     let (task, attempt) = (assignment.task, assignment.attempt);
     let mut guard = server.inner.lock().await;
     let inner = &mut *guard;
-    inner
-        .leases
-        .extend(leases.into_iter().map(|id| Lease { task, attempt, id }));
+    inner.leases.extend(leases.into_iter().map(|id| Lease {
+        task,
+        attempt,
+        id,
+        again: None,
+    }));
+    // Before the job has them: a server that stops now leaves them to the next one.
+    keep_leases(server, inner).await;
     let pipeline = inner.pipeline(task.pipeline)?;
     let job = pipeline.jobs.get_mut(task.job)?;
     if job.state != JobState::Running || job.attempts != attempt {
@@ -4087,20 +4230,28 @@ async fn issue(
     }
 }
 
-/// The leases of the jobs no longer running (ended, cancelled, given back), taken out
-/// to be revoked.
-fn ended_leases(inner: &mut Inner) -> Vec<String> {
-    let leases = std::mem::take(&mut inner.leases);
-    let (running, ended): (Vec<Lease>, Vec<Lease>) = leases.into_iter().partition(|l| {
-        inner
-            .pipelines
-            .iter()
+/// The leases of the jobs no longer running (ended, cancelled, given back), to be revoked
+/// now.
+fn ended_leases(inner: &Inner) -> Vec<String> {
+    let running = |l: &Lease| {
+        (inner.pipelines.iter())
             .find(|p| p.id == l.task.pipeline)
             .and_then(|p| p.jobs.get(l.task.job))
             .is_some_and(|j| j.state == JobState::Running && j.attempts == l.attempt)
-    });
-    inner.leases = running;
-    ended.into_iter().map(|l| l.id).collect()
+    };
+    (inner.leases.iter())
+        .filter(|l| l.again.is_none_or(|at| at <= Instant::now()) && !running(l))
+        .map(|l| l.id.clone())
+        .collect()
+}
+
+/// Writes which leases are to be revoked one day.
+async fn keep_leases(server: &Server, inner: &Inner) {
+    if let Some(db) = &server.db
+        && let Err(e) = (db.save_state(LEASES, &serde_json::json!(inner.leases))).await
+    {
+        tracing::warn!("the leases of the running jobs are not kept: {e}");
+    }
 }
 
 /// A job of a pipeline, from one run to the next: what the scheduler remembers.
@@ -4456,6 +4607,7 @@ async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish)
         if !simulated {
             p.jobs[job].tests = result.tests;
             p.jobs[job].coverage = result.coverage;
+            p.jobs[job].findings = result.findings;
             p.jobs[job].cache = result.cache.clone();
             p.jobs[job].usage = result.usage;
             p.jobs[job].toolchains = result.toolchains.clone();
@@ -4633,7 +4785,7 @@ async fn submit(
     State(server): State<Shared>,
     headers: HeaderMap,
     with_key: Option<axum::Extension<idempotency::Asked>>,
-    Json(request): Json<Submit>,
+    Json(mut request): Json<Submit>,
 ) -> Response {
     let who = match access::caller(&server, &headers)
         .and_then(|who| access::within(&who, &request.source.repository).map(|()| who))
@@ -4653,11 +4805,20 @@ async fn submit(
         )
         .into_response();
     }
-    let workflow = match runix_workflow::parse(&request.workflow) {
+    if let Err(refusal) = includes::submitted(&server, &request.source, &mut request.workflow).await
+    {
+        return refusal.into_response();
+    }
+    let read = runix_workflow::parse(&request.workflow)
+        .map_err(|e| e.problems())
+        .and_then(|mut workflow| {
+            runix_workflow::parameters::give(&mut workflow, &request.parameters)?;
+            Ok(workflow)
+        });
+    let workflow = match read {
         Ok(w) => w,
-        Err(e) => {
-            return refuse(StatusCode::UNPROCESSABLE_ENTITY, e.problems().join("\n"))
-                .into_response();
+        Err(problems) => {
+            return refuse(StatusCode::UNPROCESSABLE_ENTITY, problems.join("\n")).into_response();
         }
     };
     let context = Context {
@@ -4953,6 +5114,10 @@ fn view(p: &Pipeline) -> PipelineView {
         paused: p.paused,
         held: p.held,
         left_ms: None,
+        parameters: (p.plan.parameters.iter())
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect(),
+        after: chains::started_by(p),
         source: p.source.clone(),
         branch: p.branch.clone(),
         outcome: outcome(p),
@@ -4977,6 +5142,7 @@ fn view(p: &Pipeline) -> PipelineView {
                 tools: job.tools.to_vec(),
                 tests: job.tests.clone(),
                 coverage: job.coverage.clone(),
+                findings: job.findings.clone(),
                 cache: job.cache.clone(),
                 usage: job.usage,
                 toolchains: job.toolchains.clone(),

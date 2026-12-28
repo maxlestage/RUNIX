@@ -558,6 +558,8 @@ fn an_image_that_never_comes_ends_with_the_job() {
     let single = Single {
         run: 1,
         pipeline: "never".into(),
+        variables: Vec::new(),
+        apart: Default::default(),
         project: dir.clone(),
         dir,
         keep: false,
@@ -587,4 +589,212 @@ fn an_image_that_never_comes_ends_with_the_job() {
     assert_eq!(result.attempts, 1);
     assert!(began.elapsed() < Duration::from_secs(20));
     stop.join().unwrap();
+}
+
+/// A job of that workflow, on a machine whose owner chose `runtime` for its containers.
+fn go_by(name: &str, runtime: &str, workflow: &str) -> (Status, Vec<String>) {
+    let apart = docker::Apart {
+        runtime: Some(runtime.into()),
+        ..Default::default()
+    };
+    go_apart(name, apart, workflow)
+}
+
+/// The same, on a machine whose owner keeps its containers further apart from it.
+fn go_apart(name: &str, apart: docker::Apart, workflow: &str) -> (Status, Vec<String>) {
+    let dir = project(name);
+    std::fs::write(dir.join("given.txt"), "from the project\n").unwrap();
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = lines.clone();
+    let single = Single {
+        run: 1,
+        pipeline: name.into(),
+        variables: Vec::new(),
+        apart,
+        project: dir.clone(),
+        dir,
+        keep: false,
+        on_event: Arc::new(move |event| {
+            if let Event::Line { text, .. } = event {
+                sink.lock().unwrap().push(text.clone());
+            }
+        }),
+        secrets: Vec::new(),
+        cancel: Arc::new(AtomicBool::new(false)),
+        cache: None,
+        source: None,
+        peers: Vec::new(),
+        input: None,
+        internal: Vec::new(),
+        private: None,
+        cloned: false,
+        most: Most::default(),
+    };
+    let planned = plan(&parse(workflow).unwrap(), &Context::default());
+    let status = run_one(&planned.jobs[0], &single).status;
+    let _ = std::fs::remove_dir_all(&single.project);
+    let lines = lines.lock().unwrap().clone();
+    (status, lines)
+}
+
+/// The containers of a job, and its services, are run by the runtime the owner of the
+/// machine chose: never by the usual one in its place.
+#[test]
+fn the_containers_of_a_job_have_the_runtime_of_the_machine() {
+    if !docker_runs() {
+        return;
+    }
+    assert_eq!(docker::runtime("runc"), Ok(()));
+    let missing = docker::runtime("nothing-such").unwrap_err();
+    assert!(
+        missing.contains("no runtime `nothing-such` (it has "),
+        "{missing}"
+    );
+    assert!(missing.contains("runc"), "{missing}");
+    assert!(docker::runtime("--privileged").is_err());
+
+    let boxed = format!(
+        "jobs:\n  a:\n    runner: linux\n    container: {IMAGE}\n    steps: [checkout, {{ run: cat given.txt }}]\n"
+    );
+    // That of containerd Docker uses itself, by its whole name.
+    let (status, lines) = go_by("runtime", "io.containerd.runc.v2", &boxed);
+    assert_eq!(status, Status::Passed, "{lines:#?}");
+    let said = lines.join("\n");
+    assert!(
+        said.contains("started from alpine:3 by io.containerd.runc.v2"),
+        "{said}"
+    );
+
+    let served = format!(
+        "jobs:\n  a:\n    runner: linux\n    services: {{ idle: {{ image: {IMAGE} }} }}\n    steps: [{{ run: echo ran }}]\n"
+    );
+    for (name, workflow, why) in [
+        (
+            "runtime-gone",
+            &boxed,
+            "cannot start a container of alpine:3: ",
+        ),
+        (
+            "runtime-service",
+            &served,
+            "service idle: cannot start alpine:3: ",
+        ),
+    ] {
+        let (status, lines) = go_by(name, "io.containerd.nothing.v1", workflow);
+        assert!(
+            matches!(status, Status::Failed { .. }),
+            "{status:?} {lines:#?}"
+        );
+        assert!(lines.iter().any(|l| l.contains(why)), "{lines:#?}");
+        assert!(!lines.iter().any(|l| l == "ran"), "{lines:#?}");
+    }
+}
+
+/// The containers of a job, and its services, are held by the profile of AppArmor the owner
+/// of the machine chose, or do not start.
+#[test]
+fn the_containers_of_a_job_are_held_by_the_profile_of_the_machine() {
+    if !docker_runs() {
+        return;
+    }
+    for wrong in ["", "-x", "a b", "a,b", "unconfined"] {
+        assert!(docker::apparmor(wrong).is_err(), "{wrong}");
+    }
+    if let Err(why) = docker::apparmor("docker-default") {
+        assert!(why.contains("this Docker has no AppArmor"), "{why}");
+        eprintln!("skipped: {why}");
+        return;
+    }
+    let by = |profile: &str| docker::Apart {
+        apparmor: Some(profile.into()),
+        ..Default::default()
+    };
+    let workflow = format!(
+        "jobs:\n  a:\n    runner: linux\n    container: {IMAGE}\n    services: {{ idle: {{ image: '{IMAGE}' }} }}\n    steps: [{{ run: cat /proc/self/attr/current }}]\n"
+    );
+    let boxed = workflow.replace(
+        &format!("    services: {{ idle: {{ image: '{IMAGE}' }} }}\n"),
+        "",
+    );
+    let (status, lines) = go_apart("apparmor", by("docker-default"), &boxed);
+    let said = lines.join("\n");
+    assert_eq!(status, Status::Passed, "{said}");
+    assert!(
+        said.contains("under the AppArmor profile docker-default"),
+        "{said}"
+    );
+    assert!(said.contains("docker-default (enforce)"), "{said}");
+    // One the kernel does not have: nothing runs, rather than under another.
+    for (name, workflow, why) in [
+        (
+            "apparmor-box",
+            &boxed,
+            "cannot start a container of alpine:3",
+        ),
+        (
+            "apparmor-service",
+            &workflow,
+            "service idle: cannot start alpine:3",
+        ),
+    ] {
+        let (status, lines) = go_apart(name, by("runix-nothing-such"), workflow);
+        let said = lines.join("\n");
+        assert!(matches!(status, Status::Failed { .. }), "{said}");
+        assert!(said.contains(why), "{said}");
+        assert!(!said.contains("(enforce)"), "{said}");
+    }
+}
+
+/// Restricted to hosts, a job whose kernel is its own reaches none: said, and never all.
+#[test]
+fn a_restricted_job_has_no_network_under_gvisor() {
+    if !docker_runs() || docker::runtime("runsc").is_err() {
+        return;
+    }
+    let (status, lines) = go_by(
+        "gvisor-restricted",
+        "runsc",
+        &format!(
+            "jobs:\n  a:\n    runner: linux\n    container: {IMAGE}\n    resources: {{ network: restricted, hosts: {{ allow: [example.org] }} }}\n    steps: [{{ run: '! nc -z -w 2 1.1.1.1 443 && echo none' }}]\n"
+        ),
+    );
+    assert_eq!(status, Status::Passed, "{lines:#?}");
+    let said = lines.join("\n");
+    assert!(
+        said.contains("no way to its allow-list (not with the runtime runsc): no network"),
+        "{said}"
+    );
+    assert!(lines.iter().any(|l| l == "none"), "{said}");
+}
+
+/// The same, with a kernel that is not that of the machine (gVisor), where Docker has it:
+/// what a job does in a container holds there.
+#[test]
+fn a_job_runs_under_gvisor() {
+    if !docker_runs() {
+        return;
+    }
+    if let Err(e) = docker::runtime("runsc") {
+        eprintln!("skipped: {e}");
+        return;
+    }
+    let (status, lines) = go_by(
+        "gvisor",
+        "runsc",
+        &format!(
+            "jobs:\n  a:\n    runner: linux\n    container: {IMAGE}\n    resources: {{ memory: 512MB, cpu: 1, disk: 1GB }}\n    services: {{ db: {{ image: 'redis:8-alpine', ports: [6379], ready: redis-cli ping }} }}\n    steps:\n      - checkout\n      - run: cat given.txt && uname -a && cat /etc/resolv.conf /proc/version && mkdir out && echo made > out/app\n      - run: test -f out/app && dd if=/dev/zero of=big bs=1M count=20 2>/dev/null && printf 'PING\\r\\n' | nc -w 2 db 6379\n      - artifact: {{ upload: out, name: app }}\n"
+        ),
+    );
+    assert_eq!(status, Status::Passed, "{lines:#?}");
+    let said = lines.join("\n");
+    for wanted in ["from the project", "+PONG", "by runsc"] {
+        assert!(said.contains(wanted), "{wanted}: {said}");
+    }
+    // Not the kernel of this machine; nor the resolver of Docker, which it cannot reach.
+    let here = std::fs::read_to_string("/proc/version").unwrap();
+    assert!(!said.contains(here.trim()), "{said}");
+    assert!(
+        said.contains("nameserver ") && !said.contains("127.0.0.11"),
+        "{said}"
+    );
 }

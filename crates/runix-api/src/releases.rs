@@ -371,10 +371,11 @@ async fn policies(server: &crate::Server, version: &str) -> Result<Option<Vec<Fi
         && policy.licenses.is_empty()
         && policy.min_tests.is_none()
         && policy.min_coverage.is_none()
+        && policy.block_findings.is_none()
     {
         return Ok(None);
     }
-    let (candidates, list, simulated, pipeline, leaked, unsigned, passed, coverage) = {
+    let (candidates, list, simulated, pipeline, leaked, unsigned, passed, coverage, findings) = {
         let inner = server.inner.lock().await;
         let Some(r) = inner.releases.iter().find(|r| r.version == version) else {
             // Refused afterwards, for what it is.
@@ -387,11 +388,14 @@ async fn policies(server: &crate::Server, version: &str) -> Result<Option<Vec<Fi
         // The tests its pipeline passed, and the lines it covered, all its jobs together.
         let mut passed: u64 = 0;
         let mut coverage: Option<(u64, u64)> = None;
+        // What the analyses of its code found.
+        let mut findings = None;
         if let Some(p) = inner
             .pipelines
             .iter()
             .find(|p| p.id == r.provenance.pipeline)
         {
+            findings = crate::compliance::analysed(p);
             for job in &p.jobs {
                 passed += job
                     .tests
@@ -435,6 +439,7 @@ async fn policies(server: &crate::Server, version: &str) -> Result<Option<Vec<Fi
             unsigned,
             passed,
             coverage,
+            findings,
         )
     };
     if simulated {
@@ -489,6 +494,14 @@ async fn policies(server: &crate::Server, version: &str) -> Result<Option<Vec<Fi
                 ),
             ));
         }
+    }
+    if let Some(level) = policy.block_findings
+        && let Some(why) = crate::compliance::analysis_refused(findings.as_ref(), level)
+    {
+        return Err(refuse(
+            StatusCode::CONFLICT,
+            format!("policy: release {version}: pipeline #{pipeline} has {why}"),
+        ));
     }
     if !policy.require_sbom && policy.block_vulnerabilities.is_none() && policy.licenses.is_empty()
     {
@@ -605,9 +618,10 @@ pub(crate) async fn change(
         None
     };
     let mut inner = server.inner.lock().await;
-    let Some(release) = inner.releases.iter_mut().find(|r| r.version == version) else {
+    let Some(place) = inner.releases.iter_mut().find(|r| r.version == version) else {
         return Err(refuse(StatusCode::NOT_FOUND, "no such release"));
     };
+    let mut release = place.clone();
     if publish {
         if release.simulated {
             return Err(refuse(
@@ -616,7 +630,7 @@ pub(crate) async fn change(
             ));
         }
         if release.state == ReleaseState::Published {
-            return Ok(release.clone());
+            return Ok(release);
         }
         if let Some(found) = found {
             release.checked = Some(Checked {
@@ -642,13 +656,14 @@ pub(crate) async fn change(
         }
         release.state = ReleaseState::Unpublished;
     }
-    let changed = release.clone();
+    // Not kept, it is not done: asked again, it is done then.
     if let Some(db) = &server.db {
-        db.save_release(&changed)
+        db.save_release(&release)
             .await
             .map_err(|e| refuse(StatusCode::SERVICE_UNAVAILABLE, format!("database: {e}")))?;
     }
-    Ok(changed)
+    *place = release.clone();
+    Ok(release)
 }
 
 /// `GET /api/v1/signing-key`.

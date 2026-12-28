@@ -1475,6 +1475,63 @@ fn a_replay_keeps_the_approvals_only_for_who_may_approve() {
 }
 
 #[test]
+fn a_manual_job_run_again_waits_unless_who_asks_may_approve() {
+    let api = Api(serve(runix_api::router(plain("retry-approvals"))));
+    let dev = api.token(OWNER, "dev", "developer", None);
+    let maintainer = api.token(OWNER, "lead", "maintainer", None);
+    let (code, body) = api.send(
+        "POST",
+        &maintainer,
+        protocol::PIPELINES,
+        &json!({
+            "workflow": "jobs:\n  deploy:\n    runner: linux\n    manual: true\n    matrix: { to: [eu, us] }\n    steps: [{ run: 'true' }]\n  build: { runner: linux, steps: [{ run: 'true' }] }\n",
+            "source": { "repository": "https://git.example.org/app.git", "revision": "abc123" },
+            "approve": ["all"],
+        }),
+    );
+    assert_eq!(code, 200, "{body}");
+    let state = |job: usize| {
+        let (_, body) = api.get(OWNER, "/api/v1/pipelines/1");
+        serde_json::from_str::<Value>(&body).unwrap()["jobs"][job]["state"].to_string()
+    };
+    let act = |token: &str, job: usize, what: &str| {
+        let path = format!("/api/v1/pipelines/1/jobs/{job}/{what}");
+        let (code, body) = api.send("POST", token, &path, &json!(null));
+        assert_eq!(code, 200, "{what}: {body}");
+    };
+    for job in 0..3 {
+        assert!(state(job).contains("queued"), "{}", state(job));
+    }
+    // Somebody stops a deployment that was approved: who may only run does not start it
+    // again alone.
+    act(&maintainer, 0, "cancel");
+    act(&dev, 0, "retry");
+    assert!(state(0).contains("WaitingApproval"), "{}", state(0));
+    let (_, log) = api.get(OWNER, "/api/v1/pipelines/1/jobs/0/log");
+    assert!(log.contains("waits for an approval"), "{log}");
+    // The approval of the other one still holds, and a job that is not manual needs none.
+    assert!(state(1).contains("queued"), "{}", state(1));
+    act(&maintainer, 2, "cancel");
+    act(&dev, 2, "retry");
+    assert!(state(2).contains("queued"), "{}", state(2));
+    // Approved again, it is queued; asked by who may approve, at once.
+    act(&maintainer, 0, "approve");
+    assert!(state(0).contains("queued"), "{}", state(0));
+    act(&maintainer, 0, "cancel");
+    act(&maintainer, 0, "retry");
+    assert!(state(0).contains("queued"), "{}", state(0));
+    // From the web interface alike.
+    let form = |token: &str| api.web_post(&api.sign_in(token), "/pipelines/1/jobs/1/retry");
+    act(&maintainer, 1, "cancel");
+    assert_eq!(form(&dev), 303);
+    assert!(state(1).contains("WaitingApproval"), "{}", state(1));
+    act(&maintainer, 1, "approve");
+    act(&maintainer, 1, "cancel");
+    assert_eq!(form(&maintainer), 303);
+    assert!(state(1).contains("queued"), "{}", state(1));
+}
+
+#[test]
 fn a_web_session_ends_with_its_token() {
     let api = Api(serve(runix_api::router(plain("session-expiry"))));
     let brief = api.token(OWNER, "brief", "admin", Some(3));
@@ -1629,6 +1686,23 @@ fn explaining_a_failed_job_needs_run() {
     // This server has no assistant: it says so.
     let (code, body) = explain(&dev);
     assert_eq!(code, 404, "{body}");
+    // Whatever else it may be asked; a token of some projects has it write workflows, and
+    // sum up its pipelines, not the releases.
+    let named = json!({ "name": "other", "role": "developer", "projects": ["other/*"] });
+    let (code, body) = api.send("POST", OWNER, protocol::TOKENS, &named);
+    assert_eq!(code, 201, "{body}");
+    let created: Value = serde_json::from_str(&body).unwrap();
+    let other = created["token"].as_str().unwrap().to_owned();
+    let wish = json!({ "wish": "run the tests" });
+    for (path, limited) in [
+        ("/api/v1/pipelines/1/summary", 403),
+        ("/api/v1/releases/1.0.0/summary", 403),
+        (protocol::WRITE, 404),
+    ] {
+        assert_eq!(api.send("POST", &viewer, path, &wish).0, 403, "{path}");
+        assert_eq!(api.send("POST", &dev, path, &wish).0, 404, "{path}");
+        assert_eq!(api.send("POST", &other, path, &wish).0, limited, "{path}");
+    }
 }
 
 #[test]

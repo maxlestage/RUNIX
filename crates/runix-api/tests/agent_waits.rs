@@ -119,6 +119,7 @@ fn an_agent_waits_for_a_server_that_starts_after_it() {
                 tag: None,
                 event: None,
                 approve: Vec::new(),
+                parameters: Default::default(),
             });
         if let Ok(mut answer) = answer {
             break answer.body_mut().read_json().unwrap();

@@ -117,6 +117,8 @@ fn given(dir: &Path, workflow: &str, most: Most) -> (JobResult, Vec<String>) {
     let single = Single {
         run: 1,
         pipeline: "boxes".into(),
+        variables: Vec::new(),
+        apart: Default::default(),
         project: dir.to_path_buf(),
         dir: dir.to_path_buf(),
         keep: false,

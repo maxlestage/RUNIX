@@ -2,7 +2,9 @@
 //! it, with the credential the server was given; a pull request from a fork gets none.
 //! The repository is served for real by `git http-backend` (Git's smart HTTP), behind
 //! a Basic authentication that refuses whoever does not give the token. And one over
-//! SSH, served by a real sshd that knows only its deploy key.
+//! SSH, served by a real sshd that knows only its deploy key. A repository with
+//! submodules and files of Git LFS gives both to its jobs, and to a fork nothing that its
+//! agent alone may read.
 
 use std::collections::VecDeque;
 use std::io::Write as _;
@@ -55,6 +57,10 @@ fn serve(app: axum::Router) -> String {
 #[derive(Clone)]
 struct Forge {
     root: PathBuf,
+    /// The repositories anyone reads (`/app.git`).
+    open: &'static [&'static str],
+    /// The paths it was asked for.
+    asked: Arc<Mutex<Vec<String>>>,
     /// Requests refused for want of the token.
     refused: Arc<AtomicUsize>,
     /// What goes wrong with the next requests, the first one first.
@@ -83,7 +89,11 @@ async fn git_http(
         "Basic {}",
         base64::engine::general_purpose::STANDARD.encode(format!("ci:{GIT_TOKEN}"))
     );
-    if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(expected.as_str()) {
+    forge.asked.lock().unwrap().push(uri.path().to_owned());
+    let open = forge.open.iter().any(|o| uri.path().starts_with(o));
+    if !open
+        && headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(expected.as_str())
+    {
         forge.refused.fetch_add(1, Ordering::Relaxed);
         return (
             StatusCode::UNAUTHORIZED,
@@ -91,6 +101,9 @@ async fn git_http(
             "",
         )
             .into_response();
+    }
+    if let Some((repository, what)) = uri.path().split_once("/info/lfs/objects/") {
+        return lfs(&forge, &headers, repository, what, &body);
     }
     let trouble = {
         let mut troubles = forge.troubles.lock().unwrap();
@@ -166,6 +179,33 @@ async fn git_http(
         said.truncate(said.len() / 2);
     }
     response.body(axum::body::Body::from(said)).unwrap()
+}
+
+/// The API of Git LFS: where the files asked for are, then each of them (`lfs/OID`).
+fn lfs(forge: &Forge, headers: &HeaderMap, repository: &str, what: &str, body: &[u8]) -> Response {
+    if what != "batch" {
+        return std::fs::read(forge.root.join("lfs").join(what))
+            .unwrap()
+            .into_response();
+    }
+    let asked: Value = serde_json::from_slice(body).unwrap();
+    assert_eq!(asked["operation"], "download", "{asked}");
+    let at = headers["host"].to_str().unwrap();
+    let objects: Vec<Value> = (asked["objects"].as_array().unwrap().iter())
+        .map(|o| {
+            let oid = o["oid"].as_str().unwrap();
+            let href = format!("http://{at}{repository}/info/lfs/objects/{oid}");
+            // The credential of the repository opens its files too.
+            let header = json!({ "Authorization": headers["authorization"].to_str().unwrap() });
+            json!({ "oid": oid, "size": o["size"], "authenticated": true,
+                "actions": { "download": { "href": href, "header": header } } })
+        })
+        .collect();
+    (
+        [("content-type", "application/vnd.git-lfs+json")],
+        json!({ "transfer": "basic", "objects": objects }).to_string(),
+    )
+        .into_response()
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -302,6 +342,8 @@ fn a_forge_that_fails_for_now_loses_neither_a_push_nor_a_job() {
     git(&root, &["clone", "--quiet", "--bare", from, "app.git"]);
     let forge = Forge {
         root,
+        open: &[],
+        asked: Arc::default(),
         refused: Arc::default(),
         troubles: Arc::default(),
     };
@@ -413,6 +455,8 @@ fn a_private_repository_is_read_and_cloned_with_its_credential() {
     );
     let forge = Forge {
         root,
+        open: &[],
+        asked: Arc::default(),
         refused: Arc::default(),
         troubles: Arc::default(),
     };
@@ -531,6 +575,277 @@ fn a_private_repository_is_read_and_cloned_with_its_credential() {
 
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();
+}
+
+/// The agent of [`agent_of`], in a process of its own; nothing without its variables.
+#[test]
+fn an_agent_of_its_own() {
+    let (Ok(server), Ok(work)) = (std::env::var("TEST_SERVER"), std::env::var("TEST_WORK")) else {
+        return;
+    };
+    let config = runix_runner::Config {
+        projects: Vec::new(),
+        server,
+        token: TOKEN.into(),
+        name: "machine-a".into(),
+        capacity: 1,
+        work: work.into(),
+        poll: Duration::from_millis(50),
+        keep: false,
+        organisations: Vec::new(),
+    };
+    let profile = runix_runner_agent::detect(&config.work);
+    let _ = runix_runner::serve(&config, &profile, &AtomicBool::new(false), &|_| {});
+}
+
+/// An agent whose user has this home; killed once dropped.
+struct Agent(std::process::Child);
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn agent_of(server: &str, home: &Path) -> Agent {
+    let mut run = Command::new(std::env::current_exe().unwrap());
+    run.args(["--exact", "an_agent_of_its_own", "--nocapture"])
+        .env("TEST_SERVER", server)
+        .env("TEST_WORK", home.join("work"))
+        .env("HOME", home)
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("XDG_CONFIG_HOME")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    Agent(run.spawn().unwrap())
+}
+
+/// The submodules of a repository, theirs, and its files of Git LFS are there for its
+/// jobs. A submodule written over SSH is asked of the host as the repository was. A fork
+/// has those of its host that anyone reads: not those the user of the agent may read, nor
+/// those of another host, which is not even asked.
+#[cfg(unix)]
+#[test]
+fn a_job_has_the_submodules_and_the_large_files_of_its_repository() {
+    let os = std::env::consts::OS;
+    let trees = temp("sub-trees");
+    let root = temp("sub-forge");
+    let forge = |open| Forge {
+        root: root.clone(),
+        open,
+        asked: Arc::default(),
+        refused: Arc::default(),
+        troubles: Arc::default(),
+    };
+    let up = |forge: &Forge| {
+        serve(
+            axum::Router::new()
+                .fallback(git_http)
+                .with_state(forge.clone()),
+        )
+    };
+    // The same repositories at another host.
+    let other = forge(&["/"]);
+    let elsewhere = up(&other);
+    let open = forge(&["/app.git", "/open.git"]);
+    let address = up(&open);
+
+    // A repository of these files, its submodules at these addresses, and its commit.
+    let made = |name: &str, files: &[(&str, &str)], modules: &[(&str, &str, &str)]| {
+        let tree = trees.join(name);
+        std::fs::create_dir_all(tree.join(".runix")).unwrap();
+        if !tree.join(".git").exists() {
+            git(&tree, &["init", "--quiet", "--initial-branch=main"]);
+        }
+        let mut listed = String::new();
+        for (path, url, commit) in modules {
+            listed += &format!("[submodule \"{path}\"]\n\tpath = {path}\n\turl = {url}\n");
+            if *path == "left" {
+                listed += "\tupdate = none\n";
+            }
+            let entry = format!("160000,{commit},{path}");
+            git(&tree, &["update-index", "--add", "--cacheinfo", &entry]);
+        }
+        if !modules.is_empty() {
+            std::fs::write(tree.join(".gitmodules"), listed).unwrap();
+        }
+        for (path, text) in files {
+            std::fs::write(tree.join(path), text).unwrap();
+            // As they are, whatever the filters of the user who runs the test.
+            let blob = git(&tree, &["hash-object", "-w", "--no-filters", path]);
+            let entry = format!("100644,{blob},{path}");
+            git(&tree, &["update-index", "--add", "--cacheinfo", &entry]);
+        }
+        if !modules.is_empty() {
+            git(&tree, &["add", ".gitmodules"]);
+        }
+        git(&tree, &["commit", "--quiet", "-m", name]);
+        let bare = root.join(format!("{name}.git"));
+        let (from, to) = (tree.to_str().unwrap(), bare.to_str().unwrap());
+        if bare.exists() {
+            git(&tree, &["push", "--quiet", "--force", to, "main"]);
+        } else {
+            git(&root, &["clone", "--quiet", "--bare", from, to]);
+            // A commit no branch has any more is given too.
+            git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        }
+        git(&tree, &["rev-parse", "HEAD"])
+    };
+    let deep = made("deep", &[("deep.txt", "deep\n")], &[]);
+    let lib = made(
+        "lib",
+        &[("lib.txt", "lib\n")],
+        &[("deep", "../deep.git", &deep)],
+    );
+    let public = made("open", &[("open.txt", "open\n")], &[]);
+
+    // A file of Git LFS, where the machine has it (as those of the CI do).
+    let large = "a large file\n";
+    let oid: String = <Sha256 as sha2::Digest>::digest(large)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    std::fs::create_dir_all(root.join("lfs")).unwrap();
+    std::fs::write(root.join("lfs").join(&oid), large).unwrap();
+    let pointer = format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {}\n",
+        large.len()
+    );
+    let with_lfs = program("git-lfs").is_some();
+    let workflow = |name: &str, run: &str| {
+        format!(
+            "pipeline:\n  name: {name}\n  trigger:\n    push:\n      branches: [main]\n    pull_request: true\n  jobs:\n    build:\n      runner: {os}\n      steps:\n        - checkout\n        - run: {run}\n"
+        )
+    };
+
+    let credential = GitCredential {
+        url: format!("{address}/"),
+        username: "ci".into(),
+        token: GIT_TOKEN.into(),
+        ssh_key: None,
+        known_hosts: None,
+    };
+    let given = server("sub-given", vec![credential]);
+    let bare = server("sub-bare", vec![]);
+    // The user of the second agent may read the whole forge.
+    let (one, two) = (temp("sub-one"), temp("sub-two"));
+    std::fs::write(
+        two.join(".netrc"),
+        format!("machine 127.0.0.1 login ci password {GIT_TOKEN}\n"),
+    )
+    .unwrap();
+    let _one = agent_of(&given, &one);
+    let _two = agent_of(&bare, &two);
+    let push = |home: &str, name: &str, sha: &str| {
+        let body = json!({
+            "ref": "refs/heads/main", "before": "0".repeat(40), "after": sha, "created": true,
+            "repository": { "clone_url": format!("{address}/{name}.git"), "full_name": format!("acme/{name}") },
+            "commits": [],
+        });
+        let (code, answer) = signed(home, "push", &body);
+        assert_eq!(code, 201, "{answer}");
+        finished(home, answer["pipeline"].as_u64().unwrap())
+    };
+    let fork = |home: &str, name: &str, sha: &str, number: u64| {
+        let url = format!("{address}/{name}.git");
+        let body = json!({
+            "action": "opened", "number": number,
+            "pull_request": {
+                "number": number,
+                "head": { "ref": "feature", "sha": sha, "repo": { "clone_url": url, "full_name": "someone/app" } },
+                "base": { "ref": "main", "sha": sha, "repo": { "clone_url": url, "full_name": "acme/app" } },
+            },
+            "repository": { "clone_url": url, "full_name": "acme/app" },
+        });
+        let (code, answer) = signed(home, "pull_request", &body);
+        assert_eq!(
+            (code, answer["fork"].as_bool()),
+            (201, Some(true)),
+            "{answer}"
+        );
+        finished(home, answer["pipeline"].as_u64().unwrap())
+    };
+    let (passed, failed) = (
+        Some(runix_executor::Outcome::Passed),
+        Some(runix_executor::Outcome::Failed),
+    );
+
+    // Private, with its credential: a submodule beside it, that has one, and another of
+    // another host.
+    let read = "cat lib/lib.txt lib/deep/deep.txt away/open.txt large.bin";
+    let sha = made(
+        "private",
+        &[
+            (".gitattributes", "*.bin filter=lfs -text\n"),
+            ("large.bin", &pointer),
+            (".runix/pipeline.yml", &workflow("private", read)),
+        ],
+        &[
+            ("lib", "../lib.git", &lib),
+            ("away", &format!("{elsewhere}/open.git"), &public),
+            ("left", "../nowhere.git", &public),
+        ],
+    );
+    let (view, log) = push(&given, "private", &sha);
+    assert_eq!(view.outcome, passed, "{log}");
+    for said in ["out | lib", "out | deep", "out | open"] {
+        assert!(log.contains(said), "{said}: {log}");
+    }
+    assert!(
+        log.contains(&format!("submodule lib/deep @ {deep}")),
+        "{log}"
+    );
+    if with_lfs {
+        assert!(log.contains("out | a large file"), "{log}");
+    } else {
+        assert!(log.contains("this machine has no git-lfs"), "{log}");
+    }
+    assert!(!log.contains(GIT_TOKEN), "{log}");
+
+    // A public one, no credential: its agent may read the forge, and its people's jobs do.
+    let app = |module: (&str, &str, &str), read: &str| {
+        made(
+            "app",
+            &[(".runix/pipeline.yml", &workflow("app", read))],
+            &[module],
+        )
+    };
+    let reads = "cat part/lib.txt";
+    let private = app(("part", "../lib.git", &lib), reads);
+    let (view, log) = push(&bare, "app", &private);
+    assert_eq!(view.outcome, passed, "{log}");
+    // Those of a fork do not.
+    let (view, log) = fork(&bare, "app", &private, 1);
+    assert_eq!(view.outcome, failed, "{log}");
+    assert!(
+        log.contains("cannot get the source: its submodules: "),
+        "{log}"
+    );
+    assert!(log.contains("could not read Username"), "{log}");
+    // Nor do they have the agent ask another host, over any protocol.
+    other.asked.lock().unwrap().clear();
+    for (n, address) in [
+        (2, format!("{elsewhere}/open.git")),
+        (3, "git@10.255.255.1:acme/secret.git".to_owned()),
+        (4, format!("file://{}", root.join("open.git").display())),
+    ] {
+        let sha = app(("part", &address, &public), "cat part/open.txt");
+        let (view, log) = fork(&bare, "app", &sha, n);
+        assert_eq!(view.outcome, failed, "{address}: {log}");
+        assert!(
+            log.contains("a pull request from a fork gets no other"),
+            "{log}"
+        );
+    }
+    assert_eq!(*other.asked.lock().unwrap(), Vec::<String>::new());
+    // One that anyone reads is theirs, written over SSH too.
+    for (n, address) in [(5, "../open.git"), (6, "git@127.0.0.1:open.git")] {
+        let sha = app(("part", address, &public), "cat part/open.txt");
+        let (view, log) = fork(&bare, "app", &sha, n);
+        assert_eq!(view.outcome, passed, "{address}: {log}");
+        assert!(log.contains("out | open"), "{log}");
+    }
 }
 
 /// The path of a program, when it is installed (sshd is often outside the PATH).

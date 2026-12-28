@@ -203,6 +203,7 @@ impl Server {
                 tag: None,
                 event: None,
                 approve: Vec::new(),
+                parameters: Default::default(),
             })
             .unwrap();
         let said = answer.body_mut().read_to_string().unwrap();

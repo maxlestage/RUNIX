@@ -215,8 +215,24 @@ fn every_workflow_of_the_docs_is_valid() {
                 }
                 continue;
             }
+            // A file that is included: read with the one that includes it.
+            if block.starts_with("templates:\n") && !block.contains("jobs:") {
+                continue;
+            }
             count += 1;
-            if let Err(e) = runix_workflow::parse(&block) {
+            // The templates of another repository are those of the page.
+            let mut shared = |file: &runix_workflow::include::Include| {
+                let mut of_the_page = blocks(&text, "yaml").into_iter().rev();
+                let templates = |b: &String| b.starts_with("templates:\n") && !b.contains("jobs:");
+                let found = file
+                    .repository
+                    .as_ref()
+                    .and_then(|_| of_the_page.find(templates));
+                Ok(found.unwrap_or_else(|| "jobs: {}\n".into()))
+            };
+            let read = runix_workflow::include::bundle(&block, &mut shared)
+                .and_then(|text| runix_workflow::parse(&text));
+            if let Err(e) = read {
                 panic!("docs/{page}:\n{block}\n{}", e.problems().join("\n"));
             }
         }

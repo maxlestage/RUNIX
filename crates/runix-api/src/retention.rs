@@ -330,7 +330,7 @@ pub(crate) async fn collect(server: &Server) -> Collection {
             if retired.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
-            if !live.contains(&sha) && modified <= recent && store.remove(&sha).is_ok() {
+            if !live.contains(&sha) && modified <= recent && store.remove_unused(&sha, recent) {
                 files += 1;
                 bytes += size;
             }

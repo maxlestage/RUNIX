@@ -193,6 +193,7 @@ fn the_deliverables_of_a_tagged_release_are_attached_signed_and_served() {
             tag: Some("v2.0.0".into()),
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap()
         .body_mut()

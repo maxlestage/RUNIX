@@ -195,6 +195,7 @@ fn artifacts_are_kept_in_a_bucket_and_served_from_it() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap()
         .body_mut()

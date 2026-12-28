@@ -1,7 +1,7 @@
 //! `checkout`: the files of the project, copied into the working directory of a job.
 //!
-//! In a Git repository, the files Git knows (tracked, or new and not ignored); anywhere
-//! else, every file but `.git`, `target` and `.runix`, except the plugins of the
+//! In a Git repository, the files Git knows (tracked, or new and not ignored), those of
+//! its submodules too; anywhere else, every file but `.git`, `target` and `.runix`, except the plugins of the
 //! project (`.runix/plugins`).
 
 use std::fs;
@@ -62,18 +62,24 @@ fn git_files(project: &Path) -> Option<Vec<PathBuf>> {
     if !output.status.success() {
         return None;
     }
-    Some(
-        output
-            .stdout
-            .split(|b| *b == 0)
-            .filter(|p| !p.is_empty())
-            .map(|p| project.join(String::from_utf8_lossy(p).as_ref()))
-            // A file deleted but not committed yet is not copied, nor the runs.
-            .filter(|p| {
-                p.symlink_metadata().is_ok_and(|m| !m.is_dir()) && !is_run_output(project, p)
-            })
-            .collect(),
-    )
+    let mut files = Vec::new();
+    for name in output.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+        let path = project.join(String::from_utf8_lossy(name).as_ref());
+        // A file deleted but not committed yet is not copied, nor the runs.
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        if is_run_output(project, &path) {
+            continue;
+        }
+        if !meta.is_dir() {
+            files.push(path);
+        } else if !name.ends_with(b"/") && path.join(".git").exists() {
+            // A submodule, checked out (a repository beside the project ends with `/`).
+            files.extend(git_files(&path).unwrap_or_default());
+        }
+    }
+    Some(files)
 }
 
 /// The logs and artifacts of the runs, never copied into a job.

@@ -3,13 +3,13 @@
 
 use std::path::Path;
 
-use runix_security::licenses::{CratesIo, Policy, licenses, parse, refused};
+use runix_security::licenses::{Policy, Sites, licenses, parse, refused};
 
 #[test]
 fn the_licences_of_the_crates_of_runix() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let inventory = runix_security::inventory(&root).unwrap();
-    let packages = match licenses(&root, &inventory.components, &CratesIo::default()) {
+    let packages = match licenses(&root, &inventory.components, &Sites::default()) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("skipped: crates.io is not reachable here ({e})");

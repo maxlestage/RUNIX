@@ -1,5 +1,6 @@
 //! A machine gets the `runix` command from its server, without building it: `GET /install`
-//! is a script for `sh`, `GET /install/runix-OS-ARCH` the program. The server has its own,
+//! is a script for `sh`, `GET /install.ps1` one for the PowerShell of Windows, `GET
+//! /install/runix-OS-ARCH` the program. The server has its own,
 //! for the system and the processor it runs on; those of the others are put in the folder
 //! `programs` of its data, under the same names.
 //!
@@ -97,20 +98,40 @@ pub(crate) fn address(headers: &HeaderMap) -> Option<String> {
     (plain && matches!(scheme.as_str(), "http" | "https")).then(|| format!("{scheme}://{host}"))
 }
 
-fn script(server: &str, sums: &BTreeMap<String, String>) -> String {
-    let lines: Vec<String> = sums
-        .iter()
-        .map(|(of, sha)| format!("        {of}) sum={sha} ;;"))
-        .collect();
+/// What reads the script.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shell {
+    Sh,
+    PowerShell,
+}
+
+fn script(shell: Shell, server: &str, sums: &BTreeMap<String, String>) -> String {
+    let line = |(of, sha): (&String, &String)| match shell {
+        Shell::Sh => format!("        {of}) sum={sha} ;;"),
+        Shell::PowerShell => format!("        '{of}' = '{sha}'"),
+    };
+    let lines: Vec<String> = sums.iter().map(line).collect();
     let has: Vec<&str> = sums.keys().map(String::as_str).collect();
-    include_str!("install.sh")
-        .replace("@SERVER@", server)
+    let text = match shell {
+        Shell::Sh => include_str!("install.sh"),
+        Shell::PowerShell => include_str!("install.ps1"),
+    };
+    text.replace("@SERVER@", server)
         .replace("@SUMS@", &lines.join("\n"))
         .replace("@HAS@", &has.join(", "))
 }
 
 /// `GET /install`.
-pub(crate) async fn install(State(server): State<Shared>, headers: HeaderMap) -> Response {
+pub(crate) async fn install(server: State<Shared>, headers: HeaderMap) -> Response {
+    given(Shell::Sh, server, headers).await
+}
+
+/// `GET /install.ps1`.
+pub(crate) async fn powershell(server: State<Shared>, headers: HeaderMap) -> Response {
+    given(Shell::PowerShell, server, headers).await
+}
+
+async fn given(shell: Shell, State(server): State<Shared>, headers: HeaderMap) -> Response {
     let Some(address) = address(&headers) else {
         return refuse(StatusCode::BAD_REQUEST, "the address asked for is not one").into_response();
     };
@@ -125,11 +146,18 @@ pub(crate) async fn install(State(server): State<Shared>, headers: HeaderMap) ->
     .unwrap_or_default();
     (
         [
-            (header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8"),
+            (
+                header::CONTENT_TYPE,
+                match shell {
+                    Shell::Sh => "text/x-shellscript; charset=utf-8",
+                    // PowerShell gives as bytes what is not `text/plain`, or the like.
+                    Shell::PowerShell => "text/plain; charset=utf-8",
+                },
+            ),
             // Of the address it was asked at, and of the programs there are now.
             (header::CACHE_CONTROL, "no-store"),
         ],
-        script(&address, &sums),
+        script(shell, &address, &sums),
     )
         .into_response()
 }

@@ -112,6 +112,7 @@ fn submit(server: &str) -> u64 {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap();
     answer.body_mut().read_json::<Submitted>().unwrap().pipeline
@@ -180,6 +181,7 @@ fn built(agent: &Client, given: &Assignment, text: &str, clean: bool) {
         artifacts: Vec::new(),
         tests: Vec::new(),
         coverage: None,
+        findings: None,
         cache: None,
         usage: None,
         toolchains: Vec::new(),

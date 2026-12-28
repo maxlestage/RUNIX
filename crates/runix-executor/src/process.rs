@@ -177,8 +177,26 @@ fn prepare(
         }
     };
     own_variables(&mut cmd);
+    // PowerShell 7 finds its own modules by itself.
+    if cfg!(windows)
+        && shell != Shell::Pwsh
+        && let Ok(folders) = std::env::var("PSModulePath")
+    {
+        cmd.env("PSModulePath", modules(&folders));
+    }
     with_its_runner(&mut cmd);
     Ok((cmd, script))
+}
+
+/// The folders of modules (`PSModulePath`) without those of PowerShell 7: whoever runs the
+/// job from one hands them down, and Windows PowerShell, which looks there first, then has
+/// no `Get-FileHash` any more.
+fn modules(folders: &str) -> String {
+    let of_7 = |folder: &str| {
+        (folder.split(['\\', '/'])).any(|part| part.eq_ignore_ascii_case("PowerShell"))
+    };
+    let own: Vec<&str> = folders.split(';').filter(|f| !of_7(f)).collect();
+    own.join(";")
 }
 
 /// The variables of RUNIX of whoever runs the job (`RUNIX_TOKEN`, the token of its
@@ -743,6 +761,16 @@ fn reap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_powershell_is_not_handed_the_modules_of_another() {
+        let own = r"C:\Program Files\WindowsPowerShell\Modules;C:\Windows\system32\WindowsPowerShell\v1.0\Modules;D:\ours";
+        let all = format!(
+            r"C:\Users\zoe\Documents\PowerShell\Modules;C:\Program Files\PowerShell\Modules;c:\program files\powershell\7\Modules;{own}"
+        );
+        assert_eq!(modules(&all), own);
+        assert_eq!(modules(own), own);
+    }
 
     /// Its end seen at the next look, no command that still ran at the first would take less
     /// than the time between them.

@@ -109,6 +109,7 @@ fn submit_from(server: &str, source: Source, jobs: &str) -> u64 {
         tag: None,
         event: None,
         approve: Vec::new(),
+        parameters: Default::default(),
     };
     let answer = call(
         server,
@@ -224,6 +225,7 @@ fn finish(client: &Client, given: &Assignment, status: Status) {
                 artifacts: Vec::new(),
                 tests: Vec::new(),
                 coverage: None,
+                findings: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),

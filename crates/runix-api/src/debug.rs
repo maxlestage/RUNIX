@@ -25,6 +25,7 @@ pub(crate) async fn start(
     State(server): State<Shared>,
     headers: HeaderMap,
     Path((id, job)): Path<(u64, usize)>,
+    with_key: Option<axum::Extension<crate::idempotency::Asked>>,
     body: Option<Json<DebugRequest>>,
 ) -> Response {
     if let Err(refusal) = server.user(&headers) {
@@ -70,6 +71,8 @@ pub(crate) async fn start(
     plan.jobs = vec![planned];
     plan.stages = vec![vec![0]];
     plan.fast_finish = false;
+    // A shell open for an hour holds no pipeline back, and waits for none.
+    plan.concurrency = None;
     let new = inner.pipelines.last().map_or(1, |p| p.id + 1);
     let mut pipeline = Pipeline {
         id: new,
@@ -102,7 +105,7 @@ pub(crate) async fn start(
         sealed: false,
         proven_saved: false,
         untold: Default::default(),
-        asked: None,
+        asked: with_key.map(|k| k.0.0),
     };
     settle(&mut pipeline);
     inner.keep(pipeline);

@@ -5581,6 +5581,107 @@ fn an_agent_reserved_to_a_project_says_so() {
     drop(server);
 }
 
+/// Run here, with a file of the project and one of another repository, from any folder.
+#[test]
+fn a_workflow_runs_with_the_files_it_includes() {
+    let dir = folder("includes");
+    let git = |at: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(at)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    let (shared, app) = (dir.join("shared"), dir.join("app"));
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::create_dir_all(app.join(".runix")).unwrap();
+    std::fs::create_dir_all(app.join("ci")).unwrap();
+    let os = std::env::consts::OS;
+    std::fs::write(
+        shared.join("base.yml"),
+        format!("templates:\n  base:\n    runner: {os}\n    env: {{ WHO: shared }}\n"),
+    )
+    .unwrap();
+    git(&shared, &["init", "--quiet", "--initial-branch=main"]);
+    git(&shared, &["add", "."]);
+    git(&shared, &["commit", "--quiet", "-m", "base"]);
+    std::fs::write(
+        app.join(".runix/pipeline.yml"),
+        format!(
+            "include:\n  - ci/hello.yml\n  - {{ repository: '{}', file: base.yml }}\njobs: {{}}\n",
+            shared.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("ci/hello.yml"),
+        "jobs:\n  hello:\n    extends: base\n    steps:\n      - run: echo said by $WHO\n        with: { shell: sh }\n",
+    )
+    .unwrap();
+    // Without a repository of its own, then within one, from a folder below.
+    let out = runix(&app, &["validate"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    git(&app, &["init", "--quiet"]);
+    let out = runix(&app.join("ci"), &["validate", "../.runix/pipeline.yml"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    if cfg!(unix) {
+        let out = runix(&app, &["pipeline", "run"]);
+        let said = text(&out.stdout);
+        assert!(out.status.success(), "{said}{}", text(&out.stderr));
+        assert!(said.contains("said by shared"), "{said}");
+    }
+    std::fs::remove_file(app.join("ci/hello.yml")).unwrap();
+    let out = runix(&app, &["validate"]);
+    assert_eq!(out.status.code(), Some(1));
+    let said = text(&out.stderr);
+    assert!(
+        said.contains("include: ci/hello.yml: cannot read "),
+        "{said}"
+    );
+}
+
+/// Given to the steps, never read by their shell; a retry has the same.
+#[cfg(unix)]
+#[test]
+fn a_run_has_the_values_of_its_parameters() {
+    let dir = folder("parameters");
+    std::fs::create_dir_all(dir.join(".runix")).unwrap();
+    let os = std::env::consts::OS;
+    std::fs::write(
+        dir.join(".runix/pipeline.yml"),
+        format!(
+            "parameters:\n  who:\n  loud: false\njobs:\n  say:\n    runner: {os}\n    env: {{ TO: \"for ${{{{ parameters.who }}}}\" }}\n    steps:\n      - run: echo \"said $RUNIX_PARAMETER_WHO, $TO\"\n      - run: test -f {}/there\n  shout:\n    runner: {os}\n    if: parameters.loud\n    steps: [{{ run: 'true' }}]\n",
+            dir.display()
+        ),
+    )
+    .unwrap();
+    let out = runix(&dir, &["pipeline", "run"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains("parameter `who` has no value, and no default"),
+        "{}",
+        text(&out.stderr)
+    );
+    let who = "who=$(id); `id`";
+    let out = runix(&dir, &["pipeline", "run", "--parameter", who]);
+    let said = text(&out.stdout);
+    assert!(
+        said.contains("said $(id); `id`, for $(id); `id`"),
+        "{said}{}",
+        text(&out.stderr)
+    );
+    assert!(said.contains("shout skipped"), "{said}");
+    // The second step failed: what it wants is there now, and the parameters are kept.
+    assert!(!out.status.success());
+    std::fs::write(dir.join("there"), "").unwrap();
+    let out = runix(&dir, &["pipeline", "retry"]);
+    let said = text(&out.stdout);
+    assert!(out.status.success(), "{said}{}", text(&out.stderr));
+    assert!(said.contains("said $(id); `id`"), "{said}");
+}
+
 #[test]
 fn a_submit_that_cannot_reach_its_server_is_sent_again_with_the_same_key() {
     let dir = folder("submit-again");
@@ -5604,12 +5705,8 @@ fn a_submit_that_cannot_reach_its_server_is_sent_again_with_the_same_key() {
             .unwrap();
         assert!(out.status.success(), "{out:?}");
     }
-    // A port nothing listens on.
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // A port nothing listens on, nor any other test: one the system gives nobody.
+    let port = 1;
     let started = std::time::Instant::now();
     let out = bin()
         .args(["pipeline", "submit", "--server"])
@@ -6292,6 +6389,68 @@ impl Authority {
         let cert = params.signed_by(&key, &issuer).unwrap();
         (cert.pem(), key.serialize_pem())
     }
+}
+
+/// Behind a proxy that inspects TLS, the registries present a certificate of its authority,
+/// which `SSL_CERT_FILE` names: they are asked over TLS, trusted with it only.
+#[test]
+fn the_registries_are_trusted_with_the_authorities_of_ssl_cert_file() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    let dir = folder("inspected");
+    let authority = Authority::new("A proxy that inspects TLS");
+    let (cert, key) = authority.sign("registry", true);
+    for (name, text) in [
+        ("ca.pem", &authority.pem),
+        ("cert.pem", &cert),
+        ("key.pem", &key),
+    ] {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    std::fs::write(
+        dir.join("package-lock.json"),
+        r#"{ "lockfileVersion": 3, "packages": { "": {}, "node_modules/a": { "version": "1.0.0" } } }"#,
+    )
+    .unwrap();
+    // Any server over TLS: this one has no such package.
+    let mut server = Child(
+        bin()
+            .args(["server", "--listen", "127.0.0.1:0", "--data", "data"])
+            .args(["--tls-cert", "cert.pem", "--tls-key", "key.pem"])
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", "cli-inspected-token-0123456789")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut lines = std::io::BufReader::new(server.0.stdout.take().unwrap()).lines();
+    let first = lines.next().unwrap().unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("https://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let ask = |bundle: &str| {
+        bin()
+            .args(["licenses", "--npm-registry", &address])
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("SSL_CERT_FILE", bundle)
+            .output()
+            .unwrap()
+    };
+    let out = ask("ca.pem");
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        text(&out.stdout).contains("? pkg:npm/a@1.0.0 not in the npm registry\n"),
+        "{out:?}"
+    );
+    let out = ask("");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("certificate"), "{out:?}");
 }
 
 #[test]

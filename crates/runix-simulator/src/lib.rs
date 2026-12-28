@@ -269,6 +269,7 @@ pub fn play(
                 artifacts: Vec::new(),
                 tests: Vec::new(),
                 coverage: None,
+                findings: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
@@ -310,6 +311,7 @@ pub fn play(
                                 artifacts: Vec::new(),
                                 tests: Vec::new(),
                                 coverage: None,
+                                findings: None,
                                 cache: None,
                                 usage: None,
                                 toolchains: Vec::new(),
@@ -322,6 +324,9 @@ pub fn play(
             }
             Action::Coverage { report } => {
                 say(format!("$ coverage {report} (simulated: no report read)"));
+            }
+            Action::Sarif { report, .. } => {
+                say(format!("$ sarif {report} (simulated: no report read)"));
             }
             Action::Tests { report, .. } => {
                 say(format!("$ tests {report} (simulated: no report read)"));
@@ -356,6 +361,7 @@ pub fn play(
                 artifacts: Vec::new(),
                 tests: Vec::new(),
                 coverage: None,
+                findings: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
@@ -377,6 +383,7 @@ pub fn play(
         artifacts: Vec::new(),
         tests: Vec::new(),
         coverage: None,
+        findings: None,
         cache: None,
         usage: None,
         toolchains: Vec::new(),
@@ -459,6 +466,7 @@ mod tests {
         let plan = runix_workflow::plan(&workflow, &Default::default());
         Assignment {
             folders_key: None,
+            variables: Vec::new(),
             task: Task {
                 pipeline: 1,
                 job: 0,
@@ -473,6 +481,7 @@ mod tests {
             secrets: Vec::new(),
             peers: Vec::new(),
             git: None,
+            fork: false,
             cache: None,
         }
     }

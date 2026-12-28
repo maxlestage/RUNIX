@@ -238,7 +238,7 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
     std::fs::write(
         repo.join(".runix/pipeline.yml"),
         format!(
-            "pipeline:\n  name: app\n  trigger:\n    push:\n      branches: [main]\n    pull_request: true\n  jobs:\n    test:\n      runner: {os}\n      steps:\n        - checkout\n        - artifact:\n            upload: report.xml\n            name: report\n            when: always\n        - run: test -f ok\n        - tests: report.xml\n        - coverage: lcov.info\n"
+            "pipeline:\n  name: app\n  trigger:\n    push:\n      branches: [main]\n    pull_request: true\n  jobs:\n    test:\n      runner: {os}\n      steps:\n        - checkout\n        - artifact:\n            upload: report.xml\n            name: report\n            when: always\n        - run: test -f ok || cp more.sarif found.sarif && test -f ok\n        - tests: report.xml\n        - coverage: lcov.info\n        - sarif: found.sarif\n"
         ),
     )
     .unwrap();
@@ -248,6 +248,29 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
     std::fs::write(
         repo.join("lcov.info"),
         "SF:src/lib.rs\nDA:1,1\nDA:2,1\nDA:3,0\nLF:3\nLH:2\nend_of_record\nSF:src/main.rs\nDA:1,3\nDA:2,1\nend_of_record\n",
+    )
+    .unwrap();
+    // One finding on `main`; without `ok`, the same, moved, and another, whose words are those
+    // of whoever wrote the code.
+    let finding = |line: u32, rule: &str, message: &str| {
+        json!({ "ruleId": rule, "level": "error", "message": { "text": message },
+            "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "src/run.py" }, "region": { "startLine": line } } }] })
+    };
+    let sarif = |results: Value| {
+        json!({ "version": "2.1.0", "runs": [{ "tool": { "driver": { "name": "Semgrep" } }, "results": results }] })
+            .to_string()
+    };
+    std::fs::write(
+        repo.join("found.sarif"),
+        sarif(json!([finding(3, "shell", "a shell")])),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("more.sarif"),
+        sarif(json!([
+            finding(7, "shell", "a shell"),
+            finding(9, "no-eval", "eval of `x` @someone")
+        ])),
     )
     .unwrap();
     git(&repo, &["init", "--quiet", "--initial-branch=main"]);
@@ -355,6 +378,12 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
         "{body}"
     );
     assert!(body.contains("**Scans**: no credential found"), "{body}");
+    assert!(
+        body.contains(
+            "**Analysis of the code** (Semgrep): 2 findings: 2 high:\n\n- high · `src/run.py:7` · `a shell` (`shell`)\n- high · `src/run.py:9` · `eval of 'x' @someone` (`no-eval`)\n"
+        ),
+        "{body}"
+    );
 
     // `main` passes.
     let base = push(&server, &forge, &repo, &main);
@@ -398,6 +427,12 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
     );
     assert!(body.contains("- duration: "), "{body}");
     assert!(
+        body.contains(
+            "2 findings: 2 high; 1 that `main` does not have:\n\n- high · `src/run.py:9` · "
+        ),
+        "{body}"
+    );
+    assert!(
         body.contains("- coverage of test: 80.0 % against 80.0 %"),
         "{body}"
     );
@@ -426,6 +461,10 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
         "{body}"
     );
     assert!(!body.contains("tests failing here only"), "{body}");
+    assert!(
+        body.contains("1 finding: 1 high; none that `main` does not have.\n"),
+        "{body}"
+    );
     assert_eq!(comments.lock().unwrap().len(), 1);
     let v = view(third);
     assert_eq!(v.pull_request, Some(1));

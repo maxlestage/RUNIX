@@ -129,6 +129,28 @@ fn powershell_by_default_on_windows() {
     assert!(!printed(&lines).contains(&"after"), "{lines:?}");
 }
 
+/// Windows PowerShell has its own modules, though PowerShell 7 started this test (as it
+/// does in the CI): `Get-FileHash` is of one of them.
+#[cfg(windows)]
+#[test]
+fn windows_powershell_has_its_modules() {
+    let (status, lines) = job(
+        "modules",
+        r#"jobs:
+  a:
+    runner: windows
+    shell: powershell
+    steps:
+      - run: |
+          Set-Content -NoNewline -Path made.txt -Value abc
+          (Get-FileHash made.txt).Hash.Substring(0, 8)
+          (Get-Acl made.txt).GetType().Name
+"#,
+    );
+    assert_eq!(status, Status::Passed, "{lines:?}");
+    assert_eq!(printed(&lines), ["BA7816BF", "FileSecurity"], "{lines:?}");
+}
+
 /// `cmd` when the job names it: a batch of several lines, its exit code.
 #[cfg(windows)]
 #[test]

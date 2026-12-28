@@ -159,6 +159,22 @@ async fn given(server: &Shared, who: &runix_auth::Identity, asked: &Asked) -> Ve
     all
 }
 
+/// The advice on one workflow of a repository, for whom sees it.
+pub(crate) async fn on(
+    server: &Shared,
+    who: &runix_auth::Identity,
+    repository: &str,
+    workflow: &str,
+) -> Vec<Advice> {
+    let asked = Asked {
+        project: Some(runix_auth::project_of(repository)),
+        branch: None,
+    };
+    let mut all = given(server, who, &asked).await;
+    all.retain(|a| a.workflow == workflow);
+    all
+}
+
 /// `GET /api/v1/advice`: what would make the pipelines faster.
 pub(crate) async fn list(
     State(server): State<Shared>,

@@ -51,15 +51,41 @@ pipeline:
         - run: cargo build --release
 ```
 
-Triggers: `push` (branches, tags, paths), `pull_request` and `merge_request` (`true`
-or a filter on the target branch and the paths), `tag`, `release`, `manual`, `webhook`,
-`cron`. A push or a pull request received by the server's Git webhook (see
+Triggers: `push` (branches, tags, paths), `branch_created`, `branch_deleted`,
+`pull_request` and `merge_request` (`true` or a filter on the target branch and the paths),
+`tag`, `release`, `manual`, `webhook`, `cron`. A push or a pull request received by the server's Git webhook (see
 [operations](operations.md)) starts the pipeline when its trigger accepts it; a pull
 request from a fork never gets a secret. The paths of a pull request are those it
 changes since it left the branch it targets (its own commits, not those of that branch
 since): the server fetches both sides, from the fork too, and compares the head with
 the commit they share. When Git cannot tell (no commit shared, a repository out of
 reach), every path counts.
+
+The merge queue of GitHub merges pull requests on a branch of its own
+(`gh-readonly-queue/main/pr-7-…`), and for good once the required checks of that commit
+passed. The push of such a branch starts the pipelines a pull request into the same
+branch does (or those whose `push:` takes that branch), whatever the paths it changes and
+its message say: the queue waits for their checks. Their event is `merge_group` (`if:
+event != "merge_group"` for a job that has nothing to do there).
+
+`manual: true` lets somebody start it at a branch or a tag (`runix pipeline start`, the
+page "Start a pipeline", or `POST /api/v1/pipelines/start`), `webhook: true` another system, with the secret of the
+webhooks (see [operations](operations.md)): both with the values of its
+[parameters](#parameters), and the events `manual` and `webhook`. A workflow without
+`trigger:` is started by hand too, not by another system.
+
+`branch_created:` (`true`, or `{ branches: ["feature/*"] }`) starts the pipeline for the push
+that makes a branch, whatever its paths, with the event `branch_created`; without it, that
+push is one as any other. `branch_deleted:`, written the same, starts it when a branch is
+deleted, to clean what it had: the branch is no more, so the workflow and the commit are
+those of the default branch, `branch` is the default one, and `RUNIX_DELETED_BRANCH` names
+the one deleted. A branch deleted while the server was stopped, and of which the forge does
+not tell later, starts nothing.
+
+`release: true` starts the pipeline when a release is published at the forge (GitHub,
+Gitea, Forgejo, GitLab), at the commit of its tag, with the event `release` and that tag
+(`if: event == "release"`); a draft, or a release changed or removed, starts nothing. The
+push of the tag is another event, that `tag:` takes.
 
 A push whose last commit says so in its message starts no pipeline, as in Travis CI:
 `[skip ci]`, `[ci skip]`, `[no ci]`, `[skip runix]` or `[runix skip]` anywhere in it
@@ -77,13 +103,66 @@ week; `*`, values, ranges `1-5`, steps `*/15`, lists `1,15`, the names `jan`–`
 schedules of the workflow it brings (a push whose workflow has none forgets them); when
 one comes due, the server starts a pipeline at the commit the branch is at then (asked
 of the repository), with the event `cron` (`if: event == "cron"`), every job running.
+What came due while the server was stopped is started when it is back, if it is within a
+day: once, however many times it came due. A server killed as it starts one does not lose
+it, nor start it twice.
 `runix schedules` (or `GET /api/v1/schedules`) lists them with their next minute and
 what the last one started; the audit trail says each one (actor `cron`).
+
+`pipeline` starts one when a pipeline of another repository ends, as an application is
+built again when its library is:
+
+```yaml
+pipeline:
+  trigger:
+    push: true
+    pipeline:
+      - repository: https://git.example.org/acme/lib.git
+        name: main
+        branches: [main]
+        when: passed
+  jobs:
+    build:
+      runner: linux
+      steps:
+        - checkout
+        - run: ./build.sh --with-lib "$RUNIX_UPSTREAM_COMMIT"
+```
+
+`name` is that of the pipeline (any, when it is not said), `branches` those it ran for
+(patterns; any branch or tag otherwise), `when` how it ended: `passed` (when it is not
+written), `failed`, or `ended` for both and for one that was cancelled. The server learns
+what a branch waits for as it learns its schedules, from the workflow a push brings, and
+starts a pipeline at the commit the branch is at then, with the event `pipeline`, every
+job running. Its steps have `RUNIX_UPSTREAM_PIPELINE` (its number),
+`RUNIX_UPSTREAM_REPOSITORY` (`acme/lib`), `RUNIX_UPSTREAM_BRANCH`, `RUNIX_UPSTREAM_COMMIT`
+and `RUNIX_UPSTREAM_RESULT` (`passed`, `failed`, `cancelled`).
+
+- Only between repositories of the same owner on the same host: nobody learns, nor is
+  started by, what the pipelines of others do. The pipelines of pull requests, and replays,
+  start none.
+- One that ended while the server was stopped starts them when it is back, within a day,
+  and none twice; run again and passed after it failed, it starts those that wait for that.
+- Repositories that start each other go round once: a branch does not start again from
+  what it started. The log of the server names the circle.
 
 `priority` is `high`, `normal` (when it is not written) or `low`. When the machines
 are scarce, the server hands out the jobs of `high` pipelines first and those of `low`
 ones last; between pipelines of the same priority, the oldest first. The page of the
 pipeline and `GET /api/v1/pipelines/{pipeline}` show it.
+
+`concurrency: { group: main, limit: 1 }`: on a server, at most that many pipelines of
+the group run at a time, those of the same repository (a fork has its own groups). The
+others wait, and say why (`the concurrency group main: 1 pipeline at once, #41 before
+it`); when a place is free, the highest priority goes first, then the oldest. A pipeline
+keeps its place from its first job to its last, and gives it back while it only waits for
+someone (paused, or a manual job to approve): resumed or approved, it goes before those
+that have not begun. A job run to be debugged, or built again alone, is outside of its
+group. `runix pipeline run`, on one machine, runs one pipeline and does not look at it.
+The name may hold `${{ branch }}` (the branch, or the tag) and the
+[parameters](#parameters): `group: "deploy ${{ parameters.target }}"` deploys to staging
+while production is deployed, and `group: "${{ branch }}"` runs one pipeline for each
+branch at a time.
 
 `fast_finish: true` (under `pipeline:`, or at the top of the file with `jobs:`): the
 pipeline ends as soon as every job that must pass is done; its jobs allowed to fail
@@ -128,18 +207,105 @@ inspect` shows the jobs as they will run; a name that is no template, or templat
 extend each other in a circle, or more than 50 of them one from the next, are refused by
 `runix validate`.
 
+### Defaults
+
+`defaults:`, at the top of the file, is what every job has unless it, or a template it
+extends, says otherwise.
+
+```yaml
+defaults:
+  runner: linux
+  timeout: 20m
+  retry: { max: 2 }
+  env: { CI: "true" }
+
+jobs:
+  test:
+    steps: [checkout, { run: cargo test }]
+  package:
+    runner: macos
+    timeout: 1h
+    steps: [checkout, { run: ./package.sh }]
+  publish:
+    defaults: false
+    runner: linux
+    steps: [{ run: ./publish.sh }]
+```
+
+It is written as a template is, and put together the same way: `env`, `toolchains` and
+`services` name by name, the job's first, then those of its templates; the `env:` of the
+workflow goes before that of its defaults. It may extend templates itself. A job that says
+`defaults: false` takes nothing of it, nor does one whose template says so. `steps` and
+`depends_on` are those of a job: `defaults:` does not take them.
+
+### Several files
+
+`include:`, at the top of the file, takes the templates and the jobs of others: files of
+the repository, by their path from its root, or of another repository, at a branch, a tag
+or a commit (`ref`; its default branch without it).
+
+```yaml
+include:
+  - ci/lint.yml
+  - repository: https://git.example.org/acme/ci.git
+    ref: v2
+    file: rust.yml
+
+jobs:
+  test:
+    extends: rust
+    steps: [checkout, { run: cargo test }]
+```
+
+`ci/lint.yml` holds jobs, `rust.yml` the template `rust`:
+
+```yaml
+templates:
+  rust:
+    runner: linux
+    toolchains: { rust: stable }
+    cache: cargo
+```
+
+A file included holds `templates:`, `jobs:`, [`defaults:`](#defaults) and other `include:`
+(a path without a repository is then of its own), nothing else: the name, the triggers and the variables are
+those of the workflow. A job or a template declared twice is refused, and says where; a
+file included twice, or that includes itself, is read once. At most 50 files and 4 MB, all
+together.
+
+They are read when the pipeline starts, the ones of the repository at its commit, and kept
+with it: a replay has the same. What its commit was built with is then the whole: the
+SHA-256 of the workflow in the [provenance](provenance.md) is that of its text followed by
+theirs, each under a line `# --- runix include: NAME`, as this prints it:
+
+```sh
+runix validate --whole
+```
+
+`runix pipeline run`, `validate` and `submit` read the files of the folder as they are, and
+those of others with the Git of the user. The server reads those of others with its
+`--git-credentials` when they are of the same host and the same owner; without any
+otherwise, and then over HTTPS or SSH only. For a pull request from a fork, no credential,
+and the host of its repository only. `packages:` of a monorepo looks at what changed in the
+repository: a change of a shared file in another one starts nothing.
+
+The `defaults:` of several files are put together, the last named over those before, and
+those of the workflow over them all: a file of defaults in one repository is what every
+project that includes it starts from, and each says what is its own.
+
 ## Jobs
 
 | Key | What it does |
 |---|---|
 | `extends` | The [template](#templates) it takes what it does not say from, or a list of them |
+| `defaults: false` | It takes nothing of the [defaults](#defaults) of the workflow |
 | `runner` | Where it runs: an operating system (`linux`, `macos`, `windows`), a tag its machine must have (`gpu`: any other word, so that a mistyped one waits and says so, and never runs elsewhere), or `{ os, arch, labels }`: `labels` are tags its machine must have, all of them (`labels: [gpu, eu-west]`, `${{ matrix.NAME }}` filled in), those its owner gave it with `runix agent run --tags`; a machine without them is never given the job, and says why (`gpu-less: no tag gpu (it has none)`). `arch` is `x86_64` (or `amd64`, `x64`) or `arm64` (or `aarch64`), and `linux-arm64`, `linux-amd64`, `macos-arm64`, `macos-x86_64` name both at once; without it, either (see [Architectures and pools](#architectures-and-pools)) |
 | `machine` | `{ os, execution, pool, architecture }`: `execution: simulated` for a machine that is not there (a Mac in RUNIX LAB); a simulated result is never presented as a real one; `pool` and `architecture`: see [Architectures and pools](#architectures-and-pools) |
-| `container` | An image (`rust:1`, or `{ image: rust:1 }`): the steps run in a new Linux container, destroyed afterwards; of the architecture the job names, if it names one |
+| `container` | An image (`rust:1`, or `{ image: rust:1 }`): the steps run in a new Linux container, destroyed afterwards; of the architecture the job names, if it names one; with `volumes`, those it shares with its [services](#services) |
 | `shell` | The shell its steps run in: `sh` (by default), `bash`, `pwsh`, `powershell` or `cmd` (below) |
 | `depends_on` (or `needs`) | The jobs that must pass first; the jobs form a DAG, run in stages |
-| `if` | A condition on `branch`, `tag` and `event`, with `==`, `!=`, `&&`, `\|\|`, `!` and parentheses |
-| `manual` | Waits for an approval: given in advance (`--approve NAME` or `--approve all`), or, on a server, once it waits (`runix job approve PIPELINE JOB`, the button of its page in the web interface, or the API), with the `approve` permission; it then runs, and so do the jobs left out because it waited |
+| `if` | A condition on `branch`, `tag`, `event` and the [parameters](#parameters) (`parameters.NAME`), with `==`, `!=`, `&&`, `\|\|`, `!` and parentheses |
+| `manual` | Waits for an approval: given in advance (`--approve NAME` or `--approve all`), or, on a server, once it waits (`runix job approve PIPELINE JOB`, the button of its page in the web interface, or the API), with the `approve` permission; it then runs, and so do the jobs left out because it waited. Run again after it failed or was cancelled, it waits for an approval again, unless who asks may give it |
 | `matrix` | One job per combination of the values of its axes; `${{ matrix.NAME }}` in the steps; `exclude`, `include` and `allow_failures`: the combinations removed, added and allowed to fail (below) |
 | `allow_failure` | `true`: its failure does not fail the pipeline, nor stop the jobs that depend on it; it is shown as allowed to fail |
 | `steps` | What it does, in order (below) |
@@ -150,7 +316,7 @@ extend each other in a circle, or more than 50 of them one from the next, are re
 | `secrets` | The secrets it is given as environment variables, by name; their values are masked in its log |
 | `env` | Variables given to its steps, over those of the workflow (see [Variables](#variables)) |
 | `packages` | The packages of the monorepo it builds or tests: it runs only when a change touches one of them, or what they depend on |
-| `services` | Containers started before its steps and removed after them (a database, a queue, a search engine, any OCI image), by name: `image`, `env`, `ports`, `ready` (a command run in it until it succeeds), `timeout` (`60s` by default); the machine needs Docker |
+| `services` | Containers started before its steps and removed after them (a database, a queue, a search engine, any OCI image), by name: `image`, `env`, `ports`, `ready` (a command run in it until it succeeds), `timeout` (`60s` by default), `volumes` (shared with the job, or among them; see [below](#services)); the machine needs Docker |
 
 ```yaml
 pipeline:
@@ -486,12 +652,96 @@ jobs:
 ```
 
 A name is made of letters, digits and `_`, and does not start with a digit. RUNIX
-refuses, when it reads the workflow, a name starting with `RUNIX` (those it gives:
-`RUNIX_JOB`, `RUNIX_WORKSPACE`, `RUNIX_MATRIX_*`, `RUNIX_JOB_STATUS`…), `PATH` (its `toolchains:` come
+refuses, when it reads the workflow, a name starting with `RUNIX` (those it gives, below), `PATH` (its `toolchains:` come
 first in it), and a name that is also one of the job's `secrets`. The variables reach
 its steps on the machine and in its container; a change of one of them is a change of
 the job, whose cached result is then not reused. The page of the job on a server lists
 them, with the names of its secrets (never their values).
+
+Those RUNIX gives to every step:
+
+| Variable | What it is |
+| --- | --- |
+| `RUNIX` | `true` |
+| `RUNIX_PIPELINE`, `RUNIX_RUN` | the name of the pipeline, and its number |
+| `RUNIX_JOB`, `RUNIX_MATRIX_*` | the job, and the values of its matrix |
+| `RUNIX_WORKSPACE` | the folder it works in |
+| `RUNIX_COMMIT` | the commit it runs at |
+| `RUNIX_BRANCH`, `RUNIX_TAG` | the branch, or the tag, it runs for: not set when there is none (a tag has no branch) |
+| `RUNIX_EVENT` | what started it, as an `if:` sees it: `push`, `pull_request`, `tag`, `cron`… |
+| `RUNIX_PROJECT` | on a server, its repository, as `acme/app` |
+| `RUNIX_PULL_REQUEST`, `RUNIX_TARGET_BRANCH` | on a server, for a pull (or merge) request: its number, and the branch it would merge into (`RUNIX_BRANCH` is the one it comes from) |
+| `RUNIX_DELETED_BRANCH` | for the event `branch_deleted`, the branch that is no more |
+| `RUNIX_PARAMETER_*` | the [parameters](#parameters) |
+| `RUNIX_UPSTREAM_*` | the pipeline whose end started this one |
+| `RUNIX_JOB_STATUS` | for its last steps, how the job ended |
+
+Only `${{ matrix.NAME }}` and `${{ parameters.NAME }}` are filled in: any other `${{ … }}`,
+as `${{ github.sha }}` or `${{ secrets.TOKEN }}` of GitHub Actions, is refused when the
+workflow is read, with the variable to use instead. So is any of them in the values of a
+matrix, in `cache:` and in the paths of `volumes:`. A command that writes one for another
+tool has it between single quotes, or in a here-document whose word is quoted
+(`<<'EOF'`): it is left as it is.
+
+Who opens a pull request chooses the name of its branch: quote it (`"$RUNIX_BRANCH"`), as
+any variable. A replay has those of the pipeline it replays. A change of the commit, the
+branch, the tag or the event is not a change of the job for its cache: one whose
+result depends on them should not have `cache:`.
+
+### Parameters
+
+`parameters:`, at the top of the file (or under `pipeline:`), declares what whoever starts
+the pipeline may give it:
+
+```yaml
+parameters:
+  target:
+    description: Where it goes
+    options: [staging, production]
+    default: staging
+  dry_run: true
+  version: { description: The version to publish }
+
+pipeline:
+  trigger: { manual: true, webhook: true }
+  jobs:
+    publish:
+      runner: linux
+      if: parameters.target == "production" && !parameters.dry_run
+      env: { REGISTRY: "https://${{ parameters.target }}.example.org" }
+      steps:
+        - checkout
+        - run: ./publish.sh "$RUNIX_PARAMETER_VERSION"
+```
+
+A parameter is its default alone (`dry_run: true`), or `type` (`text`, `number`,
+`boolean`; that of its default otherwise), `default`, `options` (the only values it may
+have) and `description`. One without a default has to be given: it is refused, when the
+workflow is read, in one that something starts with nobody to give it (`push`,
+`pull_request`, `tag`, `release`, `cron`); those take the defaults of the others.
+
+- **In a step**, its variable: `RUNIX_PARAMETER_VERSION` for `version`.
+- **In an `if:`**, `parameters.target`, compared as `branch` is; alone, it holds when it is
+  neither empty nor `false`.
+- **In the group of `concurrency:`**, `${{ parameters.target }}`: one deployment at a time
+  for each place it goes to.
+- **In what a job declares**, `${{ parameters.target }}`, where `${{ matrix.NAME }}` may
+  be: its runner, its image, its variables, its artifacts. Never in a command, whose shell
+  would read what somebody gave as a part of it: `runix validate` refuses it, and names the
+  variable.
+
+```sh
+runix pipeline run --parameter version=1.2.0 --parameter dry_run=false
+runix pipeline start --repository https://git.example.org/acme/app.git --ref main --parameter version=1.2.0 --server http://127.0.0.1:7878 --wait
+```
+
+`runix pipeline start` runs the workflow the repository has at a branch or a tag (its
+default branch otherwise), on a server; "Start a pipeline", in its web interface, does the
+same with a field for each parameter (a list when its values are known) and says there what
+is wrong with one. `runix pipeline submit` and `simulate` take
+`--parameter` too. A value has at most 4096 bytes, and no line break. A retry and a replay
+have the same values. They are not secrets: the page of the pipeline shows them, and the
+[provenance](provenance.md) of what it built holds them; a secret goes in `secrets:`.
 
 ### Toolchains
 
@@ -641,13 +891,15 @@ What to know:
 - Both builds are told by one server, on machines of one owner: they show that the source
   gives these files, not that two parties who do not know each other agree.
 
-Every job of an agent also has `RUNIX_COMMIT`, the commit it runs at.
+Every job of an agent also has `RUNIX_COMMIT`, the commit it runs at (see
+[Variables](#variables)).
 
 ### Shell
 
 The steps of a job run in `sh`, unless it names its shell with `shell:`. On Windows,
 a job that names none runs them in PowerShell, as GitHub Actions does: PowerShell 7
-(`pwsh`) when the machine has it, else Windows PowerShell, which every Windows has.
+(`pwsh`) when the machine has it, else Windows PowerShell, which every Windows has (with
+its own modules, whichever PowerShell started the agent).
 
 | Shell | How a step runs |
 |---|---|
@@ -690,15 +942,16 @@ jobs:
     resources:
       network: restricted
       hosts:
-        allow: [github.com, "*.crates.io", 10.0.0.7]
+        allow: [github.com, "*.crates.io:443", 10.0.0.7]
         deny: [gist.github.com]
     steps:
       - run: cargo fetch
 ```
 
 An entry is a host, an address, or `*.` and a domain for the hosts under it
-(`*.crates.io` names `static.crates.io`, not `crates.io`). A host in `deny` is refused
-even when `allow` names it. Without `allow`, `restricted` is no network at all.
+(`*.crates.io` names `static.crates.io`, not `crates.io`). With a port, it names that one
+only: `github.com:443`, `[2001:db8::7]:5432`; without, every port. A host in `deny` is
+refused even when `allow` names it (with a port, at that one only). Without `allow`, `restricted` is no network at all.
 
 A job with `network: none` or `restricted` cannot have [`services`](#services): they are
 reached through a network, and its own is cut. Such a workflow is refused when it is
@@ -719,6 +972,7 @@ name that resolves elsewhere a moment later does not get round it. Through the a
 own proxy, which resolves the names again, a name that resolves here only inside is
 refused, and one that does not resolve here is left to that proxy. A host refused answers `403`, and the log of the job says it once
 (`sandbox: network: example.com refused (not in its allow-list)`,
+`sandbox: network: github.com:22 refused (its allow-list names other ports of it)`,
 `sandbox: network: 169.254.169.254 refused (an address inside, 169.254.169.254)`). A program that does
 not use the proxy reaches nothing. When the agent itself goes through a proxy
 (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` in its environment), what the job may reach goes
@@ -763,7 +1017,8 @@ Its steps run as the user of its image. When that is not root, the workspace is 
 that user, with each `checkout` (by the `chown` of the image; the log says when it
 cannot).
 
-A container still shares the kernel of the machine, and what the machine listens on for
+A container still shares the kernel of the machine, unless its agent was given
+[another runtime](operations.md#a-kernel-of-their-own-for-its-containers), and what the machine listens on for
 its own network is within its reach unless its `network` is `none` or `restricted`.
 
 ### Services
@@ -808,6 +1063,33 @@ pipeline:
         - run: ./integration-tests.sh
 ```
 
+A container of the job and its services may share volumes, by their name; each says where
+the volume is in it, and may take it `read_only`:
+
+```yaml
+jobs:
+  pages:
+    runner: linux
+    container:
+      image: node:24
+      volumes: { site: /srv/site }
+    services:
+      web:
+        image: nginx:1
+        ports: [80]
+        volumes: { site: { path: /usr/share/nginx/html, read_only: true } }
+    steps:
+      - checkout
+      - run: npm ci && npm run build -- --out /srv/site
+      - run: curl --fail "http://$RUNIX_SERVICE_WEB_HOST:$RUNIX_SERVICE_WEB_PORT/"
+```
+
+A volume is made for the job, holds at first what the image that takes it first has there
+(those of the services, in their order, then that of the job), and is removed with the job:
+what is to be kept from one run to the next goes in its [cache](#ready-made-caches). It is never a
+folder of the machine: a workflow cannot name one. What is written in a volume the job
+itself has counts in its `disk`.
+
 ### What a job consumes
 
 The machine that runs a job measures what its steps consume, on Linux and macOS: the
@@ -824,11 +1106,12 @@ on Windows.
 
 | Step | What it does |
 |---|---|
-| `checkout` | The built-in action: the source of the pipeline, at its commit |
+| `checkout` | The built-in action: the source of the pipeline, at its commit, with its [submodules and its files of Git LFS](operations.md#submodules-and-git-lfs) |
 | `run: COMMAND` | A shell command (with optional `name:` and `with:` parameters, given as `RUNIX_WITH_*` variables); a failure stops the job with its exit code. `when:` says after which steps it runs: `success` (while every step before it passed: by default), `failure` (only once one failed, as Travis CI's `after_failure`) or `always` (`after_script`); see below |
 | `artifact: { upload: PATH, name: NAME, expire_in: 7d }` | Keeps files of the job; on a server, they are sent to it (by SHA-256, each file once) and can be downloaded until they expire: after `expire_in` (`d`, `h`, `m`, `s`), or the retention of the server. `when:` as for `run`: with `failure` or `always`, kept from a job that failed too (its diagnostics); see below |
 | `tests: PATH` | A JUnit XML report, or that of `rythme test` or `rythme verify` with `--format json` (or a folder of them), read even when a step before it failed: the tests, the failed ones, the slowest, the flaky ones and how each evolved over the commits (and, with `coverage:`, whether the coverage dropped since the run before, and where), which tests to run first and which may be useless, how long the tests would take on the next run, and how many shards they would split into with a real gain. With `artifact: NAME` beside it, the reports are kept too, as an artifact of that name, whether the job passes or fails |
 | `coverage: PATH` | A coverage report, LCOV (cargo-llvm-cov, grcov, Istanbul/Jest, c8) or Cobertura XML (coverage.py, cargo-llvm-cov, Istanbul), read even when a step before it failed: the lines that ran, file by file; several reports of a job add up |
+| `sarif: PATH` | What an analysis of the code found, in SARIF, the format most tools write (Semgrep, CodeQL, Bandit, Ruff, gosec, ESLint, Clippy through `clippy-sarif`…), read even when a step before it failed; `fail_on: high` (or `critical`, `medium`, `low`) fails the job on a finding that serious, or more (see [Analysis of the code](#analysis-of-the-code)) |
 | `plugin: NAME` | A plugin (below), `NAME` or `NAME@1.2` for the versions it takes, with its inputs under `with:` |
 | `federate: { peer: NAME }` | A pipeline run by another RUNIX, a peer (below), at the same commit: the step waits for it and passes when it passes; with `artifacts: [NAME]`, its artifacts come into the workspace |
 
@@ -889,10 +1172,46 @@ jobs:
           name: sbom
 ```
 
+### Analysis of the code
+
+RUNIX does not analyse the code itself: the tool of your choice does, in a step, and
+`sarif:` reads its report.
+
+```yaml
+jobs:
+  analysis:
+    runner: linux
+    container: semgrep/semgrep
+    steps:
+      - checkout
+      - run: semgrep scan --config auto --sarif --sarif-output found.sarif
+      - sarif: found.sarif
+        fail_on: high
+```
+
+A finding is as serious as its score says (`security-severity`, from 0 to 10: `critical`
+from 9, `high` from 7, `medium` from 4, `low` below); without a score, as its level does
+(`error`: `high`, `warning`: `medium`, `note`: `low`). What the code or the tool accepts
+(`suppressions`: a `# nosec`, a `nosemgrep`, when the tool tells it) is counted apart and
+fails nothing. A report that cannot be read, or whose tool says it did not finish, fails
+the step.
+
+The log of the job has the 20 most serious. The job keeps the 500 most serious, and how
+many there were: on its page in the web interface, in `GET /api/v1/pipelines/{id}`
+(`findings`), and with
+
+```sh
+runix pipeline findings 42 --severity medium --server http://127.0.0.1:7878
+```
+
+The comment of a pull request says those the branch it targets does not have (the same rule,
+file and message at another line is the same finding). A server can refuse to publish a
+release whose code has too serious a finding ([`--block-findings`](operations.md#release-policies)).
+
 ### After a failure
 
-A failed step stops its job: the steps after it do not run, except the test and
-coverage reports and the `run` steps whose `when:` says so. `when: failure` runs only once
+A failed step stops its job: the steps after it do not run, except the reports of
+the tests, of the coverage and of the analysis (`tests:`, `coverage:`, `sarif:`), and the `run` steps whose `when:` says so. `when: failure` runs only once
 a step failed (to print a log, keep what explains the failure), `when: always` whether
 they passed or not (to clean up, stop what was started). The job still fails at its
 first failure, with its exit code, whatever fails after it; a job out of time runs

@@ -194,6 +194,7 @@ fn submit(server: &str, workflow: &str) -> u64 {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap()
         .body_mut()
@@ -257,6 +258,7 @@ fn passed(id: &str) -> JobResult {
         artifacts: Vec::new(),
         tests: Vec::new(),
         coverage: None,
+        findings: None,
         cache: None,
         usage: None,
         toolchains: Vec::new(),

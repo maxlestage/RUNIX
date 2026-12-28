@@ -8,10 +8,16 @@
 //! when there is a database, so a restart of the server does not forget it.
 //!
 //! The key is kept before the request is done, its answer after. A server stopped in
-//! between does not know, started again, how far the request went: it says so (409) to
-//! whoever sends it again, rather than do it a second time. But for a pipeline: the key is
-//! written with it, all or nothing ([`Asked`]). It is there, and the answer is known; or it
-//! is not, and the request is done.
+//! between does not know, started again, how far the request went. What it does then of the
+//! same request:
+//!
+//! - one that makes a pipeline or a deployment ([`makes`]): the key is written with it, all
+//!   or nothing ([`Asked`]). It is there, and the answer is known; or it is not, and the
+//!   request is done;
+//! - one that says how things are to be, or that is refused once it was done
+//!   ([`repeats`]): it is done, again or not, which changes nothing more. Refused then, it
+//!   says that it may have been done the first time;
+//! - any other: it says that it does not know (409), rather than do it a second time.
 //!
 //! Where an answer holds a secret (a new token, the code of an invitation) or a request
 //! does (a secret set), the server keeps neither, and refuses the key there.
@@ -81,30 +87,87 @@ pub(crate) type Name = (String, String);
 #[derive(Clone)]
 pub(crate) struct Asked(pub(crate) Arc<Name>);
 
-/// What a route answers once it made a pipeline, when that is all it does.
-fn makes_a_pipeline(method: &Method, route: &str) -> Option<StatusCode> {
+/// What a route makes, when that is all it does, and the status it then answers with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Makes {
+    Pipeline(StatusCode),
+    Deployment(StatusCode),
+}
+
+fn makes(method: &Method, route: &str, path: &str) -> Option<Makes> {
+    if method != Method::POST {
+        return None;
+    }
     match route {
-        protocol::PIPELINES if method == Method::POST => Some(StatusCode::OK),
-        "/api/v1/pipelines/{pipeline}/replay" => Some(StatusCode::CREATED),
+        protocol::PIPELINES | protocol::START => Some(Makes::Pipeline(StatusCode::OK)),
+        "/api/v1/pipelines/{pipeline}/replay" | "/api/v1/pipelines/{pipeline}/jobs/{job}/debug" => {
+            Some(Makes::Pipeline(StatusCode::CREATED))
+        }
+        "/api/v1/environments/{name}/deploy" => Some(Makes::Deployment(StatusCode::CREATED)),
+        "/api/v1/environments/{name}/{action}" if path.ends_with("/rollback") => {
+            Some(Makes::Deployment(StatusCode::OK))
+        }
         _ => None,
     }
 }
 
-/// The answer to the request that made a pipeline, were it lost with the server that made
-/// it.
-async fn made(server: &Shared, name: &Name, status: StatusCode) -> Option<Answer> {
+/// Whether a request done a second time changes nothing more: it says how something is to
+/// be (paused, locked, its quota), or is refused once it was done (approved, resolved,
+/// a release of that version made). A `PUT` and a `DELETE` always are such.
+fn repeats(method: &Method, route: &str) -> bool {
+    if method != Method::POST {
+        return true;
+    }
+    matches!(
+        route,
+        protocol::COLLECT
+            | protocol::ARTIFACTS_REPAIR
+            | protocol::RELEASES
+            | protocol::PROJECTS
+            // The faults of the lab end with the server that had them.
+            | protocol::FAULTS
+            | "/api/v1/agents/{agent}/pause"
+            | "/api/v1/agents/{agent}/resume"
+            | "/api/v1/runner-groups/{name}/pause"
+            | "/api/v1/runner-groups/{name}/resume"
+            | "/api/v1/pipelines/{pipeline}/cancel"
+            | "/api/v1/pipelines/{pipeline}/pause"
+            | "/api/v1/pipelines/{pipeline}/resume"
+            | "/api/v1/pipelines/{pipeline}/approve"
+            | "/api/v1/pipelines/{pipeline}/jobs/{job}/cancel"
+            | "/api/v1/pipelines/{pipeline}/jobs/{job}/approve"
+            | "/api/v1/releases/{version}/publish"
+            | "/api/v1/releases/{version}/unpublish"
+            // `rollback` is known by what it makes.
+            | "/api/v1/environments/{name}/{action}"
+            | "/api/v1/deployments/{id}/{action}"
+            | "/api/v1/incidents/{id}/{action}"
+            | "/api/v1/alerts/{id}/acknowledge"
+    )
+}
+
+/// The answer to the request that made a pipeline or a deployment, were it lost with the
+/// server that made it.
+async fn made(server: &Shared, name: &Name, makes: Makes) -> Option<Answer> {
     let inner = server.inner.lock().await;
-    let mut newest = inner.pipelines.iter().rev();
-    let made = newest.find(|p| p.asked.as_deref() == Some(name))?;
-    let body = serde_json::to_vec(&protocol::Submitted {
-        pipeline: made.id,
-        jobs: made.jobs.len(),
-    });
+    let (status, body, object) = match makes {
+        Makes::Pipeline(status) => {
+            let mut newest = inner.pipelines.iter().rev();
+            let made = newest.find(|p| p.asked.as_deref() == Some(name))?;
+            let body = serde_json::to_vec(&protocol::Submitted {
+                pipeline: made.id,
+                jobs: made.jobs.len(),
+            });
+            (status, body.ok()?, Some(format!("pipeline {}", made.id)))
+        }
+        // What it is on is in its path.
+        Makes::Deployment(status) => (status, crate::deploys::made(&inner, name)?, None),
+    };
     Some(Answer {
         status: status.as_u16(),
         content_type: "application/json".into(),
-        body: body.ok()?.into(),
-        object: Some(format!("pipeline {}", made.id)),
+        body: body.into(),
+        object,
     })
 }
 
@@ -238,6 +301,23 @@ impl Drop for Turn {
     }
 }
 
+/// The turn of what is done once, whoever asks: held until dropped.
+pub(crate) struct Held {
+    // Given back before the turn looks whether anyone waits for it.
+    _lock: tokio::sync::OwnedMutexGuard<()>,
+    _turn: Turn,
+}
+
+/// Waits for the turn of `name`.
+pub(crate) async fn turn(server: &Shared, name: &Name) -> Option<Held> {
+    let turn = Turn::of(&server.idempotent, name)?;
+    let lock = turn.lock.clone().lock_owned().await;
+    Some(Held {
+        _lock: lock,
+        _turn: turn,
+    })
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -277,7 +357,11 @@ fn secret(method: &Method, route: &str) -> bool {
 fn changes_nothing(route: &str) -> bool {
     matches!(
         route,
-        protocol::SIMULATE | "/api/v1/pipelines/{pipeline}/jobs/{job}/explain"
+        protocol::SIMULATE
+            | "/api/v1/pipelines/{pipeline}/jobs/{job}/explain"
+            | "/api/v1/pipelines/{pipeline}/summary"
+            | "/api/v1/releases/{version}/summary"
+            | protocol::WRITE
     )
 }
 
@@ -373,21 +457,37 @@ pub(crate) async fn replay(State(server): State<Shared>, request: Request, next:
     let digest: [u8; 32] = hash.finalize().into();
     let name = (caller, key);
     let mut request = Request::from_parts(parts, Body::from(body));
-    let pipeline = makes_a_pipeline(&method, &route);
-    if pipeline.is_some() {
+    let makes = makes(&method, &route, request.uri().path());
+    let repeats = repeats(&method, &route);
+    if makes.is_some() {
         request
             .extensions_mut()
             .insert(Asked(Arc::new(name.clone())));
     }
-    once(server, name, digest, pipeline, request, next).await
+    let what = Doing {
+        digest,
+        makes,
+        repeats,
+    };
+    once(server, name, what, request, next).await
+}
+
+/// A request about to be done, or done before.
+struct Doing {
+    digest: [u8; 32],
+    makes: Option<Makes>,
+    repeats: bool,
 }
 
 /// The answer kept of a request, or the request done and its answer kept.
 async fn once(
     server: Shared,
     name: Name,
-    digest: [u8; 32],
-    pipeline: Option<StatusCode>,
+    Doing {
+        digest,
+        makes,
+        repeats,
+    }: Doing,
     request: Request,
     next: Next,
 ) -> Response {
@@ -399,6 +499,8 @@ async fn once(
     let Ok(seen) = server.idempotent.lock().map(|keys| keys.get(&name)) else {
         return broken();
     };
+    // Begun before, and not known to be done.
+    let mut doubt = false;
     match seen {
         Some(kept) if kept.request != digest => {
             return refuse(
@@ -415,8 +517,8 @@ async fn once(
             ..
         }) => return again(&answer),
         // Nobody does it now (it would have the turn): stopped or failed on the way.
-        Some(_) if let Some(status) = pipeline => {
-            if let Some(answer) = made(&server, &name, status).await {
+        Some(_) if let Some(makes) = makes => {
+            if let Some(answer) = made(&server, &name, makes).await {
                 let response = again(&answer);
                 let kept = Kept {
                     request: digest,
@@ -428,6 +530,7 @@ async fn once(
             }
             // It made none: it is done now.
         }
+        Some(_) if repeats => doubt = true,
         Some(_) => {
             return refuse(
                 StatusCode::CONFLICT,
@@ -465,6 +568,11 @@ async fn once(
     }
     let response = next.run(request).await;
     // Refused, it changed nothing: sent again, it is tried again.
+    if doubt && response.status().is_client_error() {
+        // Because it was done the first time, maybe. Its key stays: sent again, it says so
+        // again.
+        return maybe_done(response).await;
+    }
     if !response.status().is_success() {
         let _ = keep(&server, &name, None).await;
         return response;
@@ -503,6 +611,25 @@ async fn once(
     };
     let _ = keep(&server, &name, Some(kept)).await;
     Response::from_parts(parts, Body::from(body))
+}
+
+/// The refusal of a request that was begun before the server stopped: it says so.
+async fn maybe_done(response: Response) -> Response {
+    let (mut parts, body) = response.into_parts();
+    let Ok(body) = axum::body::to_bytes(body, LIMIT).await else {
+        return parts.status.into_response();
+    };
+    let plain = (parts.headers.get(header::CONTENT_TYPE))
+        .is_none_or(|t| t.to_str().is_ok_and(|t| t.starts_with("text/plain")));
+    if !plain {
+        return Response::from_parts(parts, Body::from(body));
+    }
+    parts.headers.remove(header::CONTENT_LENGTH);
+    let said = String::from_utf8_lossy(&body);
+    let text = format!(
+        "{said} (this request was begun before the server stopped: it may have been done then)"
+    );
+    Response::from_parts(parts, Body::from(text))
 }
 
 /// Keeps what is known of a key (none: nothing any more), in memory then in the
@@ -627,6 +754,51 @@ mod tests {
         assert!(!secret(&Method::DELETE, "/api/v1/secrets/{name}"));
         assert!(!secret(&Method::DELETE, "/api/v1/tokens/{name}"));
         assert!(!secret(&Method::POST, protocol::PIPELINES));
+    }
+
+    /// Every route of the people that is asked with a `POST` is known for what it does when
+    /// it is done again: a new one is thought of.
+    #[test]
+    fn what_each_route_does_when_done_again_is_known() {
+        // Another attempt of a job, more lines typed: done twice, they are there twice.
+        let not_known = [
+            "/api/v1/pipelines/{pipeline}/jobs/{job}/retry",
+            "/api/v1/pipelines/{pipeline}/jobs/{job}/input",
+        ];
+        let docs = include_str!("../../../docs/api.md");
+        let mut seen = 0;
+        for line in docs.lines() {
+            let Some(rest) = line.strip_prefix("| `POST` | `/api/") else {
+                continue;
+            };
+            let route = format!("/api/{}", rest.split('`').next().unwrap());
+            if crate::access::required(&Method::POST, &route).is_none() {
+                continue;
+            }
+            seen += 1;
+            let path = match route.contains("{action}") {
+                true => route.replace("{action}", "lock"),
+                false => route.clone(),
+            };
+            let ways = [
+                secret(&Method::POST, &route),
+                changes_nothing(&route),
+                makes(&Method::POST, &route, &path).is_some(),
+                repeats(&Method::POST, &route),
+                not_known.contains(&route.as_str()),
+            ];
+            assert_eq!(ways.iter().filter(|w| **w).count(), 1, "{route}: {ways:?}");
+        }
+        assert!(seen > 25, "{seen}");
+        let action = "/api/v1/environments/{name}/{action}";
+        let on = |path| makes(&Method::POST, action, path);
+        assert_eq!(
+            on("/api/v1/environments/production/rollback"),
+            Some(Makes::Deployment(StatusCode::OK))
+        );
+        assert_eq!(on("/api/v1/environments/rollback/lock"), None);
+        assert!(repeats(&Method::PUT, "/api/v1/teams/{name}"));
+        assert!(repeats(&Method::DELETE, "/api/v1/teams/{name}"));
     }
 
     fn kept(size: usize, at: u64) -> Kept {

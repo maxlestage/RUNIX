@@ -147,6 +147,7 @@ impl Lab {
                 tag: None,
                 event: None,
                 approve: Vec::new(),
+                parameters: Default::default(),
             },
         );
         assert_eq!(code, 200, "{body}");

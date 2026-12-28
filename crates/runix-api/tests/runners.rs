@@ -145,6 +145,7 @@ fn submit(server: &str, repository: &str) -> u64 {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap()
         .body_mut()
@@ -391,6 +392,7 @@ fn a_job_its_agent_no_longer_runs_is_given_back() {
                 tag: None,
                 event: None,
                 approve: Vec::new(),
+                parameters: Default::default(),
             })
             .unwrap()
             .body_mut()
@@ -502,6 +504,7 @@ fn an_agent_acts_only_on_the_jobs_it_runs() {
         artifacts: Vec::new(),
         tests: Vec::new(),
         coverage: None,
+        findings: None,
         cache: None,
         usage: None,
         toolchains: Vec::new(),
@@ -1183,6 +1186,7 @@ fn an_ephemeral_runner_leaves_once_it_ran_its_job_and_is_refused_from_then_on() 
         artifacts: Vec::new(),
         tests: Vec::new(),
         coverage: None,
+        findings: None,
         cache: None,
         usage: None,
         toolchains: Vec::new(),
@@ -1307,6 +1311,7 @@ fn a_machine_that_registers_again_is_the_same_agent() {
         artifacts: Vec::new(),
         tests: Vec::new(),
         coverage: None,
+        findings: None,
         cache: None,
         usage: None,
         toolchains: Vec::new(),

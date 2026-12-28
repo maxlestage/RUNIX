@@ -36,6 +36,7 @@ mod bench;
 mod docs;
 mod doctor;
 mod host;
+mod included;
 mod kubernetes;
 mod lock;
 mod logfile;
@@ -86,6 +87,9 @@ enum Command {
         /// The workflow file.
         #[arg(default_value = DEFAULT_FILE)]
         file: PathBuf,
+        /// Print it as the servers read it: its text, then those of the files it includes.
+        #[arg(long)]
+        whole: bool,
     },
     /// Lock what the workflow is built with, in .runix/lock.toml, to commit: the exact
     /// version and the SHA-256 of each toolchain, the digest of each image. The jobs then
@@ -187,12 +191,11 @@ enum Command {
         #[arg(long)]
         output: Option<PathBuf>,
         /// With the licence of each package (its SPDX expression), looked up like
-        /// `runix licenses` does: from package-lock.json, the Cargo registry, crates.io.
+        /// `runix licenses` does: on this machine, else in the registry of each one.
         #[arg(long)]
         licenses: bool,
-        /// The API of crates.io (or RUNIX_CRATES_URL), with --licenses.
-        #[arg(long, requires = "licenses")]
-        crates_io: Option<String>,
+        #[command(flatten)]
+        sites: LicenceSites,
     },
     /// The known vulnerabilities of the packages of the project (its lockfiles), from
     /// OSV (osv.dev: RustSec, GitHub, npm and other advisories): each one with its
@@ -318,8 +321,9 @@ enum Command {
         json: bool,
     },
     /// The licences of the packages of the project (its lockfiles): the SPDX
-    /// expression of each one, from its package-lock.json, from the Cargo.toml of a
-    /// crate as Cargo unpacked it, or from crates.io. With --deny or --allow, a policy:
+    /// expression of each one, from what its tool installed here (or its
+    /// package-lock.json), else from its registry; a package that only holds the text of
+    /// its licence is known by it. With --deny or --allow, a policy:
     /// a package is refused when no way its expression allows avoids the refused
     /// licences, and the exit code is then 1.
     Licenses {
@@ -333,10 +337,8 @@ enum Command {
         /// without an SPDX licence is then refused too.
         #[arg(long, value_delimiter = ',')]
         allow: Vec<String>,
-        /// The API of crates.io (or RUNIX_CRATES_URL), for the crates Cargo did not
-        /// unpack here.
-        #[arg(long)]
-        crates_io: Option<String>,
+        #[command(flatten)]
+        sites: LicenceSites,
         /// Every package, as JSON.
         #[arg(long)]
         json: bool,
@@ -934,6 +936,10 @@ enum Command {
         /// level (critical, high, medium, low), checked against OSV from its SBOM.
         #[arg(long)]
         block_vulnerabilities: Option<String>,
+        /// Policy: nor with a finding at or above this level (critical, high, medium, low)
+        /// in the analysis of its code (`sarif:` steps), nor without one.
+        #[arg(long, value_name = "LEVEL")]
+        block_findings: Option<String>,
         /// The OSV API the vulnerabilities are checked against.
         #[arg(long, default_value = "https://api.osv.dev")]
         osv: String,
@@ -1088,6 +1094,11 @@ enum Command {
         /// Policy: the assistant is sent the whole log of a job, not only its last lines.
         #[arg(long)]
         assistant_full_logs: bool,
+        /// Policy: what the assistant may be asked about, and so what it is sent, among
+        /// `failures` (why a job failed), `pipelines` (a summary of a pipeline or a pull
+        /// request: no line of a log), `releases` and `workflows` (write one).
+        #[arg(long, value_delimiter = ',', default_value = "failures")]
+        assistant_about: Vec<runix_api::AssistantAbout>,
         /// The other RUNIX the `federate` steps of the jobs may run pipelines on, and
         /// for which repositories: a file of peers, their tokens in the environment
         /// variables it names.
@@ -1205,7 +1216,8 @@ enum ServerCommand {
     },
     /// Install the server as a service of this machine, started with it and again when
     /// it stops: a unit of systemd on Linux (of the user; of the system with --system),
-    /// a LaunchAgent of launchd on a Mac. Its token (RUNIX_TOKEN) and, when they are
+    /// a LaunchAgent of launchd on a Mac, a service on Windows (from a terminal opened as
+    /// administrator). Its token (RUNIX_TOKEN) and, when they are
     /// set, RUNIX_DATABASE_URL and the other secrets of the server go in a file only you
     /// read; the other options of `runix server` come after `--`.
     Install {
@@ -1213,7 +1225,8 @@ enum ServerCommand {
         #[arg(long, default_value = "127.0.0.1:7878")]
         listen: String,
         /// Its folder (by default ~/.local/share/runix, ~/Library/Application
-        /// Support/RUNIX on a Mac, /var/lib/runix with --system).
+        /// Support/RUNIX on a Mac, C:\ProgramData\RUNIX\server\work on Windows,
+        /// /var/lib/runix with --system).
         #[arg(long)]
         data: Option<PathBuf>,
         /// A service of the system (Linux, as root) rather than of the user.
@@ -1504,6 +1517,18 @@ pub(crate) enum ReleaseCommand {
         /// As JSON, the answer of the server as it is (for `jq`).
         #[arg(long)]
         json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Have the assistant of the server sum up a release, against the one before it (when
+    /// the server has one, that may be asked about releases: `--assistant-about`).
+    Summary {
+        version: String,
+        /// What the assistant was sent, after its summary.
+        #[arg(long)]
+        sent: bool,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
@@ -2227,6 +2252,10 @@ pub(crate) enum PolicyCommand {
         /// Nor with a known vulnerability at or above this level.
         #[arg(long, value_name = "critical|high|medium|low|off")]
         block_vulnerabilities: Option<String>,
+        /// Nor with a finding at or above this level in the analysis of its code
+        /// (`sarif:` steps), nor without one.
+        #[arg(long, value_name = "critical|high|medium|low|off")]
+        block_findings: Option<String>,
         /// Nor with a credential of a known service in its files.
         #[arg(long, value_name = "on|off", value_parser = switch)]
         block_leaks: Option<bool>,
@@ -2643,6 +2672,17 @@ pub(crate) enum AgentCommand {
         /// own, removed with it. The agent does not start where that cannot hold.
         #[arg(long)]
         isolate: bool,
+        /// Run the containers of its jobs, services included, with this runtime of Docker
+        /// rather than its usual one: `runsc` (gVisor), or one that gives each a virtual
+        /// machine (`io.containerd.kata.v2`), for the jobs of people you do not know. The
+        /// agent does not start where Docker does not have it.
+        #[arg(long)]
+        container_runtime: Option<String>,
+        /// Hold the containers of its jobs, services included, by this profile of AppArmor
+        /// rather than that of Docker (Linux): one the owner of the machine wrote and
+        /// loaded there. The agent does not start where Docker has no AppArmor.
+        #[arg(long, value_name = "PROFILE")]
+        container_apparmor: Option<String>,
         /// Ephemeral: registered with the token, it takes one job, runs it in a folder
         /// of its own, reports it, removes that folder and leaves the server, which
         /// refuses its secret from then on. No identity is kept.
@@ -2688,7 +2728,8 @@ pub(crate) enum AgentCommand {
     /// Install the agent as a service of this machine, started with it and again when it
     /// stops: a unit of systemd on Linux (of the user; of the system with --system), a
     /// LaunchAgent of launchd on a Mac (in the session of the user, where Xcode and the
-    /// simulators are). The token goes in a file only you read (RUNIX_TOKEN).
+    /// simulators are), a service on Windows (under an account of its own, from a terminal
+    /// opened as administrator). The token goes in a file only you read (RUNIX_TOKEN).
     Install {
         /// The server, e.g. https://ci.example.org.
         #[arg(long, default_value = profile::server(), required = profile::required())]
@@ -2732,6 +2773,17 @@ pub(crate) enum AgentCommand {
         /// own, removed with it. The agent does not start where that cannot hold.
         #[arg(long)]
         isolate: bool,
+        /// Run the containers of its jobs, services included, with this runtime of Docker
+        /// rather than its usual one: `runsc` (gVisor), or one that gives each a virtual
+        /// machine (`io.containerd.kata.v2`), for the jobs of people you do not know. The
+        /// agent does not start where Docker does not have it.
+        #[arg(long)]
+        container_runtime: Option<String>,
+        /// Hold the containers of its jobs, services included, by this profile of AppArmor
+        /// rather than that of Docker (Linux): one the owner of the machine wrote and
+        /// loaded there. The agent does not start where Docker has no AppArmor.
+        #[arg(long, value_name = "PROFILE")]
+        container_apparmor: Option<String>,
         /// A service of the system (Linux, as root) rather than of the user.
         #[arg(long)]
         system: bool,
@@ -3189,6 +3241,9 @@ enum PipelineCommand {
         /// What started it (by default: manual).
         #[arg(long, default_value = "manual")]
         event: String,
+        /// The value of a parameter of the workflow: NAME=VALUE. Repeatable.
+        #[arg(long = "parameter", short = 'p', value_name = "NAME=VALUE", value_parser = parameter)]
+        parameters: Vec<(String, String)>,
         /// Approve a manual job in advance (its name, or `all`). Repeatable.
         #[arg(long)]
         approve: Vec<String>,
@@ -3234,12 +3289,38 @@ enum PipelineCommand {
         /// What started it.
         #[arg(long, default_value = "manual")]
         event: String,
+        /// The value of a parameter of the workflow: NAME=VALUE. Repeatable.
+        #[arg(long = "parameter", short = 'p', value_name = "NAME=VALUE", value_parser = parameter)]
+        parameters: Vec<(String, String)>,
         /// Approve a manual job in advance (its name, or `all`). Repeatable.
         #[arg(long)]
         approve: Vec<String>,
         /// Follow the pipeline until it ends. Exit code: 0 passed (or hybrid), 1 failed,
         /// 3 waiting for an approval, 4 the server no longer answers (asked for 5 minutes):
         /// how it ends is not known here.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Start the workflow a repository has at a branch or a tag, on a RUNIX server, with the
+    /// values of its parameters: nothing of this folder is sent. Its `trigger:`, when it has
+    /// one, says `manual: true`. The event is `manual`.
+    Start {
+        /// The Git repository, as `git clone` takes it (by default, the `origin` of this one).
+        #[arg(long)]
+        repository: Option<String>,
+        /// The branch or the tag (by default, the default branch of the repository).
+        #[arg(long = "ref", value_name = "BRANCH_OR_TAG")]
+        reference: Option<String>,
+        /// The value of a parameter of the workflow: NAME=VALUE. Repeatable.
+        #[arg(long = "parameter", short = 'p', value_name = "NAME=VALUE", value_parser = parameter)]
+        parameters: Vec<(String, String)>,
+        /// The server, e.g. http://127.0.0.1:7878.
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        /// The token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+        /// Follow the pipeline until it ends, with the exit codes of `submit --wait`.
         #[arg(long)]
         wait: bool,
     },
@@ -3273,6 +3354,9 @@ enum PipelineCommand {
         /// What would start it.
         #[arg(long, default_value = "manual")]
         event: String,
+        /// The value of a parameter of the workflow: NAME=VALUE. Repeatable.
+        #[arg(long = "parameter", short = 'p', value_name = "NAME=VALUE", value_parser = parameter)]
+        parameters: Vec<(String, String)>,
         /// Approve a manual job in advance (its name, or `all`). Repeatable.
         #[arg(long)]
         approve: Vec<String>,
@@ -3330,6 +3414,48 @@ enum PipelineCommand {
         /// Each line as a JSON object, one a line (JSON Lines), with its job.
         #[arg(long)]
         json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// What the analysis of the code found in a pipeline of a RUNIX server (its `sarif:`
+    /// steps): each finding, the most serious first, with its place, its rule and its job.
+    Findings {
+        pipeline: u64,
+        /// Only those of this level or more serious: critical, high, medium or low.
+        #[arg(long)]
+        severity: Option<String>,
+        /// As JSON, job by job.
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Have the assistant of a RUNIX server sum up a pipeline that ended, or the pull
+    /// request it ran for (when the server has one, that may be asked about pipelines:
+    /// `--assistant-about`).
+    Summary {
+        pipeline: u64,
+        /// What the assistant was sent, after its summary.
+        #[arg(long)]
+        sent: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Have the assistant of a RUNIX server write a workflow from a few words, or change
+    /// one (when the server has one, that may write workflows: `--assistant-about`). It is
+    /// checked as `runix validate` does, and printed: nothing is written nor started.
+    Write {
+        /// What it should do: "test on stable and beta, then publish on a tag".
+        wish: String,
+        /// The workflow to change, instead of a new one.
+        #[arg(long)]
+        from: Option<PathBuf>,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
@@ -3464,7 +3590,11 @@ fn load_with_source(file: &Path, paint: &Paint) -> Result<(Workflow, String), Ex
             return Err(ExitCode::FAILURE);
         }
     };
-    let workflow = runix_workflow::parse(&source).map_err(|e| {
+    let read = included::whole(file, &source).and_then(|source| {
+        let workflow = runix_workflow::parse(&source)?;
+        Ok((workflow, source))
+    });
+    read.map_err(|e| {
         let problems = e.problems();
         eprintln!(
             "{} workflow invalid · {} · {}",
@@ -3476,8 +3606,28 @@ fn load_with_source(file: &Path, paint: &Paint) -> Result<(Workflow, String), Ex
             eprintln!("  - {problem}");
         }
         ExitCode::FAILURE
-    })?;
-    Ok((workflow, source))
+    })
+}
+
+/// `--parameter NAME=VALUE`.
+fn parameter(text: &str) -> Result<(String, String), String> {
+    let (name, value) = text.split_once('=').ok_or("NAME=VALUE is expected")?;
+    Ok((name.trim().to_owned(), value.to_owned()))
+}
+
+/// Gives the workflow the values of its parameters, or says what is wrong with them.
+fn give(
+    workflow: &mut Workflow,
+    values: std::collections::BTreeMap<String, String>,
+    paint: &Paint,
+) -> Result<(), ExitCode> {
+    runix_workflow::parameters::give(workflow, &values).map_err(|problems| {
+        for problem in problems {
+            eprintln!("{} {problem}", paint.err("✗"));
+        }
+        eprintln!("  give it with --parameter NAME=VALUE");
+        ExitCode::FAILURE
+    })
 }
 
 /// `runix leaks`.
@@ -4001,7 +4151,7 @@ fn licenses(
     project: &Path,
     deny: Vec<String>,
     allow: Vec<String>,
-    crates_io: Option<String>,
+    sites: LicenceSites,
     json: bool,
     paint: &Paint,
 ) -> ExitCode {
@@ -4014,8 +4164,8 @@ fn licenses(
             return ExitCode::FAILURE;
         }
     };
-    let crates = crates_io_of(crates_io);
-    let packages = match runix_security::licenses::licenses(project, &inventory.components, &crates)
+    let sites = sites.read();
+    let packages = match runix_security::licenses::licenses(project, &inventory.components, &sites)
     {
         Ok(p) => p,
         Err(e) => {
@@ -4324,25 +4474,81 @@ pub(crate) fn first_of(list: &[String], shown: usize) -> String {
     }
 }
 
-/// `runix sbom`.
-/// The crates.io the licences of crates are asked from.
-fn crates_io_of(crates_io: Option<String>) -> runix_security::licenses::CratesIo {
-    match crates_io.or_else(|| std::env::var("RUNIX_CRATES_URL").ok()) {
-        // Another registry than crates.io itself is not held to its pace.
-        Some(url) => runix_security::licenses::CratesIo {
-            url,
-            pace: std::time::Duration::ZERO,
-        },
-        None => runix_security::licenses::CratesIo::default(),
+/// Where the licences of the packages that are not installed here are asked.
+#[derive(clap::Args, Debug)]
+struct LicenceSites {
+    /// The API of crates.io (or RUNIX_CRATES_URL), for the licences of the crates Cargo
+    /// did not unpack here.
+    #[arg(long)]
+    crates_io: Option<String>,
+    /// The npm registry (or RUNIX_NPM_REGISTRY), for those of the packages that are not in
+    /// node_modules.
+    #[arg(long)]
+    npm_registry: Option<String>,
+    /// PyPI (or RUNIX_PYPI_URL), for those that are in no virtual environment.
+    #[arg(long)]
+    pypi: Option<String>,
+    /// deps.dev (or RUNIX_DEPS_DEV_URL), for the Go modules whose files are not here or are
+    /// no licence known. A private module (GOPRIVATE) is never asked.
+    #[arg(long)]
+    deps_dev: Option<String>,
+    /// The licence of a package that says none for sure, once you have read it:
+    /// PACKAGE=LICENCE, a package URL and an SPDX expression
+    /// (`pkg:pypi/packaging@24.0=Apache-2.0 OR BSD-2-Clause`; without a version, for all
+    /// of them). Can be given several times.
+    #[arg(long, value_name = "PACKAGE=LICENCE", value_parser = known_licence)]
+    known: Vec<(String, String)>,
+}
+
+fn known_licence(given: &str) -> Result<(String, String), String> {
+    let (package, licence) = given
+        .split_once('=')
+        .map(|(package, licence)| (package.trim(), licence.trim()))
+        .filter(|(package, _)| package.starts_with("pkg:"))
+        .ok_or("PACKAGE=LICENCE, as pkg:pypi/packaging@24.0=Apache-2.0")?;
+    runix_security::licenses::parse(licence)?;
+    Ok((package.to_owned(), licence.to_owned()))
+}
+
+impl LicenceSites {
+    fn given(&self) -> bool {
+        [
+            &self.crates_io,
+            &self.npm_registry,
+            &self.pypi,
+            &self.deps_dev,
+        ]
+        .iter()
+        .any(|site| site.is_some())
+            || !self.known.is_empty()
+    }
+
+    fn read(self) -> runix_security::licenses::Sites {
+        let own = runix_security::licenses::Sites::default();
+        let of = |given: Option<String>, key: &str| given.or_else(|| std::env::var(key).ok());
+        runix_security::licenses::Sites {
+            known: self.known.into_iter().collect(),
+            crates: match of(self.crates_io, "RUNIX_CRATES_URL") {
+                // Another registry than crates.io itself is not held to its pace.
+                Some(url) => runix_security::licenses::CratesIo {
+                    url,
+                    pace: std::time::Duration::ZERO,
+                },
+                None => own.crates,
+            },
+            npm: of(self.npm_registry, "RUNIX_NPM_REGISTRY").unwrap_or(own.npm),
+            pypi: of(self.pypi, "RUNIX_PYPI_URL").unwrap_or(own.pypi),
+            deps_dev: of(self.deps_dev, "RUNIX_DEPS_DEV_URL").unwrap_or(own.deps_dev),
+        }
     }
 }
 
-/// `licenses`: looked up, with this crates.io, and written in the SBOM.
+/// `runix sbom`. `licenses`: looked up, from these sites, and written in the SBOM.
 fn sbom(
     project: &Path,
     format: &str,
     output: Option<&Path>,
-    licenses: Option<Option<String>>,
+    licenses: Option<LicenceSites>,
     paint: &Paint,
 ) -> ExitCode {
     let mut inventory = match runix_security::inventory(project) {
@@ -4353,9 +4559,8 @@ fn sbom(
         }
     };
     let looked = licenses.is_some();
-    if let Some(crates_io) = licenses {
-        let crates = crates_io_of(crates_io);
-        match runix_security::licenses::licenses(project, &inventory.components, &crates) {
+    if let Some(sites) = licenses {
+        match runix_security::licenses::licenses(project, &inventory.components, &sites.read()) {
             Ok(found) => {
                 inventory.licenses = found
                     .into_iter()
@@ -5140,11 +5345,22 @@ fn main() -> ExitCode {
     if let Some(code) = runix_sandbox::launched() {
         std::process::exit(code);
     }
+    // Started by the manager of the services of Windows, as the agent or the server.
+    if let Some(code) = service::hosted() {
+        return code;
+    }
     let cli = Cli::parse();
     let paint = Paint::new();
     match cli.command {
         Command::Init { force, template } => init(force, template, &paint),
-        Command::Validate { file } => validate(&file, &paint),
+        Command::Validate { file, whole: false } => validate(&file, &paint),
+        Command::Validate { file, whole: true } => match load_with_source(&file, &paint) {
+            Ok((_, source)) => {
+                print!("{source}");
+                ExitCode::SUCCESS
+            }
+            Err(code) => code,
+        },
         Command::Lock { check, update } => lock::run(check, update, &paint),
         Command::Update {
             check,
@@ -5206,6 +5422,7 @@ fn main() -> ExitCode {
                     branch,
                     tag,
                     event,
+                    parameters,
                     approve,
                     jobs,
                     keep,
@@ -5213,9 +5430,12 @@ fn main() -> ExitCode {
                     peers,
                 },
         } => {
-            let Ok((workflow, source)) = load_with_source(&file, &paint) else {
+            let Ok((mut workflow, source)) = load_with_source(&file, &paint) else {
                 return ExitCode::FAILURE;
             };
+            if let Err(code) = give(&mut workflow, parameters.into_iter().collect(), &paint) {
+                return code;
+            }
             let peers = match peers.as_deref().map(read_peers).transpose() {
                 Ok(peers) => peers.unwrap_or_default(),
                 Err(e) => {
@@ -5318,9 +5538,12 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             let file = previous.dir.join(runix_executor::WORKFLOW_FILE);
-            let Ok((workflow, source)) = load_with_source(&file, &paint) else {
+            let Ok((mut workflow, source)) = load_with_source(&file, &paint) else {
                 return ExitCode::FAILURE;
             };
+            if let Err(code) = give(&mut workflow, previous.parameters.clone(), &paint) {
+                return code;
+            }
             let start = Start {
                 source,
                 context: Context {
@@ -5465,6 +5688,8 @@ fn main() -> ExitCode {
                     tags,
                     most,
                     isolate,
+                    container_runtime,
+                    container_apparmor,
                     system,
                     start,
                 },
@@ -5481,6 +5706,8 @@ fn main() -> ExitCode {
                 tags,
                 most,
                 isolate,
+                container_runtime,
+                container_apparmor,
                 system,
                 start,
             },
@@ -5509,6 +5736,8 @@ fn main() -> ExitCode {
                     tags,
                     most,
                     isolate,
+                    container_runtime,
+                    container_apparmor,
                     ephemeral,
                 },
         } => remote::agent_run(
@@ -5524,6 +5753,8 @@ fn main() -> ExitCode {
                 tags,
                 most,
                 isolate,
+                container_runtime,
+                container_apparmor,
                 ephemeral,
             },
             &paint,
@@ -5554,6 +5785,8 @@ fn main() -> ExitCode {
                 tags,
                 most,
                 isolate: false,
+                container_runtime: None,
+                container_apparmor: None,
                 ephemeral: false,
             },
             &paint,
@@ -5761,16 +5994,25 @@ fn main() -> ExitCode {
             &server, token, pipeline, &job, &artifact, key, &files, &paint,
         ),
         Command::Sbom {
+            licenses, sites, ..
+        } if !licenses && sites.given() => {
+            eprintln!(
+                "{} what tells the licences goes with --licenses",
+                paint.err("✗")
+            );
+            ExitCode::from(2)
+        }
+        Command::Sbom {
             project,
             format,
             output,
             licenses,
-            crates_io,
+            sites,
         } => sbom(
             &project,
             &format,
             output.as_deref(),
-            licenses.then_some(crates_io),
+            licenses.then_some(sites),
             &paint,
         ),
         Command::Vulns {
@@ -5844,9 +6086,9 @@ fn main() -> ExitCode {
             project,
             deny,
             allow,
-            crates_io,
+            sites,
             json,
-        } => licenses(&project, deny, allow, crates_io, json, &paint),
+        } => licenses(&project, deny, allow, sites, json, &paint),
         Command::Leaks {
             project,
             history,
@@ -6125,6 +6367,41 @@ fn main() -> ExitCode {
         ),
         Command::Pipeline {
             command:
+                PipelineCommand::Findings {
+                    pipeline,
+                    severity,
+                    json,
+                    server,
+                    token,
+                },
+        } => remote::findings(pipeline, severity.as_deref(), json, &server, token, &paint),
+        Command::Pipeline {
+            command:
+                PipelineCommand::Summary {
+                    pipeline,
+                    sent,
+                    server,
+                    token,
+                },
+        } => remote::summary(
+            &format!("pipeline #{pipeline}"),
+            &format!("{}/summary", runix_runner::protocol::pipeline(pipeline)),
+            sent,
+            &server,
+            token,
+            &paint,
+        ),
+        Command::Pipeline {
+            command:
+                PipelineCommand::Write {
+                    wish,
+                    from,
+                    server,
+                    token,
+                },
+        } => remote::write_workflow(wish, from.as_deref(), &server, token, &paint),
+        Command::Pipeline {
+            command:
                 PipelineCommand::Cancel {
                     pipeline,
                     job,
@@ -6253,6 +6530,7 @@ fn main() -> ExitCode {
             otlp_endpoint,
             require_sbom,
             block_vulnerabilities,
+            block_findings,
             osv,
             recheck_every,
             block_leaks,
@@ -6291,6 +6569,7 @@ fn main() -> ExitCode {
             assistant_model,
             assistant_lines,
             assistant_full_logs,
+            assistant_about,
             peers,
             git_credentials,
             log_format,
@@ -6335,6 +6614,7 @@ fn main() -> ExitCode {
                 otlp_endpoint,
                 require_sbom,
                 block_vulnerabilities,
+                block_findings,
                 osv,
                 recheck_every,
                 block_leaks,
@@ -6439,6 +6719,7 @@ fn main() -> ExitCode {
                             .filter(|k| !k.is_empty()),
                         lines: assistant_lines,
                         full_logs: assistant_full_logs,
+                        about: assistant_about.into_iter().collect(),
                     }
                 }),
                 peers,
@@ -6462,6 +6743,7 @@ fn main() -> ExitCode {
                     branch,
                     tag,
                     event,
+                    parameters,
                     approve,
                     wait,
                 },
@@ -6475,10 +6757,30 @@ fn main() -> ExitCode {
                 branch,
                 tag,
                 event,
+                parameters,
                 approve,
                 wait,
                 simulate: None,
             },
+            &paint,
+        ),
+        Command::Pipeline {
+            command:
+                PipelineCommand::Start {
+                    repository,
+                    reference,
+                    parameters,
+                    server,
+                    token,
+                    wait,
+                },
+        } => remote::start(
+            &server,
+            token,
+            repository,
+            reference,
+            parameters.into_iter().collect(),
+            wait,
             &paint,
         ),
         Command::Pipeline {
@@ -6492,6 +6794,7 @@ fn main() -> ExitCode {
                     branch,
                     tag,
                     event,
+                    parameters,
                     approve,
                     json,
                 },
@@ -6505,6 +6808,7 @@ fn main() -> ExitCode {
                 branch,
                 tag,
                 event,
+                parameters,
                 approve,
                 wait: false,
                 simulate: Some(json),

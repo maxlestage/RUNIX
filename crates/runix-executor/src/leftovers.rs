@@ -9,7 +9,7 @@
 //! a lock on it: the kernel lets it go with the process, wherever its number is counted.
 //! Only a marker whose owner is gone is acted upon, and only what it lists: what a job
 //! that ended left behind, on purpose or not, and the folders kept to be looked at
-//! (`--keep`) have none. The containers and the networks bear their owner as a label
+//! (`--keep`) have none. The containers, their volumes and the networks bear their owner as a label
 //! instead: the daemon of Docker may be shared with other machines, which see no marker
 //! of this one.
 
@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 pub struct Swept {
     /// Processes of jobs stopped.
     pub processes: usize,
-    /// Containers (of jobs, of their services) and networks removed.
+    /// Containers (of jobs, of their services), volumes and networks removed.
     pub containers: usize,
     /// Folders and files removed.
     pub folders: usize,
@@ -136,6 +136,7 @@ mod here {
     use std::process::Stdio;
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
 
     use serde::{Deserialize, Serialize};
 
@@ -559,7 +560,7 @@ mod here {
             {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(10));
         }
         stopped.len()
     }
@@ -584,7 +585,7 @@ mod here {
         0
     }
 
-    /// The containers and the networks of Docker whose owner is gone, as far as `me` can
+    /// The containers, the volumes and the networks of Docker whose owner is gone, as far as `me` can
     /// tell or as its marker showed (`gone`). Removed; how many. Nothing when Docker is
     /// not there.
     fn containers(me: &Owner, gone: &[Owner]) -> usize {
@@ -592,13 +593,18 @@ mod here {
             return 0;
         }
         let filter = format!("label={LABEL}");
-        let format = format!("{{{{.ID}}}} {{{{.Label \"{LABEL}\"}}}}");
         let mut removed = 0;
-        // The networks last: one is removed once nothing is in it.
-        for (list, remove) in [
-            (&["ps", "--all", "--no-trunc"][..], &["rm", "-f", "-v"][..]),
-            (&["network", "ls", "--no-trunc"], &["network", "rm"]),
+        // The networks and the volumes last: removed once nothing uses them.
+        for (list, id, remove) in [
+            (
+                &["ps", "--all", "--no-trunc"][..],
+                "ID",
+                &["rm", "-f", "-v"][..],
+            ),
+            (&["network", "ls", "--no-trunc"], "ID", &["network", "rm"]),
+            (&["volume", "ls"], "Name", &["volume", "rm"]),
         ] {
+            let format = format!("{{{{.{id}}}}} {{{{.Label \"{LABEL}\"}}}}");
             let Ok(listed) = crate::docker::docker()
                 .args(list)
                 .args(["--filter", &filter, "--format", &format])
@@ -611,18 +617,36 @@ mod here {
                 let Some((id, owner)) = line.split_once(' ') else {
                     continue;
                 };
-                if Owner::read(owner).is_some_and(|o| o.gone(me) || gone.contains(&o))
-                    && crate::docker::docker()
-                        .args(remove)
-                        .arg(id)
-                        .output()
-                        .is_ok_and(|out| out.status.success())
-                {
+                if !Owner::read(owner).is_some_and(|o| o.gone(me) || gone.contains(&o)) {
+                    continue;
+                }
+                let Ok(out) = crate::docker::docker().args(remove).arg(id).output() else {
+                    continue;
+                };
+                if out.status.success() {
                     removed += 1;
+                } else if String::from_utf8_lossy(&out.stderr).contains("already in progress") {
+                    // Another agent that starts removes it: it counts it, but nothing
+                    // runs here before it is gone.
+                    let deadline = Instant::now() + LEAVING;
+                    while there(id) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
                 }
             }
         }
         removed
+    }
+
+    /// The time left to another agent to remove a container.
+    const LEAVING: Duration = Duration::from_secs(10);
+
+    /// Whether Docker still has this container.
+    fn there(id: &str) -> bool {
+        crate::docker::docker()
+            .args(["ps", "--all", "--quiet", "--filter", &format!("id={id}")])
+            .output()
+            .is_ok_and(|out| out.status.success() && !out.stdout.is_empty())
     }
 
     /// Removes the thing of this name in `temp`, if it is `user`'s; whether it did. A

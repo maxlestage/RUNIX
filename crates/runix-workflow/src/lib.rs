@@ -20,7 +20,10 @@
 
 pub mod condition;
 pub mod cron;
+mod filled;
+pub mod include;
 pub mod model;
+pub mod parameters;
 mod plan;
 mod size;
 mod templates;
@@ -36,8 +39,8 @@ pub use condition::Context;
 pub use model::{Execution, Job, Step};
 pub use model::{Priority, RetryReason};
 pub use plan::{
-    Action, CacheRule, FEDERATED_WORKFLOW, Folders, Plan, PlannedJob, PlannedService, RetryPolicy,
-    Skip, When, normalize_arch, plan,
+    Action, CacheRule, FEDERATED_WORKFLOW, Folders, Mount, Plan, PlannedJob, PlannedService,
+    RetryPolicy, Skip, When, normalize_arch, plan,
 };
 pub use trigger::{GitEvent, starts};
 
@@ -58,6 +61,8 @@ pub struct Workflow {
     /// It ends once its jobs that must pass are done: those allowed to fail that still
     /// run are cancelled.
     pub fast_finish: bool,
+    /// What whoever starts it may give, and their values ([`parameters::give`]).
+    pub parameters: IndexMap<String, parameters::Parameter>,
     pub jobs: IndexMap<String, Job>,
 }
 
@@ -91,10 +96,10 @@ impl Error {
     }
 }
 
-/// Reads and checks a workflow.
+/// Reads and checks a workflow: its text, or that and those of the files it includes
+/// ([`include::bundle`]).
 pub fn parse(source: &str) -> Result<Workflow, Error> {
-    let document: model::Document =
-        serde_saphyr::from_str(source).map_err(|e| Error::Syntax(e.to_string()))?;
+    let document = include::document(source)?;
     let mut problems = Vec::new();
 
     let version = match &document.version {
@@ -111,6 +116,7 @@ pub fn parse(source: &str) -> Result<Workflow, Error> {
     };
     let top_fast_finish = document.fast_finish;
     let top_env = document.env;
+    let mut written = document.parameters;
     let (name, trigger, concurrency, priority, fast_finish, env, mut jobs) = match (
         document.pipeline,
         document.jobs,
@@ -120,25 +126,36 @@ pub fn parse(source: &str) -> Result<Workflow, Error> {
                 "jobs are declared twice: under `pipeline:` and at the top of the file".into(),
             ]));
         }
-        (Some(pipeline), None) => (
-            pipeline.name.or(document.name),
-            pipeline.trigger,
-            pipeline.concurrency,
-            pipeline.priority.unwrap_or_default(),
-            pipeline.fast_finish.or(top_fast_finish).unwrap_or(false),
-            if pipeline.env.is_empty() {
-                top_env
-            } else {
-                if !top_env.is_empty() {
+        (Some(mut pipeline), None) => {
+            if !pipeline.parameters.is_empty() {
+                if !written.is_empty() {
                     problems.push(
+                        "parameters are declared twice: under `pipeline:` and at the top of the file"
+                            .into(),
+                    );
+                }
+                written = std::mem::take(&mut pipeline.parameters);
+            }
+            (
+                pipeline.name.or(document.name),
+                pipeline.trigger,
+                pipeline.concurrency,
+                pipeline.priority.unwrap_or_default(),
+                pipeline.fast_finish.or(top_fast_finish).unwrap_or(false),
+                if pipeline.env.is_empty() {
+                    top_env
+                } else {
+                    if !top_env.is_empty() {
+                        problems.push(
                             "variables are declared twice: under `pipeline:` and at the top of the file"
                                 .into(),
                         );
-                }
-                pipeline.env
-            },
-            pipeline.jobs,
-        ),
+                    }
+                    pipeline.env
+                },
+                pipeline.jobs,
+            )
+        }
         (None, Some(jobs)) => (
             document.name,
             None,
@@ -159,16 +176,34 @@ pub fn parse(source: &str) -> Result<Workflow, Error> {
         ),
     };
     let mut copied = size::Copied::default();
-    templates::extend(&mut jobs, &document.templates, &mut copied, &mut problems)?;
+    // The variables of the defaults go under those of the workflow.
+    let mut defaults = document.defaults;
+    let usual = (defaults.as_mut()).map_or_else(IndexMap::new, |d| std::mem::take(&mut d.env));
+    templates::extend(
+        &mut jobs,
+        &document.templates,
+        defaults.as_deref(),
+        &mut copied,
+        &mut problems,
+    )?;
     // The variables of the workflow go to every job, under those it declares itself.
+    let workflow = env;
+    let mut both = usual;
+    both.extend(workflow.clone());
     for job in jobs.values_mut() {
-        if !copied.fits(&env) {
+        let env = if job.defaults == Some(false) {
+            &workflow
+        } else {
+            &both
+        };
+        if !copied.fits(env) {
             return Err(Error::Invalid(vec![size::too_long()]));
         }
         let own = std::mem::take(&mut job.env);
         job.env = env.clone();
         job.env.extend(own);
     }
+    let parameters = parameters::read(written, trigger.as_ref(), &mut problems);
     let workflow = Workflow {
         version,
         project: document.project,
@@ -177,6 +212,7 @@ pub fn parse(source: &str) -> Result<Workflow, Error> {
         concurrency,
         priority,
         fast_finish,
+        parameters,
         jobs,
     };
     check(&workflow, &mut problems);
@@ -190,8 +226,56 @@ pub fn parse(source: &str) -> Result<Workflow, Error> {
     }
 }
 
+/// What is wrong with the volumes of a container.
+fn volumes(named: &IndexMap<String, model::Volume>) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut taken: Vec<(&str, &str)> = Vec::new();
+    for (name, volume) in named {
+        let of = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+        if name.is_empty() || name.len() > 32 || !name.chars().all(of) {
+            problems.push(format!(
+                "volume `{name}`: its name has lowercase letters, digits and `-`, 32 at most (a folder of the machine cannot be given)"
+            ));
+        }
+        let path = volume.path();
+        let part = |p: &str| {
+            !matches!(p, "" | "." | "..")
+                && (p.chars()).all(|c| c.is_ascii_alphanumeric() || "._-+@".contains(c))
+        };
+        let parts: Vec<&str> = path
+            .strip_prefix('/')
+            .unwrap_or_default()
+            .split('/')
+            .collect();
+        if !parts.iter().all(|p| part(p)) {
+            problems.push(format!(
+                "volume `{name}`: `{path}` is not a path from the root of the container (`/srv/data`: letters, digits, `.`, `_`, `-`, `+` and `@`)"
+            ));
+            continue;
+        }
+        if ["proc", "sys", "dev", "workspace"].contains(&parts[0]) {
+            problems.push(format!(
+                "volume `{name}`: `/{}` is not the place of a volume",
+                parts[0]
+            ));
+        }
+        if let Some((other, _)) = taken.iter().find(|(_, p)| *p == path) {
+            problems.push(format!(
+                "volume `{name}`: `{path}` is already that of `{other}`"
+            ));
+        }
+        taken.push((name, path));
+    }
+    problems
+}
+
 /// Every `${{ matrix.NAME }}` of a text.
 pub(crate) fn matrix_references(text: &str) -> Vec<String> {
+    references(text, "matrix.")
+}
+
+/// Every NAME of the `${{ PREFIX.NAME }}` of a text.
+pub(crate) fn references(text: &str, prefix: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut rest = text;
     while let Some(start) = rest.find("${{") {
@@ -200,7 +284,7 @@ pub(crate) fn matrix_references(text: &str) -> Vec<String> {
             break;
         };
         let inner = after[..end].trim();
-        if let Some(name) = inner.strip_prefix("matrix.") {
+        if let Some(name) = inner.strip_prefix(prefix) {
             found.push(name.trim().to_owned());
         }
         rest = &after[end + 2..];
@@ -208,7 +292,7 @@ pub(crate) fn matrix_references(text: &str) -> Vec<String> {
     found
 }
 
-/// The texts of a job where `${{ matrix.* }}` may appear.
+/// The texts of a job where `${{ matrix.* }}` and `${{ parameters.* }}` may appear.
 pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
     let mut texts = Vec::new();
     match &job.runner {
@@ -263,6 +347,7 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
                 texts.extend(t.artifact.as_deref());
             }
             Step::Coverage(c) => texts.push(&c.coverage),
+            Step::Sarif(s) => texts.push(&s.sarif),
             Step::Federate(f) => {
                 texts.push(&f.federate.peer);
                 texts.extend(f.federate.workflow.as_deref());
@@ -285,7 +370,7 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
 
 /// How each step that is not an action is written: what to say of one that has a key too
 /// many, or lacks one.
-const WRITTEN: [(&str, &str); 6] = [
+const WRITTEN: [(&str, &str); 7] = [
     (
         "run",
         "`run: COMMAND`, with `name`, `with` and `when` when needed",
@@ -299,6 +384,7 @@ const WRITTEN: [(&str, &str); 6] = [
         "`tests: REPORT`, with `artifact: NAME` when needed",
     ),
     ("coverage", "`coverage: REPORT`"),
+    ("sarif", "`sarif: REPORT`, with `fail_on` when needed"),
     (
         "plugin",
         "`plugin: NAME@VERSION`, with `name` and `with` when needed",
@@ -308,6 +394,9 @@ const WRITTEN: [(&str, &str); 6] = [
         "`federate: { peer: NAME }`, with `workflow`, `branch`, `event` and `artifacts` when needed",
     ),
 ];
+
+/// How serious the finding of an analysis can be.
+const SEVERITIES: [&str; 4] = ["critical", "high", "medium", "low"];
 
 /// The built-in actions a step can name.
 pub const ACTIONS: [&str; 1] = ["checkout"];
@@ -354,6 +443,19 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
         }
         if c.limit == 0 {
             problems.push("concurrency: the limit must be at least 1".to_owned());
+        }
+        for name in references(&c.group, "") {
+            match name.strip_prefix(parameters::PREFIX) {
+                Some(name) if workflow.parameters.contains_key(name) => {}
+                Some(name) => problems.push(format!(
+                    "concurrency: {}",
+                    parameters::unknown(name, &workflow.parameters)
+                )),
+                None if name == "branch" => {}
+                None => problems.push(format!(
+                    "concurrency: `${{{{ {name} }}}}`: a group may hold `${{{{ branch }}}}` and `${{{{ parameters.NAME }}}}`"
+                )),
+            }
         }
     }
     let mut made: usize = 0;
@@ -499,6 +601,9 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
             if image.is_empty() || image.starts_with('-') || bare.contains(char::is_whitespace) {
                 say(format!("container: `{image}` is not an image name"));
             }
+            for problem in container.volumes().into_iter().flat_map(volumes) {
+                say(format!("container: {problem}"));
+            }
             let os = match (&job.runner, &job.machine) {
                 (Some(model::Runner::Label(label)), _) => Some(label.as_str()),
                 (Some(model::Runner::Spec(spec)), _) => Some(spec.os.as_str()),
@@ -569,6 +674,7 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
         }
         for (name, service) in &job.services {
             let mut say = |m: String| say(format!("service `{name}`: {m}"));
+            volumes(&service.volumes).into_iter().for_each(&mut say);
             if name.is_empty()
                 || name.len() > 32
                 || !name.starts_with(|c: char| c.is_ascii_lowercase())
@@ -698,6 +804,25 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                         c.coverage
                     ));
                 }
+                Step::Sarif(s)
+                    if s.sarif.trim().is_empty()
+                        || s.sarif.starts_with('/')
+                        || s.sarif.split('/').any(|p| p == "..") =>
+                {
+                    say(format!(
+                        "step {n}: `sarif` is a path inside the working directory, not `{}`",
+                        s.sarif
+                    ));
+                }
+                Step::Sarif(s)
+                    if (s.fail_on.as_deref()).is_some_and(|l| !SEVERITIES.contains(&l)) =>
+                {
+                    say(format!(
+                        "step {n}: `fail_on` is one of {}, not `{}`",
+                        SEVERITIES.join(", "),
+                        s.fail_on.as_deref().unwrap_or_default()
+                    ));
+                }
                 // A plugin of a matrix is checked once filled in, when it runs.
                 Step::Plugin(p) if !p.plugin.contains("${{") => {
                     if let Err(e) = runix_plugin::Reference::parse(&p.plugin) {
@@ -777,10 +902,20 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                 ));
             }
         }
-        if let Some(condition) = &job.condition
-            && let Err(e) = condition::parse(condition)
-        {
-            say(format!("if: {e}"));
+        if let Some(condition) = &job.condition {
+            match condition::parse(condition) {
+                Ok(read) => {
+                    for name in read.parameters() {
+                        if !workflow.parameters.contains_key(name) {
+                            say(format!(
+                                "if: {}",
+                                parameters::unknown(name, &workflow.parameters)
+                            ));
+                        }
+                    }
+                }
+                Err(e) => say(format!("if: {e}")),
+            }
         }
         // The names a step may use: the axes, and the values of the included combinations.
         let mut axes: HashSet<&String> = HashSet::new();
@@ -856,6 +991,8 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                 }
             }
         }
+        parameters::check(job, &workflow.parameters, &mut say);
+        filled::check(job, &mut say);
         for text in job_texts(job) {
             for name in matrix_references(text) {
                 if job.matrix.is_none() {
@@ -1087,6 +1224,82 @@ mod services {
         assert_eq!(db.timeout, crate::plan::SERVICE_TIMEOUT);
         assert_eq!(services[1].timeout, 120);
         assert!(services[1].ready.is_none());
+    }
+
+    #[test]
+    fn a_host_may_be_named_with_its_port() {
+        use crate::model::Hosts;
+        for good in [
+            "github.com",
+            "github.com:443",
+            "*.crates.io:443",
+            "10.0.0.7:5432",
+            "2001:db8::7",
+            "[2001:db8::7]:5432",
+        ] {
+            assert_eq!(Hosts::valid(good), Ok(()), "{good}");
+        }
+        for (bad, why) in [
+            ("github.com:", "a port is"),
+            ("github.com:0", "a port is"),
+            ("github.com:+80", "a port is"),
+            ("github.com:65536", "a port is"),
+            ("github.com:https", "a port is"),
+            ("https://github.com", "is not a host"),
+            (":443", "is not a host"),
+            ("a:b:443", "is not a host"),
+            ("2001:db8::zz:443", "is not a host"),
+            ("[github.com]:443", "is not a host"),
+            ("*.10.0.0.7:22", "no hosts under it"),
+            ("*.2001:db8::7", "is not a host"),
+        ] {
+            let said = Hosts::valid(bad).unwrap_err();
+            assert!(said.contains(why), "{bad}: {said}");
+        }
+    }
+
+    #[test]
+    fn a_job_and_its_services_share_volumes() {
+        let of = |volumes: &str| {
+            crate::parse(&format!(
+                "jobs:\n  a:\n    runner: linux\n    container: {{ image: alpine, volumes: {volumes} }}\n    services: {{ web: {{ image: nginx, volumes: {{ site: {{ path: /srv/site, read_only: true }} }} }} }}\n    steps: [checkout]\n"
+            ))
+        };
+        let planned = crate::plan(
+            &of("{ site: /out, more: /var/lib/more }").unwrap(),
+            &crate::Context::default(),
+        );
+        let job = &planned.jobs[0];
+        let mount = |name: &str, path: &str, read_only| crate::plan::Mount {
+            name: name.into(),
+            path: path.into(),
+            read_only,
+        };
+        assert_eq!(
+            job.volumes,
+            [
+                mount("site", "/out", false),
+                mount("more", "/var/lib/more", false)
+            ]
+        );
+        assert_eq!(job.services[0].volumes, [mount("site", "/srv/site", true)]);
+        for (volumes, why) in [
+            ("{ /etc: /etc }", "a folder of the machine cannot be given"),
+            ("{ Site: /a }", "its name has lowercase letters"),
+            ("{ a: / }", "is not a path from the root"),
+            ("{ a: b }", "is not a path from the root"),
+            ("{ a: /b/../c }", "is not a path from the root"),
+            ("{ a: '/b,readonly' }", "is not a path from the root"),
+            ("{ a: '/b:ro' }", "is not a path from the root"),
+            ("{ a: /b/ }", "is not a path from the root"),
+            ("{ a: /proc/x }", "`/proc` is not the place of a volume"),
+            ("{ a: /workspace }", "`/workspace` is not the place"),
+            ("{ a: /x, b: /x }", "`/x` is already that of `a`"),
+            ("{ a: { at: /x } }", "container: takes an image"),
+        ] {
+            let e = of(volumes).unwrap_err().to_string();
+            assert!(e.contains(why), "{volumes}: {e}");
+        }
     }
 
     #[test]

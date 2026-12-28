@@ -121,6 +121,7 @@ impl Lab {
                 tag: None,
                 event: None,
                 approve: Vec::new(),
+                parameters: Default::default(),
             })
             .unwrap();
         r.body_mut().read_json::<Submitted>().unwrap().pipeline

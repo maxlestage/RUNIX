@@ -115,6 +115,7 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
     let (action, object) = match (method.as_str(), route) {
         ("POST", protocol::REGISTER) => ("agent.register".to_owned(), None),
         ("POST", protocol::PIPELINES) => ("pipeline.create".to_owned(), None),
+        ("POST", protocol::START | "/start") => ("pipeline.start".to_owned(), None),
         ("POST", protocol::SIMULATE) => ("pipeline.simulate".to_owned(), None),
         ("POST", "/api/v1/pipelines/{pipeline}/jobs/{job}/debug") => (
             "job.debug".to_owned(),
@@ -243,6 +244,15 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
         ),
         ("POST", "/registry/pypi/legacy/") => ("package.publish".to_owned(), None),
         ("POST", "/registry/rubygems/api/v1/gems") => ("package.publish".to_owned(), None),
+        ("PUT", "/registry/nuget/package/") => ("package.publish".to_owned(), None),
+        ("DELETE" | "POST", "/registry/nuget/package/{id}/{version}") => (
+            if method == "DELETE" {
+                "package.unlist".to_owned()
+            } else {
+                "package.relist".to_owned()
+            },
+            values.get(1).map(|v| format!("nuget {} {v}", values[0])),
+        ),
         ("PUT", "/registry/maven/{*path}") => {
             let rest = path.strip_prefix("/registry/maven/").unwrap_or("");
             match runix_registry::maven::kind(rest) {

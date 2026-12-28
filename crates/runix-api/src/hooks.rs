@@ -22,6 +22,7 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
@@ -37,6 +38,7 @@ use runix_workflow::{Context, GitEvent};
 use serde::Deserialize;
 use sha2::Sha256;
 
+use crate::includes::{Reader, Whole};
 use crate::{Origin, Shared, refuse};
 
 /// Where a repository keeps its workflow.
@@ -77,7 +79,7 @@ struct Repository {
     default_branch: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Commit {
     #[serde(default)]
     id: String,
@@ -143,6 +145,8 @@ pub(crate) async fn git(State(server): State<Shared>, headers: HeaderMap, body: 
         "gitlab"
     } else if headers.contains_key("x-event-key") {
         "bitbucket"
+    } else if headers.contains_key("x-runix-event") {
+        "system"
     } else if headers.contains_key("x-gitea-event") {
         "gitea"
     } else {
@@ -153,6 +157,109 @@ pub(crate) async fn git(State(server): State<Shared>, headers: HeaderMap, body: 
         m.webhook(forge, response.status().as_u16());
     }
     response
+}
+
+/// What a forge delivers, known by what it says of it: sent again (it had no answer in
+/// time, or someone asked it to), it starts nothing a second time. A pipeline keeps the
+/// delivery it comes from, written with it.
+struct Delivery {
+    forge: &'static str,
+    id: String,
+    /// It may have been received before.
+    again: bool,
+}
+
+impl Delivery {
+    /// The names they are kept under. No token has such a name.
+    const FORGES: [&str; 3] = ["(github)", "(gitlab)", "(bitbucket)"];
+    /// Another system, that asks for a pipeline.
+    const SYSTEM: &str = "(system)";
+
+    fn of(headers: &HeaderMap, body: &[u8]) -> Option<Delivery> {
+        let get = |name: &str| {
+            let value = headers.get(name)?.to_str().ok()?;
+            (1..=255).contains(&value.len()).then(|| value.to_owned())
+        };
+        let (forge, id, again) = if headers.contains_key("x-gitlab-event") {
+            let id = get("webhook-id").or_else(|| get("idempotency-key"))?;
+            (Self::FORGES[1], id, true)
+        } else if headers.contains_key("x-event-key") {
+            // It does not say that the name of a delivery stays: it counts how often it
+            // sends one, the same each time.
+            let again = get("x-attempt-number").is_some_and(|n| n != "1");
+            (
+                Self::FORGES[2],
+                runix_artifacts::sha256_of_bytes(body),
+                again,
+            )
+        } else if headers.contains_key("x-runix-event") {
+            (Self::SYSTEM, get("x-runix-delivery")?, true)
+        } else {
+            let id = get("x-github-delivery").or_else(|| get("x-gitea-delivery"))?;
+            (Self::FORGES[0], id, true)
+        };
+        Some(Delivery { forge, id, again })
+    }
+
+    /// A push, or a pull request, nothing told of.
+    fn missed(place: &str, hash: &str) -> Delivery {
+        Delivery {
+            forge: "(missed)",
+            id: format!("{place} {hash}"),
+            again: true,
+        }
+    }
+
+    /// What names, in a pipeline, that delivery and the branch or the tag it tells of.
+    fn name(&self, reference: &str) -> crate::idempotency::Name {
+        (self.forge.to_owned(), format!("{} {reference}", self.id))
+    }
+}
+
+/// The pipeline this delivery started for that branch or tag, when it was received before;
+/// or, for a push or a pull request (`it`: its place and its commit), the one the server
+/// started when it saw that nothing had told of it ([`crate::missed`]).
+async fn received(
+    server: &Shared,
+    delivery: Option<&Delivery>,
+    reference: &str,
+    it: Option<(&str, &str)>,
+) -> Option<Response> {
+    let names: Vec<crate::idempotency::Name> = (delivery.filter(|d| d.again))
+        .map(|d| d.name(reference))
+        .into_iter()
+        .chain(it.map(|(place, hash)| Delivery::missed(place, hash).name(reference)))
+        .collect();
+    let (id, jobs) = (server.inner.lock().await.pipelines.iter().rev())
+        .find(|p| {
+            p.asked
+                .as_deref()
+                .is_some_and(|asked| names.contains(asked))
+        })
+        .map(|p| (p.id, p.jobs.len()))?;
+    tracing::info!("a delivery for {reference} received again: pipeline {id} is that of it");
+    let mut response = answer(
+        StatusCode::OK,
+        serde_json::json!({ "pipeline": id, "jobs": jobs, "received": "before" }),
+    );
+    response.headers_mut().insert(
+        crate::idempotency::REPLAYED,
+        axum::http::HeaderValue::from_static("true"),
+    );
+    Some(response)
+}
+
+/// A delivery, and its turn: sent again while it is still answered, it waits for it.
+async fn turn(
+    server: &Shared,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> (Option<Delivery>, Option<crate::idempotency::Held>) {
+    let Some(delivery) = Delivery::of(headers, body) else {
+        return (None, None);
+    };
+    let held = crate::idempotency::turn(server, &delivery.name("")).await;
+    (Some(delivery), held)
 }
 
 async fn deliver(server: &Shared, headers: HeaderMap, body: Bytes) -> Response {
@@ -169,9 +276,12 @@ async fn deliver(server: &Shared, headers: HeaderMap, body: Bytes) -> Response {
         if !same(secret, token) {
             return refuse(StatusCode::UNAUTHORIZED, "invalid token").into_response();
         }
+        let (delivery, _held) = turn(&server, &headers, &body).await;
+        let delivery = delivery.as_ref();
         return match event.to_str().unwrap_or("") {
-            "Push Hook" | "Tag Push Hook" => gitlab_push(&server, &body).await,
-            "Merge Request Hook" => gitlab_merge_request(&server, &body).await,
+            "Push Hook" | "Tag Push Hook" => gitlab_push(&server, &body, delivery).await,
+            "Merge Request Hook" => gitlab_merge_request(&server, &body, delivery).await,
+            "Release Hook" => gitlab_release(&server, &body, delivery).await,
             other => answer(
                 StatusCode::OK,
                 serde_json::json!({ "ignored": format!("`{other}` events are not handled yet") }),
@@ -183,16 +293,18 @@ async fn deliver(server: &Shared, headers: HeaderMap, body: Bytes) -> Response {
         if !signed(secret, &body, signature) {
             return refuse(StatusCode::UNAUTHORIZED, "invalid signature").into_response();
         }
+        let (delivery, _held) = turn(&server, &headers, &body).await;
+        let delivery = delivery.as_ref();
         return match event.to_str().unwrap_or("") {
             "diagnostics:ping" => answer(StatusCode::OK, serde_json::json!({ "pong": true })),
-            "repo:push" => bitbucket_push(&server, &body).await,
+            "repo:push" => bitbucket_push(&server, &body, delivery).await,
             "pullrequest:created"
             | "pullrequest:updated"
             | "pullrequest:fulfilled"
             | "pullrequest:rejected" => {
                 let closed = !event.as_bytes().ends_with(b"created")
                     && !event.as_bytes().ends_with(b"updated");
-                bitbucket_pull_request(&server, &body, closed).await
+                bitbucket_pull_request(&server, &body, closed, delivery).await
             }
             other => answer(
                 StatusCode::OK,
@@ -207,14 +319,19 @@ async fn deliver(server: &Shared, headers: HeaderMap, body: Bytes) -> Response {
         return refuse(StatusCode::UNAUTHORIZED, "invalid signature").into_response();
     }
     let event = headers
-        .get("x-github-event")
+        .get("x-runix-event")
+        .or_else(|| headers.get("x-github-event"))
         .or_else(|| headers.get("x-gitea-event"))
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
+    let (delivery, _held) = turn(&server, &headers, &body).await;
+    let delivery = delivery.as_ref();
     match event {
         "ping" => answer(StatusCode::OK, serde_json::json!({ "pong": true })),
-        "push" => push(&server, &body).await,
-        "pull_request" => pull_request(&server, &body).await,
+        "push" => push(&server, &body, delivery).await,
+        "pull_request" => pull_request(&server, &body, delivery).await,
+        "release" => release(&server, &body, delivery).await,
+        "start" if headers.contains_key("x-runix-event") => system(&server, &body, delivery).await,
         other => answer(
             StatusCode::OK,
             serde_json::json!({ "ignored": format!("`{other}` events are not handled yet") }),
@@ -252,7 +369,7 @@ fn message_of(commits: &[Commit], after: &str) -> Option<String> {
         .map(|c| c.message.clone())
 }
 
-async fn push(server: &Shared, body: &[u8]) -> Response {
+async fn push(server: &Shared, body: &[u8], delivery: Option<&Delivery>) -> Response {
     let push: Push = match serde_json::from_slice(body) {
         Ok(p) => p,
         Err(e) => {
@@ -272,6 +389,7 @@ async fn push(server: &Shared, body: &[u8]) -> Response {
         .or_else(|| message_of(&push.commits, &push.after));
     pushed(
         server,
+        delivery,
         Pushed {
             reference: push.reference,
             before: push.before,
@@ -294,17 +412,147 @@ fn zeros(sha: &str) -> bool {
     sha.is_empty() || sha.bytes().all(|b| b == b'0')
 }
 
-async fn pushed(server: &Shared, push: Pushed) -> Response {
-    if push.deleted {
-        return answer(
-            StatusCode::OK,
-            serde_json::json!({ "ignored": "the branch or tag was deleted" }),
-        );
+/// A push the webhook told; where its branch or its tag is now is kept with it.
+async fn pushed(server: &Shared, delivery: Option<&Delivery>, push: Pushed) -> Response {
+    let (repository, reference) = (push.clone_url.clone(), push.reference.clone());
+    let hash = (!push.deleted).then(|| push.after.clone());
+    let about = crate::missed::About {
+        status_url: (push.status_url.as_ref()).map(|url| url.replace(&push.after, "{sha}")),
+        default_branch: push.default_branch.clone(),
+    };
+    let response = begin(server, delivery, push).await;
+    // One that has to be sent again is not told yet.
+    if !repository.is_empty() && !response.status().is_server_error() {
+        crate::missed::told(server, &repository, &reference, hash.as_deref(), &about).await;
     }
-    // `[skip ci]` and its kin in the message of the commit pushed: no pipeline, and why.
+    response
+}
+
+/// A push nothing told of: taken as its webhook would have been, unless a pipeline of the
+/// webhook is there (the server was killed before it noted it).
+pub(crate) async fn missed(
+    server: &Shared,
+    repository: &str,
+    about: &crate::missed::About,
+    moved: &crate::missed::Moved,
+) {
+    let (branch, tag) = (
+        moved.reference.strip_prefix("refs/heads/"),
+        moved.reference.strip_prefix("refs/tags/"),
+    );
+    let there = (server.inner.lock().await.pipelines.iter()).any(|p| {
+        (p.asked.as_ref()).is_some_and(|a| Delivery::FORGES.contains(&a.0.as_str()))
+            && p.source.repository == repository
+            && moved.at.is(&p.source.revision)
+            && p.branch.as_deref() == branch
+            && p.tag.as_deref() == tag
+    });
+    if there {
+        return;
+    }
+    let hash = &moved.at.hash;
+    let credential = credential_for(server, repository);
+    let source = (repository.to_owned(), hash.clone());
+    // A new branch has nothing before it: what it changes is what the default one has not.
+    let new = (moved.before.is_none() && branch.is_some())
+        .then_some(about.default_branch.as_ref())
+        .flatten();
+    let base = match (new, &server.db) {
+        (Some(name), Some(db)) => (db.heads(repository).await.ok())
+            .and_then(|mut heads| heads.remove(&format!("refs/heads/{name}"))),
+        _ => None,
+    };
+    // What the forge would have said: the files, and what `[skip ci]` is looked for in.
+    let (message, modified) = tokio::task::spawn_blocking(move || {
+        let (repository, hash, credential) = (&source.0, &source.1, credential.as_ref());
+        let paths = base
+            .and_then(|base| changed_between(repository, &base, hash, credential).ok())
+            .unwrap_or_default();
+        (message_at(repository, hash, credential).ok(), paths)
+    })
+    .await
+    .unwrap_or_default();
+    let response = begin(
+        server,
+        Some(&Delivery::missed(repository, hash)),
+        Pushed {
+            reference: moved.reference.clone(),
+            before: moved.before.clone().unwrap_or_default(),
+            after: hash.clone(),
+            deleted: false,
+            rewritten: false,
+            clone_url: repository.to_owned(),
+            commits: vec![Commit {
+                modified,
+                ..Commit::default()
+            }],
+            complete: false,
+            diff: moved.before.is_some(),
+            status_url: (about.status_url.as_ref()).map(|url| url.replace("{sha}", hash)),
+            message,
+            default_branch: about.default_branch.clone(),
+        },
+    )
+    .await;
+    let (pipeline, said) = crate::cron::made(response).await;
+    tracing::info!(
+        "{} of {repository} was pushed while no server ran: {}",
+        moved.reference,
+        match (&pipeline, &said) {
+            (Some(id), _) => format!("pipeline {id}"),
+            (None, why) => format!("no pipeline: {}", why.as_deref().unwrap_or_default()),
+        }
+    );
+    crate::cron::record(
+        server,
+        "missed push",
+        repository,
+        &moved.reference,
+        pipeline,
+    )
+    .await;
+}
+
+/// The message of a commit of a repository.
+fn message_at(
+    repository: &str,
+    hash: &str,
+    credential: Option<&GitCredential>,
+) -> Result<String, String> {
+    scratch(|dir| {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        run_git(dir, &["init", "--quiet"])?;
+        let args = ["fetch", "--quiet", "--depth", "1", "--", repository, hash];
+        fetch(dir, &args, credential)?;
+        run_git(dir, &["log", "-1", "--format=%B", "FETCH_HEAD"])
+    })
+}
+
+/// The pipeline a push starts, or why it starts none.
+async fn begin(server: &Shared, delivery: Option<&Delivery>, push: Pushed) -> Response {
+    let queued = (push.reference.strip_prefix("refs/heads/"))
+        .and_then(runix_workflow::trigger::queued_for)
+        .map(str::to_owned);
+    if push.deleted {
+        // A merge queue makes and removes its own at each turn.
+        return match push.reference.strip_prefix("refs/heads/") {
+            Some(branch) if queued.is_none() => ended(server, delivery, &push, branch).await,
+            _ => answer(
+                StatusCode::OK,
+                serde_json::json!({ "ignored": if queued.is_some() {
+                    "the branch of a merge queue was deleted"
+                } else {
+                    "the tag was deleted"
+                } }),
+            ),
+        };
+    }
+    // `[skip ci]` and its kin in the message of the commit pushed: no pipeline, and why. A
+    // merge queue would wait for its check in vain.
     if let Some(why) = push
         .message
         .as_deref()
+        .filter(|_| queued.is_none())
         .and_then(runix_workflow::trigger::skipped_by)
     {
         tracing::info!(
@@ -321,10 +569,27 @@ async fn pushed(server: &Shared, push: Pushed) -> Response {
             }),
         );
     }
+    let pushed = Some((push.clone_url.as_str(), push.after.as_str()));
+    if let Some(response) = received(server, delivery, &push.reference, pushed).await {
+        return response;
+    }
     // What changed is known for an ordinary push to a branch; for a new branch, a forced
     // push or a tag, it is not, and every job runs.
     let mut changed: Option<Vec<String>> = None;
-    let (event, context) = if let Some(branch) = push.reference.strip_prefix("refs/heads/") {
+    let branch = push.reference.strip_prefix("refs/heads/");
+    let (event, context) = if let (Some(branch), Some(target)) = (branch, &queued) {
+        (
+            GitEvent::MergeGroup {
+                branch: branch.to_owned(),
+                target: target.clone(),
+            },
+            Context {
+                branch: Some(branch.to_owned()),
+                tag: None,
+                event: Some("merge_group".into()),
+            },
+        )
+    } else if let Some(branch) = branch {
         let mut paths: Vec<String> = Vec::new();
         for commit in &push.commits {
             for path in commit
@@ -365,6 +630,7 @@ async fn pushed(server: &Shared, push: Pushed) -> Response {
             GitEvent::Push {
                 branch: branch.to_owned(),
                 paths,
+                created: zeros(&push.before),
             },
             Context {
                 branch: Some(branch.to_owned()),
@@ -390,9 +656,9 @@ async fn pushed(server: &Shared, push: Pushed) -> Response {
         );
     };
     let origin = Origin {
-        asked: None,
+        asked: delivery.map(|d| Arc::new(d.name(&push.reference))),
         status_url: push.status_url,
-        fallback: push.default_branch,
+        fallback: queued.or(push.default_branch),
         ..Origin::default()
     };
     let source = Source {
@@ -411,6 +677,27 @@ async fn pushed(server: &Shared, push: Pushed) -> Response {
     .await
 }
 
+/// The pipeline the end of a branch starts (`branch_deleted:`): the branch is no more, so
+/// the workflow, and the commit it runs at, are those of the default branch.
+async fn ended(
+    server: &Shared,
+    delivery: Option<&Delivery>,
+    push: &Pushed,
+    branch: &str,
+) -> Response {
+    if let Some(response) = received(server, delivery, &push.reference, None).await {
+        return response;
+    }
+    let origin = Origin {
+        asked: delivery.map(|d| Arc::new(d.name(&push.reference))),
+        ..Origin::default()
+    };
+    let event = GitEvent::BranchDeleted {
+        branch: branch.to_owned(),
+    };
+    crate::starts::at(server, &push.clone_url, None, event, origin).await
+}
+
 /// A pull request, as GitHub, Gitea and Forgejo send it.
 #[derive(Deserialize)]
 struct PullRequestEvent {
@@ -421,7 +708,7 @@ struct PullRequestEvent {
 }
 
 #[derive(Deserialize)]
-struct PullRequest {
+pub(crate) struct PullRequest {
     number: u64,
     head: Side,
     base: Side,
@@ -449,7 +736,7 @@ struct SideRepository {
 /// A pull request opened or updated: its pipeline runs at its head commit, from the
 /// repository it comes from. From a fork, no secret is given to its jobs, and under
 /// `--isolate-forks` they run only in a container.
-async fn pull_request(server: &Shared, body: &[u8]) -> Response {
+async fn pull_request(server: &Shared, body: &[u8], delivery: Option<&Delivery>) -> Response {
     let event: PullRequestEvent = match serde_json::from_slice(body) {
         Ok(e) => e,
         Err(e) => {
@@ -468,53 +755,63 @@ async fn pull_request(server: &Shared, body: &[u8]) -> Response {
         other => Proposal::Ignored(format!("pull request {other}")),
     };
     let pr = event.pull_request;
-    let Some(head) = pr.head.repo else {
+    if pr.head.repo.is_none() {
         return answer(
             StatusCode::OK,
             serde_json::json!({ "ignored": "the repository of the pull request is gone" }),
         );
+    }
+    let (repository, api, status) = match &event.repository {
+        Some(r) => (
+            r.clone_url.as_str(),
+            r.url.as_deref().filter(|u| u.contains("/api/")),
+            crate::forge::status_url(r.statuses_url.as_deref(), r.url.as_deref(), "{sha}"),
+        ),
+        None => ("", None, None),
     };
-    let fork = pr
-        .base
-        .repo
-        .as_ref()
-        .is_none_or(|base| base.full_name != head.full_name);
-    let status_url = event.repository.as_ref().and_then(|r| {
-        crate::forge::status_url(r.statuses_url.as_deref(), r.url.as_deref(), &pr.head.sha)
-    });
-    let comments_url = pr.comments_url.clone().or_else(|| {
-        event
-            .repository
-            .as_ref()
-            .and_then(|r| r.url.as_deref())
-            .filter(|u| u.contains("/api/"))
-            .map(|u| format!("{}/issues/{}/comments", u.trim_end_matches('/'), pr.number))
-    });
-    proposed(
-        server,
+    let mut pr = pr.proposed(repository, api, status.as_deref());
+    pr.action = action;
+    proposed(server, delivery, pr).await
+}
+
+impl PullRequest {
+    /// As every forge tells one: to `repository`, whose API is at `api` and which takes the
+    /// status of a commit at `status`. It comes from nowhere when its repository is gone.
+    pub(crate) fn proposed(
+        self,
+        repository: &str,
+        api: Option<&str>,
+        status: Option<&str>,
+    ) -> Proposed {
+        let (head, base) = (self.head.repo, self.base.repo);
+        let fork = match (&head, &base) {
+            (Some(head), Some(base)) => base.full_name != head.full_name,
+            _ => true,
+        };
+        let clone_url = head.map(|h| h.clone_url).unwrap_or_default();
         Proposed {
-            action,
-            number: pr.number,
-            head_reference: pr.head.reference,
-            head_sha: pr.head.sha,
-            target_url: pr
-                .base
-                .repo
+            action: Proposal::Changed,
+            number: self.number,
+            status_url: status.map(|url| url.replace("{sha}", &self.head.sha)),
+            comments_url: self.comments_url.or_else(|| {
+                let api = api?.trim_end_matches('/');
+                Some(format!("{api}/issues/{}/comments", self.number))
+            }),
+            head_reference: self.head.reference,
+            head_sha: self.head.sha,
+            target_url: base
                 .map(|r| r.clone_url)
-                .or_else(|| event.repository.as_ref().map(|r| r.clone_url.clone()))
-                .unwrap_or_else(|| head.clone_url.clone()),
-            clone_url: head.clone_url,
-            target: pr.base.reference,
+                .or_else(|| Some(repository.to_owned()).filter(|r| !r.is_empty()))
+                .unwrap_or_else(|| clone_url.clone()),
+            clone_url,
+            target: self.base.reference,
             fork,
-            status_url,
-            comments_url,
-        },
-    )
-    .await
+        }
+    }
 }
 
 /// What happened to a pull (or merge) request.
-enum Proposal {
+pub(crate) enum Proposal {
     /// Opened, reopened, or new commits: its pipeline runs.
     Changed,
     /// Closed, merged or not: its preview environments go.
@@ -523,37 +820,102 @@ enum Proposal {
 }
 
 /// A pull request, or a merge request, whichever forge told it.
-struct Proposed {
+pub(crate) struct Proposed {
     action: Proposal,
-    number: u64,
+    pub(crate) number: u64,
     head_reference: String,
-    head_sha: String,
+    pub(crate) head_sha: String,
     /// The repository it comes from.
-    clone_url: String,
+    pub(crate) clone_url: String,
     /// The repository it targets (the same, unless it comes from a fork).
     target_url: String,
     /// The branch it targets.
     target: String,
-    fork: bool,
+    pub(crate) fork: bool,
     status_url: Option<String>,
-    comments_url: Option<String>,
+    pub(crate) comments_url: Option<String>,
 }
 
-async fn proposed(server: &Shared, pr: Proposed) -> Response {
+/// The previews of a closed pull request go: the teardowns started.
+pub(crate) async fn close(server: &Shared, number: u64, repository: &str) -> Vec<u64> {
+    let mut inner = server.inner.lock().await;
+    let teardowns = crate::deploys::close(&mut inner, number, repository);
+    server.persist(&mut inner).await;
+    teardowns
+}
+
+/// A pull request the webhook told; where it is now is kept.
+async fn proposed(server: &Shared, delivery: Option<&Delivery>, pr: Proposed) -> Response {
+    let open = match pr.action {
+        Proposal::Ignored(_) => return propose(server, delivery, pr).await,
+        Proposal::Changed => true,
+        Proposal::Closed => false,
+    };
+    let about = crate::missed::About {
+        status_url: (pr.status_url.as_ref()).map(|url| url.replace(&pr.head_sha, "{sha}")),
+        default_branch: None,
+    };
+    let (repository, number) = (pr.target_url.clone(), pr.number);
+    let (source, hash) = (pr.clone_url.clone(), pr.head_sha.clone());
+    let response = propose(server, delivery, pr).await;
+    // One that has to be sent again is not told yet.
+    if !repository.is_empty() && !response.status().is_server_error() {
+        let at = open.then_some((source.as_str(), hash.as_str()));
+        crate::proposals::told(server, &repository, &about, number, at).await;
+    }
+    response
+}
+
+/// A pull request nothing told of: taken as its webhook would have been, unless a pipeline
+/// of the webhook is there (the server was killed before it noted it).
+pub(crate) async fn missed_proposal(server: &Shared, pr: Proposed) {
+    let there = (server.inner.lock().await.pipelines.iter()).any(|p| {
+        (p.asked.as_ref()).is_some_and(|a| Delivery::FORGES.contains(&a.0.as_str()))
+            && p.pull_request == Some(pr.number)
+            && p.source.repository == pr.clone_url
+            && p.source.revision.starts_with(&pr.head_sha)
+    });
+    if there {
+        return;
+    }
+    let (name, repository) = (format!("pull request {}", pr.number), pr.target_url.clone());
+    let delivery = Delivery::missed(&pr.place(), &pr.head_sha);
+    let (pipeline, said) = crate::cron::made(propose(server, Some(&delivery), pr).await).await;
+    tracing::info!(
+        "{name} of {repository} changed while no server ran: {}",
+        match (&pipeline, &said) {
+            (Some(id), _) => format!("pipeline {id}"),
+            (None, why) => format!("no pipeline: {}", why.as_deref().unwrap_or_default()),
+        }
+    );
+    crate::cron::record(server, "missed pull request", &repository, &name, pipeline).await;
+}
+
+impl Proposed {
+    /// What names it among those of every repository.
+    fn place(&self) -> String {
+        format!("{} {}", self.target_url, self.number)
+    }
+}
+
+async fn propose(server: &Shared, delivery: Option<&Delivery>, pr: Proposed) -> Response {
     match pr.action {
         Proposal::Ignored(why) => {
             return answer(StatusCode::OK, serde_json::json!({ "ignored": why }));
         }
         Proposal::Closed => {
-            let mut inner = server.inner.lock().await;
-            let teardowns = crate::deploys::close(&mut inner, pr.number, &pr.clone_url);
-            server.persist(&mut inner).await;
+            let teardowns = close(server, pr.number, &pr.clone_url).await;
             return answer(
                 StatusCode::OK,
                 serde_json::json!({ "closed": pr.number, "teardowns": teardowns }),
             );
         }
         Proposal::Changed => {}
+    }
+    let place = pr.place();
+    let it = Some((place.as_str(), pr.head_sha.as_str()));
+    if let Some(response) = received(server, delivery, &pr.head_reference, it).await {
+        return response;
     }
     // What it changes since it left the branch it targets; unknown when Git cannot
     // tell, and then every path and every package counts as touched.
@@ -601,7 +963,7 @@ async fn proposed(server: &Shared, pr: Proposed) -> Response {
     };
     let paths = changes.as_ref().map(crate::changes::Changes::paths);
     let origin = Origin {
-        asked: None,
+        asked: delivery.map(|d| Arc::new(d.name(&pr.head_reference))),
         pull_request: Some(pr.number),
         fallback: Some(pr.target.clone()),
         fork: pr.fork,
@@ -619,6 +981,8 @@ async fn proposed(server: &Shared, pr: Proposed) -> Response {
         changes,
         // Read at the commit, by `start`.
         proven: None,
+        parameters: Default::default(),
+        upstream: None,
     };
     let context = Context {
         branch: Some(pr.head_reference.clone()),
@@ -710,6 +1074,15 @@ struct BitbucketReference {
     target: BitbucketTarget,
 }
 
+impl BitbucketReference {
+    fn whole(&self) -> String {
+        match self.kind.as_str() {
+            "tag" => format!("refs/tags/{}", self.name),
+            _ => format!("refs/heads/{}", self.name),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct BitbucketTarget {
     hash: String,
@@ -719,7 +1092,7 @@ struct BitbucketTarget {
 
 /// A push, as Bitbucket tells it: one change per branch or tag, each started on its
 /// own; what changed is read with Git.
-async fn bitbucket_push(server: &Shared, body: &[u8]) -> Response {
+async fn bitbucket_push(server: &Shared, body: &[u8], delivery: Option<&Delivery>) -> Response {
     let event: BitbucketPushEvent = match serde_json::from_slice(body) {
         Ok(e) => e,
         Err(e) => {
@@ -729,15 +1102,16 @@ async fn bitbucket_push(server: &Shared, body: &[u8]) -> Response {
     };
     let mut answers = Vec::new();
     let mut created = false;
+    let mut failed = None;
     for change in event.push.changes {
         let pushed_one = match change.new {
             None => Pushed {
-                reference: String::new(),
+                reference: (change.old.as_ref()).map_or(String::new(), BitbucketReference::whole),
                 before: String::new(),
                 after: String::new(),
                 deleted: true,
                 rewritten: false,
-                clone_url: String::new(),
+                clone_url: event.repository.clone_url(),
                 commits: Vec::new(),
                 complete: false,
                 diff: false,
@@ -746,10 +1120,7 @@ async fn bitbucket_push(server: &Shared, body: &[u8]) -> Response {
                 default_branch: None,
             },
             Some(new) => Pushed {
-                reference: match new.kind.as_str() {
-                    "tag" => format!("refs/tags/{}", new.name),
-                    _ => format!("refs/heads/{}", new.name),
-                },
+                reference: new.whole(),
                 before: change.old.map(|o| o.target.hash).unwrap_or_default(),
                 status_url: event
                     .repository
@@ -766,30 +1137,27 @@ async fn bitbucket_push(server: &Shared, body: &[u8]) -> Response {
                 diff: true,
             },
         };
-        let response = pushed(server, pushed_one).await;
+        let response = pushed(server, delivery, pushed_one).await;
         created |= response.status() == StatusCode::CREATED;
+        // It is sent again then: what this one started is not started twice.
+        if response.status().is_server_error() {
+            failed = Some(response.status());
+        }
         let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
             .await
             .unwrap_or_default();
         answers.push(serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null));
     }
+    let code = failed.unwrap_or(if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    });
     // One change (the usual push): its answer as it is.
     if answers.len() == 1 {
-        let code = if created {
-            StatusCode::CREATED
-        } else {
-            StatusCode::OK
-        };
         return answer(code, answers.remove(0));
     }
-    answer(
-        if created {
-            StatusCode::CREATED
-        } else {
-            StatusCode::OK
-        },
-        serde_json::json!({ "changes": answers }),
-    )
+    answer(code, serde_json::json!({ "changes": answers }))
 }
 
 #[derive(Deserialize)]
@@ -800,7 +1168,7 @@ struct BitbucketPullRequestEvent {
 }
 
 #[derive(Deserialize)]
-struct BitbucketPullRequest {
+pub(crate) struct BitbucketPullRequest {
     id: u64,
     source: BitbucketSide,
     destination: BitbucketSide,
@@ -823,7 +1191,12 @@ struct BitbucketBranch {
 
 /// A pull request, as Bitbucket tells it (its commit abbreviated): created or updated,
 /// its pipeline runs; merged (`fulfilled`) or declined (`rejected`), its previews go.
-async fn bitbucket_pull_request(server: &Shared, body: &[u8], closed: bool) -> Response {
+async fn bitbucket_pull_request(
+    server: &Shared,
+    body: &[u8],
+    closed: bool,
+    delivery: Option<&Delivery>,
+) -> Response {
     let event: BitbucketPullRequestEvent = match serde_json::from_slice(body) {
         Ok(e) => e,
         Err(e) => {
@@ -835,38 +1208,44 @@ async fn bitbucket_pull_request(server: &Shared, body: &[u8], closed: bool) -> R
         }
     };
     let pr = event.pullrequest;
-    let (Some(head), Some(sha)) = (pr.source.repository, pr.source.commit) else {
+    if pr.source.repository.is_none() || pr.source.commit.is_none() {
         return answer(
             StatusCode::OK,
             serde_json::json!({ "ignored": "the repository of the pull request is gone" }),
         );
-    };
-    let fork = pr
-        .destination
-        .repository
-        .as_ref()
-        .is_none_or(|base| base.full_name != head.full_name);
-    let api = event.repository.api();
-    proposed(
-        server,
+    }
+    let mut pr = pr.proposed(&event.repository.clone_url(), event.repository.api());
+    if closed {
+        pr.action = Proposal::Closed;
+    }
+    proposed(server, delivery, pr).await
+}
+
+impl BitbucketPullRequest {
+    /// As every forge tells one: to `repository`, whose API is at `api`. It comes from
+    /// nowhere when its repository is gone.
+    pub(crate) fn proposed(self, repository: &str, api: Option<&str>) -> Proposed {
+        let (head, base) = (self.source.repository, self.destination.repository);
+        let sha = self.source.commit.map(|c| c.hash).unwrap_or_default();
+        let fork = match (&head, &base) {
+            (Some(head), Some(base)) => base.full_name != head.full_name,
+            _ => true,
+        };
         Proposed {
-            action: if closed {
-                Proposal::Closed
-            } else {
-                Proposal::Changed
-            },
-            number: pr.id,
-            status_url: api.map(|api| format!("{api}/commit/{}/statuses/build", sha.hash)),
-            comments_url: api.map(|api| format!("{api}/pullrequests/{}/comments", pr.id)),
-            head_reference: pr.source.branch.name,
-            head_sha: sha.hash,
-            clone_url: head.clone_url(),
-            target_url: event.repository.clone_url(),
-            target: pr.destination.branch.name,
+            action: Proposal::Changed,
+            number: self.id,
+            status_url: api.map(|api| format!("{api}/commit/{sha}/statuses/build")),
+            comments_url: api.map(|api| format!("{api}/pullrequests/{}/comments", self.id)),
+            head_reference: self.source.branch.name,
+            clone_url: (head.filter(|_| !sha.is_empty()))
+                .map(|h| h.clone_url())
+                .unwrap_or_default(),
+            head_sha: sha,
+            target_url: repository.to_owned(),
+            target: self.destination.branch.name,
             fork,
-        },
-    )
-    .await
+        }
+    }
 }
 
 /// A project of GitLab, as its webhooks describe it.
@@ -909,7 +1288,7 @@ struct GitLabPush {
 
 /// A push or a tag, as GitLab tells it: a deleted branch or tag comes with a commit
 /// of zeros; it says up to 20 of its commits.
-async fn gitlab_push(server: &Shared, body: &[u8]) -> Response {
+async fn gitlab_push(server: &Shared, body: &[u8], delivery: Option<&Delivery>) -> Response {
     let push: GitLabPush = match serde_json::from_slice(body) {
         Ok(p) => p,
         Err(e) => {
@@ -925,6 +1304,7 @@ async fn gitlab_push(server: &Shared, body: &[u8]) -> Response {
     let message = message_of(&push.commits, &push.after);
     pushed(
         server,
+        delivery,
         Pushed {
             deleted: zeros(&push.after),
             rewritten: false,
@@ -939,6 +1319,178 @@ async fn gitlab_push(server: &Shared, body: &[u8]) -> Response {
             status_url,
             message,
         },
+    )
+    .await
+}
+
+/// Another system asks for a pipeline, with the secret of the webhooks.
+async fn system(server: &Shared, body: &[u8], delivery: Option<&Delivery>) -> Response {
+    let asked: runix_runner::protocol::Start = match serde_json::from_slice(body) {
+        Ok(asked) => asked,
+        Err(e) => {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                format!("not a pipeline to start ({{ repository, ref, parameters }}): {e}"),
+            )
+            .into_response();
+        }
+    };
+    if let Some(response) = received(server, delivery, "", None).await {
+        return response;
+    }
+    let name = delivery.map(|d| Arc::new(d.name("")));
+    crate::starts::of(server, asked, GitEvent::Webhook, name).await
+}
+
+/// A release of the forge, as GitHub, Gitea and Forgejo tell it.
+#[derive(Deserialize)]
+struct ReleaseEvent {
+    action: String,
+    release: ForgeRelease,
+    repository: Repository,
+}
+
+#[derive(Deserialize)]
+struct ForgeRelease {
+    tag_name: String,
+}
+
+/// A release published at the forge: the pipeline runs at the commit of its tag. A draft,
+/// or a release changed or removed, starts nothing.
+async fn release(server: &Shared, body: &[u8], delivery: Option<&Delivery>) -> Response {
+    let event: ReleaseEvent = match serde_json::from_slice(body) {
+        Ok(e) => e,
+        Err(e) => {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                format!("not a release payload: {e}"),
+            )
+            .into_response();
+        }
+    };
+    if event.action != "published" {
+        return answer(
+            StatusCode::OK,
+            serde_json::json!({ "ignored": format!("release {}", event.action) }),
+        );
+    }
+    let repository = event.repository;
+    let status = crate::forge::status_url(
+        repository.statuses_url.as_deref(),
+        repository.url.as_deref(),
+        "{sha}",
+    );
+    released(
+        server,
+        delivery,
+        Released {
+            clone_url: repository.clone_url,
+            tag: event.release.tag_name,
+            commit: None,
+            status,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct GitLabReleaseEvent {
+    #[serde(default)]
+    action: String,
+    tag: String,
+    commit: GitLabCommit,
+    project: GitLabProject,
+}
+
+async fn gitlab_release(server: &Shared, body: &[u8], delivery: Option<&Delivery>) -> Response {
+    let event: GitLabReleaseEvent = match serde_json::from_slice(body) {
+        Ok(e) => e,
+        Err(e) => {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                format!("not a release payload: {e}"),
+            )
+            .into_response();
+        }
+    };
+    if event.action != "create" {
+        return answer(
+            StatusCode::OK,
+            serde_json::json!({ "ignored": format!("release {}", event.action) }),
+        );
+    }
+    let status = (event.project.api()).map(|api| format!("{api}/statuses/{{sha}}"));
+    released(
+        server,
+        delivery,
+        Released {
+            clone_url: event.project.git_http_url,
+            tag: event.tag,
+            commit: Some(event.commit.id),
+            status,
+        },
+    )
+    .await
+}
+
+/// A release, as every forge tells one.
+struct Released {
+    clone_url: String,
+    tag: String,
+    /// The commit of its tag, when the forge says it; asked of the repository otherwise.
+    commit: Option<String>,
+    /// Where the status of a commit goes (`{sha}`).
+    status: Option<String>,
+}
+
+async fn released(server: &Shared, delivery: Option<&Delivery>, release: Released) -> Response {
+    let reference = format!("refs/tags/{}", release.tag);
+    if let Some(response) = received(server, delivery, &reference, None).await {
+        return response;
+    }
+    let commit = match release.commit {
+        Some(commit) => commit,
+        None => {
+            let credential = credential_for(server, &release.clone_url);
+            let (repository, asked) = (release.clone_url.clone(), reference.clone());
+            let found = tokio::task::spawn_blocking(move || {
+                commit_of(&repository, &asked, credential.as_ref())
+            })
+            .await;
+            match found {
+                Ok(Ok(commit)) => commit,
+                Ok(Err(why)) => {
+                    return refuse(StatusCode::UNPROCESSABLE_ENTITY, why).into_response();
+                }
+                Err(e) => {
+                    return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+                        .into_response();
+                }
+            }
+        }
+    };
+    let origin = Origin {
+        asked: delivery.map(|d| Arc::new(d.name(&reference))),
+        status_url: release.status.map(|url| url.replace("{sha}", &commit)),
+        ..Origin::default()
+    };
+    start(
+        server,
+        Source {
+            repository: release.clone_url,
+            revision: commit,
+        },
+        reference,
+        GitEvent::Release {
+            tag: release.tag.clone(),
+        },
+        Context {
+            branch: None,
+            tag: Some(release.tag),
+            event: Some("release".into()),
+        },
+        None,
+        origin,
     )
     .await
 }
@@ -978,7 +1530,11 @@ struct GitLabSource {
 
 /// A merge request, as GitLab tells it: opened, reopened, or updated with new commits,
 /// its pipeline runs; closed or merged, its previews go; anything else is ignored.
-async fn gitlab_merge_request(server: &Shared, body: &[u8]) -> Response {
+async fn gitlab_merge_request(
+    server: &Shared,
+    body: &[u8],
+    delivery: Option<&Delivery>,
+) -> Response {
     let event: GitLabMergeRequestEvent = match serde_json::from_slice(body) {
         Ok(e) => e,
         Err(e) => {
@@ -997,24 +1553,71 @@ async fn gitlab_merge_request(server: &Shared, body: &[u8]) -> Response {
         other => Proposal::Ignored(format!("merge request {other}")),
     };
     let api = event.project.api();
-    proposed(
-        server,
+    let status = api.as_ref().map(|api| format!("{api}/statuses/{{sha}}"));
+    let it = GitLabProposal {
+        iid: mr.iid,
+        source_branch: mr.source_branch,
+        target_branch: mr.target_branch,
+        source_project_id: Some(mr.source_project_id),
+        target_project_id: mr.target_project_id,
+        sha: Some(mr.last_commit.id),
+    };
+    let mut pr = it.proposed(
+        &event.project.git_http_url,
+        mr.source.git_http_url,
+        api.as_deref().unwrap_or_default(),
+        status.as_deref(),
+    );
+    pr.comments_url = pr.comments_url.filter(|_| api.is_some());
+    pr.action = action;
+    proposed(server, delivery, pr).await
+}
+
+/// A merge request, as the API of GitLab lists it.
+#[derive(Deserialize)]
+pub(crate) struct GitLabProposal {
+    iid: u64,
+    source_branch: String,
+    target_branch: String,
+    /// Absent when the fork it came from was deleted.
+    pub(crate) source_project_id: Option<u64>,
+    target_project_id: u64,
+    /// Its commit; absent when its branch is gone.
+    sha: Option<String>,
+}
+
+impl GitLabProposal {
+    pub(crate) fn fork(&self) -> bool {
+        self.source_project_id != Some(self.target_project_id)
+    }
+
+    /// As every forge tells one: from `source` to `repository`, whose API is at `api`.
+    pub(crate) fn proposed(
+        self,
+        repository: &str,
+        source: String,
+        api: &str,
+        status: Option<&str>,
+    ) -> Proposed {
+        let fork = self.fork();
+        let sha = self.sha.unwrap_or_default();
         Proposed {
-            action,
-            number: mr.iid,
-            status_url: api
-                .as_ref()
-                .map(|api| format!("{api}/statuses/{}", mr.last_commit.id)),
-            comments_url: api.map(|api| format!("{api}/merge_requests/{}/notes", mr.iid)),
-            head_reference: mr.source_branch,
-            head_sha: mr.last_commit.id,
-            clone_url: mr.source.git_http_url,
-            target_url: event.project.git_http_url.clone(),
-            target: mr.target_branch,
-            fork: mr.source_project_id != mr.target_project_id,
-        },
-    )
-    .await
+            action: Proposal::Changed,
+            number: self.iid,
+            status_url: status.map(|url| url.replace("{sha}", &sha)),
+            comments_url: Some(format!("{api}/merge_requests/{}/notes", self.iid)),
+            head_reference: self.source_branch,
+            clone_url: if sha.is_empty() {
+                String::new()
+            } else {
+                source
+            },
+            head_sha: sha,
+            target_url: repository.to_owned(),
+            target: self.target_branch,
+            fork,
+        }
+    }
 }
 
 /// Reads the workflow at the commit and, when its trigger accepts the event, creates
@@ -1024,7 +1627,7 @@ pub(crate) async fn start(
     mut source: Source,
     reference: String,
     event: GitEvent,
-    context: Context,
+    mut context: Context,
     changed: Option<Vec<String>>,
     mut origin: Origin,
 ) -> Response {
@@ -1033,8 +1636,11 @@ pub(crate) async fn start(
         let source = source.clone();
         let reference = reference.clone();
         let credential = credential_for(server, &source.repository);
-        tokio::task::spawn_blocking(move || workflow_at(&source, &reference, credential.as_ref()))
-            .await
+        let reader = Reader::new(server, origin.fork);
+        tokio::task::spawn_blocking(move || {
+            workflow_at(&source, &reference, credential.as_ref(), &reader)
+        })
+        .await
     };
     let (text, graph, commit) = match fetched {
         Ok(Ok(found)) => found,
@@ -1056,16 +1662,22 @@ pub(crate) async fn start(
             .map(|u| u.replace(&format!("/{}/", source.revision), &format!("/{commit}/")));
         source.revision = commit;
     }
-    let workflow = match runix_workflow::parse(&text) {
-        Ok(w) => w,
-        Err(e) => {
-            return refuse(StatusCode::UNPROCESSABLE_ENTITY, e.problems().join("\n"))
-                .into_response();
+    let read = text.and_then(|text| {
+        let workflow = runix_workflow::parse(&text).map_err(|e| e.problems())?;
+        Ok((text, workflow))
+    });
+    let (text, mut workflow) = match read {
+        Ok(read) => read,
+        Err(problems) => {
+            return refuse(StatusCode::UNPROCESSABLE_ENTITY, problems.join("\n")).into_response();
         }
     };
     // What it schedules (`cron:`), from the workflow a push or a schedule brings to the
     // branch: kept, or forgotten.
-    if let GitEvent::Push { branch, .. } | GitEvent::Cron { branch } = &event {
+    if let GitEvent::Push { branch, .. }
+    | GitEvent::Cron { branch }
+    | GitEvent::Pipeline { branch } = &event
+    {
         crate::cron::remember(
             server,
             &source.repository,
@@ -1077,6 +1689,26 @@ pub(crate) async fn start(
     }
     if let Err(reason) = runix_workflow::starts(workflow.trigger.as_ref(), &event) {
         return answer(StatusCode::OK, serde_json::json!({ "skipped": reason }));
+    }
+    if let Err(problems) = runix_workflow::parameters::give(&mut workflow, &origin.parameters) {
+        return refuse(StatusCode::UNPROCESSABLE_ENTITY, problems.join("\n")).into_response();
+    }
+    if let GitEvent::Push { .. } = &event {
+        let name = runix_workflow::trigger::name_for(workflow.trigger.as_ref(), &event);
+        context.event = Some(name.into());
+    }
+    let deleted = match &event {
+        GitEvent::BranchDeleted { branch } => Some(("RUNIX_DELETED_BRANCH", branch.clone())),
+        _ => None,
+    };
+    let upstream = (origin.upstream.iter()).flat_map(|u| u.variables());
+    for (name, value) in upstream.chain(deleted) {
+        for job in workflow.jobs.values_mut() {
+            job.env.insert(
+                name.into(),
+                runix_workflow::model::Scalar::Text(value.clone()),
+            );
+        }
     }
     // Monorepo: only the jobs whose packages the change touches (conservatively).
     let affected = match &graph {
@@ -1130,7 +1762,7 @@ pub(crate) async fn start(
 }
 
 /// What a commit holds: its workflow, its packages, and its whole hash.
-type Found = (String, Result<runix_monorepo::Graph, String>, String);
+pub(crate) type Found = (Whole, Result<runix_monorepo::Graph, String>, String);
 
 /// A temporary repository for `work`, removed after it.
 pub(crate) fn scratch<T>(work: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
@@ -1145,12 +1777,13 @@ pub(crate) fn scratch<T>(work: impl FnOnce(&Path) -> Result<T, String>) -> Resul
 
 /// The workflow file of the repository at the commit: fetched into a temporary
 /// repository, read, then removed.
-fn workflow_at(
+pub(crate) fn workflow_at(
     source: &Source,
     reference: &str,
     credential: Option<&GitCredential>,
+    reader: &Reader,
 ) -> Result<Found, String> {
-    scratch(|dir| read_at(dir, source, reference, credential))
+    scratch(|dir| read_at(dir, source, reference, credential, reader))
 }
 
 /// What opens a private repository, when the server was given it.
@@ -1164,21 +1797,36 @@ pub(crate) fn head_of(
     branch: &str,
     credential: Option<&GitCredential>,
 ) -> Result<String, String> {
-    if repository.starts_with('-') || branch.starts_with('-') {
-        return Err("invalid repository or branch".into());
+    commit_of(repository, &format!("refs/heads/{branch}"), credential)
+}
+
+/// The commit `refs/heads/BRANCH` or `refs/tags/TAG` is at, that an annotated tag points
+/// to, asked of the repository itself.
+fn commit_of(
+    repository: &str,
+    reference: &str,
+    credential: Option<&GitCredential>,
+) -> Result<String, String> {
+    if repository.starts_with('-') {
+        return Err("invalid repository".into());
     }
-    let reference = format!("refs/heads/{branch}");
+    let pointed = format!("{reference}^{{}}");
     let said = fetch(
         &std::env::temp_dir(),
-        &["ls-remote", "--", repository, &reference],
+        &["ls-remote", "--", repository, reference, &pointed],
         credential,
     )?;
-    said.lines()
-        .find_map(|line| {
+    let at = |wanted: &str| {
+        said.lines().find_map(|line| {
             let (commit, name) = line.split_once('\t')?;
-            (name == reference && hash(commit)).then(|| commit.to_owned())
+            (name == wanted && hash(commit)).then(|| commit.to_owned())
         })
-        .ok_or_else(|| format!("no branch {branch} in {repository}"))
+    };
+    at(&pointed).or_else(|| at(reference)).ok_or_else(|| {
+        let name = (reference.strip_prefix("refs/heads/")).map(|b| format!("branch {b}"));
+        let name = name.unwrap_or_else(|| reference.replacen("refs/tags/", "tag ", 1));
+        format!("no {name} in {repository}")
+    })
 }
 
 pub(crate) fn hash(text: &str) -> bool {
@@ -1291,11 +1939,33 @@ fn asked(
     runix_executor::run_read(git, until, MOST)
 }
 
+/// The source fetched into a new repository of `dir`, by its commit, its branch or its tag;
+/// its commit.
+pub(crate) fn fetched(
+    dir: &Path,
+    source: &Source,
+    credential: Option<&GitCredential>,
+) -> Result<String, String> {
+    let (url, revision) = (source.repository.as_str(), source.revision.as_str());
+    if url.starts_with('-') || revision.starts_with('-') {
+        return Err("invalid repository or revision".into());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    run_git(dir, &["init", "--quiet"])?;
+    let fetching = ["fetch", "--quiet", "--depth", "1", "--", url, revision];
+    // Someone waits for the answer.
+    fetch_within(dir, &fetching, credential, Duration::from_secs(60))?;
+    Ok(run_git(dir, &["rev-parse", "FETCH_HEAD^{commit}"])?
+        .trim()
+        .to_owned())
+}
+
 fn read_at(
     dir: &Path,
     source: &Source,
     reference: &str,
     credential: Option<&GitCredential>,
+    reader: &Reader,
 ) -> Result<Found, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     run_git(dir, &["init", "--quiet"])?;
@@ -1332,6 +2002,11 @@ fn read_at(
         .to_owned();
     let commit = commit.as_str();
     let workflow = run_git(dir, &["show", &format!("{commit}:{WORKFLOW}")])?;
+    let at = Source {
+        repository: url.to_owned(),
+        revision: commit.to_owned(),
+    };
+    let workflow = reader.whole(dir, &workflow, &at);
     // The files of the commit, for the packages of the monorepo and their dependencies.
     let graph = run_git(dir, &["checkout", "--quiet", "--detach", commit])
         .and_then(|_| runix_monorepo::detect(dir));

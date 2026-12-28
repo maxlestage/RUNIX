@@ -132,6 +132,7 @@ fn a_digest_sums_up_and_a_slow_job_is_said() {
                 tag: None,
                 event: None,
                 approve: Vec::new(),
+                parameters: Default::default(),
             })
             .unwrap()
             .body_mut()

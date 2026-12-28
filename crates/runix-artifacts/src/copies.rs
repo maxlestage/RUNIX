@@ -22,12 +22,12 @@ use std::io::{self, Read, Write};
 use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest as _, Sha256, Sha512};
 
-use crate::bucket::{Bucket, Content, Listed, Usage, failed, silent};
+use crate::bucket::{Bucket, Content, Listed, Usage, failed, silent, unasked};
 
 /// What a file must be, whoever gives it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,6 +179,10 @@ struct Place {
 struct Waiting {
     /// Why it did not answer the last time it was asked something, if it did not.
     down: Option<String>,
+    /// When it last did not answer, while it is down.
+    since: Option<Instant>,
+    /// A request looks whether it answers again.
+    trying: bool,
     /// Why it did not take files it was sent and is still to be sent, by key.
     refused: BTreeMap<String, String>,
     /// The last key of its list it was sent: the next ones come first, so that those it
@@ -220,6 +224,9 @@ struct Shared {
     uneven: AtomicBool,
     /// The files no copy of which is sound, by key.
     lost: Mutex<BTreeMap<String, Lost>>,
+    /// The files being put in place or removed, by key: see [`Copies::turn`].
+    turns: Mutex<HashSet<String>>,
+    turned: Condvar,
     /// The copies read and checked, and those put back, by place.
     checked: Mutex<BTreeMap<String, u64>>,
     repaired: Mutex<BTreeMap<String, u64>>,
@@ -238,12 +245,28 @@ const TICK: Duration = Duration::from_millis(100);
 /// The waits before a place that did not answer, or did not take a file, is tried again.
 const FIRST: Duration = Duration::from_secs(1);
 const LONGEST: Duration = Duration::from_secs(30);
+/// How long a place that did not answer is left alone: what is asked of it meanwhile is
+/// told so at once.
+const REST: Duration = Duration::from_secs(1);
 /// The waits before a file is asked again of a place that answers but did not give it: a
 /// place under load gives it then, one whose disk damaged it never does.
 const AGAIN: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(4)];
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The file of a key is this one's to put in place or to remove, until it is dropped.
+pub(crate) struct Turn<'a> {
+    of: &'a Shared,
+    key: String,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        lock(&self.of.turns).remove(&self.key);
+        self.of.turned.notify_all();
+    }
 }
 
 impl std::fmt::Debug for Copies {
@@ -442,7 +465,7 @@ impl Copies {
     pub fn check(&self) -> Vec<io::Result<()>> {
         std::thread::scope(|scope| {
             let asked: Vec<_> = (0..self.len())
-                .map(|at| scope.spawn(move || self.ask(at, Bucket::check)))
+                .map(|at| scope.spawn(move || self.ask_now(at, Bucket::check)))
                 .collect();
             asked
                 .into_iter()
@@ -483,9 +506,41 @@ impl Copies {
 
     /// Asks a place something, and remembers whether it answered.
     ///
+    /// One that did not answer is not waited for by everyone, each as long as the first:
+    /// one request at a time looks whether it is back, and the others are told that it is
+    /// not.
+    fn ask<T>(&self, at: usize, what: impl FnOnce(&Bucket) -> io::Result<T>) -> io::Result<T> {
+        let place = &self.0.places[at];
+        let looks = {
+            let mut state = lock(&place.state);
+            match &state.down {
+                None => false,
+                Some(why) if state.trying || state.since.is_some_and(|s| s.elapsed() < REST) => {
+                    return Err(unasked(why));
+                }
+                Some(_) => {
+                    state.trying = true;
+                    true
+                }
+            }
+        };
+        if looks {
+            let back = self.ask_now(at, Bucket::check);
+            lock(&place.state).trying = false;
+            if let Err(e) = back
+                && silent(&e)
+            {
+                return Err(e);
+            }
+        }
+        self.ask_now(at, what)
+    }
+
+    /// [`Copies::ask`], whatever it answered before.
+    ///
     /// A store says it failed (HTTP 5xx) of one object its disk damaged as it does of
     /// everything when it cannot work: it is down only if it does not say it is there.
-    fn ask<T>(&self, at: usize, what: impl FnOnce(&Bucket) -> io::Result<T>) -> io::Result<T> {
+    fn ask_now<T>(&self, at: usize, what: impl FnOnce(&Bucket) -> io::Result<T>) -> io::Result<T> {
         let place = &self.0.places[at];
         let answer = what(&place.bucket);
         self.answered(at, answer.as_ref().err());
@@ -499,7 +554,10 @@ impl Copies {
         });
         let mut state = lock(&place.state);
         match failed {
-            Some(e) if away => state.down = Some(e.to_string()),
+            Some(e) if away => {
+                state.down = Some(e.to_string());
+                state.since = Some(Instant::now());
+            }
             _ if state.down.take().is_some() => {
                 // What it missed meanwhile may not be in its list.
                 self.0.uneven.store(true, Ordering::Relaxed);
@@ -688,6 +746,21 @@ impl Copies {
         lock(&self.0.lost).contains_key(key)
     }
 
+    /// Waits until nobody puts that file in place nor removes it, then keeps others from
+    /// it: who removes a file looks first at whether it has to, and one that came between
+    /// the two would go with it.
+    pub(crate) fn turn(&self, key: &str) -> Turn<'_> {
+        let mut turns = lock(&self.0.turns);
+        while turns.contains(key) {
+            turns = (self.0.turned.wait(turns)).unwrap_or_else(PoisonError::into_inner);
+        }
+        turns.insert(key.to_owned());
+        Turn {
+            of: &self.0,
+            key: key.to_owned(),
+        }
+    }
+
     /// Notes that no copy of a file is sound; `forget` it when it is used no more.
     pub fn lose(&self, object: &Object, why: &str) {
         let lost = Lost {
@@ -775,7 +848,7 @@ impl Copies {
             state = self.once(at, object, pace)?;
         }
         Ok(match state {
-            State::Unread(why) if self.ask(at, Bucket::check).is_ok() => State::Damaged(why),
+            State::Unread(why) if self.ask_now(at, Bucket::check).is_ok() => State::Damaged(why),
             State::Unread(why) => State::Silent(why),
             state => state,
         })
@@ -844,6 +917,7 @@ impl Copies {
             let read = read_through(&mut *content, &object.digest, &FREELY, &mut file);
             match read {
                 Ok(actual) if object.digest.is(&actual) => {
+                    let _turn = self.turn(&object.key);
                     let placed = file.sync_all().and_then(|()| {
                         if let Some(dir) = object.path.parent() {
                             fs::create_dir_all(dir)?;
@@ -1132,7 +1206,7 @@ impl Copies {
             }
             // One that answers but refuses what it is sent waits as long.
             let (failed, sent) = if self.down(to) {
-                (self.ask(to, Bucket::check).is_err(), false)
+                (self.ask_now(to, Bucket::check).is_err(), false)
             } else {
                 match self.send_some(to) {
                     None => continue,

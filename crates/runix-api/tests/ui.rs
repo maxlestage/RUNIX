@@ -160,6 +160,7 @@ fn signing_in_then_following_a_pipeline_down_to_its_log() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap();
     assert_eq!(submitted.status(), 200);
@@ -268,6 +269,7 @@ fn the_home_page_gives_an_overview_of_pipelines_machines_and_alerts() {
                 tag: None,
                 event: None,
                 approve: Vec::new(),
+                parameters: Default::default(),
             })
             .unwrap();
         assert_eq!(response.status(), 200);
@@ -281,6 +283,7 @@ fn the_home_page_gives_an_overview_of_pipelines_machines_and_alerts() {
         artifacts: Vec::new(),
         tests: Vec::new(),
         coverage: None,
+        findings: None,
         cache: None,
         usage: None,
         toolchains: Vec::new(),
@@ -369,6 +372,7 @@ fn the_pipeline_page_draws_its_jobs_as_a_graph() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap();
     assert_eq!(response.status(), 200);
@@ -453,6 +457,7 @@ fn the_log_of_a_job_is_searched_filtered_paged_coloured_and_downloaded() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap();
     assert_eq!(response.status(), 200);
@@ -486,6 +491,7 @@ fn the_log_of_a_job_is_searched_filtered_paged_coloured_and_downloaded() {
                 artifacts: Vec::new(),
                 tests: Vec::new(),
                 coverage: None,
+                findings: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
@@ -600,6 +606,7 @@ fn a_manual_job_is_approved_from_its_page() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap();
     assert_eq!(response.status(), 200);
@@ -669,6 +676,7 @@ fn a_failed_job_runs_again_from_its_page() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap();
     assert_eq!(response.status(), 200);
@@ -681,6 +689,7 @@ fn a_failed_job_runs_again_from_its_page() {
         artifacts: Vec::new(),
         tests: Vec::new(),
         coverage: None,
+        findings: None,
         cache: None,
         usage: None,
         toolchains: Vec::new(),
@@ -761,6 +770,7 @@ fn the_page_of_a_job_shows_its_history() {
                 tag: None,
                 event: None,
                 approve: Vec::new(),
+                parameters: Default::default(),
             })
             .unwrap();
         assert_eq!(response.status(), 200);
@@ -793,6 +803,7 @@ fn the_page_of_a_job_shows_its_history() {
                     artifacts: Vec::new(),
                     tests: Vec::new(),
                     coverage: None,
+                    findings: None,
                     cache: None,
                     usage: None,
                     toolchains: Vec::new(),
@@ -889,6 +900,7 @@ fn the_page_of_a_job_shows_its_environment() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap();
     assert_eq!(response.status(), 200);
@@ -937,6 +949,7 @@ fn the_page_of_a_job_shows_what_it_consumed() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap();
     assert_eq!(response.status(), 200);
@@ -956,6 +969,7 @@ fn the_page_of_a_job_shows_what_it_consumed() {
                 artifacts: Vec::new(),
                 tests: Vec::new(),
                 coverage: None,
+                findings: None,
                 cache: None,
                 usage: Some(runix_executor::Usage {
                     cpu_ms: 12_400,
@@ -1031,6 +1045,7 @@ fn the_page_of_a_job_that_failed_diagnoses_it() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap();
     assert_eq!(response.status(), 200);
@@ -1076,6 +1091,7 @@ fn the_page_of_a_job_that_failed_diagnoses_it() {
                 artifacts: Vec::new(),
                 tests: Vec::new(),
                 coverage: None,
+                findings: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
@@ -1154,6 +1170,7 @@ fn each_line_of_a_log_says_when_it_was_written() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap();
     assert_eq!(response.status(), 200);
@@ -1252,6 +1269,7 @@ fn the_lines_of_a_log_have_a_level_to_show_or_keep() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap();
     assert_eq!(response.status(), 200);
@@ -1385,6 +1403,7 @@ fn a_structured_log_is_read_and_given_as_structured_data() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap();
     assert_eq!(response.status(), 200);
@@ -1647,6 +1666,7 @@ fn the_log_of_a_pipeline_is_the_lines_of_its_jobs_as_they_were_written() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap();
     assert_eq!(response.status(), 200);
@@ -1791,6 +1811,7 @@ fn the_analytics_draw_the_pipelines_day_by_day() {
                 tag: None,
                 event: None,
                 approve: Vec::new(),
+                parameters: Default::default(),
             })
             .unwrap();
         assert_eq!(response.status(), 200);
@@ -1804,6 +1825,7 @@ fn the_analytics_draw_the_pipelines_day_by_day() {
         artifacts: Vec::new(),
         tests: Vec::new(),
         coverage: None,
+        findings: None,
         cache: Some(cache),
         // What each consumed, as its machine measured it.
         usage: Some(runix_executor::Usage {
@@ -2158,6 +2180,7 @@ fn the_server_shows_what_it_noticed_without_any_channel() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap();
     assert_eq!(response.status(), 200);
@@ -2177,6 +2200,7 @@ fn the_server_shows_what_it_noticed_without_any_channel() {
                 artifacts: Vec::new(),
                 tests: Vec::new(),
                 coverage: None,
+                findings: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
@@ -2309,6 +2333,7 @@ fn an_admin_manages_an_organisation_on_its_page_and_nobody_else() {
         tag: None,
         event: None,
         approve: Vec::new(),
+        parameters: Default::default(),
     };
     let body = serde_json::to_value(&submitted).unwrap();
     assert_eq!(api("POST", protocol::PIPELINES, TOKEN, Some(body)).0, 200);

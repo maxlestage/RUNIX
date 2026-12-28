@@ -568,6 +568,7 @@ mod tests {
             tools: Vec::new(),
             tests: Vec::new(),
             coverage: None,
+            findings: None,
             cache: None,
             runner: Some("macos".into()),
             queued_at: Some(times[0]),
@@ -600,6 +601,8 @@ mod tests {
             paused: false,
             held: false,
             left_ms: None,
+            parameters: Default::default(),
+            after: None,
             priority: Default::default(),
         }
     }

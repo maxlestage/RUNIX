@@ -92,7 +92,9 @@ pub(crate) fn claims(
     running: &HashMap<String, usize>,
 ) -> Vec<Claim> {
     let mut waiting: Vec<(&Pipeline, usize, Instant)> = Vec::new();
-    for p in inner.pipelines.iter().filter(|p| !p.done && !p.paused) {
+    let held = crate::turns::held(&inner.pipelines);
+    for p in (inner.pipelines.iter()).filter(|p| !p.done && !p.paused && !held.contains_key(&p.id))
+    {
         for (i, job) in p.jobs.iter().enumerate() {
             if let Some(since) = job.no_room_since
                 && since.elapsed() >= inner.make_room_after

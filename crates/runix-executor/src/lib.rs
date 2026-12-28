@@ -23,7 +23,7 @@ mod process;
 pub mod rule;
 
 /// How a command of the agent itself is run.
-pub use process::{End, run_quietly, run_read};
+pub use process::{End, on_path, run_quietly, run_read};
 /// What the shell of a job run to be debugged reads (see [`Single::input`]).
 pub use process::{Input, Shell};
 /// Removes a folder a job may have made read-only in part.
@@ -119,6 +119,9 @@ pub struct JobResult {
     /// The coverage of its reports (`coverage:` steps).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage: Option<runix_tests::coverage::Coverage>,
+    /// What the analysis of its code found (`sarif:` steps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findings: Option<runix_tests::sarif::Findings>,
     /// What its cache decided, when it keeps one: reused, or what invalidated it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<runix_cache::Note>,
@@ -225,6 +228,9 @@ pub struct Report {
     pub branch: Option<String>,
     pub tag: Option<String>,
     pub event: Option<String>,
+    /// Its parameters, and their values.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub parameters: std::collections::BTreeMap<String, String>,
     /// When it started, in seconds since 1970.
     pub started_at: u64,
     /// The run this one retries.
@@ -405,6 +411,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
     let (done_tx, done_rx) = mpsc::channel::<(usize, JobResult)>();
     let context = Arc::new(RunContext {
         run,
+        variables: options.context.variables(),
         dir: dir.clone(),
         pipeline: plan.name.clone(),
         project: options.project.clone(),
@@ -438,6 +445,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
         private: options.private.clone(),
         cloned: false,
         most: Most::default(),
+        apart: docker::Apart::default(),
         unlimited: false,
     });
 
@@ -461,6 +469,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                         artifacts: Vec::new(),
                         tests: Vec::new(),
                         coverage: None,
+                        findings: None,
                         cache: None,
                         usage: None,
                         toolchains: Vec::new(),
@@ -500,6 +509,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                         artifacts: Vec::new(),
                         tests: Vec::new(),
                         coverage: None,
+                        findings: None,
                         cache: None,
                         usage: None,
                         toolchains: Vec::new(),
@@ -564,6 +574,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                 artifacts: Vec::new(),
                 tests: Vec::new(),
                 coverage: None,
+                findings: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
@@ -579,6 +590,9 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
         branch: options.context.branch.clone(),
         tag: options.context.tag.clone(),
         event: options.context.event.clone(),
+        parameters: (plan.parameters.iter())
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect(),
         started_at,
         retry_of: options.retry.as_ref().map(|r| r.run),
         commit: options.commit.clone(),
@@ -744,6 +758,8 @@ pub struct Single {
     /// The number of the run, given to the steps as `RUNIX_RUN`.
     pub run: u32,
     pub pipeline: String,
+    /// What the pipeline runs for, given to the steps as they are (`RUNIX_BRANCH`).
+    pub variables: Vec<(String, String)>,
     /// The source of the job: what `checkout` copies, and where its artifacts are kept.
     pub project: PathBuf,
     /// Where its log is written.
@@ -775,6 +791,9 @@ pub struct Single {
     pub cloned: bool,
     /// The most the owner of its machine gives a job, and each of its services.
     pub most: Most,
+    /// How its containers are kept further apart from the machine than Docker does, when
+    /// its owner chose so.
+    pub apart: docker::Apart,
 }
 
 /// `job`, given no more than `most`: what it does not limit itself is limited to it.
@@ -823,6 +842,7 @@ pub fn run_one(job: &PlannedJob, single: &Single) -> JobResult {
     }
     let context = RunContext {
         run: single.run,
+        variables: single.variables.clone(),
         dir: single.dir.clone(),
         pipeline: single.pipeline.clone(),
         project: single.project.clone(),
@@ -841,6 +861,7 @@ pub fn run_one(job: &PlannedJob, single: &Single) -> JobResult {
         private: single.private.clone(),
         cloned: single.cloned,
         most,
+        apart: single.apart.clone(),
         unlimited: job.resources.is_none(),
     };
     let result = run_job(&held, &context);
@@ -852,6 +873,8 @@ pub fn run_one(job: &PlannedJob, single: &Single) -> JobResult {
 #[derive(Clone)]
 struct RunContext {
     run: u32,
+    /// What the pipeline runs for, as variables of its steps.
+    variables: Vec<(String, String)>,
     dir: PathBuf,
     pipeline: String,
     project: PathBuf,
@@ -874,6 +897,8 @@ struct RunContext {
     cloned: bool,
     /// What each of its services gets at most.
     most: Most,
+    /// How its containers are kept apart from the machine.
+    apart: docker::Apart,
     /// Its job sets no `resources` itself: those it has are what the owner of its machine
     /// gives it at most.
     unlimited: bool,
@@ -909,6 +934,8 @@ struct Output {
     tests: Mutex<Vec<runix_tests::TestCase>>,
     /// The coverage its reports gave, in its last attempt.
     coverage: Mutex<Option<runix_tests::coverage::Coverage>>,
+    /// What its analyses found, in its last attempt.
+    findings: Mutex<Option<runix_tests::sarif::Findings>>,
     /// Set when the job is cancelled.
     cancel: Arc<std::sync::atomic::AtomicBool>,
     /// What its steps consumed, once one was measured.
@@ -970,6 +997,9 @@ impl Output {
     }
 }
 
+/// How many findings of an analysis are said in the log of a job, the most serious.
+const FINDINGS_SAID: usize = 20;
+
 /// How an attempt ended.
 enum Attempt {
     Passed(Vec<Artifact>),
@@ -994,6 +1024,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                 .collect(),
             tests: Mutex::new(Vec::new()),
             coverage: Mutex::new(None),
+            findings: Mutex::new(None),
             cancel: context.cancel.clone(),
             usage: Mutex::new(None),
             toolchains: Mutex::new(Vec::new()),
@@ -1018,6 +1049,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                 artifacts: vec![],
                 tests: Vec::new(),
                 coverage: None,
+                findings: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
@@ -1043,6 +1075,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                 artifacts: Vec::new(),
                 tests: Vec::new(),
                 coverage: None,
+                findings: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
@@ -1080,6 +1113,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                             artifacts,
                             tests: Vec::new(),
                             coverage: None,
+                            findings: None,
                             cache: Some(runix_cache::Note::hit(run, saved)),
                             usage: None,
                             toolchains: Vec::new(),
@@ -1164,6 +1198,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             .map(|mut t| std::mem::take(&mut *t))
             .unwrap_or_default(),
         coverage: output.coverage.lock().ok().and_then(|mut c| c.take()),
+        findings: output.findings.lock().ok().and_then(|mut f| f.take()),
         cache: note,
         usage: output.usage.lock().ok().and_then(|u| *u),
         toolchains: output
@@ -1332,6 +1367,10 @@ fn look_up(
         serde_json::to_string(&(does, &job.env))
     }
     .map_err(|e| e.to_string())?;
+    if !job.volumes.is_empty() {
+        let volumes = serde_json::to_string(&job.volumes).map_err(|e| e.to_string())?;
+        said += &format!("\nvolumes {volumes}");
+    }
     // And what it does it with: a test that passed with a compiler says nothing of
     // another one.
     if let Some(shell) = &job.shell {
@@ -1553,6 +1592,9 @@ fn run_attempt(
     if let Ok(mut coverage) = output.coverage.lock() {
         *coverage = None;
     }
+    if let Ok(mut findings) = output.findings.lock() {
+        *findings = None;
+    }
     let unique = ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tag = leftovers::tag();
     let name = format!(
@@ -1645,6 +1687,15 @@ fn run_attempt(
         }
         output.line(Stream::Runix, &format!("note: {why}"));
     }
+    // What its containers share, removed after them.
+    let volumes = match docker::Shared::make(job, &boxed) {
+        Ok(volumes) => volumes,
+        Err(e) => {
+            output.line(Stream::Runix, &e);
+            let _ = runix_sandbox::remove(&workdir);
+            return not_begun(output, deadline);
+        }
+    };
     // Its services, ready, before its steps; removed when the attempt ends.
     let running_services = if job.services.is_empty() {
         None
@@ -1654,6 +1705,8 @@ fn run_attempt(
             &boxed,
             job.container.is_some(),
             &context.most,
+            &volumes,
+            &context.apart,
             deadline,
             output,
         ) {
@@ -1673,7 +1726,10 @@ fn run_attempt(
                 job.arch.as_deref(),
                 &boxed,
                 job.resources.as_ref(),
+                running_services.as_ref(),
+                &volumes.options(&job.volumes),
                 &context.internal,
+                &context.apart,
                 deadline,
                 output,
             ) {
@@ -1734,13 +1790,6 @@ fn run_attempt(
             code: None,
         };
     }
-    if let (Some(c), Some(s)) = (&container, &running_services)
-        && let Err(e) = s.connect(&c.name)
-    {
-        output.line(Stream::Runix, &e);
-        let _ = runix_sandbox::remove(&workdir);
-        return not_begun(output, deadline);
-    }
     let workspace = if container.is_some() {
         docker::WORKSPACE.to_owned()
     } else {
@@ -1757,6 +1806,7 @@ fn run_attempt(
     if let Some(commit) = commit_of(&context.project) {
         env.push(("RUNIX_COMMIT".into(), commit));
     }
+    env.extend(context.variables.iter().cloned());
     // The same for its two builds; the variables of the workflow win.
     let dated = if job.reproducible {
         date_of(&context.project)
@@ -1891,7 +1941,10 @@ fn run_attempt(
             }
             continue;
         }
-        let report = matches!(action, Action::Tests { .. } | Action::Coverage { .. });
+        let report = matches!(
+            action,
+            Action::Tests { .. } | Action::Coverage { .. } | Action::Sarif { .. }
+        );
         let when = match action {
             Action::Run { when, .. } | Action::Artifact { when, .. } => *when,
             _ => When::Success,
@@ -2266,6 +2319,75 @@ fn run_attempt(
                     }
                     Err(e) => {
                         output.line(Stream::Runix, &format!("coverage: {e}"));
+                        if result.is_none() {
+                            result = Some(Attempt::Failed { step, code: None });
+                        }
+                    }
+                }
+            }
+            Action::Sarif { report, fail_on } => {
+                output.line(Stream::Runix, &format!("$ sarif {report}"));
+                // Where the project is for a tool that writes its paths whole.
+                let here = workdir.display().to_string();
+                let read = safe_relative(report).and_then(|relative| {
+                    let (text, root) = match &container {
+                        Some(c) => {
+                            let base = workdir.join(".runix-reports");
+                            copied_out(c, report, &base, relative)?;
+                            (inside::text(&base, relative, held)?, docker::WORKSPACE)
+                        }
+                        None => (inside::text(&workdir, relative, held)?, here.as_str()),
+                    };
+                    runix_tests::sarif::parse(&text, &[root])
+                });
+                match read {
+                    Ok(mut findings) => {
+                        for finding in &mut findings.list {
+                            finding.message = runix_secrets::mask(&finding.message, &output.masks);
+                        }
+                        let refused = (fail_on.as_deref())
+                            .and_then(runix_tests::sarif::Severity::parse)
+                            .filter(|level| findings.at_least(*level) > 0);
+                        output.line(Stream::Runix, &format!("sarif: {}", findings.summary()));
+                        for finding in findings.list.iter().take(FINDINGS_SAID) {
+                            output.line(
+                                Stream::Runix,
+                                &format!(
+                                    "{}: {}{} ({}, {})",
+                                    finding.severity.name(),
+                                    (finding.place()).map_or(String::new(), |p| format!("{p}: ")),
+                                    finding.message,
+                                    finding.tool,
+                                    finding.rule
+                                ),
+                            );
+                        }
+                        let more = findings.total() - findings.list.len().min(FINDINGS_SAID) as u64;
+                        if more > 0 {
+                            output.line(Stream::Runix, &format!("sarif: and {more} more"));
+                        }
+                        if let Some(level) = refused {
+                            output.line(
+                                Stream::Runix,
+                                &format!(
+                                    "sarif: {} at or above {}: the job fails (fail_on)",
+                                    findings.at_least(level),
+                                    level.name()
+                                ),
+                            );
+                            if result.is_none() {
+                                result = Some(Attempt::Failed { step, code: None });
+                            }
+                        }
+                        if let Ok(mut f) = output.findings.lock() {
+                            match f.as_mut() {
+                                Some(f) => f.merge(findings),
+                                None => *f = Some(findings),
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        output.line(Stream::Runix, &format!("sarif: {e}"));
                         if result.is_none() {
                             result = Some(Attempt::Failed { step, code: None });
                         }
@@ -2779,6 +2901,7 @@ mod tests {
             masks: vec!["hunter22".into()],
             tests: Mutex::default(),
             coverage: Mutex::default(),
+            findings: Mutex::default(),
             cancel: Arc::default(),
             usage: Mutex::default(),
             toolchains: Mutex::default(),

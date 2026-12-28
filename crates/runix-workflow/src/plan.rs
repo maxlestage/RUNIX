@@ -58,6 +58,13 @@ pub enum Action {
     },
     /// A coverage report to read (LCOV or Cobertura XML).
     Coverage { report: String },
+    /// A report of an analysis of the code to read (SARIF).
+    Sarif {
+        report: String,
+        /// The job fails on a finding this serious, or more.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fail_on: Option<String>,
+    },
     /// A plugin (`greet`, `greet@1.2`), found in the project or on the machine, with
     /// its inputs.
     Plugin {
@@ -190,6 +197,9 @@ pub struct PlannedJob {
     pub os: Option<String>,
     /// The image of the container its steps run in, if any.
     pub container: Option<String>,
+    /// The volumes of the job in that container.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<Mount>,
     /// The architecture it needs (`arm64`, `x86_64`), when it names one.
     pub arch: Option<String>,
     /// The pool of machines it runs in (`mac-native`…), when it names one.
@@ -252,6 +262,29 @@ pub struct PlannedService {
     pub ready: Option<String>,
     /// How long it may take to be ready, in seconds.
     pub timeout: u64,
+    /// The volumes of the job in it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<Mount>,
+}
+
+/// A volume of a job, in one of its containers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mount {
+    pub name: String,
+    /// Its path in the container.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+}
+
+fn mounts(volumes: &IndexMap<String, crate::model::Volume>) -> Vec<Mount> {
+    (volumes.iter())
+        .map(|(name, volume)| Mount {
+            name: name.clone(),
+            path: volume.path().to_owned(),
+            read_only: volume.read_only(),
+        })
+        .collect()
 }
 
 /// How long a service may take to be ready, when its workflow does not say.
@@ -264,10 +297,19 @@ pub struct Plan {
     /// Its jobs before those of pipelines of a lower priority.
     #[serde(default)]
     pub priority: crate::model::Priority,
+    /// On a server: no more pipelines of its group than that at a time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<crate::model::Concurrency>,
     /// It ends once its jobs that must pass are done: those allowed to fail that still
     /// run are cancelled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fast_finish: bool,
+    /// Its parameters, and their values.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub parameters: IndexMap<String, String>,
+    /// What it was started for.
+    #[serde(default, skip_serializing_if = "Context::is_empty")]
+    pub context: Context,
     pub jobs: Vec<PlannedJob>,
     /// Indexes of the jobs of each stage.
     pub stages: Vec<Vec<usize>>,
@@ -350,6 +392,11 @@ fn product(axes: &IndexMap<String, Vec<Scalar>>) -> Vec<IndexMap<String, String>
 
 /// `text` with every `${{ matrix.NAME }}` replaced by its value.
 fn fill(text: &str, values: &IndexMap<String, String>) -> String {
+    replace(text, "matrix.", values)
+}
+
+/// `text` with every `${{ PREFIX.NAME }}` replaced by its value.
+pub(crate) fn replace(text: &str, prefix: &str, values: &IndexMap<String, String>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find("${{") {
@@ -359,7 +406,7 @@ fn fill(text: &str, values: &IndexMap<String, String>) -> String {
         };
         out.push_str(&rest[..start]);
         // The reference may have spaces inside the braces.
-        match after[..end].trim().strip_prefix("matrix.") {
+        match after[..end].trim().strip_prefix(prefix) {
             Some(name) => out.push_str(values.get(name.trim()).map_or("", String::as_str)),
             None => out.push_str(&rest[start..start + 3 + end + 2]),
         }
@@ -367,6 +414,15 @@ fn fill(text: &str, values: &IndexMap<String, String>) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// The group of a pipeline: `deploy-${{ parameters.target }}`, `${{ branch }}` (or its tag).
+fn group(name: &str, context: &Context, parameters: &IndexMap<String, String>) -> String {
+    let named = replace(name, crate::parameters::PREFIX, parameters);
+    let on = context.branch.as_ref().or(context.tag.as_ref());
+    // What is left of a reference to `branch` once its name is taken as a prefix: nothing.
+    let on = IndexMap::from([(String::new(), on.cloned().unwrap_or_default())]);
+    replace(&named, "branch", &on)
 }
 
 fn target(job: &Job, values: &IndexMap<String, String>) -> (String, Execution) {
@@ -457,6 +513,10 @@ fn action(step: &Step, values: &IndexMap<String, String>) -> Option<Action> {
         },
         Step::Coverage(c) => Action::Coverage {
             report: fill(&c.coverage, values),
+        },
+        Step::Sarif(s) => Action::Sarif {
+            report: fill(&s.sarif, values),
+            fail_on: s.fail_on.clone(),
         },
         Step::Plugin(p) => Action::Plugin {
             plugin: fill(&p.plugin, values),
@@ -558,6 +618,7 @@ fn step_text(step: &Step, values: &IndexMap<String, String>) -> String {
             None => format!("tests {}", fill(&t.tests, values)),
         },
         Step::Coverage(c) => format!("coverage {}", fill(&c.coverage, values)),
+        Step::Sarif(s) => format!("sarif {}", fill(&s.sarif, values)),
         Step::Plugin(p) => format!("plugin {}", fill(&p.plugin, values)),
         Step::Federate(f) => format!(
             "federate {} to {}",
@@ -576,7 +637,10 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
     // Every job of the workflow becomes one or more jobs of the plan.
     let mut instances: Vec<Vec<usize>> = Vec::with_capacity(workflow.jobs.len());
     let mut jobs: Vec<PlannedJob> = Vec::new();
+    let parameters = crate::parameters::values(workflow);
     for (name, job) in &workflow.jobs {
+        let filled = (!parameters.is_empty()).then(|| crate::parameters::filled(job, &parameters));
+        let job = filled.as_ref().unwrap_or(job);
         let mut mine = Vec::new();
         let combos = job
             .matrix
@@ -598,7 +662,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
             let (target, execution) = target(job, &values);
             let skip = job.condition.as_ref().and_then(|text| {
                 let condition = condition::parse(text).ok()?;
-                (!condition.eval(context)).then(|| Skip::Condition(text.clone()))
+                (!condition.eval(context, &parameters)).then(|| Skip::Condition(text.clone()))
             });
             mine.push(jobs.len());
             jobs.push(PlannedJob {
@@ -614,6 +678,9 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                     .collect(),
                 os: os_of(&target),
                 container: job.container.as_ref().map(|c| fill(c.image(), &values)),
+                volumes: (job.container.as_ref())
+                    .and_then(|c| c.volumes())
+                    .map_or_else(Vec::new, mounts),
                 arch: match (&job.runner, &job.machine) {
                     (Some(Runner::Spec(spec)), _) => spec.arch.as_ref(),
                     (None, Some(machine)) => machine.architecture.as_ref(),
@@ -664,6 +731,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                             .as_deref()
                             .and_then(|t| crate::units::parse_duration(t).ok())
                             .unwrap_or(SERVICE_TIMEOUT),
+                        volumes: mounts(&service.volumes),
                     })
                     .collect(),
                 cache: match &job.cache {
@@ -769,9 +837,18 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
         stages[job.stage].push(i);
     }
     Plan {
+        context: context.clone(),
         name: workflow.name.clone(),
         priority: workflow.priority,
+        concurrency: workflow
+            .concurrency
+            .clone()
+            .map(|c| crate::model::Concurrency {
+                group: group(&c.group, context, &parameters),
+                ..c
+            }),
         fast_finish: workflow.fast_finish,
+        parameters,
         jobs,
         stages,
     }
@@ -780,6 +857,40 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_group_is_that_of_a_branch_or_of_what_was_given() {
+        let source = "parameters:\n  to: staging\npipeline:\n  concurrency: { group: \"deploy ${{ parameters.to }} of ${{branch}}\", limit: 1 }\n  jobs:\n    a:\n      runner: linux\n      steps: [checkout]\n";
+        let mut workflow = crate::parse(source).unwrap();
+        let group = |workflow: &Workflow, branch: Option<&str>, tag: Option<&str>| {
+            let context = Context {
+                branch: branch.map(Into::into),
+                tag: tag.map(Into::into),
+                ..Context::default()
+            };
+            plan(workflow, &context).concurrency.unwrap().group
+        };
+        assert_eq!(
+            group(&workflow, Some("main"), None),
+            "deploy staging of main"
+        );
+        let given = [("to".to_owned(), "production".to_owned())].into();
+        crate::parameters::give(&mut workflow, &given).unwrap();
+        assert_eq!(
+            group(&workflow, None, Some("v1")),
+            "deploy production of v1"
+        );
+        // What it may not hold is said, never taken as a name.
+        for (wrong, told) in [
+            ("parameters.where", "`where` is not a parameter (to)"),
+            ("matrix.os", "`${{ matrix.os }}`: a group may hold"),
+            ("branches", "`${{ branches }}`: a group may hold"),
+        ] {
+            let found = crate::parse(&source.replace("branch", wrong)).unwrap_err();
+            let found = found.problems().join("\n");
+            assert!(found.contains(told), "{found}");
+        }
+    }
 
     #[test]
     fn when_reaches_the_agent_and_is_left_out_by_default() {

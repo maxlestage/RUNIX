@@ -27,11 +27,48 @@ const COOKIE: &str = "runix_session";
 pub(crate) struct Session {
     secret: [u8; 32],
     until: Instant,
-    /// The SHA-256 of the token it was opened with: it ends with it. None when it was
-    /// opened with an identity provider.
-    token: Option<[u8; 32]>,
+    opened: Opened,
     /// Who opened it.
     who: runix_auth::Identity,
+}
+
+/// What a session was opened with: it ends with it.
+#[derive(Clone, Copy)]
+pub(crate) enum Opened {
+    /// A token, by its SHA-256.
+    Token([u8; 32]),
+    /// An identity provider, by the SHA-256 of its settings ([`provider`]).
+    Provider([u8; 32]),
+}
+
+/// The settings of an identity provider: a server started with others (someone no longer
+/// allowed, another role) does not keep the sessions opened with those.
+pub(crate) fn provider(settings: &impl std::fmt::Debug) -> [u8; 32] {
+    hash(&format!("{settings:?}"))
+}
+
+/// The sessions the database has that this server takes.
+pub(crate) fn kept(config: &crate::Config, stored: Vec<runix_db::WebSession>) -> Vec<Session> {
+    let providers = [
+        config.oidc.as_ref().map(provider),
+        config.github.as_ref().map(provider),
+    ];
+    (stored.into_iter())
+        .filter_map(|s| {
+            let with = <[u8; 32]>::try_from(s.opened_with).ok()?;
+            Some(Session {
+                secret: s.secret.try_into().ok()?,
+                until: Instant::now() + s.left,
+                opened: match s.provider {
+                    true if providers.contains(&Some(with)) => Opened::Provider(with),
+                    true => return None,
+                    // Asked for at each request ([`session`]).
+                    false => Opened::Token(with),
+                },
+                who: s.who,
+            })
+        })
+        .collect()
 }
 
 const CSS: &str = r#":root{--bg:#06090b;--panel:#0e1418;--line:#1a252c;--fg:#e8f1f2;--muted:#93a4ae;--dim:#7a8c96;--green:#00ff9d;--teal:#19e3d2;--amber:#ffc24b;--red:#ff5468;--blue:#5aa9ff;--violet:#b48cff;--orange:#ff9d5c;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color-scheme:dark}
@@ -66,9 +103,10 @@ form.filters{display:grid;gap:10px;margin:8px 0 0}@media (min-width:720px){form.
 .env{margin:0;display:grid;grid-template-columns:minmax(0,1fr);gap:2px 14px;font-family:var(--mono);font-size:.85rem}.env dt{color:var(--teal);overflow-wrap:anywhere}.env dd{margin:0 0 8px;overflow-wrap:anywhere;white-space:pre-wrap}
 @media(min-width:640px){.env{grid-template-columns:minmax(0,16rem) minmax(0,1fr);gap:6px 14px}.env dd{margin:0}}
 .log .runix{color:var(--teal)}.log .err{color:var(--red)}
-form.login{display:grid;gap:12px;max-width:420px;margin:12vh auto 0}
+form.login{display:grid;gap:12px;max-width:420px;margin:12vh auto 0}form.fields{display:grid;gap:10px;max-width:560px;margin:18px 0}form.fields button{margin-top:8px;justify-self:start}.meta a.start{color:var(--teal)}
 label{color:var(--muted);font-size:.9rem}
-input{width:100%;padding:12px 14px;border:1px solid #27353e;border-radius:12px;background:var(--panel);color:var(--fg);font:inherit}
+input,textarea{width:100%;padding:12px 14px;border:1px solid #27353e;border-radius:12px;background:var(--panel);color:var(--fg);font:inherit}
+textarea{resize:vertical}textarea.code{font:13px/1.55 var(--mono);white-space:pre;overflow-x:auto}
 button{padding:10px 16px;border:0;border-radius:12px;background:var(--green);color:#02130c;font:inherit;font-weight:600;cursor:pointer}
 button.quiet{padding:6px 12px;background:transparent;color:var(--muted);border:1px solid var(--line)}
 .error{color:var(--red)}
@@ -187,7 +225,7 @@ pub(crate) fn session(
         .sessions
         .iter()
         .position(|s| same(&s.secret, &given))?;
-    let Some(token) = &inner.sessions[at].token else {
+    let Opened::Token(token) = &inner.sessions[at].opened else {
         return Some(inner.sessions[at].who.clone());
     };
     let who = server.holder(token);
@@ -197,9 +235,14 @@ pub(crate) fn session(
     who
 }
 
-/// The sessions opened with a token that was revoked end.
-pub(crate) fn end_sessions(inner: &mut Inner, name: &str) {
-    inner.sessions.retain(|s| s.who.name != name);
+/// The sessions opened with a token that was revoked, or whose team changed, end.
+pub(crate) async fn end_sessions(server: &crate::Server, name: &str) {
+    (server.inner.lock().await.sessions).retain(|s| s.who.name != name);
+    if let Some(db) = &server.db
+        && let Err(e) = db.end_web_sessions_of(name).await
+    {
+        tracing::warn!("the web sessions of {name} are still in the database: {e}");
+    }
 }
 
 pub(crate) fn to_login() -> Response {
@@ -238,7 +281,7 @@ pub(crate) struct Login {
     token: String,
 }
 
-/// A session opened for `who` (with `token`, by its SHA-256, if it was with one), its
+/// A session opened for `who`, its
 /// cookie set on the way to the overview. Come back from an identity provider
 /// (`from_elsewhere`), on a page that goes on by itself rather than a redirection: the
 /// navigation began on another site, and the cookie (`SameSite=Strict`) is sent only from
@@ -247,7 +290,7 @@ pub(crate) async fn open_session(
     server: &Shared,
     headers: &HeaderMap,
     who: runix_auth::Identity,
-    token: Option<[u8; 32]>,
+    opened: Opened,
     from_elsewhere: bool,
 ) -> Response {
     let name = who.name.clone();
@@ -258,10 +301,24 @@ pub(crate) async fn open_session(
             "No randomness on this server.",
         );
     };
+    if let Some(db) = &server.db {
+        let (Opened::Token(with) | Opened::Provider(with)) = opened;
+        let session = runix_db::WebSession {
+            secret: hash(&value).to_vec(),
+            who: who.clone(),
+            opened_with: with.to_vec(),
+            provider: matches!(opened, Opened::Provider(_)),
+            left: SESSION,
+        };
+        // Not kept, it is open all the same: until this server stops.
+        if let Err(e) = db.save_web_session(&session).await {
+            tracing::warn!("a web session of {name} is not kept: {e}");
+        }
+    }
     server.inner.lock().await.sessions.push(Session {
         secret: hash(&value),
         until: Instant::now() + SESSION,
-        token,
+        opened,
         who,
     });
     // Secure when the server is reached over HTTPS through a proxy.
@@ -313,7 +370,14 @@ pub(crate) async fn login(
             .insert(crate::guard::Tried(hash(&form.token)));
         return refused;
     };
-    open_session(&server, &headers, who, Some(hash(&form.token)), false).await
+    open_session(
+        &server,
+        &headers,
+        who,
+        Opened::Token(hash(&form.token)),
+        false,
+    )
+    .await
 }
 
 pub(crate) async fn logout(State(server): State<Shared>, headers: HeaderMap) -> Response {
@@ -325,6 +389,11 @@ pub(crate) async fn logout(State(server): State<Shared>, headers: HeaderMap) -> 
             .await
             .sessions
             .retain(|s| !same(&s.secret, &given));
+        if let Some(db) = &server.db
+            && let Err(e) = db.end_web_session(&given).await
+        {
+            tracing::warn!("a web session that ended is still in the database: {e}");
+        }
     }
     let mut response = Redirect::to("/login").into_response();
     response.headers_mut().insert(
@@ -682,6 +751,14 @@ pub(crate) async fn release(
         let _ = write!(
             body,
             "<form class=\"actions\" method=\"post\" action=\"/releases/{encoded}/{action}\"><button>{label}</button></form>"
+        );
+    }
+    if crate::assistant::may(&server, crate::AssistantAbout::Releases) {
+        ask_assistant(
+            &mut body,
+            &format!("/releases/{}/summary", esc(&encoded)),
+            "Sum up with the assistant",
+            "Sends its notes, the names of its files and its known vulnerabilities to the model of the server.",
         );
     }
     let _ = write!(
@@ -1084,6 +1161,57 @@ fn secs(d: std::time::Duration) -> String {
     format!("{:.2}s", d.as_secs_f64())
 }
 
+/// What the analysis of the code of a job found: how many of each severity, then the most
+/// serious, each with its place.
+fn analysis(body: &mut String, found: &runix_tests::sarif::Findings) {
+    use runix_tests::sarif::Severity;
+    const SHOWN: usize = 100;
+    let class = |severity| match severity {
+        Severity::Critical | Severity::High => "bad",
+        Severity::Medium => "wait",
+        Severity::Low => "off",
+    };
+    let tools: Vec<&str> = found.tools.iter().map(String::as_str).collect();
+    let _ = write!(
+        body,
+        "<h2>Analysis of the code</h2><div class=\"card\"><div class=\"row\"><span class=\"name\">{}</span>",
+        esc(&tools.join(", "))
+    );
+    if found.total() == 0 {
+        badge(body, ("ok", "no finding"));
+    }
+    for severity in Severity::ALL {
+        let n = found.counts.get(&severity).copied().unwrap_or(0);
+        if n > 0 {
+            badge(body, (class(severity), &format!("{n} {}", severity.name())));
+        }
+    }
+    if found.accepted > 0 {
+        badge(body, ("off", &format!("{} accepted", found.accepted)));
+    }
+    body.push_str("</div><ul class=\"files\">");
+    for finding in found.list.iter().take(SHOWN) {
+        let _ = write!(
+            body,
+            "<li><div class=\"row\"><span class=\"name\">{}</span>",
+            esc(&finding.place().unwrap_or_else(|| finding.rule.clone()))
+        );
+        badge(body, (class(finding.severity), finding.severity.name()));
+        let _ = write!(
+            body,
+            "</div><p class=\"why\">{} ({})</p></li>",
+            esc(&finding.message),
+            esc(&finding.rule)
+        );
+    }
+    body.push_str("</ul>");
+    let more = found.total() - found.list.len().min(SHOWN) as u64;
+    if more > 0 {
+        let _ = write!(body, "<p class=\"meta\">And {more} more.</p>");
+    }
+    body.push_str("</div>");
+}
+
 /// The memory of the tests: failed, slowest, flaky, slower than before.
 pub(crate) async fn tests(
     State(server): State<Shared>,
@@ -1420,6 +1548,13 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
         );
     } else {
         let _ = write!(body, "<p class=\"sub\">{} submitted</p>", ours.len());
+    }
+    if who.role.can(runix_auth::Permission::Run) {
+        body.push_str("<p class=\"meta\"><a class=\"start\" href=\"/start\">Start a pipeline</a>");
+        if crate::assistant::may(&server, crate::AssistantAbout::Workflows) {
+            body.push_str(" · <a class=\"start\" href=\"/write\">Write a workflow</a>");
+        }
+        body.push_str("</p>");
     }
     // The overview: where the pipelines stand, how often they pass and how long they
     // take; for whoever sees everything, the machines, what is wrong and the latest
@@ -1799,9 +1934,12 @@ pub(crate) async fn pipeline(
     badge(&mut body, outcome_badge(v.outcome));
     let _ = write!(
         body,
-        "</div><p class=\"sub\">{} @ {}{}{}</p>{}<h2>Graph</h2>{}<h2>Jobs</h2><ul class=\"list\">",
+        "</div><p class=\"sub\">{} @ {}{}{}{}</p>{}{}<h2>Graph</h2>{}<h2>Jobs</h2><ul class=\"list\">",
         esc(&v.source.repository),
         esc(short(&v.source.revision)),
+        v.after.map_or_else(String::new, |id| format!(
+            " · after <a href=\"/pipelines/{id}\">#{id}</a>"
+        )),
         // Said only when it is not the usual one.
         if v.priority == runix_workflow::Priority::Normal {
             String::new()
@@ -1812,6 +1950,14 @@ pub(crate) async fn pipeline(
             " · about {} left",
             runix_runner::efficiency::human(ms)
         )),
+        if v.parameters.is_empty() {
+            String::new()
+        } else {
+            let list: Vec<String> = (v.parameters.iter())
+                .map(|(name, value)| format!("{} = {}", esc(name), esc(value)))
+                .collect();
+            format!("<p class=\"sub\">With {}</p>", list.join(" · "))
+        },
         signed.map_or_else(String::new, |origin| format!(
             "<p class=\"sub\">Provenance signed: {}</p>",
             origin.says()
@@ -1933,8 +2079,116 @@ pub(crate) async fn pipeline(
             body,
             "<form class=\"actions\" method=\"post\" action=\"/pipelines/{id}/replay\"><button>Replay at the same commit</button><p class=\"meta\">The same plan and inputs, run again, then compared job by job.</p></form>"
         );
+        if crate::assistant::may(&server, crate::AssistantAbout::Pipelines) {
+            ask_assistant(
+                &mut body,
+                &format!("/pipelines/{id}/summary"),
+                "Sum up with the assistant",
+                "Sends its jobs, its failed tests and what it changes, no line of its logs, to the model of the server.",
+            );
+        }
     }
     page(StatusCode::OK, &v.name, v.outcome.is_none(), true, &body)
+}
+
+/// A button that asks the assistant of the server, with what it sends.
+fn ask_assistant(body: &mut String, action: &str, label: &str, sends: &str) {
+    let _ = write!(
+        body,
+        "<form class=\"actions\" method=\"post\" action=\"{action}\"><button>{label}</button><p class=\"meta\">{sends}</p></form>"
+    );
+}
+
+/// What the assistant answered, as a page; what it was sent under it.
+fn assistant_page(
+    back: (&str, &str),
+    title: &str,
+    said: Result<(String, String, String), crate::Refusal>,
+) -> Response {
+    let mut body = format!(
+        "<a class=\"back\" href=\"{}\">← {}</a><h1>{}</h1>",
+        back.0,
+        esc(back.1),
+        esc(title)
+    );
+    let code = match said {
+        Ok((text, model, sent)) => {
+            let _ = write!(
+                body,
+                "<pre class=\"log\">{}</pre><p class=\"meta\">Written by {}, a model: it may be wrong. {}</p>",
+                esc(&text),
+                esc(&model),
+                esc(&sent)
+            );
+            StatusCode::OK
+        }
+        Err(crate::Refusal(code, why)) => {
+            let _ = write!(body, "<p class=\"why\">{}</p>", esc(&why));
+            code
+        }
+    };
+    page(code, title, false, true, &body)
+}
+
+/// Why a job failed, asked of the assistant by a signed-in person.
+pub(crate) async fn explain(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path((id, index)): Path<(u64, usize)>,
+) -> Response {
+    if !signed_in(&server, &mut *server.inner.lock().await, &headers) {
+        return to_login();
+    }
+    let said = crate::assistant::explained(&server, id, index).await;
+    assistant_page(
+        (&format!("/pipelines/{id}/jobs/{index}"), "The job"),
+        "Why it failed",
+        said.map(|e| {
+            let sent = format!("It was sent {} lines of the log.", e.lines);
+            (e.explanation, e.model, sent)
+        }),
+    )
+}
+
+/// A pipeline summed up by the assistant, for a signed-in person.
+pub(crate) async fn pipeline_summary(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> Response {
+    let Some(who) = session(&server, &mut *server.inner.lock().await, &headers) else {
+        return to_login();
+    };
+    let said = crate::assistant::pipeline_summed(&server, &who, id).await;
+    assistant_page(
+        (&format!("/pipelines/{id}"), "The pipeline"),
+        &format!("Pipeline #{id}, summed up"),
+        said.map(|s| (s.summary, s.model, "It was sent no line of a log.".into())),
+    )
+}
+
+/// A release summed up by the assistant, for a signed-in person.
+pub(crate) async fn release_summary(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(version): Path<String>,
+) -> Response {
+    if !signed_in(&server, &mut *server.inner.lock().await, &headers) {
+        return to_login();
+    }
+    let said = crate::assistant::release_summed(&server, &version).await;
+    assistant_page(
+        (
+            &format!("/releases/{}", runix_runner::protocol::encode(&version)),
+            "The release",
+        ),
+        &format!("{version}, summed up"),
+        said.map(|s| {
+            let sent =
+                "It was sent the notes, the names of the files and the known vulnerabilities.";
+            (s.summary, s.model, sent.into())
+        }),
+    )
 }
 
 /// Replays a pipeline, for a signed-in person.
@@ -1976,20 +2230,13 @@ pub(crate) async fn retry(
     headers: HeaderMap,
     Path((id, index)): Path<(u64, usize)>,
 ) -> Response {
-    let mut inner = server.inner.lock().await;
-    if !signed_in(&server, &mut inner, &headers) {
+    let Some(who) = session(&server, &mut *server.inner.lock().await, &headers) else {
         return to_login();
-    }
-    let Some(pipeline) = inner.pipelines.iter_mut().find(|p| p.id == id) else {
-        return not_found("No such pipeline");
     };
-    if let Err(refusal) = crate::control::retry_job(pipeline, index) {
-        return refusal.into_response();
+    match crate::control::retried(&server, &who, id, index).await {
+        Ok(_) => Redirect::to(&format!("/pipelines/{id}/jobs/{index}")).into_response(),
+        Err(refusal) => refusal.into_response(),
     }
-    crate::settle(pipeline);
-    inner.explain();
-    server.persist(&mut inner).await;
-    Redirect::to(&format!("/pipelines/{id}/jobs/{index}")).into_response()
 }
 
 /// Lines of a log shown at once.
@@ -2596,7 +2843,24 @@ pub(crate) async fn job(
     ) {
         let _ = write!(
             body,
-            "<form class=\"actions\" method=\"post\" action=\"/pipelines/{id}/jobs/{index}/retry\"><button>Run again</button><p class=\"meta\">A new attempt of this job, then of the jobs left out because it did not pass.</p></form>"
+            "<form class=\"actions\" method=\"post\" action=\"/pipelines/{id}/jobs/{index}/retry\"><button>Run again</button><p class=\"meta\">A new attempt of this job, then of the jobs left out because it did not pass.{}</p></form>",
+            if planned.manual {
+                " It is manual: asked by someone who may not approve it, it waits for an approval again."
+            } else {
+                ""
+            }
+        );
+    }
+    if matches!(
+        job.state,
+        JobState::Done(Status::Failed { .. } | Status::TimedOut { .. })
+    ) && crate::assistant::may(&server, crate::AssistantAbout::Failures)
+    {
+        ask_assistant(
+            &mut body,
+            &format!("/pipelines/{id}/jobs/{index}/explain"),
+            "Explain with the assistant",
+            "Sends the failed step and the last lines of this log, secrets hidden, to the model of the server.",
         );
     }
     // A manual job that waits: approved from here, it runs (and what waited for it).
@@ -2660,6 +2924,9 @@ pub(crate) async fn job(
             body.push_str("</li>");
         }
         body.push_str("</ul></div>");
+    }
+    if let Some(found) = &job.findings {
+        analysis(&mut body, found);
     }
     // What its steps are given: its variables, then its secrets (their values kept back).
     if !planned.env.is_empty() || !planned.secrets.is_empty() {
@@ -3826,6 +4093,26 @@ fn chart(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_an_analysis_found_is_shown_and_never_run() {
+        let text = r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"<b>Lint</b>"}},"results":[
+            {"ruleId":"r1","level":"error","message":{"text":"<script>alert(1)</script>"},
+             "locations":[{"physicalLocation":{"artifactLocation":{"uri":"a.sh"},"region":{"startLine":2}}}]},
+            {"ruleId":"<i>","message":{"text":"no place"}}]}]}"#;
+        let found = runix_tests::sarif::parse(text, &[]).unwrap();
+        let mut body = String::new();
+        super::analysis(&mut body, &found);
+        assert!(
+            body.contains("1 high") && body.contains("1 medium"),
+            "{body}"
+        );
+        assert!(body.contains("a.sh:2</span>"), "{body}");
+        assert!(body.contains("&lt;script&gt;"), "{body}");
+        for raw in ["<script", "<b>", "<i>"] {
+            assert!(!body.contains(raw), "{raw}: {body}");
+        }
+    }
 
     #[test]
     fn text_is_escaped() {

@@ -198,6 +198,7 @@ fn a_stuck_job_and_a_failure_arrive_by_email() {
                 tag: None,
                 event: None,
                 approve: Vec::new(),
+                parameters: Default::default(),
             })
             .unwrap()
             .body_mut()

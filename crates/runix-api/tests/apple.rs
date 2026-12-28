@@ -655,6 +655,7 @@ fn a_mac_agent_tests_every_platform_of_apple() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         })
         .unwrap()
         .body_mut()

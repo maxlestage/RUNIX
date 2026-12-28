@@ -1,0 +1,53 @@
+version: 1
+project: app
+pipeline:
+  name: main
+  trigger:
+    push: { branches: [main, "release/*"], paths: ["src/**"] }
+    pull_request: true
+    tag: true
+    manual: true            # started by hand
+    cron: ["0 3 * * *"]     # UTC
+  concurrency: { group: main, limit: 1 }
+  parameters:               # values given when it is started
+    target: { options: [staging, production], default: staging }
+  jobs:
+    lint:
+      runner: linux         # required: linux, macos, windows
+      steps:
+        - checkout          # the sources: nothing is there without it
+        - run: cargo fmt --check
+    test:
+      runner: linux
+      depends_on: [lint]    # jobs without a dependency run at the same time
+      matrix:               # one job for each combination
+        rust: [stable, beta]
+        allow_failures: [{ rust: beta }]   # also: exclude, include
+      container: { image: "rust:1" }
+      cache: cargo          # cargo, npm, pip, go, maven, gradle…, or { directories: [target] }
+      env: { RUST_BACKTRACE: "1" }
+      services:             # reached by their name
+        db: { image: "postgres:17", env: { POSTGRES_PASSWORD: test }, ports: [5432] }
+      resources: { cpu: 4, memory: 8GB, timeout: 30m }
+      retry: { max: 2, on: [runner_lost] }
+      steps:
+        - checkout
+        - run: cargo test --locked
+        - run: |
+            echo "matrix ${{ matrix.rust }}"
+    package:
+      runner: linux
+      depends_on: [test]
+      if: branch == "main" && event == "push"
+      steps:
+        - checkout
+        - run: cargo build --release
+        - artifact: { upload: target/release/app, name: app }
+    deploy:
+      runner: linux
+      depends_on: [package]
+      manual: true          # waits for an approval
+      secrets: [DEPLOY_KEY] # by name only: a value is never written in a workflow
+      steps:
+        - checkout
+        - run: ./deploy.sh

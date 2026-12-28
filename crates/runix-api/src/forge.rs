@@ -39,12 +39,12 @@ pub(crate) fn status_url(
 }
 
 /// The API v4 of GitLab (`…/api/v4/projects/ID/…`), which has its own words.
-fn gitlab(url: &str) -> bool {
+pub(crate) fn gitlab(url: &str) -> bool {
     url.contains("/api/v4/projects/")
 }
 
 /// The API 2.0 of Bitbucket (`…/2.0/repositories/WORKSPACE/REPO/…`), and its words.
-fn bitbucket(url: &str) -> bool {
+pub(crate) fn bitbucket(url: &str) -> bool {
     url.contains("/2.0/repositories/")
 }
 
@@ -382,6 +382,21 @@ fn until_taken(
         std::thread::sleep(apart);
         apart = (apart * 2).min(Duration::from_secs(30));
     }
+}
+
+/// What a forge says at an address of its API.
+pub(crate) fn ask(url: &str, token: &str) -> Result<serde_json::Value, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(20)))
+        .build()
+        .into();
+    let asked = agent
+        .get(url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("User-Agent", "runix")
+        .header("Accept", "application/json");
+    answer(asked.call()).map_err(|e| e.why.chars().take(300).collect())
 }
 
 /// The answer of a forge: its JSON, or why it did not take it.
@@ -931,6 +946,9 @@ pub(crate) fn comment_of(forge: &Forge, pipeline: &Pipeline, base: Option<&Pipel
     if let Some(branch) = &pipeline.base {
         compare(&mut out, forge, pipeline, branch, base);
     }
+    if let Some(found) = crate::compliance::analysed(pipeline) {
+        analysis(&mut out, &found, pipeline.base.as_deref(), base);
+    }
     // The scans of the server: credentials in the logs and the artifacts.
     let in_logs: Vec<&str> = pipeline
         .jobs
@@ -960,6 +978,60 @@ pub(crate) fn comment_of(forge: &Forge, pipeline: &Pipeline, base: Option<&Pipel
         let _ = writeln!(out, "credentials found {}: to revoke.", said.join(" and "));
     }
     out
+}
+
+/// What the analyses of the code found: those that are not in the branch the pull request
+/// targets, when that is known; or else the most serious.
+fn analysis(
+    out: &mut String,
+    found: &runix_tests::sarif::Findings,
+    branch: Option<&str>,
+    base: Option<&Pipeline>,
+) {
+    use std::fmt::Write;
+    let tools: Vec<&str> = found.tools.iter().map(String::as_str).collect();
+    let _ = write!(
+        out,
+        "\n**Analysis of the code** ({}): {}",
+        tools.join(", "),
+        found.summary()
+    );
+    let before = base.and_then(crate::compliance::analysed);
+    let new = before.and_then(|b| found.new_since(&b));
+    let shown: Vec<&runix_tests::sarif::Finding> = match (&new, branch) {
+        (Some(new), Some(branch)) => {
+            let _ = match new.len() {
+                0 => writeln!(out, "; none that `{branch}` does not have."),
+                n => writeln!(out, "; {n} that `{branch}` does not have:\n"),
+            };
+            new.clone()
+        }
+        _ if found.list.is_empty() => {
+            out.push_str(".\n");
+            Vec::new()
+        }
+        _ => {
+            out.push_str(":\n\n");
+            found.list.iter().collect()
+        }
+    };
+    // What a tool wrote stays text: no mention, no link, no picture.
+    let quoted = |text: &str| format!("`{}`", text.replace('`', "'"));
+    for finding in shown.iter().take(10) {
+        let _ = writeln!(
+            out,
+            "- {} · {}{} ({})",
+            finding.severity.name(),
+            finding
+                .place()
+                .map_or(String::new(), |p| format!("{} · ", quoted(&p))),
+            quoted(&finding.message.chars().take(200).collect::<String>()),
+            quoted(&finding.rule)
+        );
+    }
+    if shown.len() > 10 {
+        let _ = writeln!(out, "- … and {} more", shown.len() - 10);
+    }
 }
 
 /// How a pipeline compares with the last one of the branch its pull request targets:

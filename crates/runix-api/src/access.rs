@@ -118,6 +118,7 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
             | "/badge.svg"
             // The `runix` command itself, for a machine that has no token yet.
             | "/install"
+            | "/install.ps1"
             | "/install/{program}"
             // A public key: for whoever checks what the server built.
             | protocol::SIGNING_KEY_PEM
@@ -142,10 +143,19 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
     Some(match route {
         // A simulation changes nothing.
         protocol::SIMULATE => Read,
-        // It changes nothing either, but it sends lines of the log to the model of the
-        // server, and has it work: more than reading.
-        "/api/v1/pipelines/{pipeline}/jobs/{job}/explain" => Run,
+        // They change nothing either, but they send something to the model of the server,
+        // and have it work: more than reading.
+        "/api/v1/pipelines/{pipeline}/jobs/{job}/explain"
+        | "/api/v1/pipelines/{pipeline}/summary"
+        | "/api/v1/releases/{version}/summary"
+        | "/pipelines/{pipeline}/jobs/{job}/explain"
+        | "/pipelines/{pipeline}/summary"
+        | "/releases/{version}/summary"
+        | "/write"
+        | protocol::WRITE => Run,
         protocol::PIPELINES
+        | protocol::START
+        | "/start"
         | "/api/v1/pipelines/{pipeline}/replay"
         | "/api/v1/pipelines/{pipeline}/cancel"
         | "/api/v1/pipelines/{pipeline}/pause"
@@ -186,6 +196,9 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
         | "/registry/pypi/legacy/"
         // Pushing a gem.
         | "/registry/rubygems/api/v1/gems"
+        // Pushing a NuGet package, hiding one or showing it again.
+        | "/registry/nuget/package/"
+        | "/registry/nuget/package/{id}/{version}"
         | "/registry/generic/{*rest}"
         // Deploying to the Maven repository.
         | "/registry/maven/{*path}"
@@ -301,6 +314,8 @@ pub(crate) async fn check(State(server): State<Shared>, request: Request, next: 
                 crate::generic::error(StatusCode::FORBIDDEN, why)
             } else if route.starts_with("/registry/rubygems/") {
                 crate::rubygems::error(StatusCode::FORBIDDEN, why)
+            } else if route.starts_with("/registry/nuget/") {
+                crate::nuget::error(StatusCode::FORBIDDEN, why)
             } else if route.starts_with("/registry/pypi/") {
                 crate::pypi::error(StatusCode::FORBIDDEN, why)
             } else if route.starts_with("/registry/cargo/") {
@@ -365,8 +380,15 @@ async fn beyond(
         // The machines and the groups reserved to its projects, for who manages runners.
         _ if manages(route) => true,
         protocol::AGENTS => who.role.can(Permission::Runners),
-        protocol::PIPELINES | protocol::SECRETS | protocol::PROJECTS | protocol::CACHES => true,
+        protocol::PIPELINES
+        | protocol::START
+        | "/start"
+        | protocol::SECRETS
+        | protocol::PROJECTS
+        | protocol::CACHES => true,
         "/api/v1/secrets/{name}" | "/api/v1/projects/{*name}" => true,
+        // A workflow written from their own words.
+        protocol::WRITE | "/write" => true,
         // The analytics count the pipelines of its projects only.
         // The events of the pipelines of its projects only; their artifacts too.
         protocol::WHOAMI
@@ -503,7 +525,7 @@ pub(crate) async fn create(
         projects: new.projects.clone(),
         team: new.team.clone(),
     };
-    match issue(&server, info).await {
+    match issue(&server, info, None).await {
         Ok(created) => (StatusCode::CREATED, Json(created)).into_response(),
         Err(r) => r.into_response(),
     }
@@ -561,8 +583,13 @@ pub(crate) fn grant(
     Ok(role)
 }
 
-/// A new named token of `info`, kept (by its SHA-256): its value, shown this once.
-pub(crate) async fn issue(server: &Shared, info: TokenInfo) -> Result<Created, crate::Refusal> {
+/// A new named token of `info`, kept (by its SHA-256), with the invitation taken for it, if
+/// it comes from one: its value, shown this once.
+pub(crate) async fn issue(
+    server: &Shared,
+    info: TokenInfo,
+    invitation: Option<&(runix_auth::InvitationInfo, [u8; 32])>,
+) -> Result<Created, crate::Refusal> {
     let token = runix_auth::generate().map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let hash = crate::hash(&token);
     {
@@ -583,9 +610,12 @@ pub(crate) async fn issue(server: &Shared, info: TokenInfo) -> Result<Created, c
             hash,
         });
     }
-    if let Some(db) = &server.db
-        && let Err(e) = db.save_token(&info, &hash).await
-    {
+    let kept = match (&server.db, invitation) {
+        (None, _) => Ok(()),
+        (Some(db), None) => db.save_token(&info, &hash).await,
+        (Some(db), Some((taken, code))) => db.redeem((&info, &hash), (taken, code)).await,
+    };
+    if let Err(e) = kept {
         if let Ok(mut named) = server.named.write() {
             named.retain(|t| t.info.name != info.name);
         }
@@ -617,13 +647,13 @@ pub(crate) async fn withdraw(
     name: &str,
 ) -> Result<TokenInfo, crate::Refusal> {
     let info = {
-        let Ok(mut named) = server.named.write() else {
+        let Ok(named) = server.named.read() else {
             return Err(refuse(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "the tokens are unreadable",
             ));
         };
-        let Some(token) = named.iter_mut().find(|t| t.info.name == name) else {
+        let Some(token) = named.iter().find(|t| t.info.name == name) else {
             return Err(refuse(
                 StatusCode::NOT_FOUND,
                 format!("no token named {name}"),
@@ -646,15 +676,26 @@ pub(crate) async fn withdraw(
                 format!("{name} is revoked already"),
             ));
         }
-        token.info.revoked_at = Some(now());
-        (token.info.clone(), token.hash)
+        let mut info = token.info.clone();
+        info.revoked_at = Some(now());
+        (info, token.hash)
     };
-    crate::ui::end_sessions(&mut *server.inner.lock().await, name);
+    // Kept first: revoked here only, it would open the server again once it restarts, and
+    // asked again, it would be said revoked already.
     if let Some(db) = &server.db
         && let Err(e) = db.save_token(&info.0, &info.1).await
     {
-        return Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+        return Err(refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("{name} is not revoked, ask again: the database does not answer ({e})"),
+        ));
     }
+    if let Ok(mut named) = server.named.write()
+        && let Some(token) = named.iter_mut().find(|t| t.info.name == name)
+    {
+        token.info.revoked_at = info.0.revoked_at;
+    }
+    crate::ui::end_sessions(server, name).await;
     Ok(info.0)
 }
 

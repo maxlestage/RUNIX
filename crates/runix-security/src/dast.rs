@@ -286,7 +286,7 @@ pub fn scan(target: &str, options: &Options) -> Result<Report, String> {
         return Err(format!("{target}: an http or https address is scanned"));
     }
     let https = base.scheme() == "https";
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent: ureq::Agent = crate::again::config()
         .timeout_global(Some(options.timeout))
         .http_status_as_error(false)
         .max_redirects(0)

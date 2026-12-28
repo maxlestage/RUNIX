@@ -473,7 +473,7 @@ fn ask(agent: &ureq::Agent, base: &str, purls: &[&str]) -> Result<Vec<Vec<String
 
 /// Asks OSV about the components: `base` is its API (`https://api.osv.dev`).
 pub fn scan(base: &str, components: &[Component]) -> Result<Scan, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent: ureq::Agent = crate::again::config()
         .timeout_global(Some(Duration::from_secs(60)))
         .build()
         .into();

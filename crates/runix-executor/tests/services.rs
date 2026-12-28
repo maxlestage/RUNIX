@@ -212,3 +212,48 @@ fn a_service_never_ready_fails_the_job_before_its_steps() {
     assert_eq!(leftovers("never-ready"), "");
     assert_eq!(leftovers("gone"), "");
 }
+
+/// A volume is the same in the job and in its services: what one writes the other reads,
+/// both ways; read only where it is said, new at each run, and removed with the job.
+#[test]
+fn a_job_shares_volumes_with_its_services() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = project("volumes");
+    let workflow = format!(
+        r#"jobs:
+  sharing:
+    runner: linux
+    container:
+      image: {POSTGRES}
+      volumes: {{ base: {{ path: /base, read_only: true }}, drop: /drop }}
+    services:
+      db:
+        image: {POSTGRES}
+        env: {{ POSTGRES_PASSWORD: runix-test }}
+        ports: [5432]
+        ready: pg_isready -U postgres -h 127.0.0.1
+        volumes: {{ base: /var/lib/postgresql, drop: {{ path: /in, read_only: true }} }}
+    steps:
+      - run: echo "there $(ls /drop | wc -l)"
+      - run: echo "version $(find /base -name PG_VERSION -path '*docker/PG_VERSION' -exec cat {{}} +)"
+      - run: touch /base/mine 2>&1 || echo refused
+      - run: echo hello > /drop/word
+      - run: PGPASSWORD=runix-test psql -h db -U postgres -tAc "select 'read ' || pg_read_file('/in/word')"
+"#
+    );
+    for _ in 0..2 {
+        let (report, lines) = go(&dir, &workflow);
+        assert_eq!(report.outcome, Outcome::Passed, "{lines:#?}");
+        for line in ["there 0", "version 18", "refused", "read hello"] {
+            assert!(lines.contains(&line.to_owned()), "{line}: {lines:#?}");
+        }
+    }
+    let left = Command::new("docker")
+        .args(["volume", "ls", "--quiet", "--filter", "name=-sharing-"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&left.stdout), "");
+    assert_eq!(leftovers("sharing"), "");
+}

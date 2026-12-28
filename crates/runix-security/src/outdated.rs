@@ -323,7 +323,7 @@ fn look_up(
 /// The latest version of each package and what makes it a risk (asked eight at a time),
 /// in the order given.
 pub fn outdated(components: &[Component], registries: &Registries) -> Result<Vec<Package>, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent: ureq::Agent = crate::again::config()
         .timeout_global(Some(Duration::from_secs(30)))
         .http_status_as_error(true)
         .build()

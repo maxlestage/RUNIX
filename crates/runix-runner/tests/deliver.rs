@@ -135,6 +135,7 @@ fn usual(path: &str, jobs: &Mutex<Vec<&'static str>>) -> (u16, String) {
                 &runix_workflow::Context::default(),
             );
             let assignment = Assignment {
+                variables: Vec::new(),
                 task: Task {
                     pipeline: name.len() as u64,
                     job: 0,
@@ -149,6 +150,7 @@ fn usual(path: &str, jobs: &Mutex<Vec<&'static str>>) -> (u16, String) {
                 secrets: Vec::new(),
                 peers: Vec::new(),
                 git: None,
+                fork: false,
                 cache: None,
                 folders_key: None,
             };
@@ -181,6 +183,7 @@ fn play() -> Play {
             artifacts,
             tests: Vec::new(),
             coverage: None,
+            findings: None,
             cache: None,
             usage: None,
             toolchains: Vec::new(),

@@ -226,6 +226,7 @@ esac
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         },
     );
     let pipeline = serde_json::from_str::<Submitted>(&body).unwrap().pipeline;
@@ -855,6 +856,7 @@ fn an_environment_gives_its_secrets_to_its_deployments_only() {
                 tag: None,
                 event: None,
                 approve: Vec::new(),
+                parameters: Default::default(),
             },
         );
         assert_eq!(code, 200, "{body}");
@@ -1197,6 +1199,7 @@ fn a_docker_environment_runs_one_container_per_instance() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         },
     );
     let pipeline = serde_json::from_str::<Submitted>(&body).unwrap().pipeline;
@@ -1511,6 +1514,7 @@ fn servers_are_deployed_through_ssh() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         },
     );
     let pipeline = serde_json::from_str::<Submitted>(&body).unwrap().pipeline;
@@ -1786,6 +1790,7 @@ fn a_kubernetes_deployment_is_rolled_out_and_back() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         },
     );
     let pipeline = serde_json::from_str::<Submitted>(&body).unwrap().pipeline;
@@ -2004,6 +2009,7 @@ fn a_service_of_systemd_is_deployed_restarted_and_rolled_back() {
             tag: None,
             event: None,
             approve: Vec::new(),
+            parameters: Default::default(),
         },
     );
     let pipeline = serde_json::from_str::<Submitted>(&body).unwrap().pipeline;

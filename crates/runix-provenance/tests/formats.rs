@@ -68,6 +68,7 @@ fn statement(files: &[(&str, &[u8])], origin: Origin) -> Statement {
                     },
                     event: "push".into(),
                     approved: vec!["deploy".into()],
+                    parameters: [("target".into(), "production".into())].into(),
                 },
                 internal_parameters: Internal {
                     jobs: vec![BuildJob {

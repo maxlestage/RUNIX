@@ -297,7 +297,14 @@ pub(crate) async fn callback(
         projects: Vec::new(),
         team: None,
     };
-    let mut response = crate::ui::open_session(&server, &headers, who, None, true).await;
+    let mut response = crate::ui::open_session(
+        &server,
+        &headers,
+        who,
+        crate::ui::Opened::Provider(crate::ui::provider(&config)),
+        true,
+    )
+    .await;
     if let Ok(v) = HeaderValue::from_str(&format!(
         "{COOKIE}=; HttpOnly; SameSite=Lax; Path=/login/github; Max-Age=0{}",
         secure(&headers)

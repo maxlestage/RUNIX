@@ -191,6 +191,7 @@ impl Incoming {
     pub fn finish(self) -> Result<u64, PutError> {
         let store = self.store.clone();
         let sha256 = self.announced.clone();
+        let _turn = store.copies.turn(&Bucket::key(&sha256));
         let size = self.settle()?;
         store.mirror(&sha256)?;
         Ok(size)
@@ -393,6 +394,34 @@ impl Store {
         if !valid(sha256) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a SHA-256"));
         }
+        let _turn = self.copies.turn(&Bucket::key(sha256));
+        self.delete(sha256)
+    }
+
+    /// Deletes a file if it is still lost: not one that was sent again since. Whether it
+    /// did; it is then lost no more.
+    pub fn remove_lost(&self, sha256: &str) -> bool {
+        let key = Bucket::key(sha256);
+        let _turn = self.copies.turn(&key);
+        let removed = self.is_lost(sha256) && self.delete(sha256).is_ok();
+        if removed {
+            self.copies.forget(&key);
+        }
+        removed
+    }
+
+    /// Deletes a file if it is still as old as `before`: not one that was sent again, or
+    /// said to be needed ([`Store::missing`]), since it was listed. Whether it did.
+    pub fn remove_unused(&self, sha256: &str, before: std::time::SystemTime) -> bool {
+        if !valid(sha256) {
+            return false;
+        }
+        let _turn = self.copies.turn(&Bucket::key(sha256));
+        let since = fs::metadata(self.path(sha256)).and_then(|m| m.modified());
+        since.map_or(true, |used| used <= before) && self.delete(sha256).is_ok()
+    }
+
+    fn delete(&self, sha256: &str) -> io::Result<()> {
         let local = fs::remove_file(self.path(sha256));
         self.copies.remove(&Bucket::key(sha256))?;
         match local {
@@ -488,6 +517,7 @@ impl Store {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
+        let _turn = self.copies.turn(&Bucket::key(&sha256));
         fs::rename(file, &target)?;
         self.mirror(&sha256)?;
         Ok((sha256, size))
@@ -535,6 +565,57 @@ mod tests {
         assert!(store.missing([&id]).is_empty());
         assert_eq!(store.size(&id), Some(body.len() as u64));
         assert_eq!(fs::read(store.checked(&id).unwrap()).unwrap(), body);
+        let _ = fs::remove_dir_all(&store.root);
+    }
+
+    /// One that is sent again as it is about to be removed, for being lost or unused, is
+    /// not removed.
+    #[test]
+    fn a_file_that_comes_back_is_not_removed() {
+        let store = store("back");
+        let body = b"sent again";
+        let id = sha(body);
+        let key = Bucket::key(&id);
+        let moment = std::time::Duration::from_millis(100);
+        let damage = || {
+            store.put(&id, body).unwrap();
+            fs::write(store.path(&id), b"damaged!!!").unwrap();
+            store.checked(&id).unwrap_err();
+        };
+        // It comes, as this does by hand, while its removal waits.
+        damage();
+        std::thread::scope(|scope| {
+            let turn = store.copies.turn(&key);
+            let removal = scope.spawn(|| store.remove_lost(&id));
+            std::thread::sleep(moment);
+            fs::write(store.path(&id), body).unwrap();
+            store.copies.forget(&key);
+            drop(turn);
+            assert!(!removal.join().unwrap(), "removed as it came");
+        });
+        assert_eq!(fs::read(store.checked(&id).unwrap()).unwrap(), body);
+        // While it is removed, it does not come: it is there after.
+        damage();
+        std::thread::scope(|scope| {
+            let turn = store.copies.turn(&key);
+            let put = scope.spawn(|| store.put(&id, body).unwrap());
+            std::thread::sleep(moment);
+            assert_eq!(fs::read(store.path(&id)).unwrap(), b"damaged!!!");
+            store.delete(&id).unwrap();
+            drop(turn);
+            put.join().unwrap();
+        });
+        assert_eq!(fs::read(store.checked(&id).unwrap()).unwrap(), body);
+        // Lost and not sent again: removed.
+        damage();
+        assert!(store.remove_lost(&id) && !store.has(&id) && !store.is_lost(&id));
+        store.put(&id, body).unwrap();
+        // Listed as old, then used.
+        let listed = std::time::SystemTime::now();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(store.missing([&id]).is_empty());
+        assert!(!store.remove_unused(&id, listed) && store.has(&id));
+        assert!(store.remove_unused(&id, std::time::SystemTime::now()) && !store.has(&id));
         let _ = fs::remove_dir_all(&store.root);
     }
 

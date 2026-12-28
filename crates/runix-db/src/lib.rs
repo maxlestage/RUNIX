@@ -127,6 +127,53 @@ pub struct PipelineRow {
     pub asked: Option<(String, String)>,
 }
 
+/// Environments, deployments and incidents to write together, all of them or none.
+#[derive(Default)]
+pub struct Journal<'a> {
+    pub environments: Vec<&'a runix_deploy::Environment>,
+    /// Each with whose request made it and the `Idempotency-Key` it had, if any.
+    pub deployments: Vec<(&'a runix_deploy::Deployment, Option<&'a (String, String)>)>,
+    pub incidents: Vec<&'a runix_deploy::Incident>,
+}
+
+impl Journal<'_> {
+    async fn write(&self, connection: &mut sqlx::PgConnection) -> Result<(), Error> {
+        for env in &self.environments {
+            sqlx::query(
+                "INSERT INTO environments (name, body) VALUES ($1, $2)
+                 ON CONFLICT (name) DO UPDATE SET body = $2, updated_at = now()",
+            )
+            .bind(&env.name)
+            .bind(Json(env))
+            .execute(&mut *connection)
+            .await?;
+        }
+        for (d, asked) in &self.deployments {
+            sqlx::query(
+                "INSERT INTO deployments (id, body, asked_by, asked_key) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (id) DO UPDATE SET body = $2, updated_at = now()",
+            )
+            .bind(int(d.id))
+            .bind(Json(d))
+            .bind(asked.map(|(by, _)| by))
+            .bind(asked.map(|(_, key)| key))
+            .execute(&mut *connection)
+            .await?;
+        }
+        for i in &self.incidents {
+            sqlx::query(
+                "INSERT INTO incidents (id, body) VALUES ($1, $2)
+                 ON CONFLICT (id) DO UPDATE SET body = $2, updated_at = now()",
+            )
+            .bind(int(i.id))
+            .bind(Json(i))
+            .execute(&mut *connection)
+            .await?;
+        }
+        Ok(())
+    }
+}
+
 /// A job of a pipeline, as it is kept.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct JobRow {
@@ -140,6 +187,8 @@ pub struct JobRow {
     pub tests: Vec<runix_tests::TestCase>,
     /// Its code coverage, from its reports.
     pub coverage: Option<runix_tests::coverage::Coverage>,
+    /// What the analysis of its code found.
+    pub findings: Option<runix_tests::sarif::Findings>,
     /// What its cache decided, when it keeps one.
     pub cache: Option<runix_cache::Note>,
     /// What its steps consumed on their machine, when it was measured.
@@ -472,6 +521,32 @@ pub fn away(error: &Error) -> bool {
     }
 }
 
+/// A session of the web interface.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebSession {
+    /// The SHA-256 of its cookie.
+    pub secret: Vec<u8>,
+    pub who: runix_auth::Identity,
+    /// The SHA-256 of the token it was opened with, or of the settings of the identity
+    /// provider.
+    pub opened_with: Vec<u8>,
+    pub provider: bool,
+    /// How long it still lasts.
+    pub left: std::time::Duration,
+}
+
+/// A repository whose Git webhook tells what happens in it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hooked {
+    pub repository: String,
+    /// What the webhook said of it.
+    pub about: serde_json::Value,
+    /// Where all its branches and its tags were is known.
+    pub heads: bool,
+    /// All its open pull requests are known.
+    pub proposals: bool,
+}
+
 impl Db {
     /// Connects, and brings the schema up to date.
     pub async fn connect(url: &str) -> Result<Db, Error> {
@@ -565,6 +640,19 @@ impl Db {
 
     /// A new pipeline and its jobs, in one transaction.
     pub async fn add_pipeline(&self, pipeline: &PipelineRow, jobs: &[JobRow]) -> Result<(), Error> {
+        self.add_deploying(pipeline, jobs, &Journal::default())
+            .await
+    }
+
+    /// A new pipeline that deploys, its jobs, and what the journal says of it, in one
+    /// transaction: a server killed meanwhile leaves neither a deployment that runs and
+    /// that the journal does not know, nor one there whose pipeline is not.
+    pub async fn add_deploying(
+        &self,
+        pipeline: &PipelineRow,
+        jobs: &[JobRow],
+        journal: &Journal<'_>,
+    ) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO pipelines (id, name, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork, status_url, comments_url, tag, workflow, held, proven, attested, rebuild, proposal, untold_status, untold_comment, asked_by, asked_key)
@@ -607,6 +695,7 @@ impl Db {
         for some in jobs.chunks(AT_ONCE) {
             upsert_jobs(&mut *tx, pipeline.id, some).await?;
         }
+        journal.write(&mut tx).await?;
         tx.commit().await
     }
 
@@ -1078,17 +1167,22 @@ impl Db {
             .collect()
     }
 
-    /// Creates or updates a manifest of the container registry.
-    pub async fn save_image(&self, image: &runix_registry::oci::Stored) -> Result<(), Error> {
-        sqlx::query(
-            "INSERT INTO images (repository, digest, body) VALUES ($1, $2, $3)
-             ON CONFLICT (repository, digest) DO UPDATE SET body = $3, updated_at = now()",
-        )
-        .bind(&image.repository)
-        .bind(&image.digest)
-        .bind(Json(image))
-        .execute(&self.pool)
-        .await?;
+    /// Creates or updates manifests of the container registry: all of them, or none (a tag
+    /// that moves leaves one for another).
+    pub async fn save_images(&self, images: &[runix_registry::oci::Stored]) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+        for image in images {
+            sqlx::query(
+                "INSERT INTO images (repository, digest, body) VALUES ($1, $2, $3)
+                 ON CONFLICT (repository, digest) DO UPDATE SET body = $3, updated_at = now()",
+            )
+            .bind(&image.repository)
+            .bind(&image.digest)
+            .bind(Json(image))
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1191,7 +1285,30 @@ impl Db {
             .collect()
     }
 
-    /// Keeps a file of the Maven repository (its metadata replaced).
+    /// Keeps a pushed NuGet package, or whether it is shown.
+    pub async fn save_nuget(&self, package: &runix_registry::nuget::Stored) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO nuget (file, name, body) VALUES ($1, $2, $3)
+             ON CONFLICT (file) DO UPDATE SET body = excluded.body",
+        )
+        .bind(package.file_name())
+        .bind(package.lower_id())
+        .bind(Json(package))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The pushed NuGet packages, the oldest first.
+    pub async fn nuget_packages(&self) -> Result<Vec<runix_registry::nuget::Stored>, Error> {
+        let rows = sqlx::query("SELECT body FROM nuget ORDER BY (body->>'at')::bigint, file")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|row| decode("NuGet package", row.try_get("body")?))
+            .collect()
+    }
+
     /// Keeps a pushed gem.
     pub async fn save_gem(&self, gem: &runix_registry::rubygems::Stored) -> Result<(), Error> {
         sqlx::query("INSERT INTO rubygems (file, name, body) VALUES ($1, $2, $3)")
@@ -1410,17 +1527,20 @@ impl Db {
             .collect()
     }
 
+    /// What the deployments changed, all of it or nothing.
+    pub async fn save_journal(&self, journal: &Journal<'_>) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+        journal.write(&mut tx).await?;
+        tx.commit().await
+    }
+
     /// Creates or updates an environment.
     pub async fn save_environment(&self, env: &runix_deploy::Environment) -> Result<(), Error> {
-        sqlx::query(
-            "INSERT INTO environments (name, body) VALUES ($1, $2)
-             ON CONFLICT (name) DO UPDATE SET body = $2, updated_at = now()",
-        )
-        .bind(&env.name)
-        .bind(Json(env))
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        self.save_journal(&Journal {
+            environments: vec![env],
+            ..Journal::default()
+        })
+        .await
     }
 
     pub async fn environments(&self) -> Result<Vec<runix_deploy::Environment>, Error> {
@@ -1434,15 +1554,28 @@ impl Db {
 
     /// Creates or updates a deployment of the journal.
     pub async fn save_deployment(&self, d: &runix_deploy::Deployment) -> Result<(), Error> {
-        sqlx::query(
-            "INSERT INTO deployments (id, body) VALUES ($1, $2)
-             ON CONFLICT (id) DO UPDATE SET body = $2, updated_at = now()",
+        self.save_journal(&Journal {
+            deployments: vec![(d, None)],
+            ..Journal::default()
+        })
+        .await
+    }
+
+    /// Of the deployments asked for with an `Idempotency-Key`, whose request it was and its
+    /// key, by their number.
+    pub async fn deployments_asked(&self) -> Result<Vec<(u64, (String, String))>, Error> {
+        let rows = sqlx::query(
+            "SELECT id, asked_by, asked_key FROM deployments
+             WHERE asked_by IS NOT NULL AND asked_key IS NOT NULL",
         )
-        .bind(int(d.id))
-        .bind(Json(d))
-        .execute(&self.pool)
+        .fetch_all(&self.pool)
         .await?;
-        Ok(())
+        rows.into_iter()
+            .map(|row| {
+                let id = u64::try_from(row.try_get::<i64, _>("id")?).unwrap_or_default();
+                Ok((id, (row.try_get("asked_by")?, row.try_get("asked_key")?)))
+            })
+            .collect()
     }
 
     /// The journal, the oldest first.
@@ -1457,15 +1590,11 @@ impl Db {
 
     /// Creates or updates an incident of the deployments.
     pub async fn save_incident(&self, i: &runix_deploy::Incident) -> Result<(), Error> {
-        sqlx::query(
-            "INSERT INTO incidents (id, body) VALUES ($1, $2)
-             ON CONFLICT (id) DO UPDATE SET body = $2, updated_at = now()",
-        )
-        .bind(int(i.id))
-        .bind(Json(i))
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        self.save_journal(&Journal {
+            incidents: vec![i],
+            ..Journal::default()
+        })
+        .await
     }
 
     /// The incidents, the oldest first.
@@ -1512,15 +1641,20 @@ impl Db {
 
     /// Creates or updates a named token, by the SHA-256 of its value.
     pub async fn save_token(&self, info: &runix_auth::TokenInfo, hash: &[u8]) -> Result<(), Error> {
-        sqlx::query(
-            "INSERT INTO tokens (name, hash, body) VALUES ($1, $2, $3)
-             ON CONFLICT (name) DO UPDATE SET body = $3, updated_at = now()",
-        )
-        .bind(&info.name)
-        .bind(hash)
-        .bind(Json(info))
-        .execute(&self.pool)
-        .await?;
+        upsert_token(&self.pool, info, hash).await
+    }
+
+    /// A named token given for the code of an invitation: it is kept and the invitation is
+    /// taken, both or neither.
+    pub async fn redeem(
+        &self,
+        token: (&runix_auth::TokenInfo, &[u8]),
+        invitation: (&runix_auth::InvitationInfo, &[u8]),
+    ) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+        upsert_token(&mut *tx, token.0, token.1).await?;
+        upsert_invitation(&mut *tx, invitation.0, invitation.1).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1560,16 +1694,20 @@ impl Db {
             .collect()
     }
 
-    /// Sets a security policy, by its name.
-    pub async fn save_policy(&self, name: &str, value: &serde_json::Value) -> Result<(), Error> {
-        sqlx::query(
-            "INSERT INTO policies (name, value) VALUES ($1, $2)
-             ON CONFLICT (name) DO UPDATE SET value = $2, updated_at = now()",
-        )
-        .bind(name)
-        .bind(Json(value))
-        .execute(&self.pool)
-        .await?;
+    /// Sets security policies, by their names: all of them, or none.
+    pub async fn save_policies(&self, policies: &[(&str, serde_json::Value)]) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+        for (name, value) in policies {
+            sqlx::query(
+                "INSERT INTO policies (name, value) VALUES ($1, $2)
+                 ON CONFLICT (name) DO UPDATE SET value = $2, updated_at = now()",
+            )
+            .bind(name)
+            .bind(Json(value))
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1838,6 +1976,290 @@ impl Db {
             .collect()
     }
 
+    /// The webhook told of a push to a branch or a tag, at `hash` now (none: deleted).
+    /// Whether where the others of its repository are is known.
+    pub async fn saw_push(
+        &self,
+        repository: &str,
+        reference: &str,
+        hash: Option<&str>,
+        about: &serde_json::Value,
+    ) -> Result<bool, Error> {
+        let known = sqlx::query_scalar(
+            "INSERT INTO hooked (repository, about) VALUES ($1, $2)
+             ON CONFLICT (repository) DO UPDATE SET about = $2 RETURNING known",
+        )
+        .bind(repository)
+        .bind(Json(about))
+        .fetch_one(&self.pool)
+        .await?;
+        self.set_head(repository, reference, hash).await?;
+        Ok(known)
+    }
+
+    /// Where a branch or a tag of a repository is, or nowhere.
+    pub async fn set_head(
+        &self,
+        repository: &str,
+        reference: &str,
+        hash: Option<&str>,
+    ) -> Result<(), Error> {
+        match hash {
+            Some(hash) => sqlx::query(
+                "INSERT INTO heads (repository, reference, hash) VALUES ($1, $2, $3)
+                 ON CONFLICT (repository, reference) DO UPDATE SET hash = $3",
+            )
+            .bind(repository)
+            .bind(reference)
+            .bind(hash),
+            None => sqlx::query("DELETE FROM heads WHERE repository = $1 AND reference = $2")
+                .bind(repository)
+                .bind(reference),
+        }
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Where every branch and tag of a repository is, in the place of what was known.
+    pub async fn save_heads(&self, repository: &str, heads: &[(&str, &str)]) -> Result<(), Error> {
+        let (references, hashes): (Vec<&str>, Vec<&str>) = heads.iter().copied().unzip();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM heads WHERE repository = $1")
+            .bind(repository)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO heads (repository, reference, hash)
+             SELECT $1, * FROM unnest($2::TEXT[], $3::TEXT[])",
+        )
+        .bind(repository)
+        .bind(references)
+        .bind(hashes)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE hooked SET known = TRUE WHERE repository = $1")
+            .bind(repository)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The Git webhook told of a pull request of a repository: the repository it comes from
+    /// and its commit, or closed. Whether the other open ones are known.
+    pub async fn saw_proposal(
+        &self,
+        repository: &str,
+        about: &serde_json::Value,
+        number: u64,
+        at: Option<(&str, &str)>,
+    ) -> Result<bool, Error> {
+        // What a push says of the repository is more than this.
+        let known = sqlx::query_scalar(
+            "INSERT INTO hooked (repository, about) VALUES ($1, $2)
+             ON CONFLICT (repository) DO UPDATE SET repository = $1 RETURNING proposals_known",
+        )
+        .bind(repository)
+        .bind(Json(about))
+        .fetch_one(&self.pool)
+        .await?;
+        self.set_proposal(repository, number, at).await?;
+        Ok(known)
+    }
+
+    /// Where an open pull request of a repository comes from and its commit, or closed.
+    pub async fn set_proposal(
+        &self,
+        repository: &str,
+        number: u64,
+        at: Option<(&str, &str)>,
+    ) -> Result<(), Error> {
+        match at {
+            Some((source, hash)) => sqlx::query(
+                "INSERT INTO proposals (repository, number, source, hash) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (repository, number) DO UPDATE SET source = $3, hash = $4",
+            )
+            .bind(repository)
+            .bind(number.cast_signed())
+            .bind(source)
+            .bind(hash),
+            None => sqlx::query("DELETE FROM proposals WHERE repository = $1 AND number = $2")
+                .bind(repository)
+                .bind(number.cast_signed()),
+        }
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Every open pull request of a repository, in the place of those known: its number,
+    /// the repository it comes from, its commit.
+    pub async fn save_proposals(
+        &self,
+        repository: &str,
+        open: &[(u64, &str, &str)],
+    ) -> Result<(), Error> {
+        let numbers: Vec<i64> = open.iter().map(|p| p.0.cast_signed()).collect();
+        let sources: Vec<&str> = open.iter().map(|p| p.1).collect();
+        let hashes: Vec<&str> = open.iter().map(|p| p.2).collect();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM proposals WHERE repository = $1")
+            .bind(repository)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO proposals (repository, number, source, hash)
+             SELECT $1, * FROM unnest($2::BIGINT[], $3::TEXT[], $4::TEXT[])
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(repository)
+        .bind(numbers)
+        .bind(sources)
+        .bind(hashes)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE hooked SET proposals_known = TRUE WHERE repository = $1")
+            .bind(repository)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The open pull requests of a repository are no longer known.
+    pub async fn forget_proposals(&self, repository: &str) -> Result<(), Error> {
+        sqlx::query("UPDATE hooked SET proposals_known = FALSE WHERE repository = $1")
+            .bind(repository)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The open pull requests known of a repository, by number: the repository each comes
+    /// from, and its commit.
+    pub async fn proposals(
+        &self,
+        repository: &str,
+    ) -> Result<std::collections::BTreeMap<u64, (String, String)>, Error> {
+        let rows = sqlx::query("SELECT number, source, hash FROM proposals WHERE repository = $1")
+            .bind(repository)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|row| {
+                let number: i64 = row.try_get("number")?;
+                let at = (row.try_get("source")?, row.try_get("hash")?);
+                Ok((number.cast_unsigned(), at))
+            })
+            .collect()
+    }
+
+    /// Where the branches and the tags of a repository are is no longer known.
+    pub async fn forget_heads(&self, repository: &str) -> Result<(), Error> {
+        sqlx::query("UPDATE hooked SET known = FALSE WHERE repository = $1")
+            .bind(repository)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The repositories whose webhook tells of their pushes, or of their pull requests,
+    /// where they were known.
+    pub async fn hooked(&self) -> Result<Vec<Hooked>, Error> {
+        let rows = sqlx::query(
+            "SELECT repository, about, known, proposals_known FROM hooked
+             WHERE known OR proposals_known ORDER BY repository",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(Hooked {
+                    repository: row.try_get("repository")?,
+                    about: row.try_get("about")?,
+                    heads: row.try_get("known")?,
+                    proposals: row.try_get("proposals_known")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Where the branches and the tags of a repository were, by their references.
+    pub async fn heads(
+        &self,
+        repository: &str,
+    ) -> Result<std::collections::BTreeMap<String, String>, Error> {
+        let rows = sqlx::query("SELECT reference, hash FROM heads WHERE repository = $1")
+            .bind(repository)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|row| Ok((row.try_get("reference")?, row.try_get("hash")?)))
+            .collect()
+    }
+
+    /// Keeps a session of the web interface; those whose time is up go.
+    pub async fn save_web_session(&self, session: &WebSession) -> Result<(), Error> {
+        sqlx::query("DELETE FROM web_sessions WHERE until <= now()")
+            .execute(&self.pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO web_sessions (secret, who, opened_with, provider, until)
+             VALUES ($1, $2, $3, $4, now() + $5 * interval '1 second')",
+        )
+        .bind(session.secret.as_slice())
+        .bind(Json(&session.who))
+        .bind(session.opened_with.as_slice())
+        .bind(session.provider)
+        .bind(session.left.as_secs_f64())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The sessions of the web interface that are open.
+    pub async fn web_sessions(&self) -> Result<Vec<WebSession>, Error> {
+        let rows = sqlx::query(
+            "SELECT secret, who, opened_with, provider,
+                    EXTRACT(EPOCH FROM until - now())::FLOAT8 AS remaining
+             FROM web_sessions WHERE until > now()",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                let Json(who) = row.try_get("who")?;
+                let left: f64 = row.try_get("remaining")?;
+                Ok(WebSession {
+                    secret: row.try_get("secret")?,
+                    who,
+                    opened_with: row.try_get("opened_with")?,
+                    provider: row.try_get("provider")?,
+                    left: std::time::Duration::try_from_secs_f64(left).unwrap_or_default(),
+                })
+            })
+            .collect()
+    }
+
+    /// A session of the web interface ends.
+    pub async fn end_web_session(&self, secret: &[u8]) -> Result<(), Error> {
+        sqlx::query("DELETE FROM web_sessions WHERE secret = $1")
+            .bind(secret)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The sessions of the web interface a token opened end, by its name.
+    pub async fn end_web_sessions_of(&self, name: &str) -> Result<(), Error> {
+        sqlx::query("DELETE FROM web_sessions WHERE who->>'name' = $1")
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Every secret, sealed.
     pub async fn secrets(&self) -> Result<Vec<Sealed>, Error> {
         let rows = sqlx::query(
@@ -1887,7 +2309,7 @@ impl Db {
         };
         Ok(Parts {
             jobs: ask(
-                "SELECT pipeline, index, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage,
+                "SELECT pipeline, index, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage, findings,
                         cache, usage, toolchains, images, clean, queued_at, started_at, ended_at
                  FROM jobs WHERE pipeline BETWEEN $1 AND $2 ORDER BY pipeline, index",
             )
@@ -2008,6 +2430,10 @@ impl Db {
                         coverage: job
                             .try_get::<Option<serde_json::Value>, _>("coverage")?
                             .map(|v| decode("coverage", v))
+                            .transpose()?,
+                        findings: job
+                            .try_get::<Option<serde_json::Value>, _>("findings")?
+                            .map(|v| decode("findings", v))
                             .transpose()?,
                         cache: job
                             .try_get::<Option<serde_json::Value>, _>("cache")?
@@ -2212,6 +2638,23 @@ async fn upsert_agent(on: impl sqlx::PgExecutor<'_>, agent: &AgentRow) -> Result
     Ok(())
 }
 
+async fn upsert_token(
+    on: impl sqlx::PgExecutor<'_>,
+    info: &runix_auth::TokenInfo,
+    hash: &[u8],
+) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO tokens (name, hash, body) VALUES ($1, $2, $3)
+             ON CONFLICT (name) DO UPDATE SET body = $3, updated_at = now()",
+    )
+    .bind(&info.name)
+    .bind(hash)
+    .bind(Json(info))
+    .execute(on)
+    .await?;
+    Ok(())
+}
+
 async fn upsert_invitation(
     on: impl sqlx::PgExecutor<'_>,
     info: &runix_auth::InvitationInfo,
@@ -2240,12 +2683,12 @@ async fn upsert_jobs<'e, E: Executor<'e, Database = sqlx::Postgres>>(
         return Ok(());
     }
     sqlx::query(
-        "INSERT INTO jobs (pipeline, index, job_id, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage, queued_at, started_at, ended_at, cache, usage, toolchains, images, clean)
+        "INSERT INTO jobs (pipeline, index, job_id, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage, queued_at, started_at, ended_at, cache, usage, toolchains, images, clean, findings)
          SELECT $1, * FROM unnest(
            $2::integer[], $3::text[], $4::jsonb[], $5::text[], $6::text[], $7::integer[], $8::text[],
            $9::jsonb[], $10::jsonb[], $11::jsonb[], $12::bigint[], $13::jsonb[], $14::bigint[],
            $15::bigint[], $16::bigint[], $17::jsonb[], $18::jsonb[], $19::jsonb[], $20::jsonb[],
-           $21::boolean[])
+           $21::boolean[], $22::jsonb[])
          ON CONFLICT (pipeline, index) DO UPDATE SET
            state = excluded.state, agent_id = excluded.agent_id, agent_name = excluded.agent_name,
            attempts = excluded.attempts, waiting = excluded.waiting, artifacts = excluded.artifacts,
@@ -2253,7 +2696,7 @@ async fn upsert_jobs<'e, E: Executor<'e, Database = sqlx::Postgres>>(
            coverage = excluded.coverage, queued_at = excluded.queued_at,
            started_at = excluded.started_at, ended_at = excluded.ended_at, cache = excluded.cache,
            usage = excluded.usage, toolchains = excluded.toolchains, images = excluded.images,
-           clean = excluded.clean, updated_at = now()",
+           clean = excluded.clean, findings = excluded.findings, updated_at = now()",
     )
     .bind(int(pipeline))
     .bind(jobs.iter().map(|(index, _, _)| int32(*index)).collect::<Vec<_>>())
@@ -2276,6 +2719,7 @@ async fn upsert_jobs<'e, E: Executor<'e, Database = sqlx::Postgres>>(
     .bind(jobs.iter().map(|(_, _, j)| (!j.toolchains.is_empty()).then_some(Json(&j.toolchains))).collect::<Vec<_>>())
     .bind(jobs.iter().map(|(_, _, j)| (!j.images.is_empty()).then_some(Json(&j.images))).collect::<Vec<_>>())
     .bind(jobs.iter().map(|(_, _, j)| j.clean).collect::<Vec<_>>())
+    .bind(jobs.iter().map(|(_, _, j)| j.findings.as_ref().map(Json)).collect::<Vec<_>>())
     .execute(executor)
     .await?;
     Ok(())
@@ -2436,6 +2880,9 @@ pub mod scratch {
                     "--rm",
                     "--label",
                     "runix=scratch-db",
+                    // In memory: faster, and no volume left if the test is killed.
+                    "--tmpfs",
+                    "/var/lib/postgresql:size=2g",
                     "--env",
                     "POSTGRES_PASSWORD=runix",
                     "--env",

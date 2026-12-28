@@ -226,7 +226,8 @@ jobs:
       - name: The agent installed as a LaunchAgent
         run: cargo test -p runix-cli --bin runix service && cargo test -p runix-cli --test install
       - name: A server hands real jobs to the agent of a Mac
-        run: cargo test -p runix-api -p runix-runner -- --skip a_mac_agent_runs_xctest_on_a_real_ios_simulator --skip a_mac_agent_tests_every_platform_of_apple
+        # Whatever fails first, the others run: a Mac is waited for long, and says all.
+        run: cargo test --no-fail-fast -p runix-api -p runix-runner -- --skip a_mac_agent_runs_xctest_on_a_real_ios_simulator --skip a_mac_agent_tests_every_platform_of_apple
 
   # The platforms of Apple, shared between two Macs: a Mac of GitHub holds one simulator
   # at a time. Every job of tests/apple.rs is in one part, and only one: a test reads it.
@@ -305,6 +306,8 @@ jobs:
         run: cargo test -p runix-sandbox --test windows -- --nocapture
       - name: A job without network in an AppContainer of its own, run by the binary
         run: cargo test -p runix-cli --test windows -- --nocapture
+      - name: A machine becomes an agent in one command, its service, then that of a server
+        run: cargo test -p runix-cli --test windows_service -- --nocapture
       - name: The steps of a job in PowerShell and cmd, stopped with what they started
         run: cargo test -p runix-executor --test shells -- --nocapture
       - name: A server hands real jobs to the agent of a Windows machine

@@ -67,9 +67,244 @@ const KILL_WAIT: Duration = Duration::from_secs(10);
 /// The largest packet of a network of Docker told nothing.
 const USUAL_MTU: u32 = 1500;
 
-/// The `docker run` options that hold any container of a job, its services included.
-pub(crate) fn held(processes: &str) -> Vec<String> {
-    let mut args = vec![
+/// Whether this Docker can run the containers of jobs with the runtime `name`, or why not.
+/// One of containerd (`io.containerd.kata.v2`) is not among those Docker lists: it is taken
+/// as it is, and a container says whether it is there.
+pub fn runtime(name: &str) -> Result<(), String> {
+    let known = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+    if name.is_empty() || name.starts_with('-') || !name.chars().all(known) {
+        return Err(format!("`{name}` is not the name of a runtime"));
+    }
+    let said = docker()
+        .args(["info", "--format", "{{json .Runtimes}}"])
+        .output()
+        .map_err(|e| format!("docker: {e}"))?;
+    if !said.status.success() {
+        return Err(reason(&said));
+    }
+    let there: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&said.stdout).map_err(|e| format!("docker info: {e}"))?;
+    match there.get(name) {
+        Some(this) => shares_its_files(name, this),
+        None if name.starts_with("io.containerd.") => Ok(()),
+        None => Err(format!(
+            "this Docker has no runtime `{name}` (it has {})",
+            there.keys().cloned().collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
+
+/// How the containers of jobs are kept further apart than Docker does, as the owner of the
+/// machine chose.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Apart {
+    /// The runtime that runs them ([`runtime`]): the usual one when none.
+    pub runtime: Option<String>,
+    /// The profile of AppArmor that holds them ([`apparmor`]): that of Docker when none.
+    pub apparmor: Option<String>,
+}
+
+/// Whether this Docker can hold the containers of jobs by the profile `name` of AppArmor,
+/// or why not. Whether the kernel has that profile, only root may read: a container says so
+/// when it starts, and does not.
+pub fn apparmor(name: &str) -> Result<(), String> {
+    let known = |c: char| c.is_ascii_alphanumeric() || "._-/".contains(c);
+    if name.is_empty() || name.starts_with('-') || !name.chars().all(known) {
+        return Err(format!("`{name}` is not the name of a profile"));
+    }
+    if name == "unconfined" {
+        return Err("`unconfined` is no profile: it takes that of Docker away".into());
+    }
+    let said = docker()
+        .args(["info", "--format", "{{json .SecurityOptions}}"])
+        .output()
+        .map_err(|e| format!("docker: {e}"))?;
+    if !said.status.success() {
+        return Err(reason(&said));
+    }
+    let options: Vec<String> = serde_json::from_slice(&said.stdout).unwrap_or_default();
+    if (options.iter()).any(|o| o.split(',').any(|part| part == "name=apparmor")) {
+        Ok(())
+    } else {
+        Err("this Docker has no AppArmor (nor has its kernel, or it is not turned on)".into())
+    }
+}
+
+/// What gVisor needs told to share the files of its containers with Docker.
+const SHARES: [&str; 2] = ["--overlay2=none", "--file-access=shared"];
+
+/// gVisor keeps what a container writes in its own memory unless told otherwise: Docker
+/// then finds no artifact to copy, nor a disk to measure.
+fn shares_its_files(name: &str, runtime: &serde_json::Value) -> Result<(), String> {
+    let path = runtime["path"].as_str().unwrap_or_default();
+    if Path::new(path).file_name().is_none_or(|f| f != "runsc") {
+        return Ok(());
+    }
+    let told = |option: &&str| {
+        (runtime["runtimeArgs"].as_array())
+            .is_some_and(|args| args.iter().any(|a| a.as_str() == Some(option)))
+    };
+    let missing: Vec<&str> = SHARES.into_iter().filter(|o| !told(o)).collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "`{name}` is gVisor without {}: RUNIX could not read what a job writes. Add it to the `runtimeArgs` of `{name}` in the configuration of Docker (/etc/docker/daemon.json), then restart Docker",
+        missing.join(" ")
+    ))
+}
+
+/// Whether the containers of this runtime have a kernel of their own, where the names Docker
+/// gives (its resolver at 127.0.0.11, made of rules of the kernel of the machine) do not
+/// answer: any but the usual one.
+pub(crate) fn names_itself(runtime: &str) -> bool {
+    !matches!(runtime, "runc" | "io.containerd.runc.v2")
+}
+
+/// The `docker run` options that name these addresses.
+pub(crate) fn hosts(named: &[(String, String)]) -> Vec<String> {
+    (named.iter())
+        .map(|(name, address)| format!("--add-host={name}:{address}"))
+        .collect()
+}
+
+/// The volumes of a job, made empty for it and shared by its containers, removed once those
+/// are gone.
+pub(crate) struct Shared {
+    prefix: String,
+    names: Vec<String>,
+}
+
+impl Shared {
+    /// Those `job` and its services name, each made once; named after `prefix`.
+    pub(crate) fn make(job: &runix_workflow::PlannedJob, prefix: &str) -> Result<Shared, String> {
+        let mut this = Shared {
+            prefix: prefix.to_owned(),
+            names: Vec::new(),
+        };
+        let services = job.services.iter().flat_map(|s| &s.volumes);
+        for mount in job.volumes.iter().chain(services) {
+            let name = this.named(&mount.name);
+            if this.names.contains(&name) {
+                continue;
+            }
+            let out = docker()
+                .args(["volume", "create", "--label", "runix=job"])
+                .args(crate::leftovers::labels())
+                .arg(&name)
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(format!(
+                    "cannot create the volume {}: {}",
+                    mount.name,
+                    reason(&out)
+                ));
+            }
+            this.names.push(name);
+        }
+        Ok(this)
+    }
+
+    fn named(&self, volume: &str) -> String {
+        format!("{}-vol-{volume}", self.prefix)
+    }
+
+    /// The `docker run` options that give a container these of them.
+    pub(crate) fn options(&self, mounts: &[runix_workflow::Mount]) -> Vec<String> {
+        (mounts.iter())
+            .map(|m| {
+                let only = if m.read_only { ",readonly" } else { "" };
+                format!(
+                    "--mount=type=volume,source={},target={}{only}",
+                    self.named(&m.name),
+                    m.path
+                )
+            })
+            .collect()
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if self.names.is_empty() {
+            return;
+        }
+        let _ = docker()
+            .args(["volume", "rm", "--force"])
+            .args(&self.names)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// The address of a container on a network.
+pub(crate) fn address(name: &str, network: &str) -> Result<String, String> {
+    let format = format!("{{{{(index .NetworkSettings.Networks \"{network}\").IPAddress}}}}");
+    let out = docker()
+        .args(["inspect", "--format", &format, name])
+        .output()
+        .map_err(|e| e.to_string())?;
+    let said = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if !out.status.success() || said.is_empty() {
+        return Err(format!("no address: {}", reason(&out)));
+    }
+    Ok(said)
+}
+
+/// The resolvers of a machine, from its `resolv.conf`, that its containers may reach: not
+/// those of its loopback, whose own are then in the file of systemd-resolved; as Docker,
+/// public ones when there is none.
+fn resolvers(files: &[&str]) -> String {
+    for file in files {
+        let kept: Vec<&str> = (file.lines().map(str::trim))
+            .filter(|line| {
+                let mut words = line.split_whitespace();
+                match (words.next(), words.next()) {
+                    (Some("nameserver"), Some(at)) => at
+                        .split('%')
+                        .next()
+                        .and_then(|a| a.parse::<std::net::IpAddr>().ok())
+                        .is_some_and(|a| !a.is_loopback()),
+                    (Some("search" | "options"), Some(_)) => true,
+                    _ => false,
+                }
+            })
+            .collect();
+        if kept.iter().any(|line| line.starts_with("nameserver")) {
+            return kept.join("\n") + "\n";
+        }
+    }
+    "nameserver 8.8.8.8\nnameserver 8.8.4.4\n".to_owned()
+}
+
+/// Gives a container the resolvers of this machine, in the place of that of Docker.
+fn resolve_itself(name: &str) -> Result<(), String> {
+    let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+    let (own, systemd) = (
+        read("/etc/resolv.conf"),
+        read("/run/systemd/resolve/resolv.conf"),
+    );
+    let out = docker()
+        .args(["exec", "--user", "0", name, "sh", "-c"])
+        .args(["printf %s \"$1\" > /etc/resolv.conf", "sh"])
+        .arg(resolvers(&[&own, &systemd]))
+        .output()
+        .map_err(|e| e.to_string())?;
+    out.status
+        .success()
+        .then_some(())
+        .ok_or_else(|| reason(&out))
+}
+
+/// The `docker run` options that hold any container of a job, its services included; as the
+/// owner of the machine chose.
+pub(crate) fn held(processes: &str, apart: &Apart) -> Vec<String> {
+    let runtime = (apart.runtime.iter()).map(|name| format!("--runtime={name}"));
+    let profile = (apart.apparmor.iter()).map(|name| format!("--security-opt=apparmor={name}"));
+    let mut args = Vec::from_iter(runtime.chain(profile));
+    args.extend([
         "--pids-limit".to_owned(),
         processes.to_owned(),
         "--security-opt".to_owned(),
@@ -78,7 +313,7 @@ pub(crate) fn held(processes: &str) -> Vec<String> {
         "private".to_owned(),
         "--cap-drop".to_owned(),
         "ALL".to_owned(),
-    ];
+    ]);
     for capability in CAPABILITIES {
         args.extend(["--cap-add".to_owned(), (*capability).to_owned()]);
     }
@@ -786,10 +1021,14 @@ impl Container {
         arch: Option<&str>,
         name: &str,
         resources: Option<&Resources>,
+        services: Option<&crate::services::Services>,
+        volumes: &[String],
         internal: &[String],
+        apart: &Apart,
         deadline: Option<Instant>,
         output: &Output,
     ) -> Result<Container, String> {
+        let runtime = apart.runtime.as_deref();
         pull(image, arch, deadline, output)?;
         let (args, notes) = limits(resources);
         for note in notes {
@@ -797,7 +1036,10 @@ impl Container {
         }
         let mut run = docker();
         // Its own network when it has one: out of the reach of the other jobs.
-        if !args.iter().any(|a| a == "--network") {
+        let own = args.iter().any(|a| a == "--network");
+        if let Some(services) = services.filter(|_| !own) {
+            run.arg("run").args(services.network());
+        } else if !args.iter().any(|a| a == "--network") {
             match network() {
                 Ok(note) => {
                     if let Some(note) = note {
@@ -820,10 +1062,11 @@ impl Container {
         // the disk of the machine (its steps are heard through `docker exec`).
         run.args(["--detach", "--name", name, "--label", "runix=job"])
             .args(["--log-driver", "none"])
-            .args(held(PIDS_LIMIT))
+            .args(held(PIDS_LIMIT, apart))
             .args(crate::leftovers::labels())
             .args(["--workdir", WORKSPACE])
             .args(arch.map(|a| format!("--platform=linux/{}", architecture(a))))
+            .args(volumes)
             .args(&args)
             .args(["--entrypoint", "sh", image, "-c"])
             .arg(WAIT_FOR_STEPS);
@@ -837,7 +1080,11 @@ impl Container {
         output.line(
             Stream::Runix,
             &format!(
-                "container {name} started from {image}{}",
+                "container {name} started from {image}{}{}{}",
+                runtime.map_or(String::new(), |r| format!(" by {r}")),
+                (apart.apparmor.as_deref()).map_or(String::new(), |p| format!(
+                    " under the AppArmor profile {p}"
+                )),
                 if args.is_empty() {
                     String::new()
                 } else {
@@ -874,6 +1121,12 @@ impl Container {
                 }
                 DiskWatch::start(name, limit, volumes)
             });
+        if !own
+            && runtime.is_some_and(names_itself)
+            && let Err(e) = resolve_itself(name)
+        {
+            output.line(Stream::Runix, &format!("note: it resolves no name: {e}"));
+        }
         let user = user_of(name, &|| over(deadline, output));
         give_workspace(name, user.as_deref(), deadline, output);
         let hosts = resources
@@ -887,7 +1140,13 @@ impl Container {
             });
         let egress = hosts.and_then(|hosts| {
             let described = hosts.describe();
-            match egress(name, hosts) {
+            // Its loopback is in its own kernel: no proxy of the agent listens there.
+            let own = runtime.filter(|r| names_itself(r));
+            let proxy = match own {
+                Some(r) => Err(format!("not with the runtime {r}")),
+                None => egress(name, hosts),
+            };
+            match proxy {
                 Ok(proxy) => {
                     output.line(
                         Stream::Runix,
@@ -1153,6 +1412,44 @@ mod tests {
     /// With the real Docker: networks set as an administrator sets the usual one, and
     /// those made on their model.
     #[test]
+    fn gvisor_shares_its_files_or_is_refused() {
+        let runtime =
+            |path: &str, args: &[&str]| serde_json::json!({ "path": path, "runtimeArgs": args });
+        let shares = |path, args| super::shares_its_files("strong", &runtime(path, args));
+        assert_eq!(shares("runc", &[]), Ok(()));
+        assert_eq!(
+            shares(
+                "/usr/bin/runsc",
+                &["--overlay2=none", "--file-access=shared"]
+            ),
+            Ok(())
+        );
+        let e = shares("/usr/bin/runsc", &["--file-access=shared"]).unwrap_err();
+        assert!(
+            e.starts_with("`strong` is gVisor without --overlay2=none: "),
+            "{e}"
+        );
+        let none = serde_json::json!({ "path": "runsc" });
+        assert!(super::shares_its_files("runsc", &none).is_err());
+    }
+
+    #[test]
+    fn the_resolvers_a_container_can_reach() {
+        let own = "# made by\nnameserver 127.0.0.53\nsearch lan\noptions edns0\n";
+        let systemd =
+            "nameserver 192.168.1.1\nnameserver fe80::1%eth0\nnameserver ::1\nsearch lan\n";
+        assert_eq!(
+            super::resolvers(&[own, systemd]),
+            "nameserver 192.168.1.1\nnameserver fe80::1%eth0\nsearch lan\n"
+        );
+        assert_eq!(
+            super::resolvers(&["nameserver 10.0.0.2\n", systemd]),
+            "nameserver 10.0.0.2\n"
+        );
+        assert!(super::resolvers(&[own, ""]).contains("8.8.8.8"));
+    }
+
+    #[test]
     fn a_network_is_made_as_the_usual_one_is() {
         if let Err(e) = available() {
             eprintln!("skipped: Docker: {e}");
@@ -1221,7 +1518,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("--network none"), "{text}");
-        let text = held(PIDS_LIMIT).join(" ");
+        let text = held(PIDS_LIMIT, &Apart::default()).join(" ");
         assert!(text.starts_with("--pids-limit 1024 --security-opt no-new-privileges"));
         assert!(text.contains("--cap-drop ALL --cap-add CHOWN"), "{text}");
         assert!(!text.contains("NET_RAW"), "{text}");

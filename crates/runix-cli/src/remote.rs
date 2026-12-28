@@ -58,6 +58,7 @@ pub struct ServerOptions {
     pub otlp_endpoint: Option<String>,
     pub require_sbom: bool,
     pub block_vulnerabilities: Option<String>,
+    pub block_findings: Option<String>,
     pub osv: String,
     /// `--recheck-every`.
     pub recheck_every: String,
@@ -223,6 +224,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         otlp_endpoint,
         require_sbom,
         block_vulnerabilities,
+        block_findings,
         osv,
         recheck_every,
         block_leaks,
@@ -318,6 +320,19 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
             }
         },
     };
+    let block_findings = match block_findings.as_deref() {
+        None => None,
+        Some(level) => match runix_tests::sarif::Severity::parse(level) {
+            Some(level) => Some(level),
+            None => {
+                eprintln!(
+                    "{} --block-findings: critical, high, medium or low",
+                    paint.err("✗")
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+    };
     let (fork_network, fork_hosts) = match fork_network_policy(fork_network.as_deref(), fork_hosts)
     {
         Ok(policy) => policy,
@@ -358,6 +373,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
     let policy = runix_api::Policy {
         require_sbom,
         block_vulnerabilities: block,
+        block_findings,
         osv,
         recheck_every,
         block_leaks,
@@ -675,6 +691,8 @@ pub struct AgentRun {
     pub tags: Vec<String>,
     /// Its jobs are kept apart from the machine.
     pub isolate: bool,
+    pub container_runtime: Option<String>,
+    pub container_apparmor: Option<String>,
     /// The most a job gets.
     pub most: crate::JobMost,
     /// One job, then it leaves.
@@ -801,6 +819,19 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
+    // The same for the runtime of their containers: never the usual one in its place.
+    if let Some(name) = &options.container_runtime
+        && let Err(why) = runix_executor::docker::runtime(name)
+    {
+        eprintln!("{} --container-runtime: {why}", paint.err("✗"));
+        return ExitCode::FAILURE;
+    }
+    if let Some(name) = &options.container_apparmor
+        && let Err(why) = runix_executor::docker::apparmor(name)
+    {
+        eprintln!("{} --container-apparmor: {why}", paint.err("✗"));
+        return ExitCode::FAILURE;
+    }
     let mut profile = runix_runner_agent::detect(&work);
     profile.tags = match runix_runner_agent::tags(&options.tags) {
         Ok(tags) => tags,
@@ -907,7 +938,22 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
             left.processes, left.containers, left.folders
         ));
     }
-    let play = runix_runner::real(options.isolate.then_some(besides), profile.most);
+    if let Some(name) = &options.container_runtime {
+        say(&format!("the containers of its jobs are run by {name}"));
+    }
+    if let Some(name) = &options.container_apparmor {
+        say(&format!(
+            "the containers of its jobs are held by the AppArmor profile {name}"
+        ));
+    }
+    let play = runix_runner::real(
+        options.isolate.then_some(besides),
+        profile.most,
+        runix_executor::docker::Apart {
+            runtime: options.container_runtime,
+            apparmor: options.container_apparmor,
+        },
+    );
     let served = if options.ephemeral {
         runix_runner::serve_once_with(&config, &profile, &stop, &say, play)
     } else {
@@ -1042,6 +1088,7 @@ pub struct SubmitOptions {
     pub branch: Option<String>,
     pub tag: Option<String>,
     pub event: String,
+    pub parameters: Vec<(String, String)>,
     pub approve: Vec<String>,
     pub wait: bool,
     /// Simulated only (as JSON or not): nothing is submitted.
@@ -1170,14 +1217,17 @@ pub fn submit(options: SubmitOptions, paint: &Paint) -> ExitCode {
     let Some(token) = token(options.token, Some(&options.server), paint) else {
         return ExitCode::FAILURE;
     };
-    let workflow = match std::fs::read_to_string(&options.file) {
+    // Read by the server, which says what is wrong with it; the files it includes, here.
+    let read = std::fs::read_to_string(&options.file)
+        .map_err(|e| format!("cannot read {}: {e}", options.file.display()))
+        .and_then(|text| {
+            crate::included::whole(&options.file, &text)
+                .map_err(|e| format!("{}: {}", options.file.display(), e.problems().join("; ")))
+        });
+    let workflow = match read {
         Ok(text) => text,
         Err(e) => {
-            eprintln!(
-                "{} cannot read {}: {e}",
-                paint.err("✗"),
-                options.file.display()
-            );
+            eprintln!("{} {e}", paint.err("✗"));
             return ExitCode::FAILURE;
         }
     };
@@ -1215,17 +1265,78 @@ pub fn submit(options: SubmitOptions, paint: &Paint) -> ExitCode {
         tag: options.tag,
         event: Some(options.event),
         approve: options.approve,
+        parameters: options.parameters.into_iter().collect(),
     };
     if let Some(json) = options.simulate {
         return simulate(&server, &token, &request, json, paint);
     }
+    let done = "submitted";
+    send(
+        &server,
+        &token,
+        protocol::PIPELINES,
+        &request,
+        done,
+        options.wait,
+        paint,
+    )
+}
+
+/// `runix pipeline start`.
+pub fn start(
+    server: &str,
+    token: Option<String>,
+    repository: Option<String>,
+    reference: Option<String>,
+    parameters: std::collections::BTreeMap<String, String>,
+    wait: bool,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(token) = self::token(token, Some(server), paint) else {
+        return ExitCode::FAILURE;
+    };
+    let origin = || git(&["remote", "get-url", "origin"]);
+    let Some(repository) = repository.or_else(origin) else {
+        eprintln!(
+            "{} not in a Git repository with an `origin`: pass --repository",
+            paint.err("✗")
+        );
+        return ExitCode::FAILURE;
+    };
+    let request = protocol::Start {
+        repository,
+        reference,
+        parameters,
+    };
+    let server = server.trim_end_matches('/');
+    send(
+        server,
+        &token,
+        protocol::START,
+        &request,
+        "started",
+        wait,
+        paint,
+    )
+}
+
+/// Asks a server for a pipeline, then follows it if asked to.
+fn send(
+    server: &str,
+    token: &str,
+    path: &str,
+    request: &impl serde::Serialize,
+    done: &str,
+    wait: bool,
+    paint: &Paint,
+) -> ExitCode {
     // A key of its own: sent again after a network error, the request gets the pipeline
     // it made, never a second one.
     let key = runix_cache::sha256(
         format!(
             "{}:{}:{:?}",
             std::process::id(),
-            serde_json::to_string(&request).unwrap_or_default(),
+            serde_json::to_string(request).unwrap_or_default(),
             std::time::SystemTime::now()
         )
         .as_bytes(),
@@ -1234,10 +1345,10 @@ pub fn submit(options: SubmitOptions, paint: &Paint) -> ExitCode {
     let response = loop {
         tries += 1;
         let response = http()
-            .post(format!("{server}{}", protocol::PIPELINES))
+            .post(format!("{server}{}", path))
             .header("Authorization", format!("Bearer {token}"))
             .header("Idempotency-Key", &key)
-            .send_json(&request);
+            .send_json(request);
         match response {
             Err(e) if tries < SUBMIT_TRIES => {
                 println!(
@@ -1278,15 +1389,15 @@ pub fn submit(options: SubmitOptions, paint: &Paint) -> ExitCode {
         }
     };
     println!(
-        "{} pipeline #{} submitted · {} jobs",
+        "{} pipeline #{} {done} · {} jobs",
         paint.ok("✓"),
         submitted.pipeline,
         submitted.jobs
     );
-    if !options.wait {
+    if !wait {
         return ExitCode::SUCCESS;
     }
-    follow(&server, &token, submitted.pipeline, paint)
+    follow(server, token, submitted.pipeline, paint)
 }
 
 /// How many times `runix pipeline submit` sends its request when the server cannot be
@@ -1973,7 +2084,7 @@ pub fn explain(
             .iter()
             .position(|j| j.id == job)
             .ok_or_else(|| format!("pipeline #{pipeline} has no job {job}"))?;
-        parse(calls.post(
+        parse(calls.post_to_a_model(
             &format!("{}/jobs/{index}/explain", protocol::pipeline(pipeline)),
             &serde_json::json!({}),
         )?)
@@ -1987,6 +2098,83 @@ pub fn explain(
                 answer.lines
             );
             println!("{}", answer.explanation);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `runix pipeline summary`, `runix release summary`: what the assistant of the server says
+/// of `what`.
+pub fn summary(
+    what: &str,
+    path: &str,
+    sent: bool,
+    server: &str,
+    token: Option<String>,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let result = calls
+        .post_to_a_model(path, &serde_json::json!({}))
+        .and_then(parse::<protocol::Summary>);
+    match result {
+        Ok(answer) => {
+            println!(
+                "{} {what}, as {} sums it up:\n",
+                paint.ok("✓"),
+                answer.model
+            );
+            println!("{}", answer.summary);
+            if sent {
+                println!("\n{}\n\n{}", paint.dim("It was sent:"), answer.sent.trim());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `runix pipeline write WISH`: a workflow the assistant of the server writes, on the
+/// standard output alone, to be kept in a file.
+pub fn write_workflow(
+    wish: String,
+    from: Option<&Path>,
+    server: &str,
+    token: Option<String>,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let result = (|| -> Result<protocol::Written, String> {
+        let current = from
+            .map(|file| {
+                std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))
+            })
+            .transpose()?;
+        let written: protocol::Written =
+            parse(calls.post_to_a_model(protocol::WRITE, &protocol::Wish { wish, current })?)?;
+        // The server says it reads it; this command too.
+        runix_workflow::parse(&written.workflow).map_err(|e| e.problems().join("\n"))?;
+        Ok(written)
+    })();
+    match result {
+        Ok(written) => {
+            print!("{}", written.workflow);
+            eprintln!(
+                "{} written by {}, a model: RUNIX reads it, but read it before you use it (`runix pipeline inspect` shows what it does)",
+                paint.ok("✓"),
+                written.model
+            );
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -2741,6 +2929,79 @@ pub fn approve(
     queue_again(pipeline, job, server, token, paint, ("approve", "approved"))
 }
 
+/// `runix pipeline findings PIPELINE`.
+pub fn findings(
+    pipeline: u64,
+    severity: Option<&str>,
+    json: bool,
+    server: &str,
+    token: Option<String>,
+    paint: &Paint,
+) -> ExitCode {
+    use runix_tests::sarif::Severity;
+    let least = match severity.map(Severity::parse) {
+        None => Severity::Low,
+        Some(Some(level)) => level,
+        Some(None) => {
+            eprintln!(
+                "{} --severity: critical, high, medium or low",
+                paint.err("✗")
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let view: protocol::PipelineView =
+        match calls.get(&protocol::pipeline(pipeline)).and_then(parse) {
+            Ok(view) => view,
+            Err(e) => return done(Err(e), paint),
+        };
+    let mut jobs: Vec<(String, runix_tests::sarif::Findings)> = Vec::new();
+    for job in view.jobs {
+        if let Some(mut found) = job.findings {
+            found.list.retain(|f| f.severity >= least);
+            jobs.push((job.id, found));
+        }
+    }
+    if json {
+        let all: Vec<_> = (jobs.iter())
+            .map(|(job, found)| serde_json::json!({ "job": job, "findings": found }))
+            .collect();
+        return done(print_json(serde_json::json!(all).to_string()), paint);
+    }
+    if jobs.is_empty() {
+        println!(
+            "pipeline #{pipeline}: no analysis of its code (a `sarif: REPORT` step reads the report of a tool)"
+        );
+        return ExitCode::SUCCESS;
+    }
+    for (job, found) in &jobs {
+        let tools: Vec<&str> = found.tools.iter().map(String::as_str).collect();
+        println!("{job} · {} · {}", tools.join(", "), found.summary());
+        for finding in &found.list {
+            let level = finding.severity.name();
+            println!(
+                "  {}  {}{} {}",
+                match finding.severity {
+                    Severity::Critical | Severity::High => paint.err(level),
+                    Severity::Medium => paint.wrap("33", level),
+                    Severity::Low => paint.dim(level),
+                },
+                (finding.place()).map_or(String::new(), |p| format!("{p}  ")),
+                finding.message,
+                paint.dim(&format!("({})", finding.rule))
+            );
+        }
+        let left = found.at_least(least) - found.list.len() as u64;
+        if left > 0 {
+            println!("  and {left} more, not kept");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 /// `runix job retry PIPELINE JOB --server …`: a job that did not pass, run again; then
 /// the jobs left out because of it.
 pub fn retry(
@@ -3323,7 +3584,7 @@ pub fn schedules(
     if schedules.is_empty() {
         println!(
             "{}",
-            paint.dim("no schedule: no push brought a `cron:` yet")
+            paint.dim("no schedule: no push brought a `cron:` or a `pipeline:` yet")
         );
     }
     for s in &schedules {
@@ -3333,6 +3594,13 @@ pub fn schedules(
             s.branch,
             s.cron.join(" · ")
         );
+        for after in &s.after {
+            let named = after.name.as_deref().unwrap_or("any pipeline");
+            println!("  after {named} of {}", after.repository);
+        }
+        if s.cron.is_empty() {
+            continue;
+        }
         let next = s.next.as_deref().unwrap_or("never");
         let last = match (&s.last, s.pipeline, &s.skipped) {
             (Some(at), Some(id), _) => format!("last {at}: pipeline {id}"),
@@ -3854,6 +4122,16 @@ fn walk_files(paths: &[PathBuf]) -> Vec<PathBuf> {
 /// `runix release …`.
 pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
     use crate::ReleaseCommand as C;
+    if let C::Summary {
+        version,
+        sent,
+        server,
+        token,
+    } = command
+    {
+        let path = format!("{}/summary", protocol::release(&version));
+        return summary(&version, &path, sent, &server, token, paint);
+    }
     if let C::Simulate { version, files } = &command {
         let commit = git(&["rev-parse", "HEAD"]).unwrap_or_else(|| "(no commit)".into());
         let dirty = git(&["status", "--porcelain"]).is_some();
@@ -3890,7 +4168,7 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
         | C::Verify { server, token, .. } => {
             (server.trim_end_matches('/').to_owned(), token.clone())
         }
-        C::Simulate { .. } => unreachable!(),
+        C::Simulate { .. } | C::Summary { .. } => unreachable!(),
     };
     let Some(token) = self::token(token, Some(&server), paint) else {
         return ExitCode::FAILURE;
@@ -4392,6 +4670,21 @@ impl Calls {
         )
     }
 
+    /// [`Calls::post`] of what the server asks its assistant: a local model may take
+    /// minutes to answer, and the server knows when to stop waiting for it.
+    fn post_to_a_model<B: serde::Serialize>(&self, path: &str, body: &B) -> Result<String, String> {
+        self.answer(
+            http()
+                .post(format!("{}{path}", self.server))
+                .config()
+                .timeout_global(None)
+                .timeout_connect(Some(Duration::from_secs(30)))
+                .build()
+                .header("Authorization", &self.auth)
+                .send_json(body),
+        )
+    }
+
     fn post<B: serde::Serialize>(&self, path: &str, body: &B) -> Result<String, String> {
         self.answer(
             http()
@@ -4697,6 +4990,9 @@ pub fn invitations(command: crate::InviteCommand, paint: &Paint) -> ExitCode {
                     eprintln!(
                         "  a Linux machine or a Mac becomes an agent with it: curl -fsSL {server}/install | RUNIX_TOKEN=… sh"
                     );
+                    eprintln!(
+                        "  a Windows one, in PowerShell opened as administrator: $env:RUNIX_TOKEN = '…'; irm {server}/install.ps1 | iex"
+                    );
                 }
                 println!("{}", i.code);
             })
@@ -4890,6 +5186,10 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
             "block-vulnerabilities     {}",
             p.block_vulnerabilities.as_deref().unwrap_or("off")
         );
+        println!(
+            "block-findings            {}",
+            p.block_findings.as_deref().unwrap_or("off")
+        );
         println!("block-leaks               {}", on(p.block_leaks));
         println!(
             "require-signed-artifacts  {}",
@@ -4989,6 +5289,7 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
         C::Set {
             require_sbom,
             block_vulnerabilities,
+            block_findings,
             block_leaks,
             require_signed_artifacts,
             isolate_forks,
@@ -5038,6 +5339,7 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
             let set = protocol::SetPolicies {
                 require_sbom,
                 block_vulnerabilities,
+                block_findings,
                 block_leaks,
                 require_signed_artifacts,
                 isolate_forks,

@@ -6,11 +6,31 @@ use std::time::{Duration, Instant};
 
 use crate::Capability;
 
-/// How long a tool may take to answer.
-const PATIENCE: Duration = Duration::from_secs(30);
+/// How long a tool may take to answer: on a Mac that just started, the first `swift
+/// --version` reads Xcode from a cold disk, and may take more than half a minute.
+const PATIENCE: Duration = Duration::from_secs(120);
+
+/// How long the Docker client may: when its engine is stuck, it never answers.
+const PATIENCE_WITH_DOCKER: Duration = Duration::from_secs(30);
+
+/// Why a tool does not count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Silent {
+    /// It does not start: it is not there.
+    Missing,
+    /// It started, and failed.
+    Failed,
+    /// It was still running after all this time.
+    Slow(Duration),
+}
 
 /// What `program args` prints, if it runs and succeeds in time.
 pub fn output(program: &str, args: &[&str]) -> Option<String> {
+    ask(program, args, PATIENCE).ok()
+}
+
+/// What `program args` prints, or why it says nothing.
+fn ask(program: &str, args: &[&str], patience: Duration) -> Result<String, Silent> {
     let mut child = Command::new(program)
         .args(args)
         .envs(NO_DOWNLOAD)
@@ -18,9 +38,10 @@ pub fn output(program: &str, args: &[&str]) -> Option<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let mut stderr = child.stderr.take()?;
+        .map_err(|_| Silent::Missing)?;
+    let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        return Err(Silent::Failed);
+    };
     // Read while it runs: a full pipe would block it.
     let out = std::thread::spawn(move || {
         let mut text = String::new();
@@ -36,22 +57,24 @@ pub fn output(program: &str, args: &[&str]) -> Option<String> {
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() < PATIENCE => {
+            Ok(None) if started.elapsed() < patience => {
                 std::thread::sleep(Duration::from_millis(20))
             }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                return Err(Silent::Slow(patience));
             }
         }
     };
     let out = out.join().unwrap_or_default();
     let err = err.join().unwrap_or_default();
     // Some tools (java) print their version on stderr.
-    status
-        .success()
-        .then(|| if out.trim().is_empty() { err } else { out })
+    match status.success() {
+        true if out.trim().is_empty() => Ok(err),
+        true => Ok(out),
+        false => Err(Silent::Failed),
+    }
 }
 
 /// Looking at a machine installs nothing on it: asked for their version, rustup, the
@@ -62,9 +85,9 @@ const NO_DOWNLOAD: [(&str, &str); 3] = [
     ("COREPACK_ENABLE_NETWORK", "0"),
 ];
 
-/// The first line of the output of a tool, if it answers.
-fn version(program: &str, args: &[&str]) -> Option<String> {
-    output(program, args).map(|text| {
+/// The first line of the output of a tool, or why it does not answer.
+fn version(program: &str, args: &[&str], patience: Duration) -> Result<String, Silent> {
+    ask(program, args, patience).map(|text| {
         text.lines()
             // The JVM announces its options before its version.
             .find(|l| !l.trim().is_empty() && !l.starts_with("Picked up "))
@@ -87,6 +110,21 @@ fn capability(name: &'static str, found: Option<String>, missing: &str) -> Capab
             detail: missing.to_owned(),
         },
     }
+}
+
+/// The capability of a tool that said its version, or why it does not count: one that is
+/// there but does not answer is not said to be missing.
+fn tool(name: &'static str, said: Result<String, Silent>, missing: &str) -> Capability {
+    let why = match said {
+        Ok(version) => return capability(name, Some(version), missing),
+        Err(Silent::Missing) => missing.to_owned(),
+        Err(Silent::Failed) => format!("{name} fails when asked for its version"),
+        Err(Silent::Slow(patience)) => format!(
+            "{name} does not say its version within {} s",
+            patience.as_secs()
+        ),
+    };
+    capability(name, None, &why)
 }
 
 /// The SDK names of `xcodebuild -showsdks` (`iphoneos18.0`, `macosx15.0`…).
@@ -141,8 +179,13 @@ pub const DOCKER: &str = "docker";
 pub fn docker() -> Capability {
     capability(
         DOCKER,
-        output("docker", &["version", "--format", "{{.Server.Version}}"])
-            .map(|v| format!("Docker {}", v.trim())),
+        ask(
+            "docker",
+            &["version", "--format", "{{.Server.Version}}"],
+            PATIENCE_WITH_DOCKER,
+        )
+        .ok()
+        .map(|v| format!("Docker {}", v.trim())),
         "Docker does not answer here",
     )
 }
@@ -180,13 +223,13 @@ pub fn detect(platform: &str) -> (Vec<Capability>, Vec<String>) {
     let mut found: Vec<Capability> = std::thread::scope(|scope| {
         let docker = scope.spawn(docker);
         let tools = TOOLS.map(|(name, program, args, missing)| {
-            let looked = scope.spawn(move || version(program, args));
+            let looked = scope.spawn(move || version(program, args, PATIENCE));
             (name, looked, missing)
         });
         let mut found: Vec<Capability> = tools
             .into_iter()
             .map(|(name, looked, missing)| {
-                capability(name, looked.join().unwrap_or_default(), missing)
+                tool(name, looked.join().unwrap_or(Err(Silent::Failed)), missing)
             })
             .collect();
         if let Ok(docker) = docker.join() {
@@ -377,11 +420,33 @@ mod tests {
             let asked = "echo $RUSTUP_AUTO_INSTALL $GOTOOLCHAIN $COREPACK_ENABLE_NETWORK";
             assert_eq!(output("sh", &["-c", asked]).as_deref(), Some("0 local 0\n"));
             assert_eq!(
-                version("sh", &["-c", "echo; echo v1.2"]).as_deref(),
-                Some("v1.2")
+                version("sh", &["-c", "echo; echo v1.2"], PATIENCE).as_deref(),
+                Ok("v1.2")
             );
             let jvm = "echo Picked up JAVA_TOOL_OPTIONS: x >&2; echo openjdk 21 >&2";
-            assert_eq!(version("sh", &["-c", jvm]).as_deref(), Some("openjdk 21"));
+            assert_eq!(
+                version("sh", &["-c", jvm], PATIENCE).as_deref(),
+                Ok("openjdk 21")
+            );
+        }
+    }
+
+    #[test]
+    fn a_tool_that_does_not_answer_is_not_said_to_be_missing() {
+        let said = |answer| tool("swift", answer, "swift is not installed");
+        let gone = said(version("runix-no-such-tool", &[], PATIENCE));
+        assert_eq!(gone.detail, "swift is not installed");
+        #[cfg(unix)]
+        {
+            let sh = |script: &str, patience| said(version("sh", &["-c", script], patience));
+            let broken = sh("exit 3", PATIENCE);
+            assert!(!broken.available);
+            assert_eq!(broken.detail, "swift fails when asked for its version");
+            let slow = sh("exec sleep 60", Duration::from_secs(1));
+            assert!(!slow.available);
+            assert_eq!(slow.detail, "swift does not say its version within 1 s");
+            let good = sh("echo 6.3", PATIENCE);
+            assert_eq!((good.available, good.detail.as_str()), (true, "6.3"));
         }
     }
 

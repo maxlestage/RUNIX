@@ -172,6 +172,7 @@ fn requeue(pipeline: &mut Pipeline, job: usize, first: String, others: &str) {
         j.artifacts.clear();
         j.tests.clear();
         j.coverage = None;
+        j.findings = None;
         j.usage = None;
         j.cache = None;
         j.tools = Default::default();
@@ -189,7 +190,10 @@ fn requeue(pipeline: &mut Pipeline, job: usize, first: String, others: &str) {
 /// Runs again a job that ended without passing (failed, out of time, cancelled, or no
 /// machine for it): it is queued for a new attempt, and so are the jobs left out
 /// because it did not pass.
-pub(crate) fn retry_job(pipeline: &mut Pipeline, job: usize) -> Result<(), Refusal> {
+///
+/// A manual job waits for an approval again, unless whoever asks may give it (`approves`):
+/// the one it had was for the attempt that ended, perhaps because somebody stopped it.
+fn retry_job(pipeline: &mut Pipeline, job: usize, approves: bool) -> Result<(), Refusal> {
     let Some(planned) = pipeline.plan.jobs.get(job) else {
         return Err(refuse(StatusCode::NOT_FOUND, "no such job"));
     };
@@ -212,11 +216,23 @@ pub(crate) fn retry_job(pipeline: &mut Pipeline, job: usize) -> Result<(), Refus
             ),
         ));
     }
+    let again = !approves && crate::approved(&pipeline.approve, planned);
+    if again {
+        // Approved with others (`all`, or every job of its matrix): those still are.
+        pipeline.approve = (pipeline.plan.jobs.iter().enumerate())
+            .filter(|(i, other)| *i != job && crate::approved(&pipeline.approve, other))
+            .map(|(_, other)| other.id.clone())
+            .collect();
+    }
     let attempt = pipeline.jobs[job].attempts + 1;
     requeue(
         pipeline,
         job,
-        format!("run again by hand: attempt {attempt} queued"),
+        if again {
+            format!("run again by hand: attempt {attempt} waits for an approval")
+        } else {
+            format!("run again by hand: attempt {attempt} queued")
+        },
         "queued again: what it waited for runs again",
     );
     Ok(())
@@ -228,7 +244,25 @@ pub(crate) async fn retry(
     headers: HeaderMap,
     Path((id, job)): Path<(u64, usize)>,
 ) -> Response {
-    act(&server, &headers, id, |pipeline| retry_job(pipeline, job)).await
+    let who = match crate::access::caller(&server, &headers) {
+        Ok(who) => who,
+        Err(refusal) => return refusal.into_response(),
+    };
+    match retried(&server, &who, id, job).await {
+        Ok(view) => Json(view).into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+/// Runs job `job` of pipeline `id` again for `who`, and gives the pipeline.
+pub(crate) async fn retried(
+    server: &crate::Server,
+    who: &runix_auth::Identity,
+    id: u64,
+    job: usize,
+) -> Result<runix_runner::protocol::PipelineView, Refusal> {
+    let approves = who.role.can(runix_auth::Permission::Approve);
+    decided(server, id, |pipeline| retry_job(pipeline, job, approves)).await
 }
 
 /// Approves a manual job waiting for an approval: it, and the jobs left out because it
@@ -277,12 +311,21 @@ pub(crate) async fn approved(
     id: u64,
     job: usize,
 ) -> Result<runix_runner::protocol::PipelineView, Refusal> {
+    decided(server, id, |pipeline| approve_job(pipeline, job)).await
+}
+
+/// What somebody decides of a pipeline, its approvals kept, and the pipeline then.
+async fn decided(
+    server: &crate::Server,
+    id: u64,
+    what: impl FnOnce(&mut Pipeline) -> Result<(), Refusal>,
+) -> Result<runix_runner::protocol::PipelineView, Refusal> {
     let mut inner = server.inner.lock().await;
     let Some(pipeline) = inner.pipelines.iter_mut().find(|p| p.id == id) else {
         return Err(refuse(StatusCode::NOT_FOUND, "no such pipeline"));
     };
     let before = server.db.as_ref().map(|_| pipeline.clone());
-    approve_job(pipeline, job)?;
+    what(pipeline)?;
     settle(pipeline);
     let approve = pipeline.approve.clone();
     if let (Some(db), Some(before)) = (&server.db, before)
@@ -487,7 +530,7 @@ mod tests {
                         let taken = if before == Status::WaitingApproval {
                             approve_job(&mut second, job)
                         } else {
-                            retry_job(&mut second, job)
+                            retry_job(&mut second, job, true)
                         };
                         assert_eq!(
                             taken.is_ok(),

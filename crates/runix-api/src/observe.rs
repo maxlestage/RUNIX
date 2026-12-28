@@ -224,7 +224,7 @@ fn cache_count(inner: &crate::Inner) -> CacheCount {
 }
 
 /// The packages, images and files of each registry.
-fn registries(inner: &crate::Inner) -> [(&'static str, usize); 7] {
+fn registries(inner: &crate::Inner) -> [(&'static str, usize); 8] {
     [
         ("cargo", inner.crates.len()),
         ("maven", inner.maven.len()),
@@ -232,6 +232,7 @@ fn registries(inner: &crate::Inner) -> [(&'static str, usize); 7] {
         ("oci", inner.images.len()),
         ("pypi", inner.pypi.len()),
         ("rubygems", inner.gems.len()),
+        ("nuget", inner.nuget.len()),
         ("generic", inner.generic.len()),
     ]
 }
@@ -240,7 +241,10 @@ fn registries(inner: &crate::Inner) -> [(&'static str, usize); 7] {
 fn ready_jobs(inner: &crate::Inner) -> (usize, Duration) {
     let mut ready = 0;
     let mut oldest = Duration::ZERO;
-    for p in inner.pipelines.iter().filter(|p| !p.done && !p.paused) {
+    // One whose turn has not come waits for no machine.
+    let held = crate::turns::held(&inner.pipelines);
+    for p in (inner.pipelines.iter()).filter(|p| !p.done && !p.paused && !held.contains_key(&p.id))
+    {
         for (i, j) in p.jobs.iter().enumerate() {
             if crate::ready(p, i)
                 && p.plan.jobs[i].execution != runix_workflow::Execution::Simulated
@@ -708,7 +712,7 @@ pub(crate) async fn measured(server: &crate::Server) -> String {
             &mut out,
             "runix_registry_entries",
             "gauge",
-            "What each registry holds: crates, Maven files, npm packages, images, Python files, gems, generic files.",
+            "What each registry holds: crates, Maven files, npm packages, images, Python files, gems, NuGet packages, generic files.",
         );
         for (registry, n) in registries(&inner) {
             let _ = writeln!(out, "runix_registry_entries{{registry=\"{registry}\"}} {n}");

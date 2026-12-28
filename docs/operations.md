@@ -85,8 +85,9 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   starts the next.
 - **A database out of reach**: what cannot be written is not said to be done. The server
   answers 503 (`the database does not answer`): an agent keeps the lines and the result it
-  reports and sends them again, no job is handed out, and an approval, a cancellation or a
-  pause is undone (ask again). The time the server waited for its database is not counted
+  reports and sends them again, no job is handed out, and what someone asked (an approval,
+  a pause, a token revoked, a release published, an image pushed) is as it was: ask again.
+  The time the server waited for its database is not counted
   as a silence of the agents. No file is deleted by a collection that could not write what
   it expired.
 - **A server killed** as it gave a job, before its agent had it: the job goes back to the
@@ -201,7 +202,48 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   pipeline only when its trigger has no `paths:`. A pull request gives its commit
   abbreviated: the server finds the whole one. A forge that fails for a moment when the
   server reads the repository (a 502, a connection cut) is asked again, for some forty
-  seconds.
+  seconds. A delivery sent again (the forge had no answer in time, or someone asked it to)
+  starts nothing a second time: its answer is `200` with the pipeline it started the first
+  time (`"received": "before"`). GitHub, Gitea and Forgejo name their deliveries
+  (`X-GitHub-Delivery`), GitLab too (`webhook-id`, or `Idempotency-Key`, from 17.4);
+  Bitbucket counts its attempts (`X-Attempt-Number`), told apart by what they hold. To run
+  a commit once more, replay its pipeline (`runix pipeline replay`). The merge queue of
+  GitHub needs its `push` events and nothing else: see [workflows](workflow.md). For
+  `release: true`, tick the releases among the events the forge tells (`Releases`, the
+  *Releases events* of GitLab; Bitbucket has none): one published while the server was
+  stopped, that the forge does not deliver again, starts nothing; start it by hand, at its
+  tag (`manual: true`).
+- **Another system starts a pipeline** (`webhook: true` in the trigger of its workflow):
+  the same address and the same secret, with `X-Runix-Event: start` and a JSON body: the
+  repository, the branch or the tag (`ref`; the default branch otherwise) and the values
+  of the [parameters](workflow.md#parameters). `X-Runix-Delivery` names the request: sent
+  again with the same one, it gets the pipeline it started, and no other. A person, or a
+  script with a token of its own, uses `runix pipeline start`.
+
+  ```sh
+  body='{"repository":"https://git.example.org/acme/app.git","ref":"main","parameters":{"version":"1.2.0"}}'
+  signature=$(printf %s "$body" | openssl dgst -sha256 -hmac "$RUNIX_WEBHOOK_SECRET" -r | cut -d' ' -f1)
+  curl --data "$body" -H 'Content-Type: application/json' -H 'X-Runix-Event: start' -H 'X-Runix-Delivery: order-4711' -H "X-Hub-Signature-256: sha256=$signature" https://ci.example.org/api/v1/hooks/git
+  ```
+- **Pushes made while the server was stopped**: a forge does not always deliver later what
+  it could not (GitHub never does). With a database, the server keeps where the branches
+  and the tags of a repository were when its webhook last told of a push; when it starts,
+  it asks each repository where they are now (`git ls-remote`, with its Git credentials),
+  again 15 seconds later so that a webhook on its way comes first, and takes each one that
+  moved as the push it was: its trigger, its `paths:` (a new branch is compared with the
+  default one) and `[skip ci]` hold, one pipeline at the commit it is at now, 20 at most
+  for a repository. A repository that does not answer then is asked again for forty
+  minutes. The audit trail says each one (`missed push`), and its webhook, come after all,
+  gets that pipeline, not another one. While it runs, the server looks every hour whether
+  something moved without a word from the webhook (removed, or the repository renamed): it
+  then forgets that repository until its webhook tells of a push again.
+- **Pull requests changed while the server was stopped**: the same, with a token of the
+  forge that may read them (`--forge-token`), as Git does not tell them. The server keeps
+  the open pull (or merge) requests from the first one its webhook tells; when it starts,
+  it asks the forge for those open now, twice as well. One opened or updated meanwhile runs
+  as its webhook would have it (the rules for a fork included; `missed pull request` in the
+  audit trail), one closed or merged loses its previews. Without that token, a new push to
+  a pull request, or a redelivery by the forge, runs it.
 - **Status checks**: with a token of the forge allowed to set commit statuses
   (`RUNIX_FORGE_TOKEN`, or `--forge-token`), a pipeline started by a webhook reports
   `pending` on its commit when it is created, then `success`, `failure` (naming the
@@ -234,10 +276,12 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   request targets, for the same repository: the jobs failing here that passed there
   (and the reverse), the new jobs and those no longer there, the tests failing here
   only (the first five), how many failed there and no longer here, the duration
-  against that one, and the coverage of each job against its own there. When the
+  against that one, the coverage of each job against its own there, and what the analysis
+  of the code finds here and not there. When the
   branch has no pipeline that ended, it says so. When the server has release policies
   (`--require-sbom`, `--block-vulnerabilities`, `--block-leaks`,
-  `--require-signed-artifacts`, the licences, `--min-tests`, `--min-coverage`), the
+  `--require-signed-artifacts`, the licences, `--min-tests`, `--min-coverage`,
+  `--block-findings`), the
   comment ends with its decision of compliance: whether a release of this pipeline
   would be published, with every reason it would not (not only the first, as a refused
   release says), and its security report: the SBOM found among its artifacts and, under
@@ -276,7 +320,9 @@ runix server uninstall
 again whenever it stops: on Linux, a unit of systemd of the user
 (`~/.config/systemd/user/runix-server.service`; with `--system`, as root, one of the
 system), on a Mac a LaunchAgent (`~/Library/LaunchAgents/org.runix.server.plist`, its
-output in `~/Library/Logs/runix-server.log`). It runs this `runix` with `--listen`, its
+output in `~/Library/Logs/runix-server.log`), on Windows a service of its manager, under
+an account of its own ([as for an agent](#a-windows-machine); its folder is
+`C:\ProgramData\RUNIX\server`). It runs this `runix` with `--listen`, its
 folder (`--data`; by default `~/.local/share/runix`, `~/Library/Application
 Support/RUNIX` on a Mac, `/var/lib/runix` with `--system`, created readable by its owner
 only) and the other options of `runix server` given after `--`, checked first. Its
@@ -743,10 +789,13 @@ answer it gave (`Idempotent-Replayed: true`), refuses the key for another reques
 sends a key of its own and, when the server cannot be reached, sends the same request
 again after 1 s, then 2 s, with that key. A client that goes away before its answer
 stops nothing: what it asked is done to its end. A server killed as it takes a pipeline
-writes it whole, with that key, or not at all: started again, it answers with the
-pipeline it made, or makes it. For any other request it was stopped in the middle of, it
-does not know whether it was done: it answers the same key with 409 rather than do it
-twice; look at what is there before sending it again with a new key.
+or a deployment writes it whole, with that key, or not at all: started again, it answers
+with what it made, or makes it. A deployment is never there without its pipeline, nor its
+pipeline without it: none deploys that the journal does not know. A request that changes
+nothing more when it is done twice (a pause, a quota, a team removed, an approval) is done
+again. Only for a job retried and for lines typed in the shell of a job does it not know: it
+answers the same key with 409 rather than do it twice; look at what is there before sending
+it again with a new key.
 
 What a job run on the machine itself (not in a container) can reach of its agent: it
 runs as the user of the agent, and reads the files that user reads. It is never given
@@ -819,6 +868,72 @@ the workflow, decides which networks inside its jobs may reach: `RUNIX_INTERNAL_
 in its environment, addresses and networks separated by commas (`10.1.2.0/24,
 10.0.0.7`), for an internal registry or mirror (see [workflows](workflow.md#network)).
 
+### A kernel of their own for its containers
+
+The containers of Docker share the kernel of the machine: a flaw of that kernel is a way
+out of them. For the jobs of people you do not know, `--container-runtime NAME` (of
+`agent run` and `agent install`) has the containers of the jobs of this agent, services
+included, run by another runtime of its Docker:
+
+- `runsc`, [gVisor](https://gvisor.dev/): a kernel written for that, in a program, answers
+  the job; that of the machine sees little of it. RUNIX is tested with it: artifacts,
+  services, limits;
+- one that starts each container in a virtual machine, such as
+  [Kata Containers](https://katacontainers.io/) (`io.containerd.kata.v2`), on a machine
+  with `/dev/kvm`. RUNIX has not been tried with it.
+
+gVisor keeps to itself what a container writes unless told to share it, and RUNIX would
+find no artifact there. So, in `/etc/docker/daemon.json`, then Docker restarted:
+
+```json
+{
+  "runtimes": {
+    "runsc": {
+      "path": "/usr/local/bin/runsc",
+      "runtimeArgs": ["--overlay2=none", "--file-access=shared"]
+    }
+  }
+}
+```
+
+```sh
+runix agent run --server https://ci.example.org --container-runtime runsc --isolate --tags strong
+```
+
+A job asks for such a machine by its tag (`runner: [linux, strong]`). The agent says why and does not
+start when its Docker has no such runtime, or has gVisor without these options; a runtime of
+containerd (`io.containerd.…`) is not among those Docker lists, and a job fails where it is
+missing. Never is the usual one taken in its place. The log of the job names it:
+`container … started from alpine:3 by runsc`.
+
+There, a job of `network: restricted` reaches nothing, not even the hosts it names, and its
+log says so: the proxy to them listens on the loopback of the container, which is then in a
+kernel of its own.
+
+This is about containers: a job without `container:` still runs on the machine itself,
+which `--isolate` keeps it apart from. Name the runtime here even when it is the default one
+of your Docker: the resolver Docker gives the containers of a network does not answer a
+kernel that is not that of the machine, and it is on seeing this option that RUNIX names the
+services to the job itself and gives it the resolvers of the machine.
+
+### A profile of AppArmor for its containers
+
+Where the kernel of a Linux machine has [AppArmor](https://apparmor.net/) (Ubuntu, Debian),
+Docker holds each container by its profile `docker-default`. With `--container-apparmor
+PROFILE` (of `agent run` and `agent install`), the containers of the jobs of this agent,
+services included, are held by yours instead, written for what your jobs do:
+
+```sh
+sudo apparmor_parser --replace /etc/apparmor.d/ci-jobs
+runix agent run --server https://ci.example.org --container-apparmor ci-jobs
+```
+
+The agent says why and does not start where its Docker has no AppArmor, and `unconfined` is
+refused. Which profiles are loaded, only root may read: a job whose profile is not there
+fails, with what Docker says of it, rather than run under another. The log of the job names
+it: `container … started from alpine:3 under the AppArmor profile ci-jobs`. This is about
+containers; a job on the machine itself is kept apart from it by `--isolate`.
+
 ### A machine in one command
 
 A new machine needs neither Rust nor a copy of `runix`: its server gives it. On any
@@ -827,6 +942,12 @@ machine, with a token that may invite, the code for one machine; then, on the ne
 ```sh
 runix invite create --role runner --expires 1h --server https://ci.example.org
 curl -fsSL https://ci.example.org/install | RUNIX_TOKEN=rnxi_… sh
+```
+
+On Windows, in PowerShell opened as administrator:
+
+```powershell
+$env:RUNIX_TOKEN = 'rnxi_…'; irm https://ci.example.org/install.ps1 | iex
 ```
 
 The script (`sh`, on Linux and macOS; it needs `curl` or `wget`) takes the `runix` of the
@@ -840,10 +961,15 @@ former: `runix agent stop`, then `runix agent start`, and the agent runs it. The
 comes from the server too: it is its `https://` that says the server is yours. With an
 authority of your own, `curl --cacert ca.pem … | RUNIX_TLS_CA=ca.pem sh`.
 
+That of Windows does the same with its `runix.exe`, in `C:\Program Files\RUNIX`
+(`%LOCALAPPDATA%\Programs\RUNIX` for who is no administrator and only wants the command).
+Its options are given so: `& ([scriptblock]::Create((irm https://…/install.ps1)))
+--capacity 2 --tags gpu`.
+
 A server has the program it runs itself. For machines of another system or processor, put
 theirs in the folder `programs` of its data (`--data`), named as the system and the
-processor are: `runix-linux-aarch64`, `runix-macos-aarch64`, `runix-macos-x86_64`. The
-script says which there are when it has none for the machine. No token is asked for these
+processor are: `runix-linux-aarch64`, `runix-macos-aarch64`, `runix-macos-x86_64`,
+`runix-windows-x86_64.exe`. The script says which there are when it has none for the machine. No token is asked for these
 addresses: a machine that joins has none, and what is given is the program, nothing the
 server holds.
 
@@ -894,6 +1020,27 @@ installed (`systemctl start`/`stop`, or `launchctl bootstrap`/`bootout`), which 
 installed and starts again with its machine; what its manager refuses is said, and the
 command fails. `runix agent uninstall` stops it and removes its files; its working folder
 stays, with its identity: installed again, it is the same agent.
+
+### A Windows machine
+
+`runix agent install`, in a terminal opened as administrator, makes the agent a service of
+Windows, `runix-agent`: started with the machine, nobody logged in, and again when it
+stops. `runix agent start`, `stop` and `uninstall` are those of an administrator too.
+
+- **Its account** is its own: `NT SERVICE\runix-agent`, which Windows makes with the
+  service, without a password. It is no administrator, and its jobs, which run under it,
+  read nothing of the users of the machine. The tools they need are installed for the
+  machine, not for a user (Rust in `C:\Users\me\.cargo` is out of its reach); the
+  service keeps the `PATH` of the terminal it was installed from. To give it a folder:
+  `icacls D:\sdk /grant "NT SERVICE\runix-agent:(OI)(CI)RX"`.
+- **Its folder** is `C:\ProgramData\RUNIX\agent`, which only the administrators, the system
+  and that account open: `work` (its identity, the jobs), `service.json` (what it runs, its
+  environment, and its token when one is kept) and `log\agent.log` (what it says; past
+  10 MB, it is set aside as `agent.log.1` when the agent starts). A folder given with
+  `--work` is opened to the account, and keeps the access it has: made there if it is not.
+- **Stopped**, everything it started stops with it, as when its machine stops.
+- **Its jobs have no screen**: what needs a desktop (the tests of a graphical interface) needs
+  an agent run in the session of a user, `runix agent run`.
 
 ### Your own Mac
 
@@ -1000,7 +1147,7 @@ runix server --bucket https://s3.eu-west-3.amazonaws.com/runix-artifacts --bucke
 ```
 
 With `--bucket`, every artifact file, every deliverable of a release and every file of
-the registries (Cargo, npm, Python, RubyGems, Maven, generic, containers) is also kept in a
+the registries (Cargo, npm, Python, RubyGems, NuGet, Maven, generic, containers) is also kept in a
 bucket of an S3-compatible object store (Amazon S3, RustFS, SeaweedFS, MinIO, Ceph,
 Garage…), addressed by path (`https://HOST[:PORT][/PREFIX]/BUCKET`), its requests signed
 with AWS Signature V4. The server checks at start that the bucket exists and that the
@@ -1037,8 +1184,9 @@ call the places `folder`, `bucket`, `replica-1`, `replica-2`…
 - **Reading.** From `--data`, else from the bucket, else from a replica: whichever has a
   copy whose digest is right. A place that did not answer the last time is asked last,
   until it answers again. One that hangs is given fifteen seconds to begin its answer
-  (a minute or more to take a file): whoever needs it waits that long, once, and nobody
-  else; the packages are published one at a time, so those wait together.
+  (a minute or more to take a file) the first time. Then, until it is back, one request at
+  a time looks whether it is (five seconds at most, a second apart), and the others go on
+  without it at once: to the next place, or to say (503) that it does not answer.
 - **Catching up.** A place that did not answer is tried again after a second, then less
   often, every thirty seconds at least. Once it answers, the server lists what each place
   holds, compares it with what it uses, and sends each one what it lacks: from `--data`,
@@ -1098,10 +1246,10 @@ and what uses it, until a sound copy is found again (put back by hand in `--data
 replica that comes back: it is looked for every ten minutes) or nothing uses it any more.
 
 The packages of those registries are kept as `registry/cargo/NAME/VERSION.crate`,
-`registry/npm/NAME/FILE.tgz`, `registry/pypi/FILE` and `registry/rubygems/FILE.gem`: a
+`registry/npm/NAME/FILE.tgz`, `registry/pypi/FILE`, `registry/rubygems/FILE.gem` and `registry/nuget/FILE.nupkg`: a
 package missing from `--data/registry`, or that no longer has there the digest recorded
 when it was published (the checksum of the Cargo index, the npm integrity, the SHA-256 of
-a Python file or a gem), is fetched again from the bucket or a replica of it, and refused
+a Python file, a gem or a NuGet package), is fetched again from the bucket or a replica of it, and refused
 when no copy there has it either. The files of the Maven and generic registries
 (`registry/maven/PATH`, `registry/generic/PACKAGE/VERSION/FILE`), served as a stream,
 are checked against their SHA-256 the first time they are served and whenever their size
@@ -1151,7 +1299,7 @@ runix status --server http://127.0.0.1:7878
   `runix_queue_oldest_wait_seconds`); the cache (`runix_cache_jobs` by result: reused
   on its machine, reused from another machine through the shared cache, or missed;
   `runix_cache_saved_seconds`, `runix_cache_shared_entries`); what each registry holds
-  (`runix_registry_entries`: cargo, maven, npm, oci, pypi, rubygems, generic); the
+  (`runix_registry_entries`: cargo, maven, npm, oci, pypi, rubygems, nuget, generic); the
   deliveries of the forges by forge and answer (`runix_webhook_deliveries_total`); with
   `--bucket`, the requests to the bucket by operation and result and the bytes exchanged
   with it (`runix_object_storage_requests_total`, `runix_object_storage_bytes_total`), by
@@ -1411,6 +1559,25 @@ agents, as Git always does. `runix server install -- --git-credentials
 /etc/runix/git.yml` takes the path from `/`, and keeps the tokens and keys with the
 other secrets of the service.
 
+## Submodules and Git LFS
+
+The jobs of a repository have its submodules, and theirs, each at the commit it names;
+the log of the job says which. One of the same host written over SSH
+(`git@git.example.org:acme/lib.git`) in a repository cloned over HTTPS is asked for over
+HTTPS too, with the credential of the repository when its `url` covers it: no credential
+but that one is ever used for a submodule. One that cannot be fetched fails the job; one
+its repository marks `update = none` in `.gitmodules` is left empty, as Git does.
+
+The address of a submodule is chosen by whoever writes the repository. A pull request
+from a fork gets those of the host of its repository alone, and only what anyone may read
+there: Git is not told what the user of the agent has of their own (configuration,
+helpers of credentials, `.netrc`). With any other, its job fails, and the other host is
+never asked.
+
+The files a repository keeps in Git LFS are fetched when the agent's machine has
+`git-lfs` (`git lfs install` need not have been run there). Without it, the jobs get their
+pointers, and their log warns.
+
 ## Federation
 
 `runix server --peers peers.yml` declares the other RUNIX that the `federate` steps of
@@ -1437,24 +1604,63 @@ other secrets of the service.
 ## The assistant (optional)
 
 RUNIX never needs a model to work. A server can be given one to explain why a job
-failed: a local model server, or a provider, through the chat completions protocol
+failed, to sum up a pipeline, a pull request or a release, and to write workflows: a
+local model server, or a provider, through the chat completions protocol
 they speak (`POST {url}/chat/completions`).
 
 ```sh
 runix server --assistant-url http://127.0.0.1:11434/v1 --assistant-model qwen2.5-coder
 RUNIX_ASSISTANT_KEY=… runix server --assistant-url https://models.example.org/v1 --assistant-model m
+runix server --assistant-url http://127.0.0.1:11434/v1 --assistant-model qwen2.5-coder --assistant-about failures,pipelines,releases,workflows
 runix job explain 12 test --server https://ci.example.org
 ```
 
-Asking needs the `run` permission: it sends lines of the log to the model of the server,
-and has it work.
+Asking needs the `run` permission: it sends something to the model of the server, and
+has it work. The pages of a failed job, of a pipeline that ended and of a release have a
+button for it, that says what is sent.
 
-What it is sent is fenced by the policy of the server: the pipeline, the job, where it
-runs, its failed step and the last 60 lines of its log (`--assistant-lines`), with the
+What it may be asked about is the policy of the server (`--assistant-about`), and nothing
+of the rest is ever sent to it: `failures` alone unless it is told otherwise, then
+`pipelines`, `releases` and `workflows`.
+
+**Why a job failed** (`failures`). It is sent the pipeline, the job, where it runs, its failed step and the last 60 lines of its log (`--assistant-lines`), with the
 values of the secrets given to the job masked; the whole log only with
 `--assistant-full-logs`. It never gets a secret, an artifact or another job. Only a
-job that failed or ran out of time is explained; without an assistant the server says
-so (404), and an assistant that refuses or does not answer is reported (502).
+job that failed or ran out of time is explained.
+
+**A pipeline, a pull request** (`pipelines`), once it ended. It is sent what the comment
+of a pull request says (the jobs, how long they took, the failed tests, the coverage, what
+it changes, what the analyses found), why each job that did not pass did not and in how
+many of the last runs it failed, what its caches did, and the advice of `runix advise`;
+the values of the secrets of its jobs masked, and never a line of a log.
+
+**A release** (`releases`). It is sent its notes, the names and sizes of its files, how
+many packages it is made of and their known vulnerabilities, against the release before it.
+
+`--sent` prints what the model was sent, whole:
+
+```sh
+runix pipeline summary 12 --sent --server https://ci.example.org
+runix release summary 1.2.0 --server https://ci.example.org
+```
+
+**A workflow** (`workflows`), new or changed. It is sent what is asked, the workflow to
+change if there is one, and the keys RUNIX reads. The server reads what it writes as any
+workflow, sends it its problems back, asks three times at most, and gives only one that is
+valid. Nothing is started, nor written in the repository: the command prints it, to be read
+first.
+
+```sh
+runix pipeline write "test on stable and beta, then keep the binary" --server https://ci.example.org > pipeline.yml
+runix pipeline write "add a job that checks the format" --from .runix/pipeline.yml --server https://ci.example.org
+```
+
+"Write a workflow", in the web interface, does the same without a terminal: what it wrote
+is there to be copied, or changed again.
+
+Without an assistant the server says so (404), a subject left out of its policy is refused
+(403), and an assistant that refuses or does not answer is reported (502). A summary is
+what a model says: it may be wrong, and what RUNIX decides never depends on it.
 
 ## Credentials in the logs and the artifacts
 
@@ -1547,6 +1753,16 @@ least N passing tests (`tests:` steps; skipped and failed ones do not count); wi
 together (`coverage:` steps), and a pipeline without a coverage report is refused. The
 refusal says how many tests passed, or how many lines were covered (`pipeline #12
 covered 70.0% of its lines (7 of 10), below the 80% required`).
+
+```sh
+runix server --block-findings high
+```
+
+With `--block-findings LEVEL` (`critical`, `high`, `medium`, `low`), the analysis of its code
+(the [`sarif:` steps](workflow.md#analysis-of-the-code) of its pipeline) found nothing at that
+level or above, and a pipeline without any analysis is refused. The refusal names the first
+five (`pipeline #12 has 2 findings in its code at or above medium: high no-eval
+(src/run.py:4), medium shell`).
 
 These policies (the licences and the thresholds too, `0` to turn one off; those of the runners), `--require-signed-artifacts`, `--isolate-forks`, `--approve-forks` and `--public-badges`
 change while the server runs, at once:
@@ -1816,6 +2032,40 @@ gem install app --clear-sources --source "https://token:$RUNIX_TOKEN@ci.example.
 In a `Gemfile`, `source "https://ci.example.org/registry/rubygems/"`, with the token given
 to Bundler by host: `bundle config set --global ci.example.org token:TOKEN`.
 
+## NuGet feed
+
+The server is a NuGet feed (the protocol V3), checked by the tests with the official client:
+`dotnet nuget push` publishes; `dotnet add package`, `dotnet restore`, `dotnet package
+search` and `dotnet tool install` read it. The token is the API key of the push, and the
+password of the source, with any user. Pushing needs `release`. A package is read from its
+`.nuspec`; a version is never replaced. `dotnet nuget delete` hides a version from the
+searches, as on nuget.org: whoever has asked for that version still gets it. The packages
+are kept in `DATA/registry/nuget` (and in the backups), what is known of them in PostgreSQL
+when there is one.
+
+In the `nuget.config` of the project, without any token:
+
+```xml
+<configuration>
+  <packageSources>
+    <add key="runix" value="https://ci.example.org/registry/nuget/index.json" />
+  </packageSources>
+  <packageSourceCredentials>
+    <runix>
+      <add key="Username" value="token" />
+      <add key="ClearTextPassword" value="%RUNIX_TOKEN%" />
+    </runix>
+  </packageSourceCredentials>
+</configuration>
+```
+
+```sh
+dotnet nuget push app.1.0.0.nupkg --source runix --api-key "$RUNIX_TOKEN"
+dotnet add package App
+```
+
+A server reached without TLS needs `allowInsecureConnections="true"` on its source.
+
 ## Maven repository
 
 The server is a Maven repository, checked by the tests with the official `mvn` client:
@@ -1871,6 +2121,28 @@ curl --fail -H "Authorization: Bearer $RUNIX_TOKEN" -O \
   https://ci.example.org/registry/releases/latest/dist/app
 curl --fail -H "Authorization: Bearer $RUNIX_TOKEN" -O \
   https://ci.example.org/registry/releases/latest/SHA256SUMS
+```
+
+## Helm charts
+
+The container registry (below) takes the charts of Helm, checked by the tests with the
+official `helm` client: `helm push` publishes (`release`), `helm install`, `helm pull`,
+`helm template` and the dependencies of a chart read it by its `oci://` address.
+
+```sh
+helm registry login ci.example.org -u token --password-stdin <<< "$RUNIX_TOKEN"
+helm push app-1.0.0.tgz oci://ci.example.org/charts
+helm install app oci://ci.example.org/charts/app --version 1.0.0
+```
+
+The same charts are in a classic repository, for `helm repo add` and the tools that read no
+other: those of `oci://ci.example.org/charts` are at
+`https://ci.example.org/registry/helm/charts`, with their provenance when they were pushed
+with one. Nothing is kept twice, and a chart is there as soon as it is pushed.
+
+```sh
+helm repo add acme https://ci.example.org/registry/helm/charts --username token --password-stdin <<< "$RUNIX_TOKEN"
+helm search repo acme/
 ```
 
 ## Generic packages
@@ -1932,7 +2204,8 @@ is told are insecure (`insecure-registries` in `daemon.json`).
   `anonymous`), from which address, the route, the path,
   what it was and on what (`secret.set` on `secret DEPLOY_KEY`, `token.revoke` on
   `token ci-bot`, `pipeline.cancel` on `pipeline 12`…), through what it came (`origin`:
-  `api`, `cli` when the `runix` command sent it, `web`, `webhook`, `agent`), the project
+  `api`, `cli` when the `runix` command sent it, `web`, `webhook`, `agent`, `cron` for what
+  the server starts of itself, a schedule or a push it missed), the project
   it is about (`project`: that of its pipeline, or the project made or removed) and the
   answer; in PostgreSQL when
   there is one. Of the traffic of the agents, what they did is kept too, by
