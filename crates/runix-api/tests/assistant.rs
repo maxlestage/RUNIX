@@ -564,6 +564,8 @@ fn a_release_is_summed_up_against_the_one_before_it() {
         "Release: 1.1.0 of acme/app, not published",
         "Notes of 1.1.0, ***",
         "The release before it: 1.0.0, commit abc123",
+        "Its third-party packages are not known",
+        "known vulnerabilities is not known",
     ] {
         assert!(question.contains(known), "{known}: {question}");
     }

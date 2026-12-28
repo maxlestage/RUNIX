@@ -668,12 +668,22 @@ fn release_facts(release: &Release, before: Option<&Release>) -> String {
             let _ = writeln!(out, "- {name} is no longer in it");
         }
     }
-    if let Some(d) = &release.dependencies {
-        let _ = write!(out, "\nIts third-party packages: {}", d.packages);
-        if let Some(old) = before.and_then(|b| b.dependencies.as_ref()) {
-            let _ = write!(out, " ({} before)", old.packages);
+    // What is not known is said so: it is not zero.
+    let counted = |r: &Release| {
+        (r.dependencies.as_ref()).and_then(|d| (!d.read.is_empty()).then_some(d.packages))
+    };
+    match counted(release) {
+        Some(packages) => {
+            let _ = write!(out, "\nIts third-party packages: {packages}");
+            if let Some(old) = before.and_then(counted) {
+                let _ = write!(out, " ({old} before)");
+            }
+            out.push('\n');
         }
-        out.push('\n');
+        None => out.push_str("\nIts third-party packages are not known: no lockfile was read.\n"),
+    }
+    if release.checked.is_none() {
+        out.push_str("\nWhether its packages have known vulnerabilities is not known: they were not checked.\n");
     }
     if let Some(checked) = &release.checked {
         let old: BTreeSet<&str> = before
@@ -858,6 +868,69 @@ mod tests {
         let (lines, told) = sent.split_once("\n\n").unwrap();
         assert!(long.starts_with(&format!("{lines}\n")));
         assert!(told.contains("cut here"));
+    }
+
+    #[test]
+    fn a_release_is_told_against_the_one_before() {
+        use runix_runner::protocol::{Asset, Checked, Dependencies, Flaw};
+        let release = |version: &str, app: &str, packages, flaws: &[&str]| -> Release {
+            let mut r: Release = serde_json::from_value(json!({
+                "version": version, "state": "published", "simulated": false, "notes": "n",
+                "assets": [], "created_at": 1, "published_at": 2,
+                "provenance": {
+                    "repository": "https://example.org/acme/app.git", "commit": "c",
+                    "branch": null, "pipeline": 1, "pipeline_name": "app",
+                    "outcome": "Passed", "jobs": [],
+                },
+            }))
+            .unwrap();
+            let asset = |path: &str, sha256: &str| Asset {
+                job: 0,
+                job_id: "build".into(),
+                artifact: "out".into(),
+                path: path.into(),
+                sha256: sha256.into(),
+                size: 2048,
+                attached: None,
+            };
+            r.assets = vec![asset("app", app), asset(version, "s"), asset("doc", "d")];
+            r.dependencies = Some(Dependencies {
+                packages,
+                read: vec!["Cargo.lock".into()],
+                ..Dependencies::default()
+            });
+            r.checked = Some(Checked {
+                at: 1,
+                findings: flaws
+                    .iter()
+                    .map(|id| Flaw {
+                        package: "pkg:cargo/x@1.0.0".into(),
+                        ids: vec![(*id).to_owned()],
+                        severity: "high".into(),
+                        malicious: false,
+                        fixed: vec!["1.0.1".into()],
+                        since: 1,
+                    })
+                    .collect(),
+            });
+            r
+        };
+        let old = release("1.0.0", "a", 10, &["CVE-1"]);
+        let new = release("1.1.0", "b", 12, &["CVE-1", "CVE-2"]);
+        let facts = release_facts(&new, Some(&old));
+        for known in [
+            "- out/doc, 2.0 kB, the same as before",
+            "- out/app, 2.0 kB (2.0 kB before)",
+            "- out/1.1.0, 2.0 kB, new",
+            "- out/1.0.0 is no longer in it",
+            "Its third-party packages: 12 (10 before)",
+            "The known vulnerabilities of its packages: 2",
+            "- high: CVE-1 in pkg:cargo/x@1.0.0, fixed in 1.0.1, already in the release before it",
+            "- high: CVE-2 in pkg:cargo/x@1.0.0, fixed in 1.0.1\n",
+        ] {
+            assert!(facts.contains(known), "{known}: {facts}");
+        }
+        assert!(!release_facts(&old, None).contains("before"));
     }
 
     #[test]
