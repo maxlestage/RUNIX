@@ -85,6 +85,7 @@ mod system;
 mod telemetry;
 mod tests;
 pub mod tls;
+mod turns;
 mod ui;
 mod upkeep;
 mod waits;
@@ -2966,6 +2967,7 @@ impl Inner {
     fn explain_from(&mut self, first: usize) {
         let sidelined: Vec<bool> = (0..self.agents.len()).map(|i| self.sidelined(i)).collect();
         let running = running_by_organisation(&self.pipelines);
+        let held = turns::held(&self.pipelines);
         let taken = room::taken(&self.agents, &self.pipelines);
         let claims = room::claims(self, &sidelined, &taken, &running);
         let slots = |simulated: bool| -> (Vec<Slot>, Vec<&Agent>) {
@@ -2991,12 +2993,12 @@ impl Inner {
             } else {
                 String::new()
             };
-            if pipeline.paused {
-                let why = if pipeline.held {
-                    HELD
-                } else {
-                    "the pipeline is paused"
-                };
+            let why = match (pipeline.paused, pipeline.held) {
+                (true, true) => Some(HELD),
+                (true, false) => Some("the pipeline is paused"),
+                (false, _) => held.get(&pipeline.id).map(String::as_str),
+            };
+            if let Some(why) = why {
                 for i in 0..pipeline.jobs.len() {
                     if ready(pipeline, i) {
                         pipeline.jobs.waits(i, Some(why.into()));
@@ -3732,6 +3734,7 @@ async fn hand_out(
         .map(|i| inner.sidelined(i))
         .collect();
     let running = running_by_organisation(&inner.pipelines);
+    let held = turns::held(&inner.pipelines);
     let taken = room::taken(&inner.agents, &inner.pipelines);
     let claims = room::claims(inner, &sidelined, &taken, &running);
     let slots: Vec<Slot> = order
@@ -3747,10 +3750,14 @@ async fn hand_out(
     // A need already placed in this request is placed once, with the same knowledge (for
     // each project, with a machine reserved to some organisations or projects).
     let mut placed: Vec<(Need, runix_scheduler::Known, String, usize, Placement)> = Vec::new();
-    // A pipeline whose every job is done, or paused, has nothing to hand out. The
+    // A pipeline whose every job is done, or paused, or whose turn has not come, has
+    // nothing to hand out. The
     // pipelines of a higher priority first; between equals, the oldest first.
     let mut by_priority: Vec<usize> = (0..inner.pipelines.len())
-        .filter(|&p| !inner.pipelines[p].done && !inner.pipelines[p].paused)
+        .filter(|&p| {
+            let p = &inner.pipelines[p];
+            !p.done && !p.paused && !held.contains_key(&p.id)
+        })
         .collect();
     by_priority.sort_by_key(|&p| std::cmp::Reverse(inner.pipelines[p].plan.priority));
     for p in by_priority {

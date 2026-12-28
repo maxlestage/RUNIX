@@ -71,6 +71,8 @@ pub(crate) async fn start(
     plan.jobs = vec![planned];
     plan.stages = vec![vec![0]];
     plan.fast_finish = false;
+    // A shell open for an hour holds no pipeline back, and waits for none.
+    plan.concurrency = None;
     let new = inner.pipelines.last().map_or(1, |p| p.id + 1);
     let mut pipeline = Pipeline {
         id: new,

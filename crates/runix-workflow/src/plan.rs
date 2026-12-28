@@ -264,6 +264,9 @@ pub struct Plan {
     /// Its jobs before those of pipelines of a lower priority.
     #[serde(default)]
     pub priority: crate::model::Priority,
+    /// On a server: no more pipelines of its group than that at a time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<crate::model::Concurrency>,
     /// It ends once its jobs that must pass are done: those allowed to fail that still
     /// run are cancelled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -771,6 +774,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
     Plan {
         name: workflow.name.clone(),
         priority: workflow.priority,
+        concurrency: workflow.concurrency.clone(),
         fast_finish: workflow.fast_finish,
         jobs,
         stages,

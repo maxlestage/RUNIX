@@ -95,6 +95,15 @@ are scarce, the server hands out the jobs of `high` pipelines first and those of
 ones last; between pipelines of the same priority, the oldest first. The page of the
 pipeline and `GET /api/v1/pipelines/{pipeline}` show it.
 
+`concurrency: { group: main, limit: 1 }`: on a server, at most that many pipelines of
+the group run at a time, those of the same repository (a fork has its own groups). The
+others wait, and say why (`the concurrency group main: 1 pipeline at once, #41 before
+it`); when a place is free, the highest priority goes first, then the oldest. A pipeline
+keeps its place from its first job to its last, and gives it back while it only waits for
+someone (paused, or a manual job to approve): resumed or approved, it goes before those
+that have not begun. A job run to be debugged, or built again alone, is outside of its
+group. `runix pipeline run`, on one machine, runs one pipeline and does not look at it.
+
 `fast_finish: true` (under `pipeline:`, or at the top of the file with `jobs:`): the
 pipeline ends as soon as every job that must pass is done; its jobs allowed to fail
 (`allow_failure`, `allow_failures` of a matrix) that still run are stopped, those not

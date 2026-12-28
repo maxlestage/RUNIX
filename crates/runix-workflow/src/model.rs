@@ -104,7 +104,7 @@ pub enum Switch {
 }
 
 /// At most `limit` pipelines of the same `group` at a time.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Concurrency {
     pub group: String,

@@ -82,13 +82,15 @@ fn events(
             }
         }
         // A job no online machine can run (not one that waits for a busy one, for room,
-        // nor for the quota of its organisation), for long enough.
+        // nor for the quota of its organisation, nor for the turn of its pipeline), for
+        // long enough.
         if !p.done && !p.paused {
             for (job, planned) in p.jobs.iter().zip(&p.plan.jobs) {
                 let Some(why) = job
                     .waiting
                     .as_deref()
                     .filter(|why| !why.starts_with(crate::QUOTA_WAIT))
+                    .filter(|why| !why.starts_with(crate::turns::GROUP_WAIT))
                 else {
                     continue;
                 };

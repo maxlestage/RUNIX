@@ -322,10 +322,12 @@ impl Inner {
     /// several jobs, one after the other. Notes since when the others wait for room, as
     /// `next` does.
     pub(crate) fn wanted(&mut self, waiting: &HashSet<u64>) -> Vec<u64> {
+        let held = crate::turns::held(&self.pipelines);
         let mut by_priority: Vec<usize> = (0..self.pipelines.len())
             .filter(|&p| {
                 let p = &self.pipelines[p];
-                !p.done && !p.paused && (0..p.jobs.len()).any(|i| ready(p, i))
+                let theirs = !p.done && !p.paused && !held.contains_key(&p.id);
+                theirs && (0..p.jobs.len()).any(|i| ready(p, i))
             })
             .collect();
         // Nothing to hand out: most of the time.

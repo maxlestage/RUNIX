@@ -394,6 +394,7 @@ pub(crate) fn again(original: &Pipeline, asked: Rebuild) -> Pipeline {
         plan.jobs = vec![alone];
         plan.stages = vec![vec![0]];
         plan.fast_finish = false;
+        plan.concurrency = None;
     }
     let mut source = original.source.clone();
     // The commit a branch was at then, when the server saw it.

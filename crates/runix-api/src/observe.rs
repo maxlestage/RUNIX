@@ -240,7 +240,10 @@ fn registries(inner: &crate::Inner) -> [(&'static str, usize); 7] {
 fn ready_jobs(inner: &crate::Inner) -> (usize, Duration) {
     let mut ready = 0;
     let mut oldest = Duration::ZERO;
-    for p in inner.pipelines.iter().filter(|p| !p.done && !p.paused) {
+    // One whose turn has not come waits for no machine.
+    let held = crate::turns::held(&inner.pipelines);
+    for p in (inner.pipelines.iter()).filter(|p| !p.done && !p.paused && !held.contains_key(&p.id))
+    {
         for (i, j) in p.jobs.iter().enumerate() {
             if crate::ready(p, i)
                 && p.plan.jobs[i].execution != runix_workflow::Execution::Simulated
