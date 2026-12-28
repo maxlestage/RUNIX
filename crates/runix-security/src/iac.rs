@@ -6,6 +6,7 @@
 //!
 //! A file ignores a rule with a comment that names it: `# runix:allow dockerfile-root`.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use regex::Regex;
@@ -180,7 +181,8 @@ pub fn dockerfile_findings(file: &str, text: &str) -> Vec<Finding> {
             });
         }
     };
-    let mut stages: Vec<String> = Vec::new();
+    let mut stages: HashSet<String> = HashSet::new();
+    let mut count = 0;
     // The last stage: where it starts, its name, and its user (with its line).
     type Stage = (usize, String, Option<(usize, String)>);
     let mut last: Option<Stage> = None;
@@ -191,6 +193,7 @@ pub fn dockerfile_findings(file: &str, text: &str) -> Vec<Finding> {
             .unwrap_or_default();
         match keyword.as_str() {
             "FROM" => {
+                count += 1;
                 let words: Vec<&str> = args
                     .split_whitespace()
                     .filter(|w| !w.starts_with("--"))
@@ -198,9 +201,9 @@ pub fn dockerfile_findings(file: &str, text: &str) -> Vec<Finding> {
                 let image = words.first().copied().unwrap_or("");
                 let name = match words.as_slice() {
                     [_, as_, name, ..] if as_.eq_ignore_ascii_case("as") => (*name).to_owned(),
-                    _ => format!("stage {}", stages.len() + 1),
+                    _ => format!("stage {count}"),
                 };
-                if !stages.iter().any(|s| s == image) && floating(image) {
+                if !stages.contains(image) && floating(image) {
                     say(
                         "dockerfile-latest",
                         Severity::Medium,
@@ -211,7 +214,7 @@ pub fn dockerfile_findings(file: &str, text: &str) -> Vec<Finding> {
                         ),
                     );
                 }
-                stages.push(name.clone());
+                stages.insert(name.clone());
                 last = Some((line, name, None));
             }
             "USER" => {

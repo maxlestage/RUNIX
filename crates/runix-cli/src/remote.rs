@@ -2321,6 +2321,10 @@ pub fn events(
                 return ExitCode::FAILURE;
             }
             Ok(_) => continue,
+            // The machine was suspended meanwhile: nothing is lost.
+            Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted => {
+                continue;
+            }
             Err(e) => {
                 eprintln!("{} {e}", paint.err("✗"));
                 return ExitCode::FAILURE;

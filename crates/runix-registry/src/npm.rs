@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::ops::ControlFlow;
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -159,43 +160,35 @@ pub fn integrity(bytes: &[u8]) -> String {
     )
 }
 
+/// The largest `package.json` read.
+const MAX_MANIFEST: u64 = 4 * 1024 * 1024;
+
 /// The `package.json` inside a tarball, which must be under `package/`.
 fn package_json(tarball: &[u8]) -> Result<Value, String> {
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(tarball));
-    let entries = archive
-        .entries()
-        .map_err(|e| format!("the tarball is not a gzipped tar: {e}"))?;
-    let mut unpacked = 0u64;
     let mut found = None;
-    for entry in entries {
-        let mut entry = entry.map_err(|e| format!("the tarball is not a gzipped tar: {e}"))?;
-        let path = entry
-            .path()
-            .map_err(|e| format!("a path of the tarball: {e}"))?
-            .into_owned();
-        if path
-            .components()
-            .any(|c| !matches!(c, std::path::Component::Normal(_)))
-        {
+    crate::unpacked::each(tarball, "the tarball", |path, entry| {
+        if !crate::unpacked::inside(path) {
             return Err(format!("the tarball holds {}", path.display()));
         }
-        let mut bytes = Vec::new();
-        entry
-            .by_ref()
-            .take(512 * 1024 * 1024 - unpacked)
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
-        unpacked += bytes.len() as u64;
-        if unpacked >= 512 * 1024 * 1024 {
-            return Err("the tarball unpacks to more than 512 MiB".into());
-        }
+        // The last one, as when it is unpacked.
         if path == std::path::Path::new("package/package.json") {
+            let mut text = Vec::new();
+            entry
+                .take(MAX_MANIFEST + 1)
+                .read_to_end(&mut text)
+                .map_err(|e| e.to_string())?;
+            if text.len() as u64 > MAX_MANIFEST {
+                return Err(format!(
+                    "its package.json is larger than {MAX_MANIFEST} bytes"
+                ));
+            }
             found = Some(
-                serde_json::from_slice(&bytes)
+                serde_json::from_slice(&text)
                     .map_err(|e| format!("its package.json is not JSON: {e}"))?,
             );
         }
-    }
+        Ok(ControlFlow::Continue(()))
+    })?;
     found.ok_or_else(|| "the tarball has no package/package.json".into())
 }
 

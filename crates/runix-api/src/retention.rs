@@ -154,23 +154,69 @@ fn over(kept: &[Kept], released: &HashSet<String>, quota: u64) -> Vec<usize> {
     dropped
 }
 
+/// How many artifacts go at once: what they change is written to the database under the
+/// lock of the server, which the others wait for.
+const AT_ONCE: usize = 16;
+
+/// An artifact that has to go, found again by what it was when that was decided.
+struct Leaving {
+    pipeline: u64,
+    job: usize,
+    name: String,
+    kept_at: u64,
+    why: &'static str,
+}
+
+/// Lets those artifacts go, a few at a time: whoever waits for the server passes between.
+/// Stops when the database is away: the others go at the next collection.
+async fn drop_all(server: &Server, leaving: &[Leaving]) -> BTreeSet<String> {
+    let mut expired = BTreeSet::new();
+    for some in leaving.chunks(AT_ONCE) {
+        let mut guard = server.inner.lock().await;
+        let inner = &mut *guard;
+        // A release may have taken one of them meanwhile.
+        let held = held(inner);
+        for one in some {
+            let found = inner
+                .pipelines
+                .binary_search_by_key(&one.pipeline, |p| p.id);
+            let Some(pipeline) = found.ok().map(|p| &mut inner.pipelines[p]) else {
+                continue;
+            };
+            // Read first: jobs taken to be changed are looked at to be written.
+            let artifacts = pipeline.jobs.get(one.job).map(|j| &j.artifacts);
+            let same = |a: &StoredArtifact| a.name == one.name && a.kept_at == Some(one.kept_at);
+            let Some(index) = artifacts.and_then(|all| all.iter().position(same)) else {
+                continue;
+            };
+            if held.contains(&(one.pipeline, one.job, one.name.clone())) {
+                continue;
+            }
+            let job = &mut pipeline.jobs[one.job];
+            job.artifacts.remove(index);
+            job.log.push(Line::now(
+                Stream::Runix,
+                format!("artifact {} {}: its files are deleted", one.name, one.why),
+            ));
+            expired.insert(format!(
+                "#{} {}/{}",
+                pipeline.id, pipeline.plan.jobs[one.job].id, one.name
+            ));
+        }
+        server.persist_quietly(inner).await;
+        if inner.unwritten {
+            break;
+        }
+    }
+    expired
+}
+
 /// One collection: what expired, then the files nothing references. The files of years of
 /// artifacts are gone through without the lock of the server: nobody waits for it.
 pub(crate) async fn collect(server: &Server) -> Collection {
     let retention = server.config.retention;
     let at = now();
-    let mut expired = Vec::new();
-    let mut expire = |pipeline: &mut crate::Pipeline, job: usize, index: usize, why: &str| {
-        let artifact = pipeline.jobs[job].artifacts.remove(index);
-        pipeline.jobs[job].log.push(Line::now(
-            Stream::Runix,
-            format!("artifact {} {why}: its files are deleted", artifact.name),
-        ));
-        expired.push(format!(
-            "#{} {}/{}",
-            pipeline.id, pipeline.plan.jobs[job].id, artifact.name
-        ));
-    };
+    let mut leaving = Vec::new();
     let quota = {
         let mut guard = server.inner.lock().await;
         let inner = &mut *guard;
@@ -178,12 +224,12 @@ pub(crate) async fn collect(server: &Server) -> Collection {
         let of_release = |id: u64, job: usize, name: &str| {
             !held.is_empty() && held.contains(&(id, job, name.to_owned()))
         };
-        // Expired by date. An artifact kept before retention existed starts now.
+        let mut kept = Vec::new();
         for pipeline in &mut inner.pipelines {
             for job in 0..pipeline.jobs.len() {
-                let mut index = 0;
-                while index < pipeline.jobs[job].artifacts.len() {
-                    // Read first: jobs taken to be changed are looked at to be written.
+                for index in 0..pipeline.jobs[job].artifacts.len() {
+                    // An artifact kept before retention existed starts now. Read first:
+                    // jobs taken to be changed are looked at to be written.
                     if pipeline.jobs[job].artifacts[index].kept_at.is_none() {
                         let planned = &pipeline.plan.jobs[job];
                         let artifact = &mut pipeline.jobs[job].artifacts[index];
@@ -192,77 +238,54 @@ pub(crate) async fn collect(server: &Server) -> Collection {
                     }
                     let artifact = &pipeline.jobs[job].artifacts[index];
                     let due = artifact.expires_at.is_some_and(|e| e <= at);
-                    if due && !of_release(pipeline.id, job, &artifact.name) {
-                        expire(pipeline, job, index, "expired");
-                    } else {
-                        index += 1;
+                    if !due && retention.quota.is_none() {
+                        continue;
+                    }
+                    let kept_at = artifact.kept_at.unwrap_or(at);
+                    let held = of_release(pipeline.id, job, &artifact.name);
+                    if due && !held {
+                        leaving.push(Leaving {
+                            pipeline: pipeline.id,
+                            job,
+                            name: artifact.name.clone(),
+                            kept_at,
+                            why: "expired",
+                        });
+                    } else if retention.quota.is_some() {
+                        kept.push(Kept {
+                            pipeline: pipeline.id,
+                            job,
+                            name: artifact.name.clone(),
+                            at: kept_at,
+                            files: artifact.files.clone(),
+                            held,
+                        });
                     }
                 }
             }
         }
-        retention.quota.map(|quota| {
-            let mut kept = Vec::new();
-            for p in &inner.pipelines {
-                for (job, j) in p.jobs.iter().enumerate() {
-                    kept.extend(j.artifacts.iter().map(|a| Kept {
-                        pipeline: p.id,
-                        job,
-                        name: a.name.clone(),
-                        at: a.kept_at.unwrap_or(at),
-                        files: a.files.clone(),
-                        held: of_release(p.id, job, &a.name),
-                    }));
-                }
-            }
-            (quota, kept, released(inner))
-        })
+        retention.quota.map(|quota| (quota, kept, released(inner)))
     };
     // Over the quota: the oldest first.
-    let over = match quota {
-        Some((quota, mut kept, released)) => tokio::task::spawn_blocking(move || {
+    if let Some((quota, mut kept, released)) = quota {
+        let over = tokio::task::spawn_blocking(move || {
             let dropped = over(&kept, &released, quota);
-            let named = dropped.into_iter().map(|i| {
-                let name = std::mem::take(&mut kept[i].name);
-                (kept[i].pipeline, kept[i].job, name, kept[i].at)
+            let named = dropped.into_iter().map(|i| Leaving {
+                pipeline: kept[i].pipeline,
+                job: kept[i].job,
+                name: std::mem::take(&mut kept[i].name),
+                kept_at: kept[i].at,
+                why: "expired to keep the store under its quota",
             });
-            named.collect()
-        })
-        .await
-        .unwrap_or_default(),
-        None => Vec::new(),
-    };
+            named.collect::<Vec<_>>()
+        });
+        leaving.extend(over.await.unwrap_or_default());
+    }
+    let expired = drop_all(server, &leaving).await;
     let (written, mut live, lists) = {
         let mut guard = server.inner.lock().await;
         let inner = &mut *guard;
-        // A release may have taken one of them meanwhile.
-        let held = if over.is_empty() {
-            HashSet::new()
-        } else {
-            held(inner)
-        };
-        for (id, job, name, kept_at) in over {
-            let found = inner.pipelines.binary_search_by_key(&id, |p| p.id);
-            let Some(pipeline) = found.ok().map(|p| &mut inner.pipelines[p]) else {
-                continue;
-            };
-            let artifacts = pipeline.jobs.get(job).map(|j| &j.artifacts);
-            let index = artifacts.and_then(|all| {
-                let same =
-                    |a: &StoredArtifact| a.name == name && a.kept_at.unwrap_or(at) == kept_at;
-                all.iter().position(same)
-            });
-            if let Some(index) = index
-                && !held.contains(&(id, job, name))
-            {
-                expire(
-                    pipeline,
-                    job,
-                    index,
-                    "expired to keep the store under its quota",
-                );
-            }
-        }
-        server.persist(inner).await;
+        server.persist_quietly(inner).await;
         let artifacts = inner.pipelines.iter().flat_map(|p| p.jobs.iter());
         let lists: Vec<Files> = artifacts
             .flat_map(|j| j.artifacts.iter().map(|a| a.files.clone()))
@@ -316,7 +339,6 @@ pub(crate) async fn collect(server: &Server) -> Collection {
     })
     .await
     .unwrap_or((0, 0));
-    let expired: BTreeSet<String> = expired.into_iter().collect();
     Collection {
         expired: expired.into_iter().collect(),
         deleted_files,

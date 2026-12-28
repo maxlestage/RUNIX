@@ -1787,6 +1787,9 @@ pub(crate) async fn pipeline(
     else {
         return not_found("No such pipeline");
     };
+    // The page is written from these, without keeping everyone waiting.
+    let pair = crate::replay::Pair::find(&inner, id);
+    drop(inner);
     let mut body = String::from("<a class=\"back\" href=\"/\">← Pipelines</a>");
     let _ = write!(
         body,
@@ -1890,11 +1893,10 @@ pub(crate) async fn pipeline(
         );
     }
     // A replay, compared with what it replays.
-    let compared = v.replay_of.and_then(|o| {
-        let original = inner.pipelines.iter().find(|p| p.id == o)?;
-        let replay = inner.pipelines.iter().find(|p| p.id == id)?;
-        Some(crate::replay::comparison(original, replay, &server.store))
-    });
+    let compared = match pair {
+        Some(pair) => Some(crate::replay::comparison(pair, &server).await),
+        None => None,
+    };
     if let Some(c) = compared {
         let _ = write!(
             body,

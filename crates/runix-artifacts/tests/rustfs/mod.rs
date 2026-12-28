@@ -153,7 +153,15 @@ impl Rustfs {
 
     /// Stops answering, its connections left open: a machine that hangs.
     pub fn hang(&self) {
-        docker(&["pause", &self.container]).unwrap();
+        // A busy machine may not freeze it in time: Docker gives up, and leaves it running.
+        let started = std::time::Instant::now();
+        while let Err(e) = docker(&["pause", &self.container]) {
+            assert!(
+                e.contains("unable to freeze") && started.elapsed().as_secs() < 60,
+                "{e}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
     }
 
     pub fn go_on(&self) {

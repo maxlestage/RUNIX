@@ -128,7 +128,9 @@ pub(crate) async fn publish(
         Ok(x) => x,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
-    let entry = match cargo::entry(&meta, crate_file) {
+    // Its archive is gone through, whatever it unpacks to: aside.
+    let (checked, sent) = (meta.clone(), body.slice_ref(crate_file));
+    let entry = match crate::aside(move || cargo::entry(&checked, &sent)).await {
         Ok(e) => e,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };

@@ -24,3 +24,4 @@ pub mod npm;
 pub mod oci;
 pub mod pypi;
 pub mod rubygems;
+mod unpacked;

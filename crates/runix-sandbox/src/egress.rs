@@ -436,7 +436,12 @@ fn read_head(stream: &mut TcpStream) -> io::Result<Request> {
         if buf.len() > HEAD {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "head too long"));
         }
-        let n = stream.read(&mut chunk)?;
+        let n = match stream.read(&mut chunk) {
+            Ok(n) => n,
+            // The machine was suspended meanwhile: nothing is lost.
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if n == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
