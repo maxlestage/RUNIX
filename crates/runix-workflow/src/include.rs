@@ -53,6 +53,7 @@ pub enum Includes {
 )]
 pub enum Written {
     File(String),
+    #[serde(deserialize_with = "model::keyed")]
     Of(Include),
 }
 
@@ -485,6 +486,26 @@ mod tests {
             e.contains("include: ci/lint.yml: its text does not come with the workflow"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn a_list_of_files_is_never_read_as_one_of_a_repository() {
+        for (list, count) in [
+            ("[a.yml]", 1),
+            ("[a.yml, b.yml]", 2),
+            ("[a.yml, b.yml, c.yml]", 3),
+        ] {
+            let mut asked = Vec::new();
+            bundle(
+                &format!("include: {list}\njobs: {{}}\n"),
+                &mut |include: &Include| {
+                    asked.push(include.name());
+                    Ok("jobs: {}\n".into())
+                },
+            )
+            .unwrap();
+            assert_eq!(asked, ["a.yml", "b.yml", "c.yml"][..count]);
+        }
     }
 
     #[test]

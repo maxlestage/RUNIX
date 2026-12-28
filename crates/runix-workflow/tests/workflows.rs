@@ -1021,3 +1021,41 @@ fn a_plan_does_not_depend_on_the_order_of_the_jobs() {
         ]
     );
 }
+
+#[test]
+fn what_is_written_in_another_shape_is_told_with_the_right_one() {
+    let job = |inside: &str| format!("jobs:\n  a:\n    {inside}\n");
+    for (written, told) in [
+        (
+            job("runner: [linux]\n    steps: [checkout]"),
+            "runner: takes a system",
+        ),
+        (
+            job("runner: linux\n    steps: [[checkout]]"),
+            "a step is `checkout`, or",
+        ),
+        (
+            job("runner: linux\n    matrix: { rust: stable }\n    steps: [checkout]"),
+            "an axis of a matrix takes a list",
+        ),
+        (
+            job("runner: linux\n    matrix: { db: { image: postgres } }\n    steps: [checkout]"),
+            "an axis of a matrix takes a list",
+        ),
+        (
+            job("runner: linux\n    container: [rust]\n    steps: [checkout]"),
+            "container: takes an image",
+        ),
+        (
+            format!(
+                "parameters: {{ to: {{ default: [a] }} }}\n{}",
+                job("runner: linux\n    steps: [checkout]")
+            ),
+            "",
+        ),
+    ] {
+        let found = problems(&written).join("\n");
+        assert!(found.contains(told), "{written}: {found}");
+        assert!(!found.contains("untagged"), "{written}: {found}");
+    }
+}

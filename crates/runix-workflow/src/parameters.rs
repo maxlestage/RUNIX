@@ -38,6 +38,7 @@ pub(crate) const PREFIX: &str = "parameters.";
 )]
 pub enum Written {
     Default(Scalar),
+    #[serde(deserialize_with = "crate::model::keyed")]
     Declared(Declared),
 }
 

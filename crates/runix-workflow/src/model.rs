@@ -147,6 +147,7 @@ fn one_or_more_after<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<Af
         expecting = "pipeline: takes { repository: URL, name, branches, when: passed | failed | ended }, or a list of them"
     )]
     enum Written {
+        #[serde(deserialize_with = "keyed")]
         One(After),
         More(Vec<After>),
     }
@@ -176,6 +177,7 @@ pub struct Filter {
 )]
 pub enum Switch {
     On(bool),
+    #[serde(deserialize_with = "keyed")]
     Filter(Filter),
 }
 
@@ -319,6 +321,7 @@ pub enum Cache {
     On(bool),
     Tool(String),
     Tools(Vec<String>),
+    #[serde(deserialize_with = "keyed")]
     Spec(CacheSpec),
 }
 
@@ -362,11 +365,37 @@ pub struct CacheSpec {
     pub key: Vec<String>,
 }
 
+/// What is written with its keys, and only so: read otherwise, a list would give its values
+/// to the keys in their order (`runner: [macos, gpu]`, a Mac whose architecture is `gpu`).
+pub(crate) fn keyed<'de, D, T>(from: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Keys<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Keys<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("keys and their values")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    from.deserialize_map(Keys(std::marker::PhantomData))
+}
+
 /// `runner: linux`, or `runner: { os: linux }`.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    expecting = "runner: takes a system (linux, macos, windows), or { os: linux, arch: arm64, labels: [gpu] }"
+)]
 pub enum Runner {
     Label(String),
+    #[serde(deserialize_with = "keyed")]
     Spec(RunnerSpec),
 }
 
@@ -388,6 +417,7 @@ pub struct RunnerSpec {
 )]
 pub enum Container {
     Image(String),
+    #[serde(deserialize_with = "keyed")]
     Spec(ContainerSpec),
 }
 
@@ -410,6 +440,7 @@ pub struct ContainerSpec {
 )]
 pub enum Volume {
     Path(String),
+    #[serde(deserialize_with = "keyed")]
     Spec(VolumeSpec),
 }
 
@@ -516,27 +547,37 @@ impl fmt::Display for Execution {
 
 /// A step of a job.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    expecting = "a step is `checkout`, or an entry such as `run: cargo test`"
+)]
 pub enum Step {
     /// A built-in action, e.g. `checkout`.
     Action(String),
     /// `run: cargo test`, with optional parameters.
+    #[serde(deserialize_with = "keyed")]
     Run(RunStep),
     /// `artifact: { upload: target/release, name: release-build }`.
+    #[serde(deserialize_with = "keyed")]
     Artifact(ArtifactStep),
     /// `tests: target/nextest/ci/junit.xml`: a test report (JUnit XML, or the JSON of
     /// `rythme test` or `rythme verify`), read even when a step before it failed.
+    #[serde(deserialize_with = "keyed")]
     Tests(TestsStep),
     /// `coverage: lcov.info`: a coverage report (LCOV or Cobertura XML), read even when
     /// a step before it failed.
+    #[serde(deserialize_with = "keyed")]
     Coverage(CoverageStep),
     /// `sarif: report.sarif`: what an analysis of the code found, read even when a step
     /// before it failed.
+    #[serde(deserialize_with = "keyed")]
     Sarif(SarifStep),
     /// `plugin: greet@1.2`, with its inputs under `with:`.
+    #[serde(deserialize_with = "keyed")]
     Plugin(PluginStep),
     /// `federate: { peer: eu, workflow: ci/release.yml }`: a pipeline run by another
     /// RUNIX, at the same commit, waited for.
+    #[serde(deserialize_with = "keyed")]
     Federate(FederateStep),
     /// Anything else: reported by the validation, with its keys.
     Unknown(IndexMap<String, IgnoredAny>),
@@ -792,7 +833,10 @@ pub const TOOLCHAINS: [&str; 6] = ["node", "go", "rust", "python", "java", "ryth
 impl<'de> Deserialize<'de> for Matrix {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
-        #[serde(untagged)]
+        #[serde(
+            untagged,
+            expecting = "an axis of a matrix takes a list of values ([stable, beta]); `include`, `exclude` and `allow_failures`, a list of combinations ([{ rust: beta }])"
+        )]
         enum Entry {
             Values(Vec<Scalar>),
             Combinations(Vec<IndexMap<String, Scalar>>),
@@ -832,7 +876,7 @@ impl<'de> Deserialize<'de> for Matrix {
 
 /// A value of a matrix or of a parameter: text, a number or a boolean.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(untagged)]
+#[serde(untagged, expecting = "a value is a text, a number, true or false")]
 pub enum Scalar {
     Bool(bool),
     Int(i64),
