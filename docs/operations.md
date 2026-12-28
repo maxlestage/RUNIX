@@ -1646,7 +1646,7 @@ runix release summary 1.2.0 --server https://ci.example.org
 
 **A workflow** (`workflows`), new or changed. It is sent what is asked, the workflow to
 change if there is one, and the keys RUNIX reads. The server reads what it writes as any
-workflow, sends it its problems back, three times at most, and gives only one that is
+workflow, sends it its problems back, asks three times at most, and gives only one that is
 valid. Nothing is started, nor written in the repository: the command prints it, to be read
 first.
 

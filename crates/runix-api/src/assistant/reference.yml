@@ -1,4 +1,3 @@
-# Every key is optional unless said otherwise. Leave out what is not needed.
 version: 1
 project: app
 pipeline:

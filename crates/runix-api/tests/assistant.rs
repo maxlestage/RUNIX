@@ -592,19 +592,19 @@ fn a_workflow_is_written_until_runix_reads_it() {
     assert!(workflow.jobs.contains_key("test"));
     {
         let received = received.lock().unwrap();
-        let first = &received[0].1["messages"];
+        let first = received[0].1["messages"].as_array().unwrap();
         assert!(
             first[0]["content"]
                 .as_str()
                 .unwrap()
                 .contains("depends_on:")
         );
-        let asked = first[1]["content"].as_str().unwrap();
+        let asked = first.last().unwrap()["content"].as_str().unwrap();
         assert!(asked.contains("run the tests") && asked.contains("# mine"));
         // Told of what RUNIX refused in what it wrote.
         let again = received[1].1["messages"].as_array().unwrap();
-        assert_eq!(again.len(), 4);
-        let refused = again[3]["content"].as_str().unwrap();
+        assert_eq!(again.len(), first.len() + 2);
+        let refused = again.last().unwrap()["content"].as_str().unwrap();
         assert!(refused.contains("runs-on"), "{refused}");
     }
     // Nothing was started.
@@ -631,7 +631,11 @@ fn a_workflow_is_written_until_runix_reads_it() {
     let (code, body) = send("POST", &server, protocol::WRITE, &wish);
     assert_eq!(code, 502, "{body}");
     assert!(body.contains("in 3 tries"), "{body}");
-    assert_eq!(received.lock().unwrap().len(), 3);
+    // Told of its problems the second time; the last one begins again.
+    let received = received.lock().unwrap();
+    let said = |i: usize| received[i].1["messages"].as_array().unwrap().len();
+    assert_eq!(received.len(), 3);
+    assert_eq!((said(1), said(2)), (said(0) + 2, said(0)));
 }
 
 #[test]
