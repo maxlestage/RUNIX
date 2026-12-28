@@ -20,7 +20,9 @@ fn start() -> String {
     let address = format!("http://{}", listener.local_addr().unwrap());
     let config = runix_api::Config {
         tokens: vec![TOKEN.to_owned()],
-        offline_after: Duration::from_secs(30),
+        // The agent here says nothing between two calls: a machine that stalls for half a
+        // minute would have it lost, its job ended, and the next pipeline go.
+        offline_after: Duration::from_secs(3600),
         webhook_secret: None,
         data: std::env::temp_dir().join(format!("runix-turns-{}", std::process::id())),
         lab: false,
