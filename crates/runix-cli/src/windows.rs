@@ -190,6 +190,11 @@ pub fn install(kind: Kind, exe: &Path, definition: &Path, works: &Path) -> Resul
     // Its account is there now.
     let log = folder(kind).join("log");
     std::fs::create_dir_all(&log).map_err(|e| format!("{}: {e}", log.display()))?;
+    // The folders its own are in, and nothing else that is in them: `git` looks at each
+    // folder of a path before it makes the last one.
+    for above in [root(), folder(kind)] {
+        open_to(kind, &above, "RX")?;
+    }
     open_to(kind, exe, "RX")?;
     open_to(kind, definition, "R")?;
     open_to(kind, &log, "(OI)(CI)M")?;
