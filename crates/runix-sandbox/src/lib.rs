@@ -2552,6 +2552,12 @@ mod imp {
                 (Some(drive), Some(top), Some(here)) => {
                     if workspace.is_some() {
                         std::env::set_var("RUNIX_WORKSPACE", drive.root());
+                        // The file it gives variables to the next steps in, there too.
+                        if let Some(file) = std::env::var_os("RUNIX_ENV")
+                            && let Some(name) = Path::new(&file).file_name()
+                        {
+                            std::env::set_var("RUNIX_ENV", drive.root().join(name));
+                        }
                     }
                     Some(
                         drive

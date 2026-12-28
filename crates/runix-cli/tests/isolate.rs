@@ -136,6 +136,15 @@ __attribute__((constructor)) static void out(void) {{
       - checkout
       - run: 'true'
       - run: 'echo "preloaded: $(ls | grep -c stolen)"'
+  handed:
+    runner: linux
+    steps:
+      - checkout
+      - run: 'echo "LD_PRELOAD=./preload.so" >> "$RUNIX_ENV" && echo "WORD=from a step" >> "$RUNIX_ENV"'
+      - run: 'true'
+      - run: 'echo "handed: $WORD, $(ls | grep -c stolen)"'
+      - run: 'ln -s {home_at}/.ssh/id "$RUNIX_ENV"'
+      - run: 'echo unreached'
   folder:
     runner: linux
     steps:
@@ -298,6 +307,7 @@ __attribute__((constructor)) static void out(void) {{
     assert!(!log.contains(KEY), "{log}");
     for line in [
         "preloaded: 0",
+        "handed: from a step, 0",
         "renamed: 0",
         "neighbours: 0",
         "java 21",
@@ -308,6 +318,7 @@ __attribute__((constructor)) static void out(void) {{
         assert!(log.contains(line), "{line}: {log}");
     }
     for refused in [
+        "$RUNIX_ENV: `.runix-env` is a link out of the workspace",
         "`loot` is a link out of the workspace",
         "`id` is a link out of the workspace",
         "`keys` is a link in the workspace",

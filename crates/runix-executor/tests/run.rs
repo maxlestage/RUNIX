@@ -1388,3 +1388,81 @@ fn the_findings_of_an_analysis_are_read_and_may_fail_the_job() {
     }
     assert!(!said.contains("refused: not this"), "{said}");
 }
+
+/// Each step is a process of its own: what it writes in `$RUNIX_ENV` is given to those
+/// after it, of the same job, whether it passed or not.
+#[test]
+fn a_step_gives_variables_to_those_after_it() {
+    let dir = project("handed");
+    let os = std::env::consts::OS;
+    let (report, lines) = go(
+        &dir,
+        &format!(
+            r#"jobs:
+  build:
+    runner: {os}
+    env: {{ LEVEL: low }}
+    steps:
+      - run: |
+          mkdir bin
+          printf '#!/bin/sh\necho "ours $VERSION $LEVEL"\n' > bin/ours
+          chmod +x bin/ours
+          echo "VERSION=1.2.3" >> "$RUNIX_ENV"
+          echo "PATH=$PWD/bin:$PATH" >> "$RUNIX_ENV"
+          export LOST=1
+      - run: ours && echo "lost [$LOST]" && test ! -e "$RUNIX_ENV"
+      - run: |
+          echo "LEVEL=high" >> "$RUNIX_ENV"
+          exit 3
+      - run: ours
+        when: always
+  other:
+    runner: {os}
+    depends_on: [build]
+    allow_failure: true
+    steps:
+      - run: echo unreached
+  wrong:
+    runner: {os}
+    steps:
+      - run: echo "a password" >> "$RUNIX_ENV"
+      - run: echo unreached
+"#
+        ),
+        |_| {},
+    );
+    let of = |job: &str| -> Vec<&str> {
+        let of = lines.iter().filter(|(j, _)| j == job);
+        of.map(|(_, l)| l.as_str()).collect()
+    };
+    assert_eq!(
+        of("build"),
+        ["ours 1.2.3 low", "lost []", "ours 1.2.3 high"],
+        "{lines:#?}"
+    );
+    assert_eq!(
+        status(&report, "build"),
+        &Status::Failed {
+            step: 3,
+            code: Some(3)
+        }
+    );
+    let log = notes(&report, "build");
+    assert!(log.contains("for the next steps: VERSION, PATH"), "{log}");
+    assert!(log.contains("for the next steps: LEVEL"), "{log}");
+    // What cannot be read fails the step that wrote it, and is not said again.
+    assert_eq!(
+        status(&report, "wrong"),
+        &Status::Failed {
+            step: 1,
+            code: None
+        }
+    );
+    let log = notes(&report, "wrong");
+    assert!(
+        log.contains("$RUNIX_ENV: line 1 is not NAME=VALUE"),
+        "{log}"
+    );
+    assert!(!lines.iter().any(|(_, l)| l == "unreached"), "{lines:#?}");
+    let _ = std::fs::remove_dir_all(dir);
+}

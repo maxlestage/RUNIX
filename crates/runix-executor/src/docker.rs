@@ -1357,6 +1357,31 @@ impl Container {
         }
     }
 
+    /// The variables the step that ended gives to those after it ([`crate::handed`]):
+    /// what it wrote, no longer there then.
+    pub(crate) fn handed(
+        &self,
+        deadline: Option<Instant>,
+        output: &Output,
+    ) -> Result<Vec<u8>, String> {
+        let file = crate::handed::FILE;
+        let most = crate::handed::MOST + 1;
+        let mut exec = docker();
+        exec.args(["exec", "--workdir", WORKSPACE, &self.name, "sh", "-c"])
+            .arg(format!(
+                "if [ -f {file} ]; then head -c {most} {file} && rm -f {file}; fi"
+            ));
+        let began = Instant::now();
+        let out = answer(exec, &|| {
+            over(deadline, output) || began.elapsed() >= KILL_WAIT
+        })?;
+        if out.status.success() {
+            Ok(out.stdout)
+        } else {
+            Err(reason(&out))
+        }
+    }
+
     /// Puts in the workspace what `make` writes, a tar archive, given to the user of the
     /// image. Nothing of it is written on this machine.
     pub(crate) fn put(

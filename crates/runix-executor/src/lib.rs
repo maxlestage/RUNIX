@@ -16,6 +16,7 @@ pub mod docker;
 mod ending;
 pub mod federation;
 pub mod folders;
+mod handed;
 mod inside;
 pub mod leftovers;
 pub mod pieces;
@@ -1797,10 +1798,12 @@ fn run_attempt(
             code: None,
         };
     }
-    let workspace = if container.is_some() {
-        docker::WORKSPACE.to_owned()
+    let (workspace, handed) = if container.is_some() {
+        let file = format!("{}/{}", docker::WORKSPACE, handed::FILE);
+        (docker::WORKSPACE.to_owned(), file)
     } else {
-        workdir.display().to_string()
+        let file = workdir.join(handed::FILE);
+        (workdir.display().to_string(), file.display().to_string())
     };
     let mut env: Vec<(String, String)> = vec![
         ("RUNIX".into(), "true".into()),
@@ -1808,6 +1811,7 @@ fn run_attempt(
         ("RUNIX_PIPELINE".into(), context.pipeline.clone()),
         ("RUNIX_JOB".into(), job.id.clone()),
         ("RUNIX_WORKSPACE".into(), workspace),
+        ("RUNIX_ENV".into(), handed),
         (leftovers::ATTEMPT.into(), name),
     ];
     if let Some(commit) = commit_of(&context.project) {
@@ -1937,6 +1941,12 @@ fn run_attempt(
     }
     let mut artifacts = Vec::new();
     let mut result = None;
+    let stage = Stage {
+        workdir: &workdir,
+        held,
+        deadline,
+        output,
+    };
     for (index, action) in job.actions.iter().enumerate() {
         let step = index + 1;
         // After a failure, only the test reports are still read, and the steps that run
@@ -2061,7 +2071,9 @@ fn run_attempt(
                         end
                     }
                 };
-                if let Some(failed) = ended(end, step, output) {
+                let failed = ended(end, step, output);
+                let failed = take_handed(&mut env, job, step, failed, &container, &stage);
+                if let Some(failed) = failed {
                     // The first failure is the one of the job.
                     result.get_or_insert(failed);
                     continue;
@@ -2144,7 +2156,9 @@ fn run_attempt(
                         end
                     }
                 };
-                if let Some(failed) = ended(end, step, output) {
+                let failed = ended(end, step, output);
+                let failed = take_handed(&mut env, job, step, failed, &container, &stage);
+                if let Some(failed) = failed {
                     result = Some(failed);
                     continue;
                 }
@@ -2699,6 +2713,65 @@ fn ended(end: process::End, step: usize, output: &Output) -> Option<Attempt> {
         process::End::Error(e) => {
             output.line(Stream::Runix, &format!("cannot start: {e}"));
             Some(Attempt::Failed { step, code: None })
+        }
+    }
+}
+
+/// Where a job runs its steps.
+struct Stage<'a> {
+    workdir: &'a Path,
+    held: bool,
+    deadline: Option<Instant>,
+    output: &'a Output,
+}
+
+/// Gives to the steps after `step` the variables it wrote for them ([`handed`]), whether
+/// it passed or not: how it ended, failed too when they cannot be read.
+fn take_handed(
+    env: &mut Vec<(String, String)>,
+    job: &PlannedJob,
+    step: usize,
+    end: Option<Attempt>,
+    container: &Option<docker::Container>,
+    on: &Stage<'_>,
+) -> Option<Attempt> {
+    // Nobody after it, or no time for them.
+    let over = matches!(
+        end,
+        Some(Attempt::TimedOut { .. } | Attempt::Cancelled { .. })
+    );
+    if step >= job.actions.len() || over {
+        return end;
+    }
+    let read = match container {
+        Some(c) => c.handed(on.deadline, on.output),
+        None => handed::take(on.workdir, on.held),
+    };
+    // It says why already, as when its container was stopped.
+    if read.is_err() && end.is_some() {
+        return end;
+    }
+    let read = read.and_then(|bytes| handed::read(&bytes, &job.secrets));
+    match read {
+        Ok(variables) if variables.is_empty() => end,
+        Ok(variables) => {
+            let mut names: Vec<String> = Vec::new();
+            for (name, value) in variables {
+                env.retain(|(known, _)| *known != name);
+                if !names.contains(&name) {
+                    names.push(name.clone());
+                }
+                env.push((name, value));
+            }
+            on.output.line(
+                Stream::Runix,
+                &format!("for the next steps: {}", names.join(", ")),
+            );
+            end
+        }
+        Err(e) => {
+            on.output.line(Stream::Runix, &format!("$RUNIX_ENV: {e}"));
+            Some(end.unwrap_or(Attempt::Failed { step, code: None }))
         }
     }
 }

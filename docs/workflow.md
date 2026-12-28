@@ -669,6 +669,7 @@ Those RUNIX gives to every step:
 | `RUNIX_PIPELINE`, `RUNIX_RUN` | the name of the pipeline, and its number |
 | `RUNIX_JOB`, `RUNIX_MATRIX_*` | the job, and the values of its matrix |
 | `RUNIX_WORKSPACE` | the folder it works in |
+| `RUNIX_ENV` | the file where a step gives [variables to the next ones](#from-one-step-to-the-next) |
 | `RUNIX_COMMIT` | the commit it runs at |
 | `RUNIX_BRANCH`, `RUNIX_TAG` | the branch, or the tag, it runs for: not set when there is none (a tag has no branch) |
 | `RUNIX_EVENT` | what started it, as an `if:` sees it: `push`, `pull_request`, `tag`, `cron`… |
@@ -690,6 +691,34 @@ Who opens a pull request chooses the name of its branch: quote it (`"$RUNIX_BRAN
 any variable. A replay has those of the pipeline it replays. A change of the commit, the
 branch, the tag or the event is not a change of the job for its cache: one whose
 result depends on them should not have `cache:`.
+
+### From one step to the next
+
+Each step is a process of its own: what it `export`s ends with it. What the steps after it
+need, it writes in the file `$RUNIX_ENV`, `NAME=VALUE` a line:
+
+```yaml
+jobs:
+  build:
+    runner: linux
+    steps:
+      - checkout
+      - run: |
+          echo "VERSION=$(git describe --tags)" >> "$RUNIX_ENV"
+          echo "PATH=$PWD/tools/bin:$PATH" >> "$RUNIX_ENV"
+      - run: echo "building $VERSION" && make
+```
+
+A value is taken as it is, up to the end of its line, quotes included. One of several
+lines goes between `NAME<<WORD` and a line that holds `WORD` alone. In PowerShell it is
+`"VERSION=1.2" >> $env:RUNIX_ENV`, in `cmd` `>>"%RUNIX_ENV%" echo VERSION=1.2`.
+
+The steps after it (`run:` and `plugin:`) have them, instead of those of the workflow of
+the same name, those that run after a failure too; the log says their names, never their
+values. The file is read, then removed, when each step ends. A line that is no variable
+fails the step, as do a name starting with `RUNIX`, one of the job's `secrets`, and more
+than 64 KB at once. A value made from a secret is not hidden in the log as the secret is.
+The other jobs have none of them: give them an [artifact](#steps).
 
 ### Parameters
 

@@ -356,12 +356,18 @@ fn the_variables_of_a_job_reach_its_container() {
     let (report, lines) = go(
         &dir,
         &format!(
-            "env:\n  GREETING: hello\njobs:\n  vars:\n    runner: linux\n    container: {IMAGE}\n    env:\n      PLACE: 'a container'\n    steps:\n      - run: echo \"$GREETING from $PLACE\"\n"
+            "env:\n  GREETING: hello\njobs:\n  vars:\n    runner: linux\n    container: {IMAGE}\n    env:\n      PLACE: 'a container'\n    steps:\n      - run: echo \"$GREETING from $PLACE\"\n      - run: |\n          mkdir bin && printf '#!/bin/sh\\necho \"ours, $PLACE\"\\n' > bin/ours && chmod +x bin/ours\n          echo \"PATH=$PWD/bin:$PATH\" >> \"$RUNIX_ENV\"\n          printf 'PLACE<<END\\nthe same\\ncontainer\\nEND\\n' >> \"$RUNIX_ENV\"\n      - run: ours && test ! -e \"$RUNIX_ENV\"\n"
         ),
     );
     assert_eq!(report.outcome, Outcome::Passed, "{lines:#?}");
     assert!(
         lines.contains(&"hello from a container".to_owned()),
+        "{lines:#?}"
+    );
+    // What a step gives to the next ones, its PATH with it.
+    assert!(
+        lines.contains(&"runix: for the next steps: PATH, PLACE".to_owned())
+            && lines.join("\n").contains("ours, the same\ncontainer"),
         "{lines:#?}"
     );
     // What runs in a container is not measured from the machine (its `docker exec`).
