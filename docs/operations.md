@@ -1040,8 +1040,9 @@ call the places `folder`, `bucket`, `replica-1`, `replica-2`…
 - **Reading.** From `--data`, else from the bucket, else from a replica: whichever has a
   copy whose digest is right. A place that did not answer the last time is asked last,
   until it answers again. One that hangs is given fifteen seconds to begin its answer
-  (a minute or more to take a file): whoever needs it waits that long, once, and nobody
-  else; the packages are published one at a time, so those wait together.
+  (a minute or more to take a file) the first time. Then, until it is back, one request at
+  a time looks whether it is (five seconds at most, a second apart), and the others go on
+  without it at once: to the next place, or to say (503) that it does not answer.
 - **Catching up.** A place that did not answer is tried again after a second, then less
   often, every thirty seconds at least. Once it answers, the server lists what each place
   holds, compares it with what it uses, and sends each one what it lacks: from `--data`,

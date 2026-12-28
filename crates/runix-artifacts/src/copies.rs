@@ -27,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest as _, Sha256, Sha512};
 
-use crate::bucket::{Bucket, Content, Listed, Usage, failed, silent};
+use crate::bucket::{Bucket, Content, Listed, Usage, failed, silent, unasked};
 
 /// What a file must be, whoever gives it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,6 +179,10 @@ struct Place {
 struct Waiting {
     /// Why it did not answer the last time it was asked something, if it did not.
     down: Option<String>,
+    /// When it last did not answer, while it is down.
+    since: Option<Instant>,
+    /// A request looks whether it answers again.
+    trying: bool,
     /// Why it did not take files it was sent and is still to be sent, by key.
     refused: BTreeMap<String, String>,
     /// The last key of its list it was sent: the next ones come first, so that those it
@@ -241,6 +245,9 @@ const TICK: Duration = Duration::from_millis(100);
 /// The waits before a place that did not answer, or did not take a file, is tried again.
 const FIRST: Duration = Duration::from_secs(1);
 const LONGEST: Duration = Duration::from_secs(30);
+/// How long a place that did not answer is left alone: what is asked of it meanwhile is
+/// told so at once.
+const REST: Duration = Duration::from_secs(1);
 /// The waits before a file is asked again of a place that answers but did not give it: a
 /// place under load gives it then, one whose disk damaged it never does.
 const AGAIN: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(4)];
@@ -458,7 +465,7 @@ impl Copies {
     pub fn check(&self) -> Vec<io::Result<()>> {
         std::thread::scope(|scope| {
             let asked: Vec<_> = (0..self.len())
-                .map(|at| scope.spawn(move || self.ask(at, Bucket::check)))
+                .map(|at| scope.spawn(move || self.ask_now(at, Bucket::check)))
                 .collect();
             asked
                 .into_iter()
@@ -499,9 +506,41 @@ impl Copies {
 
     /// Asks a place something, and remembers whether it answered.
     ///
+    /// One that did not answer is not waited for by everyone, each as long as the first:
+    /// one request at a time looks whether it is back, and the others are told that it is
+    /// not.
+    fn ask<T>(&self, at: usize, what: impl FnOnce(&Bucket) -> io::Result<T>) -> io::Result<T> {
+        let place = &self.0.places[at];
+        let looks = {
+            let mut state = lock(&place.state);
+            match &state.down {
+                None => false,
+                Some(why) if state.trying || state.since.is_some_and(|s| s.elapsed() < REST) => {
+                    return Err(unasked(why));
+                }
+                Some(_) => {
+                    state.trying = true;
+                    true
+                }
+            }
+        };
+        if looks {
+            let back = self.ask_now(at, Bucket::check);
+            lock(&place.state).trying = false;
+            if let Err(e) = back
+                && silent(&e)
+            {
+                return Err(e);
+            }
+        }
+        self.ask_now(at, what)
+    }
+
+    /// [`Copies::ask`], whatever it answered before.
+    ///
     /// A store says it failed (HTTP 5xx) of one object its disk damaged as it does of
     /// everything when it cannot work: it is down only if it does not say it is there.
-    fn ask<T>(&self, at: usize, what: impl FnOnce(&Bucket) -> io::Result<T>) -> io::Result<T> {
+    fn ask_now<T>(&self, at: usize, what: impl FnOnce(&Bucket) -> io::Result<T>) -> io::Result<T> {
         let place = &self.0.places[at];
         let answer = what(&place.bucket);
         self.answered(at, answer.as_ref().err());
@@ -515,7 +554,10 @@ impl Copies {
         });
         let mut state = lock(&place.state);
         match failed {
-            Some(e) if away => state.down = Some(e.to_string()),
+            Some(e) if away => {
+                state.down = Some(e.to_string());
+                state.since = Some(Instant::now());
+            }
             _ if state.down.take().is_some() => {
                 // What it missed meanwhile may not be in its list.
                 self.0.uneven.store(true, Ordering::Relaxed);
@@ -806,7 +848,7 @@ impl Copies {
             state = self.once(at, object, pace)?;
         }
         Ok(match state {
-            State::Unread(why) if self.ask(at, Bucket::check).is_ok() => State::Damaged(why),
+            State::Unread(why) if self.ask_now(at, Bucket::check).is_ok() => State::Damaged(why),
             State::Unread(why) => State::Silent(why),
             state => state,
         })
@@ -1164,7 +1206,7 @@ impl Copies {
             }
             // One that answers but refuses what it is sent waits as long.
             let (failed, sent) = if self.down(to) {
-                (self.ask(to, Bucket::check).is_err(), false)
+                (self.ask_now(to, Bucket::check).is_err(), false)
             } else {
                 match self.send_some(to) {
                     None => continue,

@@ -39,6 +39,11 @@ const SILENT: io::ErrorKind = io::ErrorKind::NotConnected;
 /// now, or it cannot give that object, which its disk damaged.
 const FAILED: io::ErrorKind = io::ErrorKind::ResourceBusy;
 
+/// The error of a bucket that did not answer a moment ago, and is not asked again yet.
+pub(crate) fn unasked(why: &str) -> io::Error {
+    io::Error::new(SILENT, why.to_owned())
+}
+
 /// Whether a bucket did not answer (or said it cannot now), rather than refused.
 pub(crate) fn silent(e: &io::Error) -> bool {
     e.kind() == SILENT || failed(e)
