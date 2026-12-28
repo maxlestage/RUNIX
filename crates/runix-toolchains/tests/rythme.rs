@@ -304,7 +304,8 @@ fn a_partial_version_is_the_newest_of_the_list_of_the_site() {
     let home = temp("listed");
     let get = |wanted: &str| ensure_rythme_from(&releases, &home, wanted);
 
-    // By their numbers, whatever the order of the list; `latest` is not read.
+    // By their numbers, whatever the order of the list; `latest`, the last one of the
+    // list, is not downloaded.
     for (wanted, version) in [("4.2", "4.2.10"), ("4", "4.10.0"), ("5", "5.0.0")] {
         let found = get(wanted).unwrap();
         assert_eq!(found.version, version);
@@ -329,9 +330,36 @@ fn a_partial_version_is_the_newest_of_the_list_of_the_site() {
         "{}",
         found.describe()
     );
+    // A list behind what is published: `latest` tells, downloaded once.
+    list("4.2.10\n4.10.0\n5.0.0\n");
+    site.publish(&["v5.1.0", "latest"], &release("5.1.0", ""));
+    let found = get("5").unwrap();
+    assert_eq!(found.version, "5.1.0");
+    assert_eq!(says(&found), "rythme 5.1.0");
+    assert_eq!(site.downloaded(), ["latest"]);
+    for (wanted, version) in [("5", "5.1.0"), ("5.1", "5.1.0"), ("5.0", "5.0.0")] {
+        let found = get(wanted).unwrap();
+        assert_eq!((found.version.as_str(), &found.how), (version, &How::Kept));
+    }
+    assert!(site.downloaded().is_empty());
+    assert!(
+        get("4.3")
+            .unwrap_err()
+            .ends_with("and 5.1.0 is the last one")
+    );
+    // A `latest` that is no version of the site, or not there: the list alone.
+    site.publish(&["latest"], &release("5.1.0", "another"));
+    assert_eq!(get("5").unwrap().version, "5.0.0");
+    site.files
+        .lock()
+        .unwrap()
+        .retain(|name, _| !name.contains("/latest/"));
+    assert_eq!(get("5").unwrap().version, "5.0.0");
+    site.publish(&["latest"], &release("5.1.0", ""));
+
     // What is no list is as none.
     list("<html>Not Found</html>");
-    assert_eq!(get("5").unwrap().version, "5.0.0");
+    assert_eq!(get("5").unwrap().version, "5.1.0");
     assert!(get("4.3").unwrap_err().contains("no list of the others"));
     let _ = std::fs::remove_dir_all(home);
 }

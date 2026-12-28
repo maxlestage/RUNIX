@@ -520,7 +520,8 @@ The versions of Rythme are those its site lists in `versions.txt`, when it does,
   only when the folder of that version (`releases/v5.2.0`) does not publish another
   program. It is downloaded again only when it changed. When it changes while it is
   downloaded, it is read again, whole;
-- `5` or `"5.2"` is the newest one of the list that matches. Without a list, it is
+- `5` or `"5.2"` is the newest one of the list that matches, or `latest` when the list
+  does not name it yet. Without a list, it is
   `latest` when it matches, else the newest one kept on the machine that does, which the
   log says; else the job fails and says to name a whole version. Name one (`5.2.0`) for
   the same version on every machine;
