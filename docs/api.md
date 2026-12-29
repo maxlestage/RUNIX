@@ -144,6 +144,9 @@ server and the certificate of the client from `RUNIX_TLS_CA`, `RUNIX_TLS_CERT` a
 
 ## Routes
 
+In `/api/v1/pipelines/{pipeline}/jobs/{job}/…`, `{job}` is the id of the job in the workflow
+(`build`), or its place in the `jobs` of the pipeline, from 0; a number is always a place.
+
 | Method | Path | Who | What |
 |---|---|---|---|
 | `POST` | `/api/v1/agents/register` | registration token, or the code of an invitation | An agent joins: its name, capacity and profile (what the machine is and can run), and the organisations and projects it is reserved to if any (`organisations`; `projects`, the paths of their repositories, `acme/api`, or groups of them, `acme/mobile/*`: refused with 400 when one is neither), its tags in its profile (`tags`: refused with 400 when one is not letters, digits, `.`, `_`, `-` or `:`); it gets its id and secret. With `secret`, the one it has already, it registers again: the same agent (its id, paused or not, its history, its running jobs), as it is now, with a new secret, the one it gave accepted until it uses the new one; 403 when that agent is revoked. With a token limited to projects, 403 unless it is reserved to projects the token covers (and to no organisation, unless the token covers all of it). With the code of an invitation (`rnxi_…`), of the role `runner` or of one with the `runners` permission, the invitation is taken by the agent, once: 401 when it is unknown, taken, revoked or expired; a refusal leaves it open. 503 when the database does not keep it: nothing changed |

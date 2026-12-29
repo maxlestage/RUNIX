@@ -662,7 +662,8 @@ pub(crate) async fn serve(
 pub(crate) async fn api_download(
     State(server): State<Shared>,
     headers: HeaderMap,
-    Path((pipeline, job, name, path)): Path<(u64, usize, String, String)>,
+    crate::JobAt(pipeline, job): crate::JobAt,
+    Path((_, _, name, path)): Path<(String, String, String, String)>,
 ) -> Response {
     if let Err(refusal) = server.user(&headers) {
         return refusal.into_response();

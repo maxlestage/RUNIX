@@ -5872,10 +5872,41 @@ fn follow(
         .into_response()
 }
 
+/// The job of a route of the API, `/pipelines/{pipeline}/jobs/{job}`: its place in the
+/// pipeline, from 0, or its id in the workflow. One that is not there has a place none has:
+/// the handler refuses it, once it knows who asks.
+pub(crate) struct JobAt(pub(crate) u64, pub(crate) usize);
+
+impl axum::extract::FromRequestParts<Shared> for JobAt {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        server: &Shared,
+    ) -> Result<Self, Response> {
+        let Path(at): Path<std::collections::HashMap<String, String>> =
+            Path::from_request_parts(parts, server)
+                .await
+                .map_err(IntoResponse::into_response)?;
+        let (pipeline, job) = (&at["pipeline"], &at["job"]);
+        let Ok(id) = pipeline.parse() else {
+            let why = format!("`{pipeline}` is not the number of a pipeline");
+            return Err(refuse(StatusCode::BAD_REQUEST, why).into_response());
+        };
+        if let Ok(place) = job.parse() {
+            return Ok(JobAt(id, place));
+        }
+        let mut inner = server.inner.lock().await;
+        let place = (inner.pipeline(id))
+            .and_then(|p| p.plan.jobs.iter().position(|planned| planned.id == *job));
+        Ok(JobAt(id, place.unwrap_or(usize::MAX)))
+    }
+}
+
 async fn log(
     State(server): State<Shared>,
     headers: HeaderMap,
-    Path((id, job)): Path<(u64, usize)>,
+    JobAt(id, job): JobAt,
     Query(asked): Query<LogText>,
 ) -> Response {
     let holder = match access::Holder::of(&server, &headers) {
@@ -6004,7 +6035,7 @@ pub(crate) fn pipeline_text(p: &Pipeline, how: Rendering) -> String {
 async fn job_history(
     State(server): State<Shared>,
     headers: HeaderMap,
-    Path((id, job)): Path<(u64, usize)>,
+    JobAt(id, job): JobAt,
 ) -> Response {
     if let Err(refusal) = server.user(&headers) {
         return refusal.into_response();
@@ -6024,7 +6055,7 @@ async fn job_history(
 async fn job_diagnosis(
     State(server): State<Shared>,
     headers: HeaderMap,
-    Path((id, job)): Path<(u64, usize)>,
+    JobAt(id, job): JobAt,
 ) -> Response {
     if let Err(refusal) = server.user(&headers) {
         return refusal.into_response();

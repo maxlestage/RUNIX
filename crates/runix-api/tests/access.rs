@@ -435,11 +435,11 @@ fn a_token_limited_to_projects_reaches_only_their_pipelines() {
             && body.contains("is of other/app"),
         "{body}"
     );
-    assert_eq!(
-        api.get(&acme, &format!("/api/v1/pipelines/{theirs}/jobs/0/log"))
-            .0,
-        403
-    );
+    // By its place or its id, one that is there or not: nothing tells which.
+    for job in ["0", "9", "missing"] {
+        let log = format!("/api/v1/pipelines/{theirs}/jobs/{job}/log");
+        assert_eq!(api.get(&acme, &log).0, 403, "{job}");
+    }
     assert_eq!(
         api.send(
             "POST",

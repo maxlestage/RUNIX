@@ -24,7 +24,7 @@ const DEFAULT_TIME: u64 = 30 * 60;
 pub(crate) async fn start(
     State(server): State<Shared>,
     headers: HeaderMap,
-    Path((id, job)): Path<(u64, usize)>,
+    crate::JobAt(id, job): crate::JobAt,
     with_key: Option<axum::Extension<crate::idempotency::Asked>>,
     body: Option<Json<DebugRequest>>,
 ) -> Response {
@@ -132,7 +132,7 @@ pub(crate) async fn start(
 pub(crate) async fn input(
     State(server): State<Shared>,
     headers: HeaderMap,
-    Path((id, job)): Path<(u64, usize)>,
+    crate::JobAt(id, job): crate::JobAt,
     Json(typed): Json<Typed>,
 ) -> Response {
     if let Err(refusal) = server.user(&headers) {

@@ -427,8 +427,36 @@ fn a_job_that_failed_runs_again_by_hand_and_so_does_what_it_held_back() {
         404
     );
 
-    // Run again: a second attempt, then what it held back.
-    let (code, body) = lab.post(&format!("{}/jobs/0/retry", protocol::pipeline(id)));
+    // One that is not there, by its id or its place, however far: said, whatever is asked.
+    for job in ["missing", "18446744073709551615"] {
+        for what in [
+            "retry",
+            "cancel",
+            "approve",
+            "debug",
+            "input",
+            "explain",
+            "log",
+            "history",
+            "diagnosis",
+            "artifacts/a/b",
+        ] {
+            let path = format!("{}{}/jobs/{job}/{what}", lab.server, protocol::pipeline(id));
+            let bearer = format!("Bearer {TOKEN}");
+            let answer = if matches!(what, "log" | "history" | "diagnosis" | "artifacts/a/b") {
+                http().get(path).header("Authorization", bearer).call()
+            } else {
+                let typed = serde_json::json!({ "lines": [], "end": false });
+                (http().post(path).header("Authorization", bearer)).send_json(typed)
+            };
+            // No shell is open in this pipeline, whichever the job.
+            let refused = if what == "input" { 409 } else { 404 };
+            assert_eq!(answer.unwrap().status().as_u16(), refused, "{job} {what}");
+        }
+    }
+
+    // Run again, by its id in the workflow: a second attempt, then what it held back.
+    let (code, body) = lab.post(&format!("{}/jobs/flaky/retry", protocol::pipeline(id)));
     assert_eq!(code, 200, "{body}");
     let v: PipelineView = serde_json::from_str(&body).unwrap();
     assert_eq!(v.outcome, None);
@@ -476,7 +504,7 @@ fn a_job_that_failed_runs_again_by_hand_and_so_does_what_it_held_back() {
             .filter(|e| e.status == 200)
             .map(|e| e.object.clone().unwrap_or_default())
             .collect::<Vec<_>>(),
-        [format!("job 0 of pipeline {id}")]
+        [format!("job flaky of pipeline {id}")]
     );
 }
 

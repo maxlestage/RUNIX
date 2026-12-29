@@ -321,7 +321,7 @@ async fn asked(assistant: Assistant, said: Vec<(&'static str, String)>) -> Resul
 pub(crate) async fn explain(
     State(server): State<Shared>,
     headers: HeaderMap,
-    Path((pipeline, job)): Path<(u64, usize)>,
+    crate::JobAt(pipeline, job): crate::JobAt,
 ) -> Response {
     if let Err(refusal) = server.user(&headers) {
         return refusal.into_response();

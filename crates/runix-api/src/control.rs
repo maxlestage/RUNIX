@@ -110,7 +110,7 @@ pub(crate) async fn cancel(
 pub(crate) async fn cancel_one(
     State(server): State<Shared>,
     headers: HeaderMap,
-    Path((id, job)): Path<(u64, usize)>,
+    crate::JobAt(id, job): crate::JobAt,
 ) -> Response {
     act(&server, &headers, id, |pipeline| {
         if job >= pipeline.jobs.len() {
@@ -273,7 +273,7 @@ fn retry_job(pipeline: &mut Pipeline, job: usize, approves: bool) -> Result<(), 
 pub(crate) async fn retry(
     State(server): State<Shared>,
     headers: HeaderMap,
-    Path((id, job)): Path<(u64, usize)>,
+    crate::JobAt(id, job): crate::JobAt,
 ) -> Response {
     let who = match crate::access::caller(&server, &headers) {
         Ok(who) => who,
@@ -330,7 +330,7 @@ pub(crate) fn approve_job(pipeline: &mut Pipeline, job: usize) -> Result<(), Ref
 pub(crate) async fn approve(
     State(server): State<Shared>,
     headers: HeaderMap,
-    Path((id, job)): Path<(u64, usize)>,
+    crate::JobAt(id, job): crate::JobAt,
 ) -> Response {
     if let Err(refusal) = server.user(&headers) {
         return refusal.into_response();
