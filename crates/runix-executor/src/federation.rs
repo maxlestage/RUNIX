@@ -220,7 +220,7 @@ pub(crate) fn run(
     deadline: Option<Instant>,
     cancelled: &dyn Fn() -> bool,
 ) -> Ended {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent: ureq::Agent = runix_trust::config()
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(30)))
         .build()

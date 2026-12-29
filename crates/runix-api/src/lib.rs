@@ -74,6 +74,7 @@ mod projects;
 mod provenance;
 mod proxies;
 mod pypi;
+mod ranges;
 mod rebuild;
 mod received;
 mod recheck;
@@ -1978,7 +1979,9 @@ fn routes(server: Server) -> Router {
         )
         .route(
             "/api/v1/agents/blobs/{sha256}",
-            axum::routing::put(artifacts::put).layer(axum::extract::DefaultBodyLimit::disable()),
+            get(artifacts::begun)
+                .put(artifacts::put)
+                .layer(axum::extract::DefaultBodyLimit::disable()),
         )
         .route(
             "/api/v1/pipelines/{pipeline}/archive",
@@ -2303,6 +2306,7 @@ fn routes(server: Server) -> Router {
             server.clone(),
             guard::limit,
         ))
+        .layer(axum::middleware::from_fn(ranges::served))
         .layer(axum::middleware::from_fn_with_state(
             server.config.policy.proxies.clone(),
             proxies::seen_through,
@@ -2886,6 +2890,12 @@ impl Inner {
             agent.note("back online");
         }
         agent.comes_back();
+    }
+
+    /// The id of the agent that sent the request.
+    fn agent_id(&mut self, headers: &HeaderMap) -> Result<String, Refusal> {
+        let me = self.agent(headers)?;
+        Ok(self.agents[me].id.clone())
     }
 
     /// The agent that sent the request; it is seen now.

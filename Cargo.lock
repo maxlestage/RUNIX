@@ -2938,6 +2938,7 @@ dependencies = [
  "runix-security",
  "runix-simulator",
  "runix-tests",
+ "runix-trust",
  "runix-workflow",
  "rustls",
  "semver",
@@ -2963,6 +2964,7 @@ dependencies = [
  "blake3",
  "flate2",
  "jiff",
+ "runix-trust",
  "rusty-s3",
  "serde",
  "sha2",
@@ -3033,6 +3035,7 @@ dependencies = [
  "runix-simulator",
  "runix-tests",
  "runix-toolchains",
+ "runix-trust",
  "runix-workflow",
  "rustix",
  "rustls",
@@ -3097,6 +3100,7 @@ dependencies = [
  "runix-secrets",
  "runix-tests",
  "runix-toolchains",
+ "runix-trust",
  "runix-workflow",
  "serde",
  "serde-saphyr",
@@ -3130,6 +3134,7 @@ dependencies = [
  "indexmap",
  "lettre",
  "runix-plugin",
+ "runix-trust",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -3192,6 +3197,7 @@ dependencies = [
  "runix-runner-agent",
  "runix-secrets",
  "runix-tests",
+ "runix-trust",
  "runix-workflow",
  "serde",
  "serde-saphyr",
@@ -3274,6 +3280,7 @@ dependencies = [
  "hcl-edit",
  "memchr",
  "regex",
+ "runix-trust",
  "ruzstd",
  "semver",
  "serde-saphyr",
@@ -3326,6 +3333,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "lzma-rust2",
+ "runix-trust",
  "serde",
  "serde_json",
  "sha2",
@@ -3333,6 +3341,13 @@ dependencies = [
  "toml",
  "ureq",
  "zip",
+]
+
+[[package]]
+name = "runix-trust"
+version = "0.1.0"
+dependencies = [
+ "ureq",
 ]
 
 [[package]]

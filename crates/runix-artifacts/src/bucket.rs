@@ -190,7 +190,7 @@ impl Bucket {
         }
         let bucket = rusty_s3::Bucket::new(endpoint, UrlStyle::Path, name, region.to_owned())
             .map_err(|e| format!("{url}: {e}"))?;
-        let agent = ureq::Agent::config_builder()
+        let agent = runix_trust::config()
             .http_status_as_error(false)
             .timeout_connect(Some(REACHED))
             .timeout_per_read(Some(STALLED))

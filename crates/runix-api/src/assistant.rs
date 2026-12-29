@@ -230,7 +230,7 @@ fn mask(line: &str, masks: &[String]) -> String {
 
 /// Asks the model what `said` holds (the role of who says it, and what); its answer.
 fn ask(assistant: &Assistant, said: &[(&str, String)]) -> Result<String, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent: ureq::Agent = runix_trust::config()
         .http_status_as_error(false)
         .timeout_global(Some(std::time::Duration::from_secs(120)))
         .build()

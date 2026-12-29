@@ -81,6 +81,13 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   fails for these if it had passed; its log says so (`reports not kept …`). A proxy that
   takes small requests only (nginx: 1 MB unless `client_max_body_size` says more) is to be
   told to take larger ones.
+- **A link that cuts**: a file goes on from where it was cut, both ways. The server keeps
+  what came of an artifact of 1 MB or more (for an hour), and its
+  agent sends the rest; an agent that downloads one, `runix artifacts download` and `runix
+  package pull` ask for the rest, as anything that downloads by HTTP may (`Range:
+  bytes=N-`, `curl -C -`), for every file the server gives: artifacts, packages, layers of
+  images, deliverables. As long as more of it comes each time, however little, it gets
+  there.
 - **An agent out of touch** (its network cut, its machine asleep) for longer than
   `--offline-after`: the server sees it by itself, whether or not anybody asks it for
   anything, and tells the channels that asked for it; it gives its jobs back, and those with `retry: { on:
@@ -1231,6 +1238,32 @@ proxy before the server: …)`). With certificates you make yourself, that of th
 of `--tls-cert`) must not be one of an authority, as `openssl req -x509` alone makes it:
 add `-addext basicConstraints=critical,CA:FALSE` and `-addext subjectAltName=DNS:ci.example.org`,
 or the agents refuse it (`CaUsedAsEndEntity`).
+
+### Certificates of your own authority
+
+Where a company signs its machines itself, RUNIX trusts them with the bundle that
+`SSL_CERT_FILE` names (PEM, as many certificates as needed), as curl and OpenSSL do:
+
+```sh
+sudo cp acme-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates
+export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+runix server --listen 0.0.0.0:7878
+```
+
+- The server trusts it for whatever it asks: the forge, the identity provider, the vaults,
+  the bucket, the channels of notifications (a mail server by `smtps://` included), the
+  collector of its traces, the assistant. Agents and commands trust it for the server
+  (`RUNIX_TLS_CA`, when it is set, is for the server alone and wins), another server, the
+  downloads of the toolchains, the registries and the advisories.
+- It replaces the public authorities: a bundle of your authority alone no longer trusts
+  `github.com`. The bundle of the system, as above, holds both.
+- One that cannot be read, or that holds no certificate, is said when the server starts and
+  by `runix doctor`, and the public authorities are trusted instead.
+- Git, which clones the repositories, reads the authorities of the system, or
+  `GIT_SSL_CAINFO`; PostgreSQL's is in its address:
+  `postgres://runix@db/runix?sslmode=verify-full&sslrootcert=/etc/ssl/acme-ca.pem`.
+- A mail server that starts in the clear then turns to TLS (port 587) is
+  `smtp://user:password@smtp.example.org:587?tls=required`.
 
 ## A cluster of nodes
 

@@ -111,7 +111,7 @@ pub(crate) fn encode(value: &str) -> String {
 }
 
 pub(crate) fn http() -> ureq::Agent {
-    ureq::Agent::config_builder()
+    runix_trust::config()
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(15)))
         .build()

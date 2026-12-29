@@ -606,26 +606,8 @@ fn installed(dir: &Path, version: &str) -> bool {
 /// Written last in the folder of a version: it is whole.
 const MARK: &str = ".runix-installed";
 
-/// The certificates of `SSL_CERT_FILE`, when it names a bundle (as curl and OpenSSL
-/// read it): behind a proxy that inspects TLS, its authority is there.
-fn roots() -> Option<ureq::tls::RootCerts> {
-    let path = std::env::var_os("SSL_CERT_FILE").filter(|p| !p.is_empty())?;
-    let pem = std::fs::read(path).ok()?;
-    let certs: Vec<_> = ureq::tls::parse_pem(&pem)
-        .filter_map(|item| match item {
-            Ok(ureq::tls::PemItem::Certificate(cert)) => Some(cert),
-            _ => None,
-        })
-        .collect();
-    (!certs.is_empty()).then(|| ureq::tls::RootCerts::new_with_certs(&certs))
-}
-
 fn agent(time: Duration) -> ureq::Agent {
-    let mut config = ureq::Agent::config_builder();
-    if let Some(roots) = roots() {
-        config = config.tls_config(ureq::tls::TlsConfig::builder().root_certs(roots).build());
-    }
-    config
+    runix_trust::config()
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_global(Some(time))
         .user_agent(concat!("runix/", env!("CARGO_PKG_VERSION")))

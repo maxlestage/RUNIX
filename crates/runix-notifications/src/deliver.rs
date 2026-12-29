@@ -209,7 +209,7 @@ impl Lane {
             let (channel, counters) = (self.channel.clone(), self.counters.clone());
             let (waiting, changes) = (self.waiting.clone(), self.changes.clone());
             std::thread::spawn(move || {
-                let agent: ureq::Agent = ureq::Agent::config_builder()
+                let agent: ureq::Agent = runix_trust::config()
                     .timeout_global(Some(Duration::from_secs(15)))
                     .http_status_as_error(false)
                     .build()

@@ -1,0 +1,10 @@
+[package]
+name = "runix-trust"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+description = "Whom RUNIX trusts over TLS: the public authorities, or those of SSL_CERT_FILE"
+
+[dependencies]
+ureq = "3"

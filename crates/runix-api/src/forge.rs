@@ -342,7 +342,7 @@ fn queue(out: Outgoing) {
     let lane = lanes.entry((comment, forge)).or_insert_with(|| {
         let (tx, rx) = std::sync::mpsc::channel::<Outgoing>();
         std::thread::spawn(move || {
-            let agent: ureq::Agent = ureq::Agent::config_builder()
+            let agent: ureq::Agent = runix_trust::config()
                 .timeout_global(Some(Duration::from_secs(15)))
                 .http_status_as_error(false)
                 .build()
@@ -388,7 +388,7 @@ fn until_taken(
 
 /// What a forge says at an address of its API.
 pub(crate) fn ask(url: &str, token: &str) -> Result<serde_json::Value, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent: ureq::Agent = runix_trust::config()
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(20)))
         .build()

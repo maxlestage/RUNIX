@@ -5,31 +5,6 @@ use std::io::ErrorKind::{ConnectionRefused, InvalidData};
 use std::time::Duration;
 
 use ureq::Error;
-use ureq::config::ConfigBuilder;
-use ureq::tls::{PemItem, RootCerts, TlsConfig, parse_pem};
-use ureq::typestate::AgentScope;
-
-/// What asks a site and trusts, when `SSL_CERT_FILE` names a bundle, its authorities, as
-/// curl does and as the downloads of the tools do: behind a proxy that inspects TLS, the
-/// authority of the proxy is there.
-pub(crate) fn config() -> ConfigBuilder<AgentScope> {
-    let config = ureq::Agent::config_builder();
-    let bundle = std::env::var_os("SSL_CERT_FILE")
-        .filter(|path| !path.is_empty())
-        .and_then(|path| std::fs::read(path).ok())
-        .unwrap_or_default();
-    let authorities: Vec<_> = parse_pem(&bundle)
-        .filter_map(|item| match item {
-            Ok(PemItem::Certificate(authority)) => Some(authority),
-            _ => None,
-        })
-        .collect();
-    if authorities.is_empty() {
-        return config;
-    }
-    let roots = RootCerts::new_with_certs(&authorities);
-    config.tls_config(TlsConfig::builder().root_certs(roots).build())
-}
 
 /// The seconds waited before each new try.
 const WAITS: [u64; 3] = [1, 2, 5];

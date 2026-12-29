@@ -165,7 +165,7 @@ impl Unrevoked {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
+    runix_trust::config()
         .timeout_global(Some(Duration::from_secs(10)))
         .http_status_as_error(false)
         .build()

@@ -285,7 +285,7 @@ fn jar(path: &str, data: &[u8], depth: usize, held: &mut Held) {
 /// The packages that jars without a name are, by their SHA-1 and nothing else: what
 /// deps.dev (`base`) knows of Maven Central. Those it does not know are given back.
 pub fn known(base: &str, jars: &[Nameless]) -> Result<Known, String> {
-    let agent: ureq::Agent = again::config()
+    let agent: ureq::Agent = runix_trust::config()
         .timeout_global(Some(std::time::Duration::from_secs(60)))
         .build()
         .into();

@@ -8,6 +8,7 @@ description = "The notifications of RUNIX: what happened to the pipelines, the a
 repository = "https://github.com/maxlestage/RUNIX"
 
 [dependencies]
+runix-trust = { path = "../runix-trust" }
 base64 = "0.23"
 globset = "0.4"
 hmac = "0.13"

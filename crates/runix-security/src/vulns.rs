@@ -545,7 +545,7 @@ fn cves(record: &Value) -> impl Iterator<Item = &str> {
 
 /// Asks OSV about the components: `base` is its API (`https://api.osv.dev`).
 pub fn scan(base: &str, components: &[Component]) -> Result<Scan, String> {
-    let agent: ureq::Agent = crate::again::config()
+    let agent: ureq::Agent = runix_trust::config()
         .timeout_global(Some(Duration::from_secs(60)))
         .build()
         .into();

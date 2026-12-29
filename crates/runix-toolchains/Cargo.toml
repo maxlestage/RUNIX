@@ -8,6 +8,7 @@ description = "The toolchains of the jobs of RUNIX (Node.js, Go, Rust, Python, J
 repository = "https://github.com/maxlestage/RUNIX"
 
 [dependencies]
+runix-trust = { path = "../runix-trust" }
 flate2 = "1.1"
 lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz"] }
 serde = { version = "1", features = ["derive"] }

@@ -12,6 +12,7 @@ name = "runix"
 path = "src/main.rs"
 
 [dependencies]
+runix-trust = { path = "../runix-trust" }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 runix-auth = { path = "../runix-auth" }

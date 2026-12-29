@@ -550,7 +550,7 @@ fn look_up(
         .map(|c| given(c).or_else(|| here(c)))
         .collect();
 
-    let agent: ureq::Agent = crate::again::config()
+    let agent: ureq::Agent = runix_trust::config()
         .timeout_global(Some(Duration::from_secs(60)))
         .http_status_as_error(true)
         .build()

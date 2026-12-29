@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use runix_executor::{Outcome, Status};
@@ -30,9 +30,56 @@ struct Lab {
     agents: Vec<std::thread::JoinHandle<Result<(), runix_runner::Error>>>,
 }
 
+/// A bad link to `to`: each connection is cut once `most` bytes went one way. Its address,
+/// and how many were cut.
+fn bad_link(to: &str, most: usize) -> (String, Arc<AtomicUsize>) {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let to = to.trim_start_matches("http://").to_owned();
+    let cuts = Arc::new(AtomicUsize::new(0));
+    let counted = cuts.clone();
+    std::thread::spawn(move || {
+        for near in listener.incoming().map_while(Result::ok) {
+            let Ok(far) = TcpStream::connect(&to) else {
+                continue;
+            };
+            for (mut from, mut into) in [
+                (near.try_clone().unwrap(), far.try_clone().unwrap()),
+                (far.try_clone().unwrap(), near.try_clone().unwrap()),
+            ] {
+                let cuts = counted.clone();
+                std::thread::spawn(move || {
+                    let mut bytes = [0; 16 * 1024];
+                    let mut went = 0;
+                    while let Ok(n @ 1..) = from.read(&mut bytes) {
+                        went += n;
+                        if into.write_all(&bytes[..n]).is_err() {
+                            break;
+                        }
+                        if went > most {
+                            cuts.fetch_add(1, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                    let _ = from.shutdown(Shutdown::Both);
+                    let _ = into.shutdown(Shutdown::Both);
+                });
+            }
+        }
+    });
+    (address, cuts)
+}
+
 impl Lab {
     /// A server, and as many agents.
     fn start(name: &str, agents: usize) -> Lab {
+        Lab::through(name, agents, str::to_owned)
+    }
+
+    /// A server, and as many agents that reach it at the address `by` makes of its own.
+    fn through(name: &str, agents: usize, by: impl FnOnce(&str) -> String) -> Lab {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let server = format!("http://{}", listener.local_addr().unwrap());
@@ -82,10 +129,11 @@ impl Lab {
         git(&["add", "."]);
         git(&["commit", "--quiet", "-m", "app"]);
         let stop = Arc::new(AtomicBool::new(false));
+        let seen = by(&server);
         let started = (0..agents).map(|n| {
             let work = temp(&format!("{name}-work-{n}"));
             let config = runix_runner::Config {
-                server: server.clone(),
+                server: seen.clone(),
                 token: TOKEN.into(),
                 name: format!("machine-{n}"),
                 capacity: 1,
@@ -230,6 +278,73 @@ fn a_job_on_another_machine_works_on_the_very_files_an_earlier_one_built() {
     lab.ended(shell);
     let log = lab.log(shell, 0);
     assert!(log.contains("1234") && log.contains("it runs"), "{log}");
+}
+
+/// No request lives long enough for a large file: it gets there by pieces, both ways.
+#[test]
+fn a_file_cut_on_its_way_goes_on_from_there() {
+    let mut cuts = Arc::default();
+    let lab = Lab::through("cut", 2, |server| {
+        let (address, counted) = bad_link(server, 1_200_000);
+        cuts = counted;
+        address
+    });
+    // One that nothing makes smaller, one that goes compressed.
+    let id = lab.submit(
+        "jobs:\n  build:\n    runner: here\n    steps:\n      - run: mkdir out && head -c 5000000 /dev/urandom > out/large && (seq 1 900000; head -c 2000000 /dev/urandom | od -An -tx1) > out/text && (cd out && cksum *) > sums\n      - artifact: { upload: out, name: app }\n      - artifact: { upload: sums, name: sums }\n  test:\n    runner: here\n    depends_on: [build]\n    steps:\n      - artifact: { download: app, to: dist }\n      - artifact: { download: sums, to: . }\n      - run: cd dist && cksum * | cmp - ../sums && echo the same\n",
+    );
+    let view = lab.ended(id);
+    let log = lab.log(id, 0) + &lab.log(id, 1);
+    assert_eq!(view.outcome, Some(Outcome::Passed), "{log}");
+    assert!(log.contains("the same"), "{log}");
+    assert!(cuts.load(Ordering::Relaxed) >= 8, "{cuts:?}");
+
+    // Whoever downloads one may do the same.
+    let http: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let get = |range: &str| {
+        let mut answer = http
+            .get(format!(
+                "{}/api/v1/pipelines/{id}/jobs/0/artifacts/app/large",
+                lab.server
+            ))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .header("Range", range)
+            .call()
+            .unwrap();
+        let said = answer.headers().get("content-range").cloned();
+        let bytes = answer.body_mut().read_to_vec().unwrap();
+        let said = said.map(|v| v.to_str().unwrap().to_owned());
+        (answer.status().as_u16(), said.unwrap_or_default(), bytes)
+    };
+    let (code, _, whole) = get("bytes=0-1,5-6");
+    assert_eq!((code, whole.len()), (200, 5_000_000));
+    for (range, said, bytes) in [
+        (
+            "bytes=4999990-",
+            "bytes 4999990-4999999/5000000",
+            &whole[4_999_990..],
+        ),
+        ("bytes=10-19", "bytes 10-19/5000000", &whole[10..20]),
+        (
+            "bytes=-7",
+            "bytes 4999993-4999999/5000000",
+            &whole[4_999_993..],
+        ),
+        (
+            "bytes=4999999-9999999",
+            "bytes 4999999-4999999/5000000",
+            &whole[4_999_999..],
+        ),
+    ] {
+        assert_eq!(get(range), (206, said.to_owned(), bytes.to_vec()));
+    }
+    assert_eq!(
+        get("bytes=5000000-"),
+        (416, "bytes */5000000".into(), vec![])
+    );
 }
 
 #[test]

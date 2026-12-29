@@ -373,6 +373,9 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Some(wrong) = runix_trust::wrong() {
+        eprintln!("{} {wrong}", paint.wrap("33", "!"));
+    }
     let proxies = match runix_api::Proxies::parse(&trusted_proxies) {
         Ok(proxies) => proxies,
         Err(e) => {
@@ -7243,7 +7246,8 @@ pub(crate) fn send_file(
 /// A file of the generic registry written to `target` only once its SHA-256 is the
 /// one the server keeps (beside it first); that SHA-256.
 pub(crate) fn fetch(calls: &Calls, url: &str, target: &Path) -> Result<String, String> {
-    let mut r = transfers()
+    let agent = transfers();
+    let mut r = agent
         .get(url)
         .header("Authorization", &calls.auth)
         .call()
@@ -7261,10 +7265,14 @@ pub(crate) fn fetch(calls: &Calls, url: &str, target: &Path) -> Result<String, S
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned)
         .ok_or("the server gave no SHA-256")?;
+    // Unknown: whatever comes is all of it.
+    let size = r.headers().get("content-length");
+    let size = size.and_then(|v| v.to_str().ok()?.parse().ok());
+    let mut from = GoingOn::new(&agent, calls, url, r, size.unwrap_or(0));
     let part = target.with_extension("part");
     let written = (|| {
         let mut out = std::fs::File::create(&part)?;
-        std::io::copy(&mut r.body_mut().as_reader(), &mut out)?;
+        std::io::copy(&mut from, &mut out)?;
         out.sync_all()
     })();
     if let Err(e) = written {
@@ -8534,6 +8542,89 @@ fn asked(
     }
 }
 
+/// A file on its way from the server: cut, it goes on from what came, for as long as more
+/// of it does each time.
+struct GoingOn<'a> {
+    agent: &'a ureq::Agent,
+    calls: &'a Calls,
+    url: &'a str,
+    size: u64,
+    body: Box<dyn std::io::Read>,
+    came: u64,
+    stuck: u64,
+}
+
+impl<'a> GoingOn<'a> {
+    /// What `answer`, to `url`, begins to give: a file of `size` bytes.
+    fn new(
+        agent: &'a ureq::Agent,
+        calls: &'a Calls,
+        url: &'a str,
+        answer: ureq::http::Response<ureq::Body>,
+        size: u64,
+    ) -> Self {
+        GoingOn {
+            agent,
+            calls,
+            url,
+            size,
+            body: Box::new(answer.into_body().into_reader()),
+            came: 0,
+            stuck: 0,
+        }
+    }
+
+    /// Asks for what did not come; whether the server gives it.
+    fn again(&mut self) -> bool {
+        let rest = self
+            .agent
+            .get(self.url)
+            .header("Authorization", &self.calls.auth)
+            .header("Range", format!("bytes={}-", self.came))
+            .header("Accept-Encoding", "identity")
+            .call();
+        match rest {
+            Ok(answer) if answer.status().as_u16() == 206 => {
+                self.body = Box::new(answer.into_body().into_reader());
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+impl std::io::Read for GoingOn<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if buffer.is_empty() || self.came >= self.size {
+            return self.body.read(buffer);
+        }
+        loop {
+            let cut = match self.body.read(buffer) {
+                Ok(0) => std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!("cut after {} bytes of {}", self.came, self.size),
+                ),
+                Ok(read) => {
+                    (self.came, self.stuck) = (self.came + read as u64, 0);
+                    return Ok(read);
+                }
+                Err(e) => e,
+            };
+            // None of it came: it is not worth another request, or never will be.
+            loop {
+                if self.came == 0 || self.stuck >= 5 {
+                    return Err(cut);
+                }
+                self.stuck += 1;
+                std::thread::sleep(Duration::from_secs(self.stuck));
+                if self.again() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// Puts what `from` gives at `target`, once it is the file the server announced.
 fn place(
     from: &mut dyn std::io::Read,
@@ -8730,7 +8821,7 @@ pub fn download_artifacts(
                     ));
                 }
                 place(
-                    &mut response.body_mut().as_reader(),
+                    &mut GoingOn::new(&agent, &calls, &url, response, file.size),
                     &target,
                     &artifact.name,
                     file,

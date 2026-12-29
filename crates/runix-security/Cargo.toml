@@ -8,6 +8,7 @@ description = "The security engine of RUNIX: software bills of materials (Cyclon
 repository = "https://github.com/maxlestage/RUNIX"
 
 [dependencies]
+runix-trust = { path = "../runix-trust" }
 aho-corasick = "1"
 base64 = "0.23"
 cvss = "3"

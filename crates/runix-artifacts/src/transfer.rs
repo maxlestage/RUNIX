@@ -37,10 +37,12 @@ pub fn compressible(path: &Path) -> io::Result<bool> {
 
 /// The gzip of `path`, made as it is read.
 pub fn gzip(path: &Path) -> io::Result<flate2::read::GzEncoder<File>> {
-    Ok(flate2::read::GzEncoder::new(
-        File::open(path)?,
-        flate2::Compression::default(),
-    ))
+    Ok(gzip_of(File::open(path)?))
+}
+
+/// The gzip of what is left to read of a file.
+pub fn gzip_of(file: File) -> flate2::read::GzEncoder<File> {
+    flate2::read::GzEncoder::new(file, flate2::Compression::default())
 }
 
 /// The largest file sent with others, in one request.
@@ -160,6 +162,7 @@ impl Incoming {
 
 impl Inflating {
     fn refused(&mut self, e: io::Error) -> PutError {
+        self.decoder.get_mut().incoming.spoiled();
         self.decoder
             .get_mut()
             .refused

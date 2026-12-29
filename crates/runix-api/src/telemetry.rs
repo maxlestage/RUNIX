@@ -176,7 +176,7 @@ pub(crate) fn trace(pipeline: &Pipeline, now: SystemTime) -> Value {
 
 /// Sends a trace; `Err` with why it was not taken.
 pub(crate) fn export(url: &str, trace: &Value) -> Result<(), String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent: ureq::Agent = runix_trust::config()
         .timeout_global(Some(Duration::from_secs(10)))
         .http_status_as_error(false)
         .build()

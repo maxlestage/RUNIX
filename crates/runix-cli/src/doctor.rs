@@ -42,6 +42,9 @@ pub fn machine(work: &Path, out: &mut Vec<Check>) {
         Level::Ok,
         format!("runix {}", env!("CARGO_PKG_VERSION")),
     ));
+    if let Some(wrong) = runix_trust::wrong() {
+        out.push(check("machine", Level::Warn, wrong));
+    }
     let profile = runix_runner_agent::detect(work);
     let m = &profile.machine;
     out.push(check(

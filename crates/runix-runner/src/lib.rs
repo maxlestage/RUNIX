@@ -437,20 +437,79 @@ impl Client {
 
     /// Sends a file of an artifact, under its SHA-256: compressed (gzip) when that makes
     /// it smaller. The bytes that went. It takes the time it takes, as long as bytes go.
+    ///
+    /// A large one that is cut goes on from what came of it, for as long as more of it does
+    /// each time.
     pub fn upload(&self, sha256: &str, path: &Path) -> Result<u64, Error> {
-        paced(|| self.file(sha256, path))
+        let unreadable = |e: std::io::Error| Error::Refused(0, format!("{}: {e}", path.display()));
+        if std::fs::metadata(path).map_err(unreadable)?.len() < GONE_ON {
+            return paced(|| self.file(sha256, path, 0));
+        }
+        let mut from = self.begun(sha256)?;
+        let mut stuck = 0;
+        loop {
+            let cut = match paced(|| self.file(sha256, path, from)) {
+                Err(e @ Error::Unreachable(_)) if stuck < 3 => e,
+                // Not what came before, or not this file: whole, once.
+                Err(Error::Refused(409 | 422, _)) if from > 0 => {
+                    from = 0;
+                    stuck = 3;
+                    continue;
+                }
+                done => return done,
+            };
+            stuck += 1;
+            // The server has to see that it was cut, or to be there again.
+            std::thread::sleep(Duration::from_secs(stuck));
+            match self.begun(sha256) {
+                Ok(came) if came > from => (from, stuck) = (came, 0),
+                Ok(came) => from = came,
+                Err(Error::Unreachable(_)) if stuck < 3 => {}
+                Err(Error::Unreachable(_)) => return Err(cut),
+                Err(e) => return Err(e),
+            }
+        }
     }
 
-    fn file(&self, sha256: &str, path: &Path) -> Result<Result<u64, Duration>, Error> {
+    /// How many bytes of a file came before this agent was cut as it sent them; none for a
+    /// server older than this.
+    fn begun(&self, sha256: &str) -> Result<u64, Error> {
+        self.ready()?;
+        let mut request = self
+            .http
+            .get(format!("{}{}", self.base, protocol::blob(sha256)));
+        if let Some(secret) = &self.secret {
+            request = request.header("Authorization", format!("Bearer {secret}"));
+        }
+        let mut answer = request
+            .call()
+            .map_err(|e| Error::Unreachable(e.to_string()))?;
+        match answer.status().as_u16() {
+            200 => answer
+                .body_mut()
+                .read_json()
+                .map_err(|e| Error::Unreachable(e.to_string())),
+            401 => Err(Error::Unknown),
+            code @ (429 | 502..=504) => {
+                Err(Error::Unreachable(format!("{} answers {code}", self.base)))
+            }
+            _ => Ok(0),
+        }
+    }
+
+    /// Sends a file, from this byte of it on.
+    fn file(&self, sha256: &str, path: &Path, from: u64) -> Result<Result<u64, Duration>, Error> {
         let unreadable = |e: std::io::Error| Error::Refused(0, format!("{}: {e}", path.display()));
         let gzip = runix_artifacts::transfer::compressible(path).map_err(unreadable)?;
+        let mut file = std::fs::File::open(path).map_err(unreadable)?;
+        let size = file.metadata().map_err(unreadable)?.len();
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(from)).map_err(unreadable)?;
         let body: Box<dyn std::io::Read + Send> = if gzip {
-            Box::new(runix_artifacts::transfer::gzip(path).map_err(unreadable)?)
+            Box::new(runix_artifacts::transfer::gzip_of(file))
         } else {
-            Box::new(std::fs::File::open(path).map_err(unreadable)?)
+            Box::new(file)
         };
-        let size = std::fs::metadata(path).map_err(unreadable)?.len();
-        self.blob(sha256, body, size, gzip)
+        self.blob(sha256, from, body, size, gzip)
     }
 
     /// Sends a blob held in memory, as it is.
@@ -459,7 +518,7 @@ impl Client {
         let bytes: Arc<[u8]> = bytes.into();
         paced(|| {
             let body = std::io::Cursor::new(bytes.clone());
-            self.blob(sha256, Box::new(body), size, false)
+            self.blob(sha256, 0, Box::new(body), size, false)
         })
     }
 
@@ -479,16 +538,20 @@ impl Client {
         })
     }
 
-    /// Sends the blob of `size` bytes `body` reads, compressed when `gzip`; how long to
-    /// wait first when the server has had too many requests.
+    /// Sends the blob of `size` bytes `body` reads, from its byte `from` on, compressed when
+    /// `gzip`; how long to wait first when the server has had too many requests.
     fn blob(
         &self,
         sha256: &str,
+        from: u64,
         body: Box<dyn std::io::Read + Send>,
         size: u64,
         gzip: bool,
     ) -> Result<Result<u64, Duration>, Error> {
-        let url = format!("{}{}", self.base, protocol::blob(sha256));
+        let mut url = format!("{}{}", self.base, protocol::blob(sha256));
+        if from > 0 {
+            url.push_str(&format!("?from={from}"));
+        }
         self.transfer(self.transfers.put(url), body, size, gzip)
     }
 
@@ -665,6 +728,9 @@ impl Client {
         }
     }
 }
+
+/// A file of this size, cut on its way to the server, goes on from what came of it.
+const GONE_ON: u64 = 1 << 20;
 
 /// How many files the server is asked about in one request.
 const ASKED: usize = 10_000;
@@ -1012,6 +1078,8 @@ struct Delivery {
     task: Task,
     /// The folder of its job, in use until it is delivered.
     dir: PathBuf,
+    /// The lines the server had before, and whether it had its artifacts.
+    before: (u64, bool),
     /// The result, what happened to it, and what to say of it.
     sending: Aside<(Ended, Result<(), Error>, Vec<String>)>,
 }
@@ -1021,6 +1089,7 @@ impl Delivery {
         Delivery {
             task: job.task,
             dir: job.dir.clone(),
+            before: (job.sent, job.stored.is_some()),
             sending: Aside::start(bell, move || {
                 let said = std::cell::RefCell::new(Vec::new());
                 let done = deliver(&client, &mut job, &|text| {
@@ -1996,6 +2065,7 @@ fn serve_agent(
                     continue;
                 }
                 let delivery = delivering.remove(at);
+                let before = delivery.before;
                 let Ok((mut job, done, told)) = delivery.sending.join() else {
                     say(&format!(
                         "a result of pipeline #{} was not delivered: its thread panicked",
@@ -2003,6 +2073,7 @@ fn serve_agent(
                     ));
                     continue;
                 };
+                let advanced = job.sent > before.0 || job.stored.is_some() != before.1;
                 for text in told {
                     say(&text);
                 }
@@ -2019,6 +2090,10 @@ fn serve_agent(
                         ));
                     }
                     Err(e) => {
+                        // Cut again and again, but further each time: it gets there.
+                        if advanced {
+                            job.tries = 0;
+                        }
                         job.tries += 1;
                         job.failed = Some(Instant::now());
                         // Whether the server answers at all, or still knows this agent,

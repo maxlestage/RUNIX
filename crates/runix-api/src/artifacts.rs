@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use http_body_util::BodyExt;
@@ -45,11 +45,34 @@ pub(crate) async fn put(
     State(server): State<Shared>,
     headers: HeaderMap,
     Path(sha256): Path<String>,
+    Query(begun): Query<Begun>,
     body: Body,
 ) -> Response {
-    let response = receive(&server, &headers, &sha256, body).await;
+    let response = receive(&server, &headers, &sha256, begun.from, body).await;
     count(&server, &response, 1);
     response
+}
+
+/// Where a file goes on from.
+#[derive(serde::Deserialize)]
+pub(crate) struct Begun {
+    /// Its bytes that came before the request that sent them was cut.
+    #[serde(default)]
+    from: u64,
+}
+
+/// `GET /api/v1/agents/blobs/{sha256}`: how many of its bytes came before the agent that
+/// asks was cut as it sent them.
+pub(crate) async fn begun(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(sha256): Path<String>,
+) -> Response {
+    let agent = match server.inner.lock().await.agent_id(&headers) {
+        Ok(id) => id,
+        Err(refusal) => return refusal.into_response(),
+    };
+    Json(server.store.begun(&sha256, &agent)).into_response()
 }
 
 /// Counts the files a request sent, by what became of them.
@@ -85,7 +108,7 @@ async fn receive_together(
     body: Body,
 ) -> (Response, u64) {
     let gzip = match may_send(server, headers).await {
-        Ok(gzip) => gzip,
+        Ok((gzip, _)) => gzip,
         Err(refusal) => return (*refusal, 0),
     };
     // Held in memory whole: they are small, and few enough.
@@ -126,13 +149,18 @@ async fn receive_together(
     })
 }
 
-/// Whether an agent may send files now, and sends them as gzip; the refusal otherwise.
-async fn may_send(server: &crate::Server, headers: &HeaderMap) -> Result<bool, Box<Response>> {
+/// Whether an agent may send files now, and sends them as gzip, and which it is; the
+/// refusal otherwise.
+async fn may_send(
+    server: &crate::Server,
+    headers: &HeaderMap,
+) -> Result<(bool, String), Box<Response>> {
     // The lock is not held while they arrive.
     let mut inner = server.inner.lock().await;
-    if let Err(refusal) = inner.agent(headers) {
-        return Err(Box::new(refusal.into_response()));
-    }
+    let agent = match inner.agent_id(headers) {
+        Ok(id) => id,
+        Err(refusal) => return Err(Box::new(refusal.into_response())),
+    };
     if server.config.lab && inner.disk_full() {
         let why = "disk full (RUNIX LAB: fault injected)";
         return Err(Box::new(
@@ -141,6 +169,7 @@ async fn may_send(server: &crate::Server, headers: &HeaderMap) -> Result<bool, B
     }
     // Sent as it is, or compressed (inflated as it arrives, checked on what it is).
     sent_gzip(headers)
+        .map(|gzip| (gzip, agent))
         .map_err(|why| Box::new(refuse(StatusCode::UNSUPPORTED_MEDIA_TYPE, why).into_response()))
 }
 
@@ -148,18 +177,30 @@ async fn receive(
     server: &crate::Server,
     headers: &HeaderMap,
     sha256: &str,
+    from: u64,
     body: Body,
 ) -> Response {
-    let gzip = match may_send(server, headers).await {
-        Ok(gzip) => gzip,
+    let (gzip, agent) = match may_send(server, headers).await {
+        Ok(may) => may,
         Err(refusal) => return *refusal,
     };
     if !runix_artifacts::valid(sha256) {
         return refuse(StatusCode::BAD_REQUEST, "not a SHA-256").into_response();
     }
-    let incoming = match server.store.receive(sha256) {
-        Ok(i) => i,
-        Err(e) => return refused(e, body).await,
+    let (store, id) = (server.store.clone(), sha256.to_owned());
+    // What came before is read again, for its SHA-256: not on this thread.
+    let begun = tokio::task::spawn_blocking(move || store.go_on(&id, &agent, from)).await;
+    let incoming = match begun {
+        Ok(Ok(i)) => i,
+        Ok(Err(PutError::Io(e))) if e.kind() == std::io::ErrorKind::NotFound && from > 0 => {
+            crate::arriving::rest(body).await;
+            let why = format!("its first {from} bytes are not here: from the start");
+            return refuse(StatusCode::CONFLICT, why).into_response();
+        }
+        Ok(Err(e)) => return refused(e, body).await,
+        Err(e) => {
+            return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+        }
     };
     enum Into {
         Plain(Box<runix_artifacts::Incoming>),

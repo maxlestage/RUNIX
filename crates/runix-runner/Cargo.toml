@@ -8,6 +8,7 @@ description = "The RUNIX runner: the protocol between a RUNIX server and the age
 repository = "https://github.com/maxlestage/RUNIX"
 
 [dependencies]
+runix-trust = { path = "../runix-trust" }
 base64 = "0.23"
 runix-artifacts = { path = "../runix-artifacts" }
 runix-audit = { path = "../runix-audit" }

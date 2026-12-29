@@ -1,5 +1,6 @@
 //! The TLS of a client of RUNIX (an agent, the `runix` command): the authority that
-//! signed the certificate of the server when it is not a public one (`RUNIX_TLS_CA`),
+//! signed the certificate of the server when it is not a public one (`RUNIX_TLS_CA`, or
+//! else the bundle of the machine, `SSL_CERT_FILE`),
 //! and the certificate the agent presents for mutual TLS (`RUNIX_TLS_CERT`, with its key
 //! in `RUNIX_TLS_KEY`), each a PEM file.
 
@@ -43,6 +44,12 @@ pub fn config() -> Result<TlsConfig, String> {
     let mut builder = TlsConfig::builder();
     if let Some(ca) = named(CA) {
         builder = builder.root_certs(RootCerts::new_with_certs(&certificates(CA, &ca)?));
+    } else {
+        // The bundle of the machine, for whatever it asks.
+        let all = runix_trust::authorities();
+        if !all.is_empty() {
+            builder = builder.root_certs(RootCerts::new_with_certs(&all));
+        }
     }
     match (named(CERT), named(KEY)) {
         (Some(cert), Some(key)) => {

@@ -3,7 +3,7 @@
 //! keeps it under. The small ones come together.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -14,6 +14,13 @@ use sha2::Digest;
 
 use crate::protocol::{self, Assignment, ForJob, Task};
 use crate::{Client, Error, folders, lots, size};
+
+/// A file on its way here.
+struct Coming {
+    file: std::fs::File,
+    hasher: sha2::Sha256,
+    came: u64,
+}
 
 fn refused(why: String) -> Error {
     Error::Refused(0, why)
@@ -34,28 +41,77 @@ impl Client {
             .map_err(|e| Error::Unreachable(e.to_string()))
     }
 
-    /// A file of one of them, of `size` bytes, written to `path`: a new one.
+    /// A file of one of them, of `size` bytes, written to `path`: a new one. Cut on its way,
+    /// it goes on from what came, for as long as more of it does each time.
     fn received_file(&self, task: Task, sha256: &str, size: u64, path: &Path) -> Result<(), Error> {
+        let written = |e: std::io::Error| refused(format!("cannot write a file received: {e}"));
+        let mut into = Coming {
+            file: std::fs::File::create(path).map_err(written)?,
+            hasher: sha2::Sha256::new(),
+            came: 0,
+        };
+        let mut stuck = 0;
+        loop {
+            let before = into.came;
+            match self.received_rest(task, sha256, size, &mut into) {
+                Err(e @ Error::Unreachable(_)) => {
+                    stuck = if into.came > before { 0 } else { stuck + 1 };
+                    // Nothing of it, or nothing more: asked for again a little later.
+                    if into.came == 0 || stuck > 2 {
+                        return Err(e);
+                    }
+                    std::thread::sleep(Duration::from_secs(1 + stuck));
+                }
+                done => {
+                    done?;
+                    break;
+                }
+            }
+        }
+        let got = runix_artifacts::hex(&into.hasher.finalize());
+        if got != sha256 {
+            return Err(refused(format!(
+                "what was received has the SHA-256 {got}, not {sha256}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The rest of a file, after what came of it.
+    fn received_rest(
+        &self,
+        task: Task,
+        sha256: &str,
+        size: u64,
+        into: &mut Coming,
+    ) -> Result<(), Error> {
+        let written = |e: std::io::Error| refused(format!("cannot write a file received: {e}"));
         let patience = self.patience(size);
-        let request = self
-            .transfers
-            .get(format!(
-                "{}{}/{sha256}",
-                self.base,
-                protocol::received(task)
-            ))
+        let mut request = self.transfers.get(format!(
+            "{}{}/{sha256}",
+            self.base,
+            protocol::received(task)
+        ));
+        if into.came > 0 {
+            request = request
+                .header("Range", format!("bytes={}-", into.came))
+                .header("Accept-Encoding", "identity");
+        }
+        let request = request
             .config()
             .timeout_recv_response(Some(patience))
             .timeout_recv_body(None)
             .timeout_per_read(Some(patience))
             .build();
         let mut response = self.asked(request)?;
-        let written = |e: std::io::Error| refused(format!("cannot write a file received: {e}"));
-        let mut file = std::fs::File::create(path).map_err(written)?;
+        // The whole of it again, from a server older than this.
+        if into.came > 0 && response.status().as_u16() != 206 {
+            into.file.set_len(0).map_err(written)?;
+            into.file.rewind().map_err(written)?;
+            (into.hasher, into.came) = (sha2::Sha256::new(), 0);
+        }
         let mut reader = response.body_mut().as_reader();
-        let mut hasher = sha2::Sha256::new();
         let mut buffer = vec![0u8; 256 * 1024];
-        let mut came = 0u64;
         loop {
             let read = reader
                 .read(&mut buffer)
@@ -63,23 +119,18 @@ impl Client {
             if read == 0 {
                 break;
             }
-            came += read as u64;
-            if came > size {
+            into.came += read as u64;
+            if into.came > size {
                 return Err(refused(format!("more than its {size} bytes")));
             }
-            hasher.update(&buffer[..read]);
-            file.write_all(&buffer[..read]).map_err(written)?;
+            into.hasher.update(&buffer[..read]);
+            into.file.write_all(&buffer[..read]).map_err(written)?;
         }
-        // Cut on its way: asked for again.
-        if came < size {
+        // Cut on its way: the rest is asked for.
+        if into.came < size {
             return Err(Error::Unreachable(format!(
-                "{came} bytes came, of the {size} of a file"
-            )));
-        }
-        let got = runix_artifacts::hex(&hasher.finalize());
-        if got != sha256 {
-            return Err(refused(format!(
-                "what was received has the SHA-256 {got}, not {sha256}"
+                "{} bytes came, of the {size} of a file",
+                into.came
             )));
         }
         Ok(())
@@ -157,7 +208,7 @@ fn answered(
     mut answer: ureq::http::Response<ureq::Body>,
 ) -> Result<ureq::http::Response<ureq::Body>, Error> {
     match answer.status().as_u16() {
-        200 => Ok(answer),
+        200 | 206 => Ok(answer),
         401 => Err(Error::Unknown),
         // Too many requests, a server that restarts: later.
         code @ (429 | 502..=504) => Err(Error::Unreachable(format!(

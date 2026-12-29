@@ -7,6 +7,7 @@ publish = false
 description = "Runs the jobs of a RUNIX pipeline on this machine: isolated working directories, logs, exit codes, timeouts, retries and artifacts."
 repository = "https://github.com/maxlestage/RUNIX"
 [dependencies]
+runix-trust = { path = "../runix-trust" }
 runix-cache = { path = "../runix-cache" }
 runix-sandbox = { path = "../runix-sandbox" }
 runix-plugin = { path = "../runix-plugin" }

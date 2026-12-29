@@ -619,13 +619,50 @@ fn email(channel: &Channel, n: &Notification) -> Result<lettre::Message, String>
         .map_err(|e| e.to_string())
 }
 
+/// The TLS an address of a mail server asks for, as `SmtpTransport::from_url` reads it, with
+/// these authorities; none without TLS.
+fn mail_tls(
+    url: &str,
+    authorities: &[ureq::tls::Certificate<'static>],
+) -> Result<Option<lettre::transport::smtp::client::Tls>, String> {
+    use lettre::transport::smtp::client::{Certificate, CertificateStore, Tls, TlsParameters};
+    let read = ureq::http::Uri::try_from(url).map_err(|e| e.to_string())?;
+    let asked = |how: &str| {
+        let query = read.query().unwrap_or_default();
+        query
+            .split('&')
+            .any(|q| q.strip_prefix("tls=") == Some(how))
+    };
+    let kind = match read.scheme_str() {
+        Some("smtps") => Tls::Wrapper,
+        _ if asked("required") => Tls::Required,
+        _ if asked("opportunistic") => Tls::Opportunistic,
+        _ => return Ok(None),
+    };
+    let host = read.host().unwrap_or_default().to_owned();
+    let mut parameters = TlsParameters::builder(host).certificate_store(CertificateStore::None);
+    for authority in authorities {
+        let one = Certificate::from_der(authority.der().to_vec()).map_err(|e| e.to_string())?;
+        parameters = parameters.add_root_certificate(one);
+    }
+    parameters
+        .build()
+        .map(|p| Some(kind(p)))
+        .map_err(|e| e.to_string())
+}
+
 fn send_email(channel: &Channel, n: &Notification) -> Result<(), deliver::Failure> {
     use lettre::Transport;
     let message = email(channel, n).map_err(deliver::Failure::last)?;
-    let transport = lettre::SmtpTransport::from_url(&channel.url)
-        .map_err(|e| deliver::Failure::last(e.to_string()))?
-        .timeout(Some(Duration::from_secs(15)))
-        .build();
+    let mut transport = lettre::SmtpTransport::from_url(&channel.url)
+        .map_err(|e| deliver::Failure::last(e.to_string()))?;
+    let authorities = runix_trust::authorities();
+    if !authorities.is_empty()
+        && let Some(tls) = mail_tls(&channel.url, &authorities).map_err(deliver::Failure::last)?
+    {
+        transport = transport.tls(tls);
+    }
+    let transport = transport.timeout(Some(Duration::from_secs(15))).build();
     transport
         .send(&message)
         .map(|_| ())

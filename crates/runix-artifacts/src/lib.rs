@@ -191,23 +191,46 @@ pub struct Incoming {
 
 /// A file half received, removed when it is dropped: its sender went away, or the disk is
 /// full, and it would keep it so. Nothing is left to remove once it has its final name.
-struct Partial(PathBuf);
+struct Partial {
+    path: PathBuf,
+    /// Where what came waits for the rest, when its sender may go on from there and was
+    /// only cut ([`Store::go_on`]).
+    waits: Option<PathBuf>,
+}
 
 impl Drop for Partial {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if let Some(waits) = &self.waits
+            && fs::metadata(&self.path).is_ok_and(|m| m.len() >= WORTH)
+            && fs::rename(&self.path, waits).is_ok()
+        {
+            return;
+        }
+        let _ = fs::remove_file(&self.path);
     }
 }
+
+/// What came of a file cut on its way is kept from this size: below, it is sent whole again.
+const WORTH: u64 = 256 << 10;
 
 impl Incoming {
     pub fn write(&mut self, bytes: &[u8]) -> Result<(), PutError> {
         self.size += bytes.len() as u64;
         if self.size > self.store.max_size {
+            self.spoiled();
             return Err(PutError::TooLarge(self.store.max_size));
         }
         self.hasher.update(bytes);
-        self.file.write_all(bytes)?;
+        if let Err(e) = self.file.write_all(bytes) {
+            self.spoiled();
+            return Err(e.into());
+        }
         Ok(())
+    }
+
+    /// Nothing of it is to be gone on from.
+    pub(crate) fn spoiled(&mut self) {
+        self.partial.waits = None;
     }
 
     /// Checks the SHA-256 and puts the file in place (and in the bucket); its size.
@@ -225,11 +248,13 @@ impl Incoming {
         let Incoming {
             store,
             announced,
-            partial,
+            mut partial,
             mut file,
             hasher,
             size,
         } = self;
+        // Whole, it is right or it is not.
+        partial.waits = None;
         let actual = hex(&hasher.finalize());
         if actual != announced {
             return Err(PutError::Mismatch { announced, actual });
@@ -241,7 +266,7 @@ impl Incoming {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::rename(&partial.0, &target)?;
+        fs::rename(&partial.path, &target)?;
         Ok(size)
     }
 }
@@ -480,15 +505,69 @@ impl Store {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         nonce.copy_from_slice(&Sha256::digest(format!("{seed}{sha256}{:p}", &tmp))[..8]);
-        let partial = Partial(tmp.join(format!("{sha256}.{}", hex(&nonce))));
+        let partial = Partial {
+            path: tmp.join(format!("{sha256}.{}", hex(&nonce))),
+            waits: None,
+        };
         Ok(Incoming {
             store: self.clone(),
             announced: sha256.to_owned(),
-            file: File::create(&partial.0)?,
+            file: File::create(&partial.path)?,
             partial,
             hasher: Sha256::new(),
             size: 0,
         })
+    }
+
+    /// Where what `sender` sent of a file waits for the rest.
+    fn waiting(&self, sha256: &str, sender: &str) -> PathBuf {
+        let sender = &hex(&Sha256::digest(sender))[..16];
+        self.root
+            .join("incoming")
+            .join(format!("{sha256}.cut-{sender}"))
+    }
+
+    /// How many bytes of a file `sender` was cut in the middle of are kept: where it may go
+    /// on from.
+    pub fn begun(&self, sha256: &str, sender: &str) -> u64 {
+        if !valid(sha256) {
+            return 0;
+        }
+        fs::metadata(self.waiting(sha256, sender)).map_or(0, |m| m.len())
+    }
+
+    /// Receives a file `sender` may be cut in the middle of, from its byte `from` on: what
+    /// came before ([`Store::begun`]) is taken up again, and none of it is left when there
+    /// is less than that.
+    pub fn go_on(&self, sha256: &str, sender: &str, from: u64) -> Result<Incoming, PutError> {
+        let mut incoming = self.receive(sha256)?;
+        let waits = self.waiting(sha256, sender);
+        if from == 0 {
+            let _ = fs::remove_file(&waits);
+        } else {
+            // Taken: two requests never write to the same one.
+            fs::rename(&waits, &incoming.partial.path)?;
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&incoming.partial.path)?;
+            if file.metadata()?.len() < from {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "less of it came").into());
+            }
+            file.set_len(from)?;
+            let mut buffer = vec![0; 256 << 10];
+            loop {
+                let read = io::Read::read(&mut file, &mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                incoming.hasher.update(&buffer[..read]);
+            }
+            incoming.file = file;
+            incoming.size = from;
+        }
+        incoming.partial.waits = Some(waits);
+        Ok(incoming)
     }
 
     /// Keeps bytes already in memory.
@@ -681,6 +760,42 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert_eq!(store.abandoned(std::time::Duration::ZERO), (1, 4));
         assert!(!partial.exists() && store.has(&id));
+
+        // One its sender was cut in the middle of goes on from there, for this sender only,
+        // once at a time; what is wrong in the end leaves nothing.
+        let whole: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
+        let id = sha(&whole);
+        let mut cut = store.go_on(&id, "one", 0).unwrap();
+        cut.write(&whole[..600_000]).unwrap();
+        assert_eq!(store.begun(&id, "one"), 0);
+        drop(cut);
+        assert_eq!(store.begun(&id, "one"), 600_000);
+        assert_eq!(store.begun(&id, "two"), 0);
+        assert!(store.go_on(&id, "two", 600_000).is_err());
+        let mut rest = store.go_on(&id, "one", 500_000).unwrap();
+        assert!(store.go_on(&id, "one", 500_000).is_err());
+        rest.write(&whole[500_000..]).unwrap();
+        assert_eq!(rest.finish().unwrap(), 1_000_000);
+        assert!(store.checked(&id).is_ok() && store.begun(&id, "one") == 0);
+        for wrong in [600_000, 100] {
+            let other = sha(b"other");
+            let mut cut = store.go_on(&other, "one", 0).unwrap();
+            cut.write(&whole[..wrong]).unwrap();
+            drop(cut);
+            // Too little to be worth it.
+            assert_eq!(
+                store.begun(&other, "one"),
+                if wrong == 100 { 0 } else { 600_000 }
+            );
+            let Ok(rest) = store.go_on(&other, "one", wrong as u64) else {
+                continue;
+            };
+            assert!(matches!(rest.finish(), Err(PutError::Mismatch { .. })));
+        }
+        assert_eq!(
+            fs::read_dir(store.root.join("incoming")).unwrap().count(),
+            0
+        );
 
         store.max_size = 3;
         assert!(matches!(
