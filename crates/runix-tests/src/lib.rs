@@ -26,10 +26,12 @@
 //!   at their usual durations, how long each would take, and which tests go in which.
 
 pub mod coverage;
+pub mod go;
 pub mod measures;
 pub mod mutants;
 pub mod rythme;
 pub mod sarif;
+pub mod trx;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
@@ -92,10 +94,28 @@ fn seconds(text: Option<String>) -> Duration {
         .unwrap_or_default()
 }
 
-/// The tests of a report, JUnit XML or the JSON of `rythme test` or `rythme verify`.
+/// Whether a JSON file is a report of tests: that of Rythme, or of `go test -json`.
+pub fn is_report(text: &str) -> bool {
+    go::is(text) || rythme::is(text)
+}
+
+/// The tests of a report: JUnit XML, the TRX of `dotnet test`, the JSON of `go test -json`,
+/// of `rythme test` or of `rythme verify`.
 pub fn parse(text: &str) -> Result<Vec<TestCase>, String> {
-    if text.trim_start().starts_with('{') {
-        rythme::parse(text)
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    // The name of its root is in its first lines, after what XML has before it.
+    let head = || {
+        text.lines()
+            .take(10)
+            .any(|l| l.trim_start().starts_with("<TestRun"))
+    };
+    if text.starts_with('{') {
+        match go::is(text) {
+            true => go::parse(text),
+            false => rythme::parse(text),
+        }
+    } else if head() {
+        trx::parse(text)
     } else {
         parse_junit(text)
     }
@@ -143,6 +163,7 @@ pub fn parse_junit(xml: &str) -> Result<Vec<TestCase>, String> {
                     && c.outcome != Outcome::Failed
                 {
                     c.outcome = Outcome::Skipped;
+                    c.message = attribute(&tag, "message").filter(|m| !m.is_empty());
                 }
             }
             Event::Text(text) if text_of_failure => {

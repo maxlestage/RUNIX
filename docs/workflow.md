@@ -471,10 +471,11 @@ jobs:
     parallel: 3
     steps:
       - checkout
-      - run: ./list-the-tests.sh > all.txt
-      - split: { names: all.txt, to: mine.txt }
-      - run: ./run-the-tests.sh --only-those-of mine.txt --junit junit.xml
-      - tests: junit.xml
+      - run: go list ./... > packages.txt
+      - split: { names: packages.txt, to: mine.txt }
+      - run: go test -json -coverprofile=cover.out $(cat mine.txt) > tests.json
+      - tests: tests.json
+      - coverage: cover.out
 ```
 
 - `files` is a pattern of files of the project, or a list of them: those its `checkout`
@@ -488,9 +489,11 @@ jobs:
   job (its [`tests:`](#steps)): the longest first, each to the part that has the least to do.
   A file is known by what the report says of its tests: their `file`, or their suite when it
   is a path, the end of one, or a module (`tests.test_cart`, `com.acme.CartTest`), as
-  pytest, vitest, Playwright, RSpec and Maven write them. Jest says it once asked
-  to: `JEST_JUNIT_ADD_FILE_ATTRIBUTE=true npx jest $(cat mine.txt) --reporters=jest-junit`. What was never seen counts as long as the
-  median; when nothing was, each part has as many. The log says how long the share takes.
+  pytest, vitest, Playwright, RSpec and Maven write them; a package of Go, by its name. Jest
+  says it once asked to:
+  `JEST_JUNIT_ADD_FILE_ATTRIBUTE=true npx jest $(cat mine.txt) --reporters=jest-junit`. What
+  was never seen counts as long as the median; when nothing was, each part has as many. The
+  log says how long the share takes.
 - No test is lost, nor run twice: all the parts of a job share out by what was known when
   the pipeline started, also one that is run again later. They must have the same list: one
   that changes from a machine to the other is not one to share out.
@@ -1397,7 +1400,7 @@ image has no `cat`, nor when its runtime has a kernel of its own that does not s
 | `run: COMMAND` | A shell command, with optional `with:` parameters (given as `RUNIX_WITH_*` variables) and an optional `name:` (one line, `Install the tools`), said in its log and wherever the job is told to have failed (`failed at step 2 "Install the tools"`: its page, `runix job diagnose`, the notifications, the summary on the pull request); a failure stops the job with its exit code. `when:` says after which steps it runs: `success` (while every step before it passed: by default), `failure` (only once one failed, as Travis CI's `after_failure`) or `always` (`after_script`); see below |
 | `artifact: { upload: PATH, name: NAME, expire_in: 7d }` | Keeps files of the job; on a server, they are sent to it (by SHA-256, each file once) and can be downloaded until they expire: after `expire_in` (`d`, `h`, `m`, `s`), or the retention of the server. `when:` as for `run`: with `failure` or `always`, kept from a job that failed too (its diagnostics); see below |
 | `artifact: { download: NAME }` | Brings into the workspace the files a job it depends on kept, in the folder `NAME`, or `to: FOLDER` (`.`: the workspace itself); `from: JOB` when several keep an artifact of this name. See [From one job to another](#from-one-job-to-another) |
-| `tests: PATH` | A JUnit XML report, or that of `rythme test` or `rythme verify` with `--format json` (or a folder of them), read even when a step before it failed: the tests, the failed ones, the slowest, the flaky ones and how each evolved over the commits (and, with `coverage:`, whether the coverage dropped since the run before, and where), which tests to run first and which may be useless, how long the tests would take on the next run, and how many shards they would split into with a real gain. With `artifact: NAME` beside it, the reports are kept too, as an artifact of that name, whether the job passes or fails |
+| `tests: PATH` | A JUnit XML report, that of `go test -json`, of `dotnet test --logger trx`, or of `rythme test` or `rythme verify` with `--format json` (or a folder of them), read even when a step before it failed: the tests, the failed ones, the slowest, the flaky ones and how each evolved over the commits (and, with `coverage:`, whether the coverage dropped since the run before, and where), which tests to run first and which may be useless, how long the tests would take on the next run, and how many shards they would split into with a real gain. With `artifact: NAME` beside it, the reports are kept too, as an artifact of that name, whether the job passes or fails |
 | `coverage: PATH` | A coverage report: LCOV (cargo-llvm-cov, grcov, Istanbul/Jest, c8), Cobertura XML (coverage.py, cargo-llvm-cov, Istanbul, coverlet), Clover XML (PHPUnit, Istanbul), the XML of JaCoCo, or the profile of `go test -coverprofile`; read even when a step before it failed: the lines that ran, file by file. The reports of a job, and those of the jobs of a pipeline (the parts of a `parallel:` one, unit and integration tests), are added up line by line: a line counts once, and ran when it did in one of them |
 | `sarif: PATH` | What an analysis of the code found, in SARIF, the format most tools write (Semgrep, CodeQL, Bandit, Ruff, gosec, ESLint, Clippy through `clippy-sarif`…), read even when a step before it failed; `fail_on: high` (or `critical`, `medium`, `low`) fails the job on a finding that serious, or more (see [Analysis of the code](#analysis-of-the-code)) |
 | `mutants: PATH` | What the tests let through, from the report of a tool that changes the code to try them (cargo-mutants, Stryker, PIT), read even when a step before it failed; `at_least: 80` fails the job when fewer than 80 % of the mutants are noticed (see [Mutants](#mutants)) |

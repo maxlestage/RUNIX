@@ -1376,9 +1376,8 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
     }
 }
 
-/// The tests of a report (JUnit XML, or the JSON of `rythme test` or `rythme verify`), or of
-/// every one of a folder: its `.xml` files, and those of its `.json` files that are of
-/// Rythme. `root`: where the project was for the tool, that some name whole the files in.
+/// The tests of a report (see [`runix_tests::parse`]), or of every one of a folder: its
+/// `.xml` and `.trx` files, and those of its `.json` files that are reports. `root`: where the project was for the tool, that some name whole the files in.
 fn read_reports(
     base: &Path,
     relative: &Path,
@@ -1392,7 +1391,10 @@ fn read_reports(
             .map_err(|e| e.to_string())?
             .flatten()
             .map(|e| relative.join(e.file_name()))
-            .filter(|p| p.extension().is_some_and(|x| x == "xml" || x == "json"))
+            .filter(|p| {
+                p.extension()
+                    .is_some_and(|x| x == "xml" || x == "trx" || x == "json")
+            })
             .collect();
         found.sort();
         found
@@ -1407,9 +1409,7 @@ fn read_reports(
         // A folder of reports may hold other JSON files, that are none of ours.
         if folder
             && file.extension().is_some_and(|x| x == "json")
-            && !read
-                .as_ref()
-                .is_ok_and(|text| runix_tests::rythme::is(text))
+            && !read.as_ref().is_ok_and(|text| runix_tests::is_report(text))
         {
             continue;
         }
@@ -2535,16 +2535,16 @@ fn run_attempt(
                 });
                 match read {
                     Ok(coverage) => {
-                        output.line(
-                            Stream::Runix,
-                            &format!(
-                                "coverage: {:.1} % ({} of {} lines, {} files)",
+                        let told = match coverage.lines {
+                            0 => "coverage: no line of code in this report".to_owned(),
+                            lines => format!(
+                                "coverage: {:.1} % ({} of {lines} lines, {} files)",
                                 coverage.percent(),
                                 coverage.covered,
-                                coverage.lines,
                                 coverage.files.len()
                             ),
-                        );
+                        };
+                        output.line(Stream::Runix, &told);
                         if let Ok(mut c) = output.coverage.lock() {
                             match c.as_mut() {
                                 Some(c) => c.merge(coverage),

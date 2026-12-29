@@ -142,13 +142,15 @@ impl Coverage {
         self.sum();
     }
 
-    /// The reports of several jobs, added up; none without a report.
+    /// The reports of several jobs, added up; none without a line in one of them.
     pub fn together<'a>(reports: impl Iterator<Item = &'a Coverage>) -> Option<Coverage> {
-        reports.fold(None, |all: Option<Coverage>, one| {
-            let mut all = all.unwrap_or_default();
-            all.merge(one.clone());
-            Some(all)
-        })
+        reports
+            .fold(None, |all: Option<Coverage>, one| {
+                let mut all = all.unwrap_or_default();
+                all.merge(one.clone());
+                Some(all)
+            })
+            .filter(|all| all.lines > 0)
     }
 
     /// The paths of the files, from the folder of the project (`root`) when they are in it:
@@ -469,6 +471,9 @@ mod tests {
         assert_eq!(all.ran["x"], "2c7ncu");
         assert_eq!(all.files, [("x".to_owned(), 3, 4)]);
         assert_eq!(Coverage::together(std::iter::empty()), None);
+        // Packages of Go without code: not all of it covered.
+        let nothing = parse("mode: set\n").unwrap();
+        assert_eq!(Coverage::together([&nothing].into_iter()), None);
 
         // Which lines ran is not known for one of them: the best.
         let best = Coverage::together([&one, &two.counts()].into_iter()).unwrap();

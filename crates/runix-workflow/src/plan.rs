@@ -70,8 +70,8 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         release: Option<String>,
     },
-    /// A test report to read (JUnit XML, or the JSON of `rythme test` or
-    /// `rythme verify`): a file, or a folder of them.
+    /// A test report to read (JUnit XML, `go test -json`, TRX, or the JSON of `rythme test`
+    /// or `rythme verify`): a file, or a folder of them.
     Tests {
         report: String,
         /// The artifact the reports are kept in too (whether the job passes or not).

@@ -617,12 +617,13 @@ pub enum Step {
     /// the workspace.
     #[serde(deserialize_with = "keyed")]
     Download(DownloadStep),
-    /// `tests: target/nextest/ci/junit.xml`: a test report (JUnit XML, or the JSON of
-    /// `rythme test` or `rythme verify`), read even when a step before it failed.
+    /// `tests: target/nextest/ci/junit.xml`: a test report (JUnit XML, that of
+    /// `go test -json`, of `dotnet test --logger trx`, of `rythme test` or `rythme verify`),
+    /// read even when a step before it failed.
     #[serde(deserialize_with = "keyed")]
     Tests(TestsStep),
-    /// `coverage: lcov.info`: a coverage report (LCOV or Cobertura XML), read even when
-    /// a step before it failed.
+    /// `coverage: lcov.info`: a coverage report (LCOV, Cobertura, Clover, JaCoCo, or the
+    /// profile of Go), read even when a step before it failed.
     #[serde(deserialize_with = "keyed")]
     Coverage(CoverageStep),
     /// `sarif: report.sarif`: what an analysis of the code found, read even when a step
