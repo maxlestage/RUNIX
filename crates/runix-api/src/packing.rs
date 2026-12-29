@@ -108,6 +108,7 @@ async fn pack(server: &Server, pipeline: u64, index: usize) -> bool {
         Some(packed) => {
             let lines = packed.lines;
             job.log.pack(packed, job.ended.map(crate::epoch_millis));
+            crate::folded::freed();
             lines
         }
         None => written,

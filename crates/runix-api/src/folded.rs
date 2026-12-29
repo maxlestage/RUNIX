@@ -4,6 +4,7 @@
 //! beside it, and opened when someone reads it.
 
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -248,6 +249,7 @@ impl<R: Report> Open for Held<R> {
             return true;
         }
         *open = None;
+        freed();
         false
     }
 }
@@ -259,6 +261,14 @@ fn opened<R: Report + 'static>(held: &Arc<Held<R>>) {
     let held: Weak<Held<R>> = Arc::downgrade(held);
     let mut all = OPENED.lock().unwrap_or_else(PoisonError::into_inner);
     all.push(held);
+}
+
+/// Whether memory was freed since it was last given back to the system.
+static FREED: AtomicBool = AtomicBool::new(false);
+
+/// Much of the memory of the server was freed: it is given back at the next look.
+pub(crate) fn freed() {
+    FREED.store(true, Ordering::Relaxed);
 }
 
 /// Folds those nobody read for a while.
@@ -280,7 +290,13 @@ pub(crate) fn schedule(server: Weak<crate::Server>) {
             if crate::there(&server).is_none() {
                 return;
             }
-            crate::aside(|| fold_idle(IDLE)).await;
+            crate::aside(|| {
+                fold_idle(IDLE);
+                if FREED.swap(false, Ordering::Relaxed) {
+                    runix_executor::give_back_memory();
+                }
+            })
+            .await;
         }
     });
 }

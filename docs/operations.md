@@ -590,7 +590,9 @@ What a server did for years does not slow what it does now: the pipelines that a
 neither looked at nor written again when an agent or a person asks for something, whatever
 their number, and a server that starts, or takes over from another, reads them from
 PostgreSQL 200 at a time. They stay in its memory, the logs of the jobs that ended
-compressed as in the database, and opened when someone reads them.
+compressed as in the database, and opened when someone reads them; so are the tests and
+the coverage of a job once nobody read them for five minutes, but for their totals and the
+tests that failed.
 
 An agent starts a job once the server knows that it has it: one whose network is lost just
 as it is given a job does not run it beside another agent. The lines of a job that prints
