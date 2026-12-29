@@ -1,11 +1,13 @@
 //! The lockfiles of Bundler, Composer, NuGet, Gradle, Pipenv, pdm, Bun, SwiftPM, Dart and
-//! Mix, and `pylock.toml`: those of `tests/locks` are as their own tools wrote them.
+//! Mix, and `pylock.toml`: those of `tests/locks` are as their own tools wrote
+//! them, under another name: what looks for the packages of RUNIX does not take them for
+//! its own.
 
 use runix_security::languages::*;
 use runix_security::{Component, lockfiles, parse};
 
 fn lock(name: &str) -> String {
-    let path = format!("{}/tests/locks/{name}", env!("CARGO_MANIFEST_DIR"));
+    let path = format!("{}/tests/locks/{name}.sample", env!("CARGO_MANIFEST_DIR"));
     std::fs::read_to_string(path).unwrap()
 }
 
@@ -254,6 +256,60 @@ fn bun() {
     let private = of(&packages, "pkg:npm/%40s/c@1.0.0");
     assert!(private.unpinned && private.from_elsewhere().is_some());
     assert!(bun_lock(r#"{ "lockfileVersion": 9 }"#).is_err());
+}
+
+#[test]
+fn deno() {
+    // Written by Deno 2.9, then by Deno 1.46, for the same project.
+    for file in ["deno.lock", "deno-3.lock"] {
+        let packages = parse("deno.lock", &lock(file), None).unwrap();
+        assert!(packages.iter().all(|p| !p.unpinned), "{file}");
+        // Without the peers its key names.
+        let dom = of(&packages, "pkg:npm/react-dom@18.3.1");
+        assert!(dom.hash.is_some(), "{file}: {dom:?}");
+        let tested = of(&packages, "pkg:npm/%40testing-library/react@16.1.0");
+        for need in ["%40testing-library/dom@10.4.2", "react-dom@18.3.1"] {
+            let need = format!("pkg:npm/{need}");
+            assert!(tested.depends_on.contains(&need), "{file}: {tested:?}");
+        }
+        let path = of(&packages, "pkg:generic/jsr.io/%40std/path@1.1.6");
+        assert_eq!(
+            path.depends_on,
+            ["pkg:generic/jsr.io/%40std/internal@1.0.14"]
+        );
+        assert_eq!(path.ecosystem, "jsr");
+        // Its modules are of one package; those of a site of npm, of the package of npm.
+        of(&packages, "pkg:generic/deno.land/std@0.224.0");
+        assert_eq!(packages.iter().filter(|p| p.ecosystem == "url").count(), 1);
+        of(&packages, "pkg:npm/ms@2.1.3");
+    }
+
+    let text = r#"{ "version": "5",
+      "specifiers": { "npm:a@1": "1.0.0_c@3.0.0", "npm:c@2": "2.0.0" },
+      "jsr": { "@s/j@0.1.0": { "integrity": "ab", "dependencies": ["npm:a@1", "npm:c@2"] } },
+      "npm": {
+        "a@1.0.0_c@3.0.0": { "integrity": "", "dependencies": ["c@3.0.0", "b@npm:c@2.0.0", "gone"] },
+        "c@2.0.0": { "integrity": "sha512-AAAA" }, "c@3.0.0": { "integrity": "sha512-AAAA" } },
+      "remote": {
+        "https://cdn.jsdelivr.net/npm/@s/k@1.2.3/x.js": "0", "https://esm.sh/gh/a/b@1.0.0/x.js": "0",
+        "https://example.com/mod.ts": "0", "https://esm.sh/v135/*ms@2.0.0&dev/x.mjs": "0" } }"#;
+    let packages = parse("deno.lock", text, None).unwrap();
+    let a = of(&packages, "pkg:npm/a@1.0.0");
+    assert!(a.unpinned);
+    assert_eq!(a.depends_on, ["pkg:npm/c@2.0.0", "pkg:npm/c@3.0.0"]);
+    let j = of(&packages, "pkg:generic/jsr.io/%40s/j@0.1.0");
+    assert_eq!(j.depends_on, ["pkg:npm/a@1.0.0", "pkg:npm/c@2.0.0"]);
+    for purl in [
+        "pkg:npm/%40s/k@1.2.3",
+        "pkg:generic/esm.sh/gh/a/b@1.0.0",
+        "pkg:generic/example.com/mod.ts",
+        "pkg:npm/ms@2.0.0",
+    ] {
+        of(&packages, purl);
+    }
+    for text in ["{}", r#"{ "version": "2" }"#, r#"{ "version": "6" }"#] {
+        assert!(parse("deno.lock", text, None).is_err(), "{text}");
+    }
 }
 
 #[test]

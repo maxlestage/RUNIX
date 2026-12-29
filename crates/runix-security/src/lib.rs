@@ -319,6 +319,7 @@ pub fn parse(name: &str, text: &str, sum: Option<&str>) -> Result<Vec<Component>
         "go.mod" => formats::go_mod(text, sum),
         "package-lock.json" | "npm-shrinkwrap.json" => npm_lock(text),
         "bun.lock" => languages::bun_lock(text),
+        "deno.lock" => languages::deno_lock(text),
         "pdm.lock" => languages::pdm_lock(text),
         "pylock.toml" => languages::pylock(text),
         "Pipfile.lock" => languages::pipfile_lock(text),

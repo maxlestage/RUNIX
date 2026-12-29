@@ -8,13 +8,14 @@ use std::path::{Path, PathBuf};
 use crate::Component;
 
 /// Those that are read ([`crate::read`]), by their [`kind`].
-pub const READ: [&str; 22] = [
+pub const READ: [&str; 23] = [
     "Cargo.lock",
     "package-lock.json",
     "npm-shrinkwrap.json",
     "pnpm-lock.yaml",
     "yarn.lock",
     "bun.lock",
+    "deno.lock",
     "uv.lock",
     "poetry.lock",
     "pdm.lock",
@@ -34,10 +35,9 @@ pub const READ: [&str; 22] = [
 ];
 
 /// Those other tools write, which nothing here reads.
-const UNREAD: [&str; 9] = [
+const UNREAD: [&str; 8] = [
     // JavaScript.
     "bun.lockb",
-    "deno.lock",
     // Apple.
     "Podfile.lock",
     "Cartfile.resolved",

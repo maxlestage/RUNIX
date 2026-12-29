@@ -140,7 +140,7 @@ plugin](workflow.md#sharing-a-plugin)).
 
 `runix sbom` writes the software bill of materials of the project, from the lockfiles at
 its root (`Cargo.lock`, `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`,
-`yarn.lock`, `bun.lock`, `uv.lock`, `poetry.lock`, `pdm.lock`, `pylock.toml`,
+`yarn.lock`, `bun.lock`, `deno.lock`, `uv.lock`, `poetry.lock`, `pdm.lock`, `pylock.toml`,
 `Pipfile.lock`, `go.mod`, `Gemfile.lock`, `gems.locked`, `composer.lock`,
 `packages.lock.json`, `gradle.lockfile`, `Package.resolved`, `pubspec.lock`, `mix.lock`),
 which it names, as it
@@ -160,14 +160,16 @@ default, or `high`, `medium`, `low`, `never`). A package known to be malicious (
 id, of the OpenSSF) is said first and fails at every level but `never`; a vulnerability
 nobody rated fails at `low`; a crate said to be unmaintained is a notice, and fails at
 none. What it cannot answer about is never passed over: a lockfile it does not read
-(`Podfile.lock`, `deno.lock`, `conan.lock`, the binary `bun.lockb`…) is
+(`Podfile.lock`, `conan.lock`, the binary `bun.lockb`…) is
 named and fails too, unless `--allow-unread` is given, and the packages OSV does not cover
 (of a kind it does not know, or without a version) are counted and named. An npm package
 installed under another name is asked about by its own, and by the address it is
 downloaded from. The packages whose lockfile holds no checksum, nor the commit they are
 at, are counted and named too: what is downloaded under their name may change unseen.
 The lockfiles read are those of Cargo, npm (version 2 and later), pnpm (8 and later), yarn
-(1, and 2 to 4), Bun (1.2 and later), uv, Poetry (1 and 2), pdm 2, Pipenv, the standard
+(1, and 2 to 4), Bun (1.2 and later), Deno (1.36 and later: the packages of npm, those
+of JSR and the modules it takes from an address, of which a site that serves npm, such as
+`esm.sh`, gives the package of npm; OSV does not cover the others), uv, Poetry (1 and 2), pdm 2, Pipenv, the standard
 one of Python (`pylock.toml`, `pylock.NAME.toml`), Go, Bundler, Composer (the packages of
 development included), NuGet (`packages.PROJECT.lock.json` too), Gradle, SwiftPM and Xcode,
 Dart and Mix: a `go.mod` of before Go 1.17, which names

@@ -1,5 +1,5 @@
-//! The lockfiles of Bundler, Composer, NuGet, Gradle, Pipenv, pdm, Bun, SwiftPM, Dart and
-//! Mix, and the standard one of Python (`pylock.toml`). As in [`crate::formats`], a version
+//! The lockfiles of Bundler, Composer, NuGet, Gradle, Pipenv, pdm, Bun, Deno, SwiftPM,
+//! Dart and Mix, and the standard one of Python (`pylock.toml`). As in [`crate::formats`], a version
 //! of a format that is not known is an error with its number, never a shorter list; and
 //! what belongs to the project itself is no third-party package.
 
@@ -622,6 +622,177 @@ pub fn bun_lock(file: &str) -> Result<Vec<Component>, String> {
             _ => (name.to_owned(), version.to_owned()),
         };
         out.extend(npm(name, version, hash, source, depends_on, unpinned));
+    }
+    Ok(sorted(out))
+}
+
+/// The name of an npm package and its version in a key of Deno, that says after `_` those
+/// it was given as its peers: `react-dom@18.3.1_react@18.3.1`.
+fn deno_named(key: &str) -> Option<(&str, &str)> {
+    let (name, version) = split(key)?;
+    // The alias of another: `b@npm:a@1.0.0`.
+    if let Some(real) = version.strip_prefix("npm:") {
+        return deno_named(real);
+    }
+    Some((name, version.split('_').next()?))
+}
+
+/// What a module of the web is part of, by its address: the package it names with its
+/// version (`https://deno.land/std@0.224.0/fmt/colors.ts`), or itself.
+fn deno_module(url: &str) -> (String, Option<String>, bool) {
+    let path = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let parts: Vec<&str> = path.split('/').collect();
+    let numbered = |part: &str| {
+        let (name, version) = part.split_once('@')?;
+        let digits = version.trim_start_matches('v');
+        let is = !name.is_empty() && digits.starts_with(|c: char| c.is_ascii_digit());
+        // `ms@2.1.3&target=es2022`
+        is.then(|| {
+            (
+                name.to_owned(),
+                version.split('&').next().map(str::to_owned),
+            )
+        })
+    };
+    let found = (parts.iter().enumerate().skip(1)).find_map(|(i, part)| Some((i, numbered(part)?)));
+    let Some((i, (name, version))) = found else {
+        return (path.to_owned(), None, false);
+    };
+    // The sites that serve the packages of npm; what they serve of others says so.
+    let of_npm = match parts[0] {
+        "esm.sh" => !["gh", "jsr", "pr", "pkg.pr.new"]
+            .iter()
+            .any(|k| parts[1..i].contains(k)),
+        "unpkg.com" | "cdn.skypack.dev" => true,
+        "cdn.jsdelivr.net" => parts[1] == "npm",
+        _ => false,
+    };
+    if !of_npm {
+        return (parts[..i].join("/") + "/" + &name, version, false);
+    }
+    // `esm.sh/*ms@2.1.3`: without what it needs.
+    let name = name.trim_start_matches('*');
+    let scope = parts[i - 1].trim_start_matches('*');
+    match i > 1 && scope.starts_with('@') {
+        true => (format!("{scope}/{name}"), version, true),
+        false => (name.to_owned(), version, true),
+    }
+}
+
+/// `deno.lock`, of Deno 1.36 and later: the packages of npm and of JSR, and the modules
+/// it takes from their addresses.
+pub fn deno_lock(file: &str) -> Result<Vec<Component>, String> {
+    let lock = json("deno.lock", file)?;
+    let said = text(&lock["version"]).unwrap_or_default();
+    // Those of version 3 are one level lower.
+    let packages = match said.as_str() {
+        "3" => &lock["packages"],
+        "4" | "5" => &lock,
+        _ => {
+            return Err(format!(
+                "deno.lock: version `{said}` is not read (3 to 5 are)"
+            ));
+        }
+    };
+    let of = |kind: &str| packages[kind].as_object().into_iter().flatten();
+    let mut known: HashMap<String, Vec<String>> = HashMap::new();
+    for (key, _) in of("npm") {
+        let (name, version) =
+            deno_named(key).ok_or_else(|| format!("deno.lock: `{key}` names no package"))?;
+        let all = known.entry(name.to_owned()).or_default();
+        all.push(purl_npm(name, version));
+    }
+    let jsr = |name: &str, version: &str| {
+        let name = name.replace('@', "%40");
+        format!("pkg:generic/jsr.io/{name}@{}", encoded(version))
+    };
+    // A need is its name alone when there is one version of it.
+    let find = |need: &str| -> Option<String> {
+        match deno_named(need) {
+            Some((name, version)) => {
+                let purl = purl_npm(name, version);
+                known.get(name)?.contains(&purl).then_some(purl)
+            }
+            None => known.get(need)?.first().cloned(),
+        }
+    };
+    let mut out = Vec::new();
+    for (key, package) in of("npm") {
+        let Some((name, version)) = deno_named(key) else {
+            continue;
+        };
+        let needs = ["dependencies", "optionalDependencies", "optionalPeers"];
+        let depends_on = (needs.iter())
+            .flat_map(|kind| match &package[*kind] {
+                Value::Array(list) => list.iter().filter_map(Value::as_str).collect(),
+                // Version 3: `"ms": "ms@2.1.3"`.
+                Value::Object(map) => map.values().filter_map(Value::as_str).collect(),
+                _ => Vec::new(),
+            })
+            .filter_map(find)
+            .collect();
+        let hash = package["integrity"].as_str().and_then(integrity);
+        let unpinned = hash.is_none();
+        let source = package["tarball"].as_str().map(str::to_owned);
+        let (name, version) = (name.to_owned(), version.to_owned());
+        out.extend(npm(name, version, hash, source, depends_on, unpinned));
+    }
+    let versions: HashMap<&str, &str> = of("jsr").filter_map(|(key, _)| split(key)).collect();
+    for (key, package) in of("jsr") {
+        let (name, version) =
+            split(key).ok_or_else(|| format!("deno.lock: `{key}` names no package"))?;
+        let sum = package["integrity"].as_str();
+        let depends_on = (package["dependencies"].as_array().into_iter().flatten())
+            .filter_map(Value::as_str)
+            .filter_map(|need| {
+                if let Some(need) = need.strip_prefix("npm:") {
+                    // `npm:ms@^2.1.0` is what was asked, `specifiers` say what it got.
+                    let got = packages["specifiers"][format!("npm:{need}")].as_str();
+                    let name = split(need).map_or(need, |(name, _)| name);
+                    return match got.map(|got| got.strip_prefix("npm:").unwrap_or(got)) {
+                        Some(got) if deno_named(got).is_some_and(|(n, _)| n == name) => find(got),
+                        Some(got) => find(&format!("{name}@{got}")),
+                        None => find(name),
+                    };
+                }
+                let need = need.strip_prefix("jsr:")?;
+                let name = split(need).map_or(need, |(name, _)| name);
+                let asked = packages["specifiers"][format!("jsr:{need}")].as_str();
+                let got = asked.and_then(|got| got.rsplit('@').next());
+                Some(jsr(name, got.or(versions.get(name).copied())?))
+            })
+            .collect();
+        out.push(Component {
+            ecosystem: "jsr",
+            name: name.to_owned(),
+            version: version.to_owned(),
+            purl: jsr(name, version),
+            hash: sum.map(|sum| ("SHA-256", sum.to_owned())),
+            source: None,
+            depends_on,
+            unpinned: sum.is_none(),
+        });
+    }
+    // Each module has its SHA-256: one of several says nothing of their package.
+    let remote = lock["remote"].as_object().into_iter().flatten();
+    for (url, _) in remote {
+        let (name, version, of_npm) = deno_module(url);
+        let purl = match &version {
+            Some(version) if of_npm => purl_npm(&name, version),
+            Some(version) => format!("pkg:generic/{name}@{}", encoded(version)),
+            None => format!("pkg:generic/{name}"),
+        };
+        out.push(Component {
+            ecosystem: if of_npm { "npm" } else { "url" },
+            name,
+            version: version.unwrap_or_default(),
+            purl,
+            hash: None,
+            source: None,
+            depends_on: Vec::new(),
+            unpinned: false,
+        });
     }
     Ok(sorted(out))
 }

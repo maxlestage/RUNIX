@@ -308,6 +308,8 @@ def main() -> int:
         print("     the longest: " + ", ".join(f"{name} {times[name]:.0f} s" for name in longest))
     if built and not options.tests:
         step("pipeline", ["cargo", "run", "-q", "-p", "runix-cli", "--", "validate", ".runix/pipeline.yml"])
+        # As the CI does: no critical flaw in what RUNIX is built with.
+        step("vulns", ["cargo", "run", "-q", "-p", "runix-cli", "--", "vulns", "--fail-on", "critical"])
 
     for what in missing:
         print(f"     not checked on this machine: {what}")
