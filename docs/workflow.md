@@ -752,6 +752,7 @@ Those RUNIX gives to every step:
 
 | Variable | What it is |
 | --- | --- |
+| `CI` | `true`, unless the workflow says otherwise: tools then ask nothing, watch nothing and leave the lockfile as it is |
 | `RUNIX` | `true` |
 | `RUNIX_PIPELINE`, `RUNIX_RUN` | the name of the pipeline, and its number |
 | `RUNIX_JOB`, `RUNIX_MATRIX_*` | the job, and the values of its matrix |
@@ -1063,7 +1064,8 @@ ways (`NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`…, that a job kept apart gets
 agent too); Java only knows the authorities it comes with, until the job says otherwise:
 `env: { JAVA_TOOL_OPTIONS: -Djavax.net.ssl.trustStore=/etc/ssl/certs/java/cacerts }` (those
 of a Debian or Ubuntu with its `ca-certificates-java`). A toolchain is kept in the cache of the machine
-(`~/.cache/runix/toolchains`, or `RUNIX_TOOLCHAINS` for the agent): the jobs that
+(`~/.cache/runix/toolchains`, or `RUNIX_TOOLCHAINS` for the agent; in its working folder
+when its user has no home that can be written to, as in a container run under any number): the jobs that
 follow, of any pipeline, find it there, and a whole version found there needs no
 network (a partial one without network: the newest one kept that matches). Its `bin`
 goes first in the `PATH` of the steps; the log says what was installed or found. When it
@@ -1426,7 +1428,7 @@ image has no `cat`, nor when its runtime has a kernel of its own that does not s
 
 | Step | What it does |
 |---|---|
-| `checkout` | The built-in action: the source of the pipeline, at its commit, with its [submodules and its files of Git LFS](operations.md#submodules-and-git-lfs) |
+| `checkout` | The built-in action: the source of the pipeline, at its commit, with its [submodules and its files of Git LFS](operations.md#submodules-and-git-lfs) and its [history](#the-history-of-the-project) |
 | `run: COMMAND` | A shell command, with optional `with:` parameters (given as `RUNIX_WITH_*` variables) and an optional `name:` (one line, `Install the tools`), said in its log and wherever the job is told to have failed (`failed at step 2 "Install the tools"`: its page, `runix job diagnose`, the notifications, the summary on the pull request); a failure stops the job with its exit code. `when:` says after which steps it runs: `success` (while every step before it passed: by default), `failure` (only once one failed, as Travis CI's `after_failure`) or `always` (`after_script`); see below |
 | `artifact: { upload: PATH, name: NAME, expire_in: 7d }` | Keeps files of the job; on a server, they are sent to it (by SHA-256, each file once) and can be downloaded until they expire: after `expire_in` (`d`, `h`, `m`, `s`), or the retention of the server. `when:` as for `run`: with `failure` or `always`, kept from a job that failed too (its diagnostics); see below |
 | `artifact: { download: NAME }` | Brings into the workspace the files a job it depends on kept, in the folder `NAME`, or `to: FOLDER` (`.`: the workspace itself); `from: JOB` when several keep an artifact of this name. See [From one job to another](#from-one-job-to-another) |
@@ -1495,6 +1497,23 @@ jobs:
           upload: sbom
           name: sbom
 ```
+
+### The history of the project
+
+`git describe --tags`, `git log`, `git diff origin/main` answer in a job as in the
+project: its checkout gives it every branch and every tag of the repository (on a server,
+its branches are `origin/NAME`), on the machine as in a container. It is a repository of the job's own:
+what the job commits, tags or removes there is in no other, and goes with it. Neither the
+configuration of the project nor its hooks come with it, nor the credentials that cloned
+it: a job that pushes, or fetches from a private repository, needs some of its own
+([`secrets`](#variables)).
+
+On a server the job is at the commit of its pipeline and on no branch: `$RUNIX_BRANCH` says
+which one it is for. `runix pipeline run` has the history of the folder it runs in when it
+is the top of a repository; in a folder further down, the job has the files alone.
+
+An image built from the workspace (`COPY . .`) takes the history too, unless its
+`.dockerignore` names `.git`.
 
 ### Analysis of the code
 

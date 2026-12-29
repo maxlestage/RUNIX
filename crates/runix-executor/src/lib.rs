@@ -17,6 +17,7 @@ mod ending;
 pub mod federation;
 pub mod folders;
 mod handed;
+mod history;
 mod inside;
 pub mod leftovers;
 pub mod pieces;
@@ -1624,6 +1625,10 @@ fn copied_out(
 ) -> Result<(), String> {
     let _ = fs::remove_dir_all(base);
     new_folder(base, true).map_err(|e| format!("{}: {e}", base.display()))?;
+    // The whole workspace (`.`): what is in it goes in that folder, made already.
+    if relative.file_name().is_none() {
+        return container.copy_out(".", base);
+    }
     let target = inside::place(base, relative).map_err(|e| e.to_string())?;
     container.copy_out(path, &target)
 }
@@ -2052,6 +2057,9 @@ fn run_attempt(
         (workdir.display().to_string(), file.display().to_string())
     };
     let mut env: Vec<(String, String)> = vec![
+        // What tools ask to know that nobody watches: no question, no watch mode, the
+        // lockfile as it is.
+        ("CI".into(), "true".into()),
         ("RUNIX".into(), "true".into()),
         ("RUNIX_RUN".into(), context.run.to_string()),
         ("RUNIX_PIPELINE".into(), context.pipeline.clone()),
@@ -2274,6 +2282,7 @@ fn run_attempt(
         match action {
             Action::Builtin { name } if name == "checkout" => {
                 output.line(Stream::Runix, "$ checkout");
+                let mut with_history = false;
                 let copied = checkout::copy_project(&context.project, &workdir, context.cloned)
                     .map_err(|e| e.to_string())
                     .and_then(|files| {
@@ -2283,6 +2292,15 @@ fn run_attempt(
                         let dated = kept
                             .as_mut()
                             .and_then(|kept| kept.checked_out(&files, &workdir, held));
+                        // Once the files have their dates, that it notes.
+                        let there = container.is_none() && view.is_none();
+                        match history::give(&context.project, &workdir, there, context.cloned) {
+                            Ok(at) => with_history = at.is_some(),
+                            Err(e) => output.line(
+                                Stream::Runix,
+                                &format!("its Git history is not in the workspace: {e}"),
+                            ),
+                        }
                         // With their dates.
                         if let Some(c) = &container {
                             c.copy_in(&workdir, deadline, output)?;
@@ -2291,7 +2309,18 @@ fn run_attempt(
                     });
                 match copied {
                     Ok((files, dated)) => {
-                        output.line(Stream::Runix, &format!("{} files copied", files.len()));
+                        output.line(
+                            Stream::Runix,
+                            &format!(
+                                "{} files copied{}",
+                                files.len(),
+                                if with_history {
+                                    ", with their Git history"
+                                } else {
+                                    ""
+                                }
+                            ),
+                        );
                         checked_out = Some(files);
                         if let Some(line) = dated {
                             output.line(Stream::Runix, &line);

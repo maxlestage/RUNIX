@@ -131,6 +131,54 @@ fn runs_the_steps_inside_a_container_and_removes_it() {
 }
 
 #[test]
+fn a_container_has_the_history_of_the_project_whole() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = project("history");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.org"])
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    std::fs::write(dir.join("hello.txt"), "hello\n").unwrap();
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "first"]);
+    git(&["tag", "v1.2.0"]);
+    // Without a Git of its own, the image shows that nothing is left outside of it.
+    let (report, lines) = go(
+        &dir,
+        &format!(
+            r#"jobs:
+  inside:
+    runner: linux
+    container: {IMAGE}
+    steps:
+      - checkout
+      - run: cat .git/packed-refs && ls .git/objects/pack/*.pack
+      - run: test ! -e .git/objects/info/alternates && stat -c %U .git/HEAD
+      - artifact: {{ upload: ., name: all }}
+"#
+        ),
+    );
+    assert_eq!(report.outcome, Outcome::Passed, "{lines:#?}");
+    assert!(
+        lines.iter().any(|l| l.ends_with(" refs/tags/v1.2.0")),
+        "{lines:#?}"
+    );
+    // The history is no file of the project: not in the artifact of the whole workspace.
+    let kept = dir.join(".runix/artifacts/1/inside/all");
+    assert!(kept.join("hello.txt").is_file());
+    assert!(!kept.join(".git").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_resources_of_a_job_are_enforced_by_docker() {
     if !docker_runs() {
         return;

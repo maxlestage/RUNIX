@@ -56,7 +56,7 @@ fn runs_the_steps_in_an_isolated_copy_of_the_project() {
     runner: linux
     steps:
       - checkout
-      - run: cat hello.txt && test ! -e target/big.bin && echo "job $RUNIX_JOB, run $RUNIX_RUN"
+      - run: cat hello.txt && test ! -e target/big.bin && echo "job $RUNIX_JOB, run $RUNIX_RUN, CI=$CI"
       - run: touch written-here.txt
 "#,
         |_| {},
@@ -68,7 +68,7 @@ fn runs_the_steps_in_an_isolated_copy_of_the_project() {
         "{lines:?}"
     );
     assert!(
-        lines.contains(&("read".into(), "job read, run 1".into())),
+        lines.contains(&("read".into(), "job read, run 1, CI=true".into())),
         "{lines:?}"
     );
     // The working directory is gone, and the project untouched.
@@ -76,13 +76,101 @@ fn runs_the_steps_in_an_isolated_copy_of_the_project() {
     let log = std::fs::read_to_string(dir.join(".runix/runs/1/read.log")).unwrap();
     assert!(log.contains("  out | hello from the project"), "{log}");
     assert!(log.contains("runix | $ checkout"), "{log}");
-    // The next run gets the next number.
-    let (again, _) = go(
+    // The next run gets the next number, and what its workflow says of `CI` wins.
+    let (again, lines) = go(
         &dir,
-        "jobs:\n  a:\n    runner: linux\n    steps:\n      - run: 'true'\n",
+        "env: { CI: 'false' }\njobs:\n  a:\n    runner: linux\n    steps:\n      - run: echo \"CI=$CI\"\n",
         |_| {},
     );
     assert_eq!(again.run, 2);
+    assert_eq!(lines, [("a".to_owned(), "CI=false".to_owned())]);
+}
+
+/// Git run in `dir`, that must do it.
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.org"])
+        .args(["-c", "init.defaultBranch=main"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+#[test]
+fn a_job_has_the_history_of_the_project_and_changes_none_of_it() {
+    let dir = project("history");
+    git(&dir, &["init", "--quiet"]);
+    std::fs::write(dir.join("one.txt"), "one\n").unwrap();
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "--quiet", "-m", "first"]);
+    git(&dir, &["tag", "v1.2.0"]);
+    std::fs::write(dir.join("two.txt"), "two\n").unwrap();
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "--quiet", "-m", "second"]);
+    git(&dir, &["branch", "other"]);
+    let with_a_password = "https://ada:hidden@git.example.org/acme/app.git";
+    git(&dir, &["remote", "add", "origin", with_a_password]);
+    let head = git(&dir, &["rev-parse", "HEAD"]);
+    let workflow = r#"jobs:
+  read:
+    runner: linux
+    steps:
+      - checkout
+      - run: |
+          echo "at $(git rev-parse HEAD) on $(git branch --show-current)"
+          echo "version $(git describe --tags)"
+          echo "$(git log --oneline | wc -l) commits, $(git diff --name-only v1.2.0)"
+          echo "status [$(git status --porcelain)]"
+          echo "from $(git remote get-url origin)"
+          grep -r hidden .git && echo "a password"
+          git rev-parse --verify --quiet other
+      - run: |
+          git config user.name Bo && git config user.email bo@example.org
+          echo three > three.txt && git add . && git commit --quiet -m third
+          git tag v9 && git branch -D other && git describe --tags
+      - checkout
+      - run: git describe --tags
+"#;
+    let (report, lines) = go(&dir, workflow, |_| {});
+    assert_eq!(report.outcome, Outcome::Passed, "{lines:?}");
+    let said: Vec<_> = lines.iter().map(|(_, line)| line.trim()).collect();
+    let short = &head[..7];
+    for line in [
+        format!("at {head} on main"),
+        format!("version v1.2.0-1-g{short}"),
+        "2 commits, two.txt".into(),
+        "status []".into(),
+        "from https://git.example.org/acme/app.git".into(),
+        head.clone(),
+        "v9".into(),
+    ] {
+        assert!(said.contains(&line.as_str()), "{line}: {said:?}");
+    }
+    assert!(!said.contains(&"a password"), "{said:?}");
+    assert_eq!(said.last(), Some(&"v9"), "{said:?}");
+    // What the job committed, tagged and removed was its own.
+    assert_eq!(git(&dir, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&dir, &["tag"]), "v1.2.0");
+    assert_eq!(git(&dir, &["rev-parse", "other"]), head);
+    let log = std::fs::read_to_string(dir.join(".runix/runs/1/read.log")).unwrap();
+    assert!(
+        log.contains("runix | 2 files copied, with their Git history"),
+        "{log}"
+    );
+    // What is not committed yet is there as such.
+    std::fs::write(dir.join("one.txt"), "changed\n").unwrap();
+    git(&dir, &["checkout", "--quiet", "--detach"]);
+    let (_, lines) = go(
+        &dir,
+        "jobs:\n  a:\n    runner: linux\n    steps: [checkout, { run: 'git status --porcelain && git describe --tags --dirty' }]\n",
+        |_| {},
+    );
+    let said: Vec<_> = lines.iter().map(|(_, line)| line.as_str()).collect();
+    assert_eq!(said, [" M one.txt", &format!("v1.2.0-1-g{short}-dirty")]);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

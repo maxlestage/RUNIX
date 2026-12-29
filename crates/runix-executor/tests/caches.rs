@@ -564,7 +564,7 @@ fn pnpm_and_yarn_download_once() {
         ];
         let script = "cd web\ncorepack yarn install --immutable\nnode -e 'console.log(\"odd\", require(\"is-odd\")(3))'\n";
         if let Some((first, second)) = twice(&project, "yarn", "", &env, script) {
-            let fetched = "will be fetched from the remote registry";
+            let fetched = "had to be fetched";
             assert!(first.contains(fetched), "{first}");
             assert!(!second.contains(fetched), "{second}");
             assert!(second.contains("odd true"), "{second}");
