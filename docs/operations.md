@@ -1134,6 +1134,104 @@ RUNIX_TOKEN=rnxi_… runix agent install --server https://ci.example.org --start
 - An `http://` address that is not of the machine itself is warned about: the credential of
   the agent, the secrets and the results of its jobs would go in the clear.
 
+### Behind a reverse proxy
+
+A proxy in front of the server (for its certificate, its name, a port of 443) hands
+everything over to it, and has to let through what a page of the web does not need: large
+files, requests that wait, a WebSocket. Each of these does, over HTTPS, tested with an
+agent, artifacts, packages, `runix events` and the web interface.
+
+nginx (its default is 1 MB a request, no WebSocket, and answers written whole on its disk
+first):
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+server {
+    listen 443 ssl;
+    server_name ci.example.org;
+    ssl_certificate     /etc/ssl/ci.pem;
+    ssl_certificate_key /etc/ssl/ci.key;
+    client_max_body_size 0;
+    location / {
+        proxy_pass http://127.0.0.1:7878;
+        proxy_http_version 1.1;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+    }
+}
+```
+
+HAProxy:
+
+```haproxy
+defaults
+    mode http
+    timeout connect 5s
+    timeout client 2m
+    timeout server 2m
+    timeout tunnel 1h
+frontend ci
+    bind :443 ssl crt /etc/ssl/ci-and-key.pem
+    option forwardfor
+    http-request set-header X-Forwarded-Proto https
+    default_backend runix
+backend runix
+    server runix 127.0.0.1:7878
+```
+
+Caddy needs nothing more:
+
+```caddyfile
+ci.example.org {
+    reverse_proxy 127.0.0.1:7878
+}
+```
+
+Apache (2.4.47 or later, with `mod_ssl`, `mod_headers` and `mod_proxy_http`):
+
+```apache
+<VirtualHost *:443>
+    ServerName ci.example.org
+    SSLEngine on
+    SSLCertificateFile /etc/ssl/ci.pem
+    SSLCertificateKeyFile /etc/ssl/ci.key
+    LimitRequestBody 0
+    ProxyPreserveHost On
+    ProxyTimeout 3600
+    RequestHeader set X-Forwarded-Proto https
+    AllowEncodedSlashes NoDecode
+    ProxyPass / http://127.0.0.1:7878/ upgrade=websocket nocanon
+</VirtualHost>
+```
+
+The server is told which proxies it has, by address or network:
+
+```sh
+runix server --listen 127.0.0.1:7878 --trusted-proxies 127.0.0.1
+```
+
+Who asks is then the last address of `X-Forwarded-For` that is none of these proxies, for
+the [limits of each address and the audit trail](#limits-and-audit). Without it, everybody
+behind the proxy has its address: one of them who gives twenty wrong tokens locks all the
+others out for a minute. The header is believed from these proxies only, and what a client
+writes in it itself never is.
+
+An error of the proxy itself is told as such (`413 Request Entity Too Large (said by a
+proxy before the server: …)`). With certificates you make yourself, that of the proxy (or
+of `--tls-cert`) must not be one of an authority, as `openssl req -x509` alone makes it:
+add `-addext basicConstraints=critical,CA:FALSE` and `-addext subjectAltName=DNS:ci.example.org`,
+or the agents refuse it (`CaUsedAsEndEntity`).
+
 ## A cluster of nodes
 
 ```sh
@@ -2207,6 +2305,8 @@ is told are insecure (`insecure-registries` in `daemon.json`).
 
 ## Limits and audit
 
+- Behind a proxy, the address of a client is its own only when the server knows the proxy
+  (`--trusted-proxies`: see [behind a reverse proxy](#behind-a-reverse-proxy)).
 - Every client address has a budget of requests (`--rate-limit`, 200 per second by
   default, twice as many at once): beyond, 429 with `Retry-After`, which agents wait out.
   An agent has a budget of its own, as large, once its secret was accepted: the machines

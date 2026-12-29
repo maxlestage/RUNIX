@@ -68,7 +68,12 @@ pub async fn node(config: Config, url: &str, node: Node) -> Result<Router, runix
     Ok(Router::new()
         .route(
             protocol::NODES,
-            get(nodes).layer(axum::middleware::from_fn_with_state(cluster.clone(), limit)),
+            get(nodes)
+                .layer(axum::middleware::from_fn_with_state(cluster.clone(), limit))
+                .layer(axum::middleware::from_fn_with_state(
+                    cluster.config.policy.proxies.clone(),
+                    crate::proxies::seen_through,
+                )),
         )
         .fallback(dispatch)
         .with_state(cluster))

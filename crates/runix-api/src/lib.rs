@@ -72,6 +72,7 @@ mod policies;
 pub use policies::parse_version;
 mod projects;
 mod provenance;
+mod proxies;
 mod pypi;
 mod rebuild;
 mod received;
@@ -103,6 +104,7 @@ mod writepage;
 pub use cluster::{Node, node};
 pub use forge::Forge;
 pub use guard::{Addresses, Limits};
+pub use proxies::Proxies;
 pub use retention::Retention;
 pub use room::MAKE_ROOM_AFTER;
 pub use system::{SYSTEM_LOG, SystemLog};
@@ -185,6 +187,8 @@ pub struct Policy {
     pub block_findings: Option<runix_tests::sarif::Severity>,
     /// The OSV API.
     pub osv: String,
+    /// The proxies in front of the server, believed on the address of who asks.
+    pub proxies: Proxies,
     /// How often the releases in service are checked again, under that policy.
     pub recheck_every: Duration,
     /// Nor with a credential of a known service in its files.
@@ -344,6 +348,7 @@ impl Default for Policy {
             block_vulnerabilities: None,
             block_findings: None,
             osv: "https://api.osv.dev".into(),
+            proxies: Proxies::default(),
             recheck_every: Duration::from_secs(86_400),
             block_leaks: false,
             licenses: runix_security::licenses::Policy::default(),
@@ -2297,6 +2302,10 @@ fn routes(server: Server) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             server.clone(),
             guard::limit,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            server.config.policy.proxies.clone(),
+            proxies::seen_through,
         ))
         .layer(axum::middleware::from_fn(tls::untrusted))
         .with_state(server)

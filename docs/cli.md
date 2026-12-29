@@ -449,6 +449,7 @@ runix token whoami --server http://127.0.0.1:7878
 runix server --artifact-retention 7d --artifact-quota 50GB
 runix server --cache-retention 14d --cache-quota 5GB
 runix server --audit-retention 365d --audit-addresses masked
+runix server --listen 127.0.0.1:7878 --trusted-proxies 127.0.0.1,10.0.0.0/8
 runix server --require-sbom --block-vulnerabilities critical --block-leaks
 runix server --allow-licenses MIT,Apache-2.0,BSD-3-Clause --deny-licenses GPL-3.0-only
 runix server --min-tests 25 --min-coverage 80

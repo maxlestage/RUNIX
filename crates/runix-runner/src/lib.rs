@@ -88,6 +88,34 @@ pub enum Error {
     Unreachable(String),
 }
 
+/// What a refusal says ([`told`]).
+pub fn refusal(answer: &mut ureq::http::Response<ureq::Body>) -> String {
+    let code = answer.status().as_u16();
+    let text = answer.body_mut().read_to_string().unwrap_or_default();
+    told(code, text)
+}
+
+/// `text`, the body of an answer of this status, for a person: a page is not of the server,
+/// which answers a command in words, but of a proxy before it, and only its title says
+/// something.
+pub fn told(code: u16, text: String) -> String {
+    let start = text.trim_start().get(..5).unwrap_or_default();
+    if !start.eq_ignore_ascii_case("<html") && !start.eq_ignore_ascii_case("<!doc") {
+        return text;
+    }
+    let lower = text.to_ascii_lowercase();
+    let title = lower.find("<title>").map(|at| at + 7).and_then(|from| {
+        let to = lower[from..].find("</title>")? + from;
+        Some(text.get(from..to)?.split_whitespace().collect::<Vec<_>>())
+    });
+    let title = title.map_or_else(|| "a page".to_owned(), |words| words.join(" "));
+    let more = match code {
+        TOO_LARGE => ": it takes smaller requests only, its settings have to allow larger ones",
+        _ => "",
+    };
+    format!("{title} (said by a proxy before the server{more})")
+}
+
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -501,10 +529,7 @@ impl Client {
                 Ok(Err(Duration::from_secs(seconds.unwrap_or(1))))
             }
             code @ 502..=504 => Err(Error::Unreachable(format!("{} answers {code}", self.base))),
-            code => Err(Error::Refused(
-                code,
-                response.body_mut().read_to_string().unwrap_or_default(),
-            )),
+            code => Err(Error::Refused(code, refusal(&mut response))),
         }
     }
 
@@ -530,10 +555,7 @@ impl Client {
                 .map_err(|e| Error::Unreachable(e.to_string())),
             404 => Ok(None),
             401 => Err(Error::Unknown),
-            code => Err(Error::Refused(
-                code,
-                response.body_mut().read_to_string().unwrap_or_default(),
-            )),
+            code => Err(Error::Refused(code, refusal(&mut response))),
         }
     }
 
@@ -571,10 +593,7 @@ impl Client {
                 return Err(Error::Unreachable(format!("{} answers {code}", self.base)));
             }
             code => {
-                return Err(Error::Refused(
-                    code,
-                    response.body_mut().read_to_string().unwrap_or_default(),
-                ));
+                return Err(Error::Refused(code, refusal(&mut response)));
             }
         }
         let mut bytes = Vec::new();
@@ -642,10 +661,7 @@ impl Client {
                 "{} answers {status}",
                 self.base
             ))),
-            _ => Err(Error::Refused(
-                status,
-                response.body_mut().read_to_string().unwrap_or_default(),
-            )),
+            _ => Err(Error::Refused(status, refusal(&mut response))),
         }
     }
 }

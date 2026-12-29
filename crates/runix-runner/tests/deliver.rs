@@ -358,6 +358,26 @@ fn a_result_that_never_passes_stops_neither_the_others_nor_the_agent() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The page of a proxy is said in its title; what the server says, as it is.
+#[test]
+fn a_refusal_of_a_proxy_is_told_from_one_of_the_server() {
+    let page = "<html>\r\n<head><title>413 Request Entity\n Too Large</title></head>\r\n<body><hr><center>nginx</center></body></html>";
+    let told = runix_runner::told(413, page.into());
+    assert!(
+        told.starts_with(
+            "413 Request Entity Too Large (said by a proxy before the server: it takes smaller"
+        ),
+        "{told}"
+    );
+    assert_eq!(
+        runix_runner::told(403, "<!DOCTYPE html><p>no".into()),
+        "a page (said by a proxy before the server)"
+    );
+    for said in ["no such job", "", "<é", "{\"error\": \"no\"}"] {
+        assert_eq!(runix_runner::told(404, said.into()), said);
+    }
+}
+
 /// A result the server, or a proxy before it, finds too large: dropped, its job would be run
 /// again and again.
 #[test]

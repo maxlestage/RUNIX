@@ -1735,6 +1735,19 @@ fn an_agent_behind_a_firewall_reaches_its_server_by_the_proxy_alone() {
         let made = std::fs::read_dir(got.join("made")).unwrap().next();
         let made = std::fs::read_to_string(made.unwrap().unwrap().path()).unwrap();
         assert_eq!(made, format!("made by {name}\n"));
+        // What happens on the server, over a WebSocket, by the same way.
+        let mut events = Command::new(env!("CARGO_BIN_EXE_runix"));
+        ours(&mut events);
+        let out = events
+            .args(["events", "--pipeline", &pipeline])
+            .args(["--server", &format!("https://{BEHIND}")])
+            .env("HOME", &machine.home)
+            .env("RUNIX_TOKEN", TOKEN)
+            .env(variable, &proxy)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("passed"), "{out:?}");
         drop(running);
         let asked = std::mem::take(&mut *asked.lock().unwrap());
         assert!(!asked.is_empty());

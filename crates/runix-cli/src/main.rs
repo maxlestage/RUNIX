@@ -44,6 +44,7 @@ mod plugin;
 mod profile;
 mod remote;
 mod service;
+mod socket;
 mod starter;
 mod verify;
 
@@ -982,6 +983,17 @@ enum Command {
         /// (its network: /24, /48) or `none`.
         #[arg(long, default_value = "full")]
         audit_addresses: String,
+        /// The proxies in front of the server (nginx, HAProxy, a load balancer…), by address
+        /// or network (`127.0.0.1,10.0.0.0/8`): the address of who asks is then the one
+        /// their `X-Forwarded-For` gives, for the limits of each address and the audit
+        /// trail. Nobody else is believed.
+        #[arg(
+            long,
+            default_value = "",
+            hide_default_value = true,
+            value_name = "ADDRESSES"
+        )]
+        trusted_proxies: String,
         /// An OpenTelemetry collector the traces of the pipelines go to, over OTLP/HTTP
         /// (e.g. http://localhost:4318; or OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, or
         /// OTEL_EXPORTER_OTLP_ENDPOINT).
@@ -6989,6 +7001,7 @@ fn main() -> ExitCode {
             cache_quota,
             audit_retention,
             audit_addresses,
+            trusted_proxies,
             backup_dir,
             backup_every,
             backup_keep,
@@ -7073,6 +7086,7 @@ fn main() -> ExitCode {
                 cache_quota,
                 audit_retention,
                 audit_addresses,
+                trusted_proxies,
                 backup_dir,
                 backup_every,
                 backup_keep,
