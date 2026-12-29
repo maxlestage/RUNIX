@@ -1378,11 +1378,12 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
 
 /// The tests of a report (JUnit XML, or the JSON of `rythme test` or `rythme verify`), or of
 /// every one of a folder: its `.xml` files, and those of its `.json` files that are of
-/// Rythme.
+/// Rythme. `root`: where the project was for the tool, that some name whole the files in.
 fn read_reports(
     base: &Path,
     relative: &Path,
     held: bool,
+    root: &str,
 ) -> Result<Vec<runix_tests::TestCase>, String> {
     let path = inside::read(base, relative, held)?;
     let folder = path.is_dir();
@@ -1414,6 +1415,12 @@ fn read_reports(
         }
         let text = read?;
         cases.extend(runix_tests::parse(&text).map_err(|e| format!("{}: {e}", file.display()))?);
+    }
+    let root = format!("{}/", root.replace('\\', "/").trim_end_matches('/'));
+    for file in cases.iter_mut().filter_map(|c| c.file.as_mut()) {
+        if let Some(inside) = file.strip_prefix(&root) {
+            *file = inside.to_owned();
+        }
     }
     Ok(cases)
 }
@@ -2447,9 +2454,9 @@ fn run_attempt(
                 let read = safe_relative(report).and_then(|relative| match &container {
                     Some(c) => {
                         copied_out(c, report, &base, relative)?;
-                        read_reports(&base, relative, held)
+                        read_reports(&base, relative, held, docker::WORKSPACE)
                     }
-                    None => read_reports(&base, relative, held),
+                    None => read_reports(&base, relative, held, &base.display().to_string()),
                 });
                 match read {
                     Ok(cases) => {

@@ -464,7 +464,7 @@ jobs:
     steps:
       - checkout
       - split: { files: "tests/**/*.spec.ts", to: mine.txt }
-      - run: npx jest --reporters=jest-junit $(cat mine.txt)
+      - run: npx vitest run --reporter=junit --outputFile=junit.xml $(cat mine.txt)
       - tests: junit.xml
   server:
     runner: linux
@@ -486,8 +486,10 @@ jobs:
   order.
 - The shares take as long as each other, by how long the tests took in the last runs of the
   job (its [`tests:`](#steps)): the longest first, each to the part that has the least to do.
-  A file is known by the name its report gives its tests: its path, the end of it, or its
-  module (`tests.test_cart`, `com.acme.CartTest`). What was never seen counts as long as the
+  A file is known by what the report says of its tests: their `file`, or their suite when it
+  is a path, the end of one, or a module (`tests.test_cart`, `com.acme.CartTest`), as
+  pytest, vitest, Playwright, RSpec and Maven write them. Jest says it once asked
+  to: `JEST_JUNIT_ADD_FILE_ATTRIBUTE=true npx jest $(cat mine.txt) --reporters=jest-junit`. What was never seen counts as long as the
   median; when nothing was, each part has as many. The log says how long the share takes.
 - No test is lost, nor run twice: all the parts of a job share out by what was known when
   the pipeline started, also one that is run again later. They must have the same list: one

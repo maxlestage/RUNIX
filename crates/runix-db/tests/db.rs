@@ -165,6 +165,7 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
             version: "cargo 1.91.0".into(),
         }],
         tests: vec![runix_tests::TestCase {
+            file: None,
             suite: "app".into(),
             name: "login".into(),
             outcome: runix_tests::Outcome::Failed,

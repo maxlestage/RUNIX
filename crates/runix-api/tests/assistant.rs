@@ -441,6 +441,7 @@ fn told_pipeline(server: &str, revision: &str, failed: bool) -> u64 {
                 log: None,
                 artifacts: Vec::new(),
                 tests: vec![runix_tests::TestCase {
+                    file: None,
                     suite: "app".into(),
                     name: "adds".into(),
                     outcome: if failed {

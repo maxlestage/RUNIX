@@ -2066,7 +2066,8 @@ fn the_parts_of_a_job_share_its_tests_out() {
           {{
             echo '<testsuite name="all">'
             while read -r file; do
-              echo "<testcase classname=\"$file\" name=\"works\" time=\"$(cat "$file")\"/>"
+              # Its name says nothing of its file, that is told whole.
+              echo "<testcase classname=\"works $file\" name=\"works\" time=\"$(cat "$file")\" file=\"$PWD/$file\"/>"
             done < lists/mine.txt
             echo '</testsuite>'
           }} > junit.xml

@@ -41,7 +41,7 @@ pipeline:
       steps:
         - checkout
         - split: { files: "web/**/*.spec.ts", to: mine.txt }   # the share of this part
-        - run: npx jest --reporters=jest-junit $(cat mine.txt)
+        - run: npx vitest run --reporter=junit --outputFile=junit.xml $(cat mine.txt)
         - tests: junit.xml
     package:
       runner: linux
