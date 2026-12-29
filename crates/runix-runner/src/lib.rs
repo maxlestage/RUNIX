@@ -3166,7 +3166,7 @@ mod transfer_tests {
     use std::io::{Read, Write};
 
     /// A server that takes a file slowly: `bytes` a time, every 100 ms, then says it has
-    /// it. A client that goes stops it.
+    /// it. A client that goes stops it. How much it has already is not told: it is older.
     fn slow(bytes: usize) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
@@ -3176,6 +3176,12 @@ mod transfer_tests {
                 let mut end = Vec::new();
                 while let Ok(n) = stream.read(&mut buffer) {
                     if n == 0 {
+                        break;
+                    }
+                    if buffer.starts_with(b"GET ") {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
                         break;
                     }
                     end.extend_from_slice(&buffer[..n]);

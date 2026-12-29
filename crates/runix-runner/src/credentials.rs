@@ -92,6 +92,9 @@ fn private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// What makes `ssh` ask a silent server whether it is there, and leave after two minutes.
+pub(crate) const ALIVE: &str = "-o ServerAliveInterval=30 -o ServerAliveCountMax=4";
+
 /// Quoted for the shell that runs `GIT_SSH_COMMAND`.
 fn quoted(path: &std::path::Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
@@ -154,7 +157,7 @@ impl GitCredential {
         prepared.environment = vec![(
             "GIT_SSH_COMMAND".into(),
             format!(
-                "ssh -i {} -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile={} -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes",
+                "ssh -i {} -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile={} -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes {ALIVE}",
                 quoted(&key_file),
                 quoted(&hosts_file)
             ),

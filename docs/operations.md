@@ -792,7 +792,8 @@ among the ready jobs: it failed 2 of its last 5 runs`.
 
 Each job gets a fresh clone of its source, made again when the forge fails for a moment
 (the log says `asked again in 1 s`; after five new tries, or three when nobody answers,
-the job fails), with the plugins of the project in it (`.runix/plugins`); the plugins of the machine are those of the folders of
+the job fails) or falls silent (two minutes without a byte, unless the Git of the machine
+has its own `http.lowSpeedTime` or `core.sshCommand`), with the plugins of the project in it (`.runix/plugins`); the plugins of the machine are those of the folders of
 `RUNIX_PLUGIN_PATH` in the environment of the agent (see
 [workflows](workflow.md#plugins)). While the server does not answer, the agent keeps running its jobs and keeps their lines and
 results, then delivers them, once, when the server is back. An agent that keeps its

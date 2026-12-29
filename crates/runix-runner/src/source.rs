@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use runix_executor::{End, Stream, again};
 
+use crate::credentials::{ALIVE, over_ssh as by_ssh};
 use crate::protocol::Assignment;
 
 type Got<T = ()> = Result<T, (End, String)>;
@@ -99,6 +100,26 @@ pub fn same_host(one: &str, other: &str) -> bool {
     }
 }
 
+/// The seconds without a byte after which a forge is taken for gone (a machine that sleeps,
+/// a router that forgot the connection): Git would wait for it until the end of the job.
+/// It says something every five seconds while it prepares what it sends.
+const SILENT: u32 = 120;
+
+/// What makes Git give up a silent connection, over HTTPS and SSH; what the machine says of
+/// it already (its variables, `said` of its configuration) is kept.
+fn patience(address: &str, said: &dyn Fn(&str) -> bool) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    if !said("GIT_HTTP_LOW_SPEED_TIME") && !said("http.lowSpeedTime") {
+        out.push(("GIT_HTTP_LOW_SPEED_LIMIT", "1".to_owned()));
+        out.push(("GIT_HTTP_LOW_SPEED_TIME", SILENT.to_string()));
+    }
+    let named = ["GIT_SSH_COMMAND", "GIT_SSH", "core.sshCommand"];
+    if by_ssh(address) && !named.into_iter().any(said) {
+        out.push(("GIT_SSH_COMMAND", format!("ssh {ALIVE}")));
+    }
+    out
+}
+
 impl Git<'_> {
     fn command(&self, args: &[&str], within: Option<&Path>) -> Command {
         let mut cmd = Command::new("git");
@@ -144,7 +165,11 @@ impl Git<'_> {
                 Stream::Runix,
                 format!(
                     "{}: asked again in {} s",
-                    why.lines().last().unwrap_or_default(),
+                    // What was cut, rather than what Git could not do for it.
+                    why.lines()
+                        .find(|line| line.contains("RPC failed") || line.contains("not responding"))
+                        .or(why.lines().last())
+                        .unwrap_or_default(),
                     wait.as_secs()
                 ),
             );
@@ -214,6 +239,20 @@ impl Git<'_> {
     }
 }
 
+/// Why a revision was not checked out: Git says of one that is not there that it is `not a
+/// tree`, or no file.
+fn missing(why: String, revision: &str) -> String {
+    let there = !why.contains("is not a tree")
+        && !why.contains("did not match any file")
+        && !why.contains("unable to read tree");
+    if there {
+        return why;
+    }
+    format!(
+        "{why}\n{revision} is not in this repository: it was not pushed there, or no branch nor tag has it any more"
+    )
+}
+
 /// `git clone` of the repository, then the revision checked out with its submodules; a
 /// private repository with the credential the server gave, which Git gets through its
 /// environment. Stopped at the deadline, or once the job is cancelled: a server may take
@@ -242,6 +281,18 @@ pub(crate) fn clone(
         cancel,
         say,
     };
+    let more = patience(&source.repository, &|name| {
+        if !name.contains('.') {
+            return std::env::var_os(name).is_some()
+                || git.variables.iter().any(|(known, _)| known == name);
+        }
+        !git.read(&["config", "--null", "--get", name], Path::new("."))
+            .is_empty()
+    });
+    git.variables.extend(
+        more.into_iter()
+            .map(|(name, value)| (name.to_owned(), value)),
+    );
     let lfs = runix_executor::on_path("git-lfs");
     if lfs {
         // As `git lfs install` does, which nobody may have run there.
@@ -280,7 +331,8 @@ pub(crate) fn clone(
         ],
         Some(into),
         &|| {},
-    )?;
+    )
+    .map_err(|(end, why)| (end, missing(why, &source.revision)))?;
     let at = host(&source.repository);
     if let Some(at) = &at {
         let ssh = over_ssh(at);
@@ -387,6 +439,41 @@ mod tests {
             "https://git.example.org/a",
             "git@git.example.org:"
         ));
+    }
+
+    #[test]
+    fn a_revision_that_is_not_there_is_told_as_such() {
+        for why in [
+            "fatal: reference is not a tree: 548143b",
+            "error: pathspec 'v9' did not match any file(s) known to git",
+        ] {
+            assert!(missing(why.into(), "v9").contains("v9 is not in this repository"));
+        }
+        let other = "fatal: the remote end hung up unexpectedly";
+        assert_eq!(missing(other.into(), "v9"), other);
+    }
+
+    #[test]
+    fn a_silent_connection_has_an_end_unless_the_machine_says_when() {
+        let names = |address: &str, said: &[&str]| -> Vec<&str> {
+            (patience(address, &|name| said.contains(&name)).iter())
+                .map(|(name, _)| *name)
+                .collect()
+        };
+        let http = "https://git.example.org/a.git";
+        let slow = ["GIT_HTTP_LOW_SPEED_LIMIT", "GIT_HTTP_LOW_SPEED_TIME"];
+        assert_eq!(names(http, &[]), slow);
+        assert_eq!(names(http, &["http.lowSpeedTime"]), [""; 0]);
+        assert_eq!(names(http, &["GIT_HTTP_LOW_SPEED_TIME"]), [""; 0]);
+        for ssh in [
+            "git@git.example.org:a.git",
+            "ssh://git@git.example.org/a.git",
+        ] {
+            // Its submodules may be over HTTPS.
+            assert_eq!(names(ssh, &[]), [slow[0], slow[1], "GIT_SSH_COMMAND"]);
+            assert_eq!(names(ssh, &["GIT_SSH_COMMAND"]), slow);
+            assert_eq!(names(ssh, &["core.sshCommand"]), slow);
+        }
     }
 
     #[test]

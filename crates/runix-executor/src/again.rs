@@ -67,6 +67,9 @@ const FAILING: &[&str] = &[
 
 /// Nobody answers.
 const SILENCE: &[&str] = &[
+    // Nor anyone any more: Git and `ssh` left after two minutes without a byte.
+    "operation too slow",
+    "not responding",
     "could not resolve",
     "name resolution",
     "no such host",
@@ -89,6 +92,8 @@ pub fn wait(said: &str, tries: usize) -> Option<Duration> {
     let any = |words: &[&str]| words.iter().any(|w| said.contains(w));
     let waits = if any(SAME) {
         return None;
+    } else if any(&SILENCE[..2]) {
+        SILENT
     } else if any(FAILING) {
         FAILS
     } else if any(SILENCE) {
@@ -142,6 +147,8 @@ mod tests {
             "Error response from daemon: Get \"https://ghcr.io/v2/\": net/http: request canceled while waiting for connection (Client.Timeout exceeded while awaiting headers)",
             "Error response from daemon: Get \"https://ghcr.io/v2/\": net/http: TLS handshake timeout",
             "dial tcp: lookup ghcr.io on 127.0.0.53:53: no such host",
+            "error: RPC failed; curl 28 Operation too slow. Less than 1 bytes/sec transferred the last 120 seconds\nfatal: early EOF",
+            "Timeout, server git.example.org not responding.\nfatal: the remote end hung up unexpectedly",
         ] {
             assert_eq!(seconds(said), SILENT, "{said}");
         }
