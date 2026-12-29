@@ -389,10 +389,16 @@ fn new_run(project: &Path) -> std::io::Result<(u32, PathBuf)> {
         .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
         .max()
         .unwrap_or(0);
-    let run = last + 1;
-    let dir = runs.join(run.to_string());
-    fs::create_dir_all(&dir)?;
-    Ok((run, dir))
+    let mut run = last + 1;
+    loop {
+        let dir = runs.join(run.to_string());
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok((run, dir)),
+            // Another run of the project has begun since.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => run += 1,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Runs a pipeline and returns its report.
@@ -3459,6 +3465,26 @@ fn keep_artifact(
 
 #[cfg(test)]
 mod tests {
+    /// Two runs begun together in a project, by two terminals: each has its own folder.
+    #[test]
+    fn runs_begun_together_have_numbers_of_their_own() {
+        let project = std::env::temp_dir().join(format!("runix-exec-runs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&project);
+        let begin = std::sync::Barrier::new(8);
+        let one = || {
+            begin.wait();
+            let runs = (0..20).map(|_| super::new_run(&project).unwrap().0);
+            runs.collect::<Vec<_>>()
+        };
+        let mut runs: Vec<u32> = std::thread::scope(|s| {
+            let all: Vec<_> = (0..8).map(|_| s.spawn(one)).collect();
+            all.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        });
+        runs.sort_unstable();
+        assert_eq!(runs, (1..=160).collect::<Vec<u32>>());
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
     #[test]
     fn a_job_gets_no_more_than_the_owner_of_its_machine_gives() {
         let workflow = runix_workflow::parse(

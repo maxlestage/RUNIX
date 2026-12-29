@@ -907,6 +907,33 @@ fn an_unknown_when_is_refused_when_the_workflow_is_read() {
     );
 }
 
+/// A job that made none of the folders it names keeps nothing: an archive of nothing
+/// would be the cache of the next runs, for good with the same key.
+#[test]
+fn folders_that_are_not_there_are_not_a_cache() {
+    let dir = project("folders-none");
+    std::fs::write(dir.join("deps.lock"), "v1\n").unwrap();
+    let run = |n: u32, script: &str| {
+        let workflow = format!(
+            "jobs:\n  build:\n    runner: linux\n    cache:\n      directories: [deps]\n      key: [deps.lock]\n    steps:\n      - checkout\n      - run: {script}\n"
+        );
+        let (report, _) = go(&dir, &workflow, |_| {});
+        assert_eq!(*status(&report, "build"), Status::Passed);
+        std::fs::read_to_string(dir.join(format!(".runix/runs/{n}/build.log"))).unwrap()
+    };
+    let first = run(1, "echo nothing");
+    let said = "cache directories: not kept: nothing is there of what it names (deps)";
+    assert!(first.contains(said), "{first}");
+    let second = run(2, "mkdir deps && touch deps/one");
+    assert!(second.contains("none kept yet for this job"), "{second}");
+    assert!(second.contains("directories: deps kept (key "), "{second}");
+    let third = run(3, "test -f deps/one");
+    assert!(
+        third.contains("directories: deps restored (key "),
+        "{third}"
+    );
+}
+
 #[test]
 fn the_folders_of_a_job_are_kept_from_one_run_to_the_next() {
     let dir = project("folders");
