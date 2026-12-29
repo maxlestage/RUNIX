@@ -1913,3 +1913,25 @@ fn a_job_runs_or_not_as_an_earlier_one_says() {
     assert_eq!(status(&report, "ship"), &left("build did not run"));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// What a simulated job would give is not known: no job is left out for it.
+#[test]
+fn a_condition_on_what_a_simulated_job_gives_leaves_nothing_out() {
+    let dir = project("undecided");
+    let text = r#"jobs:
+  look:
+    machine: { os: macos, execution: simulated }
+    outputs: [CHANGED]
+    steps: [run: echo unreached]
+  build:
+    runner: linux
+    depends_on: look
+    if: outputs.CHANGED == "yes"
+    steps: [run: echo unreached]
+"#;
+    let (report, lines) = go(&dir, text, |o| o.os = "linux".into());
+    assert_eq!(*status(&report, "look"), Status::Simulated);
+    assert_eq!(*status(&report, "build"), Status::Simulated, "{lines:#?}");
+    assert_eq!(report.outcome, Outcome::Hybrid);
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -50,6 +50,7 @@ pipeline:
     deploy:
       runner: linux
       depends_on: [package]
+      if: outputs.VERSION != "none"   # what a job before gave, read once it ended
       manual: true          # waits for an approval
       secrets: [DEPLOY_KEY] # by name only: a value is never written in a workflow
       steps:

@@ -361,7 +361,13 @@ impl Parser {
             Token::Ident(name) => Variable::parse(&name)
                 .map(Operand::Variable)
                 .ok_or_else(|| {
-                    format!("unknown variable `{name}`: use branch, tag, event, parameters.NAME or outputs.NAME")
+                    let known = "use branch, tag, event, parameters.NAME or outputs.NAME";
+                    match name.split_once(".outputs.") {
+                        Some((_, given)) if name.starts_with("needs.") => {
+                            format!("unknown variable `{name}`: it is `outputs.{given}`")
+                        }
+                        _ => format!("unknown variable `{name}`: {known}"),
+                    }
                 }),
             other => Err(format!("expected a variable or a text, found `{other}`")),
         }
@@ -526,6 +532,11 @@ mod tests {
             parse("brnch == \"main\"")
                 .unwrap_err()
                 .contains("unknown variable `brnch`")
+        );
+        assert!(
+            parse("needs.build.outputs.VERSION == '1'")
+                .unwrap_err()
+                .ends_with("it is `outputs.VERSION`")
         );
         assert!(
             parse("branch = \"main\"")
