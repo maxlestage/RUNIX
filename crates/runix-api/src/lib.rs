@@ -4366,9 +4366,10 @@ const APART: usize = 100;
 /// the agent's: no secret value is ever kept in a log, nor a credential of a known
 /// service, which is said.
 fn clean(lines: &[Line], masks: &[String]) -> Vec<(String, Vec<&'static str>)> {
+    let masks = runix_secrets::Masks::new(masks.to_vec());
     lines
         .iter()
-        .map(|line| runix_security::leaks::redact(&runix_secrets::mask(&line.text, masks)))
+        .map(|line| runix_security::leaks::redact(&masks.hide(&line.text)))
         .collect()
 }
 

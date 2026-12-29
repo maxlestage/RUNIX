@@ -3248,6 +3248,7 @@ name = "runix-secrets"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "aho-corasick",
  "base64 0.23.1",
  "ed25519-dalek",
  "getrandom 0.4.4",

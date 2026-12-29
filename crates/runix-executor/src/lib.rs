@@ -1061,7 +1061,7 @@ struct Output {
     log: Mutex<File>,
     emit: Arc<dyn Fn(&Event) + Send + Sync>,
     /// The values of the secrets of the job, never written.
-    masks: Vec<String>,
+    masks: runix_secrets::Masks,
     /// The tests its reports gave, in its last attempt.
     tests: Mutex<Vec<runix_tests::TestCase>>,
     /// The coverage its reports gave, in its last attempt.
@@ -1101,7 +1101,7 @@ impl Output {
     /// The beginning of a line, less the beginning of a secret at its end: cut there, it
     /// would not be found, nor masked.
     fn whole<'a>(&self, text: &'a str) -> &'a str {
-        let begun = |mask: &String| {
+        let begun = |mask: &str| {
             mask.char_indices()
                 .map(|(at, _)| &mask[..at])
                 .skip(1)
@@ -1109,12 +1109,19 @@ impl Output {
                 .map(str::len)
                 .last()
         };
-        let secret = self.masks.iter().filter_map(begun).max().unwrap_or(0);
+        let secret = self
+            .masks
+            .values()
+            .iter()
+            .flat_map(|v| v.lines())
+            .filter_map(begun)
+            .max()
+            .unwrap_or(0);
         &text[..text.len() - secret]
     }
 
     fn line(&self, stream: Stream, text: &str) {
-        let text = runix_secrets::mask(text, &self.masks);
+        let text = self.masks.hide(text);
         let mark = match stream {
             Stream::Runix => "runix",
             Stream::Stdout => "out",
@@ -1152,11 +1159,11 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             job: job.id.clone(),
             log: Mutex::new(file),
             emit: context.emit.clone(),
-            masks: runix_secrets::written(
+            masks: runix_secrets::Masks::new(runix_secrets::written(
                 (context.secrets_of(job).into_iter())
                     .map(|(_, v)| v)
                     .chain(context.peers.iter().map(|p| p.token.clone())),
-            ),
+            )),
             tests: Mutex::new(Vec::new()),
             coverage: Mutex::new(None),
             findings: Mutex::new(None),
@@ -2653,7 +2660,7 @@ fn run_attempt(
                 match read {
                     Ok(mut findings) => {
                         for finding in &mut findings.list {
-                            finding.message = runix_secrets::mask(&finding.message, &output.masks);
+                            finding.message = output.masks.hide(&finding.message);
                         }
                         let refused = (fail_on.as_deref())
                             .and_then(runix_tests::sarif::Severity::parse)
@@ -2722,7 +2729,7 @@ fn run_attempt(
                 let failed = match read {
                     Ok(mut mutants) => {
                         for survivor in &mut mutants.list {
-                            survivor.change = runix_secrets::mask(&survivor.change, &output.masks);
+                            survivor.change = output.masks.hide(&survivor.change);
                         }
                         output.line(Stream::Runix, &format!("mutants: {}", mutants.summary()));
                         for survivor in mutants.list.iter().take(FINDINGS_SAID) {
@@ -2808,7 +2815,7 @@ fn run_attempt(
                 let failed = match read {
                     Ok(mut measures) => {
                         for measure in &mut measures.list {
-                            measure.name = runix_secrets::mask(&measure.name, &output.masks);
+                            measure.name = output.masks.hide(&measure.name);
                         }
                         measures.against(&context.usual);
                         let failed = measured(&measures, *worse_by, output);
@@ -3250,7 +3257,7 @@ fn give(job: &PlannedJob, variables: &[(String, String)], output: &Output) -> Re
         return Ok(());
     };
     for (name, value) in given {
-        if runix_secrets::mask(value, &output.masks) != *value {
+        if output.masks.hide(value) != *value {
             return Err(format!(
                 "`{name}` holds a secret, and the job gives it to others (`outputs:`)"
             ));
@@ -3545,7 +3552,7 @@ mod tests {
             job: "a".into(),
             log: Mutex::new(File::from(std::os::fd::OwnedFd::from(log))),
             emit: Arc::new(|_| {}),
-            masks: vec!["hunter22".into()],
+            masks: runix_secrets::Masks::new(vec!["hunter22".into()]),
             tests: Mutex::default(),
             coverage: Mutex::default(),
             findings: Mutex::default(),

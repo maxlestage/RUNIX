@@ -528,27 +528,60 @@ fn in_json(text: &str) -> String {
         .replace('\t', r"\t")
 }
 
-/// The text with every value replaced by [`MASK`]; the longest first, so that a value
-/// containing another is masked whole. Values shorter than 4 characters are not
-/// masked (they would hide ordinary words, and protect nothing).
-pub fn mask(text: &str, values: &[String]) -> String {
-    let mut values: Vec<&str> = values
-        .iter()
-        .flat_map(|v| v.lines())
-        .map(str::trim)
-        .filter(|v| v.chars().count() >= 4)
-        .collect();
-    if values.is_empty() {
-        return text.to_owned();
+/// Values to be replaced by [`MASK`] in many texts, looked for all at once: a long log
+/// costs the same whatever they are and however many.
+pub struct Masks {
+    values: Vec<String>,
+    /// None: there is nothing to look for.
+    found: Option<aho_corasick::AhoCorasick>,
+}
+
+impl Masks {
+    /// Each line of a value is looked for by itself. One shorter than 4 characters is not
+    /// (it would hide ordinary words, and protect nothing).
+    pub fn new(values: Vec<String>) -> Self {
+        let lines: Vec<&str> = (values.iter())
+            .flat_map(|v| v.lines())
+            .map(str::trim)
+            .filter(|v| v.chars().count() >= 4)
+            .collect();
+        let found = (!lines.is_empty()).then(|| {
+            // It refuses only what is beyond the memory of the machine: billions of bytes.
+            aho_corasick::AhoCorasick::new(lines).expect("the values can be looked for")
+        });
+        Self { values, found }
     }
-    values.sort_by_key(|v| std::cmp::Reverse(v.len()));
-    let mut out = text.to_owned();
-    for value in values {
-        if out.contains(value) {
-            out = out.replace(value, MASK);
+
+    pub fn values(&self) -> &[String] {
+        &self.values
+    }
+
+    /// The text without the values; two that overlap are masked whole, as one.
+    pub fn hide(&self, text: &str) -> String {
+        let mut all: Vec<(usize, usize)> = (self.found.iter())
+            .flat_map(|found| found.find_overlapping_iter(text))
+            .map(|m| (m.start(), m.end()))
+            .collect();
+        all.sort_unstable();
+        let mut out = String::with_capacity(text.len());
+        let mut kept = 0;
+        let mut all = all.into_iter().peekable();
+        while let Some((start, mut end)) = all.next() {
+            while let Some((_, further)) = all.next_if(|(start, _)| *start < end) {
+                end = end.max(further);
+            }
+            out.push_str(&text[kept..start]);
+            out.push_str(MASK);
+            kept = end;
         }
+        out.push_str(&text[kept..]);
+        out
     }
-    out
+}
+
+/// The text with every value replaced by [`MASK`] ([`Masks`], for one text).
+pub fn mask(text: &str, values: &[String]) -> String {
+    Masks::new(values.to_vec()).hide(text)
 }
 
 #[cfg(test)]
@@ -891,6 +924,11 @@ mod tests {
         assert_eq!(mask("abc", &values), "abc");
         assert_eq!(mask("got line two", &values), "got ***");
         assert_eq!(mask("nothing here", &[]), "nothing here");
+        // Two that overlap, two that follow each other, one within another.
+        let values = ["abcdef".to_owned(), "defghi".into(), "bcde".into()];
+        assert_eq!(mask("+abcdefghi+", &values), "+***+");
+        assert_eq!(mask("abcdefabcdef", &values), "******");
+        assert_eq!(mask("\u{e9}bcde\u{e9}", &values), "\u{e9}***\u{e9}");
     }
 
     #[test]
