@@ -1,5 +1,5 @@
-//! An archive of a language, unpacked in the folder of its version: a `.tar.gz`, or a
-//! `.zip` as Windows has them; and what a Windows needs besides.
+//! An archive of a language, unpacked in the folder of its version: a `.tar.gz`, a
+//! `.tar.xz`, or a `.zip` as Windows has them; and what a Windows needs besides.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -25,22 +25,29 @@ fn place(path: &Path, skip: usize) -> Result<Option<PathBuf>, String> {
 pub(crate) fn unpack(archive: &Path, to: &Path, skip: usize) -> Result<(), String> {
     let mut file = File::open(archive).map_err(|e| e.to_string())?;
     let mut head = [0; 4];
-    let zip = file.read_exact(&mut head).is_ok() && head == *b"PK\x03\x04";
+    let read = file.read_exact(&mut head).is_ok();
+    let zip = read && head == *b"PK\x03\x04";
+    let xz = read && head == *b"\xfd7zX";
     file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
     if zip {
         unzip(file, to, skip)
+    } else if xz {
+        let file = std::io::BufReader::new(file);
+        let tar = lzma_rust2::XzReader::new(file, true);
+        untar(tar, to, |path| place(path, skip))
     } else {
-        untar(file, to, |path| place(path, skip))
+        let tar = flate2::read::GzDecoder::new(file);
+        untar(tar, to, |path| place(path, skip))
     }
 }
 
 fn untar(
-    file: File,
+    tar: impl Read,
     to: &Path,
     place: impl Fn(&Path) -> Result<Option<PathBuf>, String>,
 ) -> Result<(), String> {
-    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    let mut tar = tar::Archive::new(tar);
     tar.set_preserve_permissions(true);
     for entry in tar.entries().map_err(|e| e.to_string())? {
         let mut entry = entry.map_err(|e| e.to_string())?;
@@ -61,6 +68,7 @@ fn untar(
 
 fn unzip(file: File, to: &Path, skip: usize) -> Result<(), String> {
     let mut zip = zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
+    let mut links = Vec::new();
     for at in 0..zip.len() {
         let mut entry = zip.by_index(at).map_err(|e| e.to_string())?;
         let name = entry.name().map_err(|e| e.to_string())?.into_owned();
@@ -80,6 +88,12 @@ fn unzip(file: File, to: &Path, skip: usize) -> Result<(), String> {
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).map_err(wrong)?;
         }
+        if entry.is_symlink() {
+            let mut to = String::new();
+            entry.read_to_string(&mut to).map_err(wrong)?;
+            links.push((inner, target, to));
+            continue;
+        }
         let mut out = File::create(&target).map_err(wrong)?;
         std::io::copy(&mut entry, &mut out).map_err(wrong)?;
         // Its programs run, where a system asks a file whether it does.
@@ -89,8 +103,48 @@ fn unzip(file: File, to: &Path, skip: usize) -> Result<(), String> {
             let mode = std::fs::Permissions::from_mode(0o644 | (mode & 0o111));
             out.set_permissions(mode).map_err(wrong)?;
         }
+        // Flutter builds its tool again when what it is made of is newer than its lock.
+        if let Some(date) = entry.last_modified().and_then(dated) {
+            out.set_modified(date).map_err(wrong)?;
+        }
+    }
+    // The last ones, for nothing to be written through them.
+    for (inner, target, to) in links {
+        link(&inner, &target, &to).map_err(|e| format!("{}: {e}", inner.display()))?;
     }
     Ok(())
+}
+
+/// The date of an entry of a zip, that says no time zone.
+fn dated(date: zip::DateTime) -> Option<std::time::SystemTime> {
+    // Days since 1970, the year beginning in March for its last day to be the odd one.
+    let (month, day) = (u64::from(date.month()), u64::from(date.day()));
+    let year = u64::from(date.year()) - u64::from(month <= 2);
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days = (365 * year + year / 4 - year / 100 + year / 400 + of_year).checked_sub(719_468)?;
+    let hours = days * 24 + u64::from(date.hour());
+    let seconds = (hours * 60 + u64::from(date.minute())) * 60 + u64::from(date.second());
+    std::time::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
+}
+
+/// The link `inner` of an archive, as the frameworks of a Mac have; only to what is in
+/// the same archive.
+fn link(inner: &Path, target: &Path, to: &str) -> Result<(), String> {
+    let mut depth = inner.components().count() - 1;
+    for step in Path::new(to).components() {
+        depth = match step {
+            Component::Normal(_) => Some(depth + 1),
+            Component::CurDir => Some(depth),
+            Component::ParentDir => depth.checked_sub(1),
+            _ => None,
+        }
+        .ok_or_else(|| format!("a link to {to}, a path outside its folder"))?;
+    }
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(to, target).map_err(|e| e.to_string());
+    // A Windows gives this right to few, and no archive for it has one.
+    #[cfg(not(unix))]
+    return Err(format!("a link to {to} ({})", target.display()));
 }
 
 /// What the installer of Rust in `archive` would copy into `to`, without the shell it is
@@ -100,7 +154,7 @@ pub(crate) fn components(archive: &Path, to: &Path) -> Result<(), String> {
     let file = File::open(archive).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
     // `rust-1.84.1-x86_64-pc-windows-msvc/rustc/bin/rustc.exe`
-    untar(file, to, |path| {
+    untar(flate2::read::GzDecoder::new(file), to, |path| {
         let component = path.components().nth(1).map(|c| c.as_os_str());
         let docs = component.is_some_and(|c| c.to_string_lossy().starts_with("rust-docs"));
         let inner = place(path, 2)?;
@@ -244,6 +298,76 @@ mod tests {
             assert!(e.contains("a path outside its folder"), "{e}");
         }
         assert!(!dir.join("outside").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// As in the Flutter for a Mac: its frameworks are made of links, and the date of its
+    /// files says what is to be built again.
+    #[cfg(unix)]
+    #[test]
+    fn a_zip_keeps_its_links_and_the_dates_of_its_files() {
+        let dir = temp("links");
+        let archive = dir.join("a.archive");
+        let zipped = |links: &[(&str, &str)]| {
+            let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+            let date = zip::DateTime::from_date_and_time(2024, 2, 29, 13, 51, 2).unwrap();
+            let options = zip::write::SimpleFileOptions::default().last_modified_time(date);
+            for (name, to) in links {
+                zip.add_symlink(*name, *to, options).unwrap();
+            }
+            zip.start_file(
+                "f/X.framework/Versions/A/X",
+                options.unix_permissions(0o755),
+            )
+            .unwrap();
+            zip.write_all(b"the program").unwrap();
+            zip.finish().unwrap();
+        };
+        zipped(&[
+            ("f/X.framework/X", "Versions/Current/X"),
+            ("f/X.framework/Versions/Current", "A"),
+            ("f/X.framework/Versions/A/up", "../../X"),
+        ]);
+        let to = dir.join("to");
+        unpack(&archive, &to, 1).unwrap();
+        let x = to.join("X.framework/X");
+        assert_eq!(std::fs::read_to_string(&x).unwrap(), "the program");
+        assert_eq!(
+            std::fs::read_link(&x).unwrap(),
+            Path::new("Versions/Current/X")
+        );
+        assert!(to.join("X.framework/Versions/A/up").is_file());
+        let date = std::fs::metadata(&x).unwrap().modified().unwrap();
+        // date -u -d '2024-02-29 13:51:02' +%s
+        let date = date.duration_since(std::time::UNIX_EPOCH).unwrap();
+        assert_eq!(date.as_secs(), 1_709_214_662);
+        for (name, outside) in [("f/a", "/etc"), ("f/a", "../a"), ("f/b/a", "c/../../../d")] {
+            zipped(&[(name, outside)]);
+            let e = unpack(&archive, &dir.join("no"), 1).unwrap_err();
+            assert!(e.contains("a path outside its folder"), "{e}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tar_xz_is_unpacked_as_a_tar_gz() {
+        let dir = temp("xz");
+        let archive = dir.join("a.archive");
+        tarred(&archive, &[("flutter/bin/flutter", "the program")]);
+        let mut tar = Vec::new();
+        flate2::read::GzDecoder::new(File::open(&archive).unwrap())
+            .read_to_end(&mut tar)
+            .unwrap();
+        let options = lzma_rust2::XzOptions::with_preset(1);
+        let mut xz = lzma_rust2::XzWriter::new(File::create(&archive).unwrap(), options).unwrap();
+        xz.write_all(&tar).unwrap();
+        xz.finish().unwrap();
+        let to = dir.join("to");
+        unpack(&archive, &to, 1).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(to.join("bin/flutter")).unwrap(),
+            "the program"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

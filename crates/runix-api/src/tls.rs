@@ -209,6 +209,12 @@ pub async fn serve(
                         .extensions_mut()
                         .insert(ConnectInfo::<SocketAddr>(address));
                     request.extensions_mut().insert(peer);
+                    // Without a proxy that says how it was reached itself: the addresses
+                    // given to who asks, and the cookies, are those of HTTPS.
+                    request
+                        .headers_mut()
+                        .entry("x-forwarded-proto")
+                        .or_insert(axum::http::HeaderValue::from_static("https"));
                     // Said by the server alone.
                     request.headers_mut().remove(CERTIFICATE);
                     if let Some(value) = presented

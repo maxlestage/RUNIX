@@ -941,8 +941,9 @@ pub(crate) fn unsaved(server: &Server) -> Vec<(&'static str, serde_json::Value, 
     out
 }
 
-/// How often what goes, or went, on its way to the channels is looked at.
-const TICK: std::time::Duration = std::time::Duration::from_secs(1);
+/// How often what goes, or went, on its way to the channels is looked at: a number read, and
+/// a server killed within that time of a message says it again.
+const TICK: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Writes what was sent soon after it was, though nobody asks anything: were the server
 /// killed later, it would send it again.

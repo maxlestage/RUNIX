@@ -159,7 +159,7 @@ async fn receive(
     }
     let incoming = match server.store.receive(sha256) {
         Ok(i) => i,
-        Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => return refused(e, body).await,
     };
     enum Into {
         Plain(Box<runix_artifacts::Incoming>),
@@ -182,7 +182,9 @@ async fn receive(
                 Into::Gzip(i) => i.write(&data),
             };
             if let Err(e) = written {
-                return put_error(e);
+                // What came of it goes first: it may be what fills the disk.
+                drop(into);
+                return refused(e, body).await;
             }
         }
     }
@@ -198,6 +200,12 @@ async fn receive(
         Ok(Err(e)) => put_error(e),
         Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
+}
+
+/// The refusal of a file that still comes ([`crate::arriving::rest`]).
+async fn refused(e: PutError, body: Body) -> Response {
+    crate::arriving::rest(body).await;
+    put_error(e)
 }
 
 /// Whether a body comes as gzip (`Content-Encoding`), or as it is; another encoding is
@@ -221,7 +229,10 @@ fn put_error(e: PutError) -> Response {
         PutError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
         // A body that is not the gzip it says.
         PutError::Io(io) if io.kind() == std::io::ErrorKind::InvalidData => StatusCode::BAD_REQUEST,
-        PutError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        PutError::Io(io) => {
+            let (code, why) = crate::arriving::unkept(io);
+            return refuse(code, why).into_response();
+        }
     };
     refuse(code, e.to_string()).into_response()
 }
@@ -244,6 +255,7 @@ pub(crate) struct Looked {
 pub(crate) async fn look(
     server: &crate::Server,
     artifacts: &[StoredArtifact],
+    masks: &[String],
 ) -> Result<Looked, tokio::task::JoinError> {
     /// Read at the same time: the server has other things to do.
     const TOGETHER: usize = 4;
@@ -256,6 +268,9 @@ pub(crate) async fn look(
     if files.is_empty() {
         return Ok(Looked::default());
     }
+    // A short one could be there for any other reason.
+    let masks = masks.iter().filter(|v| v.len() >= 8).cloned().collect();
+    let masks = runix_secrets::Masks::new(masks);
     let wanted = server.config.policy.artifact_hashes.clone();
     let store = server.store.clone();
     tokio::task::spawn_blocking(move || {
@@ -271,7 +286,7 @@ pub(crate) async fn look(
                 {
                     looked.hashes.insert(sha256.clone(), hashes);
                 }
-                let found = leaks(&store, sha256, path);
+                let found = leaks(&store, sha256, path, &masks);
                 if !found.is_empty() {
                     looked.leaks.insert((sha256.clone(), path.clone()), found);
                 }
@@ -397,9 +412,14 @@ pub(crate) fn accept(
         .collect()
 }
 
-/// The credentials of known services in a file of an artifact, `path`, when it is a text
-/// of 5 MB at most.
-fn leaks(store: &runix_artifacts::Store, sha256: &str, path: &str) -> Vec<String> {
+/// The credentials in a file of an artifact, `path`, when it is a text of 5 MB at most:
+/// those of known services, and where the first secret its job was given is.
+fn leaks(
+    store: &runix_artifacts::Store,
+    sha256: &str,
+    path: &str,
+    masks: &runix_secrets::Masks,
+) -> Vec<String> {
     if store.size(sha256).is_none_or(|size| size > 5 << 20) {
         return Vec::new();
     }
@@ -413,9 +433,15 @@ fn leaks(store: &runix_artifacts::Store, sha256: &str, path: &str) -> Vec<String
     if bytes.contains(&0) {
         return Vec::new();
     }
-    runix_security::leaks::in_text(path, &String::from_utf8_lossy(&bytes))
+    let text = String::from_utf8_lossy(&bytes);
+    let given = (masks.finds(&text))
+        .then(|| text.lines().position(|line| masks.finds(line)))
+        .flatten()
+        .map(|n| format!("{path}:{} a secret given to the job", n + 1));
+    runix_security::leaks::in_text(path, &text)
         .into_iter()
         .map(|leak| format!("{}:{} {} {}", leak.file, leak.line, leak.rule, leak.excerpt))
+        .chain(given)
         .collect()
 }
 

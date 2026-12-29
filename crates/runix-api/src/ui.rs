@@ -1287,6 +1287,35 @@ fn covered(body: &mut String, coverage: &runix_tests::coverage::Coverage) {
     body.push_str("</div>");
 }
 
+/// The most that a list which can be of tens of thousands (the files of an artifact, the
+/// tests that failed) shows: a browser is slow with all of them.
+const LISTED: usize = 500;
+
+/// Said at the end of a list of `all` things cut to [`LISTED`].
+fn more(body: &mut String, all: usize) {
+    if all > LISTED {
+        let _ = write!(body, "<li class=\"meta\">and {} more</li>", all - LISTED);
+    }
+}
+
+/// Those of these tests that failed, and why.
+fn failures<'a>(body: &mut String, tests: impl IntoIterator<Item = &'a runix_tests::TestCase>) {
+    let mut all = 0;
+    let tests = tests.into_iter();
+    for case in tests.filter(|t| t.outcome == runix_tests::Outcome::Failed) {
+        all += 1;
+        if all > LISTED {
+            continue;
+        }
+        let _ = write!(body, "<li><span class=\"name\">{}</span>", esc(&case.key()));
+        if let Some(m) = &case.message {
+            let _ = write!(body, "<p class=\"why\">{}</p>", esc(m));
+        }
+        body.push_str("</li>");
+    }
+    more(body, all);
+}
+
 /// What the tests of a job let through: the share of the mutants they noticed, then those
 /// they did not, each with its place.
 fn unnoticed(body: &mut String, mutants: &runix_tests::mutants::Mutants) {
@@ -1366,13 +1395,7 @@ pub(crate) async fn tests(
         badge(&mut body, ("off", &format!("{} skipped", s.skipped)));
     }
     body.push_str("</div><ul class=\"files\">");
-    for case in &report.failed {
-        let _ = write!(body, "<li><span class=\"name\">{}</span>", esc(&case.key()));
-        if let Some(m) = &case.message {
-            let _ = write!(body, "<p class=\"why\">{}</p>", esc(m));
-        }
-        body.push_str("</li>");
-    }
+    failures(&mut body, &report.failed);
     body.push_str("</ul></div>");
     if let Some(c) = &report.coverage {
         let _ = write!(
@@ -1435,7 +1458,7 @@ pub(crate) async fn tests(
     }
     if !report.unneeded.is_empty() {
         body.push_str("<h2>Possibly useless</h2><p class=\"meta\">Tests that never run, or are reported twice: to look at, RUNIX removes nothing.</p><ul class=\"list\">");
-        for u in &report.unneeded {
+        for u in report.unneeded.iter().take(LISTED) {
             let _ = write!(
                 body,
                 "<li class=\"card\"><div class=\"row\"><span class=\"name\">{}</span>",
@@ -1454,6 +1477,7 @@ pub(crate) async fn tests(
                 esc(&u.why.to_string())
             );
         }
+        more(&mut body, report.unneeded.len());
         body.push_str("</ul>");
     }
     if let Some(e) = &report.estimate {
@@ -3047,17 +3071,7 @@ pub(crate) async fn job(
             badge(&mut body, ("off", &format!("{} skipped", s.skipped)));
         }
         body.push_str("</div><ul class=\"files\">");
-        for case in job
-            .tests
-            .iter()
-            .filter(|c| c.outcome == runix_tests::Outcome::Failed)
-        {
-            let _ = write!(body, "<li><span class=\"name\">{}</span>", esc(&case.key()));
-            if let Some(m) = &case.message {
-                let _ = write!(body, "<p class=\"why\">{}</p>", esc(m));
-            }
-            body.push_str("</li>");
-        }
+        failures(&mut body, job.tests.iter());
         body.push_str("</ul></div>");
     }
     if let Some(coverage) = &job.coverage {
@@ -3148,7 +3162,7 @@ pub(crate) async fn job(
                 esc(&artifact.name),
                 size(artifact.size())
             );
-            for file in &artifact.files {
+            for file in artifact.files.iter().take(LISTED) {
                 let task = runix_runner::protocol::Task {
                     pipeline: id,
                     job: index,
@@ -3164,6 +3178,7 @@ pub(crate) async fn job(
                     esc(&file.sha256[..12.min(file.sha256.len())])
                 );
             }
+            more(&mut body, artifact.files.len());
             body.push_str("</ul></li>");
         }
         body.push_str("</ul><h2>Log</h2>");
@@ -4268,6 +4283,32 @@ mod tests {
         for raw in ["<script", "<b>", "<i>"] {
             assert!(!body.contains(raw), "{raw}: {body}");
         }
+    }
+
+    #[test]
+    fn a_list_cut_says_how_many_more() {
+        let test = |i: usize| runix_tests::TestCase {
+            suite: String::new(),
+            name: format!("<{i}>"),
+            outcome: match i % 2 {
+                0 => runix_tests::Outcome::Failed,
+                _ => runix_tests::Outcome::Passed,
+            },
+            duration: std::time::Duration::ZERO,
+            message: None,
+            file: None,
+        };
+        let listed = |tests: usize| {
+            let mut body = String::new();
+            failures(&mut body, &(0..tests).map(test).collect::<Vec<_>>());
+            (body.matches("class=\"name\"").count(), body)
+        };
+        let (shown, body) = listed(LISTED * 2);
+        assert_eq!(shown, LISTED);
+        assert!(body.contains("&lt;998&gt;") && !body.contains("more"));
+        let (shown, body) = listed(LISTED * 2 + 40);
+        assert_eq!(shown, LISTED);
+        assert!(body.ends_with("<li class=\"meta\">and 20 more</li>"));
     }
 
     #[test]

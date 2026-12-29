@@ -160,6 +160,16 @@ fn receiver() -> (String, Arc<Mutex<Vec<Value>>>) {
     (address, got)
 }
 
+/// How many notifications the database has on their way.
+fn waiting(database: &str) -> usize {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut states = runtime
+        .block_on(async { runix_db::Db::connect(database).await?.states().await })
+        .unwrap();
+    let kept = states.remove("notifications").unwrap();
+    kept.as_array().unwrap().len()
+}
+
 /// Waits for `what`, 20 seconds at most.
 fn until<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
     let start = Instant::now();
@@ -290,7 +300,13 @@ fn an_alert_is_raised_told_taken_then_over_and_kept_over_a_restart() {
     assert_eq!(acknowledge(&server, 999, None).0, 404);
 
     // The server starts again: it is the same alert, still taken.
-    let (address, _second) = if database.is_some() {
+    let (address, _second) = if let Some(url) = database {
+        // Killed once the database has it that what was told is told: right before, it would
+        // be told again, rather than never.
+        until("it is written that all is told", || {
+            let said = format!("alert #{id} a-queue acknowledged by server");
+            (titles().contains(&said) && waiting(url) == 0).then_some(())
+        });
         drop(stop);
         std::thread::sleep(Duration::from_millis(1200));
         start(&address, database, notify)

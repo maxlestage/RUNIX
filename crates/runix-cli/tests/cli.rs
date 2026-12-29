@@ -980,6 +980,20 @@ fn a_change_runs_only_the_jobs_of_what_it_touches() {
     let out = runix(&dir, &["affected", "--json"]);
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(value["graph"]["packages"].as_array().unwrap().len(), 3);
+
+    // A name with an accent, that Git quotes unless told not to: new, then changed.
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "lock"]);
+    let accented = dir.join("crates/cli/src/été.rs");
+    std::fs::write(&accented, "").unwrap();
+    for _ in 0..2 {
+        let text = self::text(&runix(&dir, &["affected"]).stdout);
+        assert!(text.contains("● cli changed"), "{text}");
+        assert!(text.contains("2 packages untouched"), "{text}");
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "accent"]);
+        std::fs::write(&accented, "// changed\n").unwrap();
+    }
 }
 
 #[test]
@@ -6193,14 +6207,14 @@ fn a_list_of_years_is_read_whole_or_said_to_be_cut() {
         assert_eq!(code, Some(1), "{out}{err}");
         assert!(err.contains("the answer of the server was cut"), "{err}");
     }
-    // A report asks for what it looks at, and no more.
+    // Each asks for what it looks at, and no more: not what the reports of the jobs hold.
     let asked = served.join().unwrap();
     assert!(
-        asked[0].starts_with("GET /api/v1/pipelines HTTP"),
+        asked[0].starts_with("GET /api/v1/pipelines?brief=true HTTP"),
         "{asked:?}"
     );
     assert!(
-        asked[1].starts_with("GET /api/v1/pipelines?since="),
+        asked[1].starts_with("GET /api/v1/pipelines?since=") && asked[1].contains("&brief=true "),
         "{asked:?}"
     );
 }
@@ -8949,5 +8963,72 @@ fn a_report_is_read_from_the_project_behind_a_link() {
         &job["tests"][0]["file"],
     ];
     assert_eq!(told, ["src/a.rs"; 3], "{job}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The toolchains a machine keeps: seen, and removed when no job uses them.
+#[test]
+fn toolchains_are_listed_and_pruned() {
+    let dir = std::env::temp_dir().join(format!("runix-cli-kept-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let home = dir.join("kept");
+    let run = |args: &[&str]| {
+        let mut all = vec!["toolchains"];
+        all.extend(args);
+        let out = bin()
+            .args(all)
+            .current_dir(&dir)
+            .env("RUNIX_TOOLCHAINS", &home)
+            .output()
+            .unwrap();
+        (out.status.success(), text(&out.stdout) + &text(&out.stderr))
+    };
+    let (passed, said) = run(&[]);
+    assert!(passed && said.starts_with("no toolchain in "), "{said}");
+    for (name, days) in [("node-22.1.0", 40), ("node-22.12.0", 1), ("go-1.23.4", 0)] {
+        let at = home.join(name.replacen('-', "/", 1));
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join(".runix-installed"), "https://example.org/a\nabc\n").unwrap();
+        std::fs::write(at.join("program"), vec![0; 3 << 20]).unwrap();
+        std::fs::create_dir_all(home.join(".used")).unwrap();
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
+        let used = std::fs::File::create(home.join(".used").join(name)).unwrap();
+        used.set_modified(then).unwrap();
+    }
+    let (_, said) = run(&[]);
+    assert!(said.starts_with("3 toolchains in "), "{said}");
+    assert!(said.contains("9.0 MB\n"), "{said}");
+    for line in [
+        "  node 22.1.0      3.0 MB  used 40 days ago\n",
+        "  node 22.12.0     3.0 MB  used 1 day ago\n",
+        "  go 1.23.4        3.0 MB  used today\n",
+    ] {
+        assert!(said.contains(line), "{said}");
+    }
+    let (_, said) = run(&["--json"]);
+    let all: serde_json::Value = serde_json::from_str(&said).unwrap();
+    assert_eq!(all[2]["version"], "1.23.4");
+    assert!(all[2]["used_at"].is_u64() && all[2]["bytes"].as_u64() > Some(3 << 20));
+
+    let (_, said) = run(&["prune"]);
+    assert!(
+        said.starts_with("no toolchain unused for 90d in "),
+        "{said}"
+    );
+    let (_, said) = run(&["prune", "--unused", "30d", "--dry-run"]);
+    assert!(
+        said.contains("1 toolchain would be removed, 3.0 MB\n"),
+        "{said}"
+    );
+    assert!(home.join("node/22.1.0").exists());
+    let (_, said) = run(&["prune", "--unused", "30d"]);
+    assert!(said.contains("1 toolchain removed, 3.0 MB\n"), "{said}");
+    assert!(!home.join("node/22.1.0").exists() && home.join("node/22.12.0").exists());
+    let (passed, said) = run(&["prune", "--unused", "soon"]);
+    assert!(
+        !passed && said.contains("`soon` is not a duration"),
+        "{said}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

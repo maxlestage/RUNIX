@@ -147,6 +147,56 @@ fn independent_jobs_run_at_the_same_time() {
     );
 }
 
+/// What ended a step without an exit code is named.
+#[test]
+fn a_signal_and_a_folder_gone_are_said() {
+    let dir = project("signal");
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let sink = said.clone();
+    let (report, _) = go(
+        &dir,
+        r#"jobs:
+  signal:
+    runner: linux
+    steps:
+      - run: kill -SEGV $$
+  gone:
+    runner: linux
+    steps:
+      - run: rm -rf -- "$PWD"
+      - run: echo never
+"#,
+        |options| {
+            options.on_event = Arc::new(move |event| {
+                if let Event::Line { job, text, .. } = event {
+                    sink.lock().unwrap().push(format!("{job}: {text}"));
+                }
+            });
+        },
+    );
+    assert_eq!(
+        status(&report, "signal"),
+        &Status::Failed {
+            step: 1,
+            code: None
+        }
+    );
+    assert!(matches!(
+        status(&report, "gone"),
+        Status::Failed { step: 2, .. }
+    ));
+    let said = said.lock().unwrap().join("\n");
+    assert!(
+        said.contains("signal: stopped by signal 11 (SIGSEGV)"),
+        "{said}"
+    );
+    assert!(
+        said.contains("gone: cannot start: ")
+            && said.contains(" is not there any more: a step before removed it"),
+        "{said}"
+    );
+}
+
 #[test]
 fn a_job_out_of_time_is_stopped() {
     let dir = project("timeout");
@@ -271,6 +321,68 @@ fn artifacts_are_kept_with_their_sha256() {
         sums.contains("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824  bin/app"),
         "{sums}"
     );
+}
+
+/// Kept under another name, two of them could be one.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_whose_name_is_no_text_is_not_kept_under_another() {
+    let dir = project("artifact-names");
+    for (made, why) in [
+        (r"od\377d", "is no text (UTF-8)"),
+        (r"new\nline", "holds a control character"),
+    ] {
+        let said = Arc::new(Mutex::new(String::new()));
+        let sink = said.clone();
+        let workflow = format!(
+            "jobs:\n  a:\n    runner: linux\n    steps:\n      - run: mkdir out && touch \"$(printf 'out/{made}')\"\n      - artifact: {{ upload: out, name: out }}\n"
+        );
+        let (report, _) = go(&dir, &workflow, |options| {
+            options.on_event = Arc::new(move |event| {
+                if let Event::Line { text, .. } = event {
+                    sink.lock().unwrap().push_str(text);
+                }
+            });
+        });
+        assert!(matches!(
+            status(&report, "a"),
+            Status::Failed { step: 2, .. }
+        ));
+        let said = said.lock().unwrap().clone();
+        assert!(
+            said.contains(why) && said.contains("rename the file"),
+            "{said}"
+        );
+    }
+}
+
+/// A `\` is a letter of a name here: two files are never one, nor one a folder.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_artifact_keeps_a_backslash_in_a_name() {
+    let dir = project("artifact-backslash");
+    let (report, _) = go(
+        &dir,
+        r#"jobs:
+  a:
+    runner: linux
+    steps:
+      - run: mkdir -p out/a && echo one > 'out/a\b' && echo two > out/a/b
+      - artifact: { upload: out, name: out }
+  b:
+    needs: a
+    runner: linux
+    steps:
+      - artifact: { download: out }
+      - run: test one = "$(cat 'out/a\b')" && test two = "$(cat out/a/b)"
+"#,
+        |_| {},
+    );
+    assert_eq!(report.outcome, Outcome::Passed);
+    let files = &report.jobs[0].artifacts[0].files;
+    let mut names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["a/b", r"a\b"]);
 }
 
 #[test]
@@ -542,7 +654,7 @@ fn a_job_gets_only_the_secrets_it_names_masked_in_its_log() {
     let dir = project("secrets");
     let os = std::env::consts::OS;
     let workflow = format!(
-        "jobs:\n  deploy:\n    runner: {os}\n    secrets: [DEPLOY_TOKEN]\n    steps:\n      - run: 'echo \"token=$DEPLOY_TOKEN\" && test \"$DEPLOY_TOKEN\" = \"tk-123456\" && test -z \"$OTHER_SECRET\"'\n  other:\n    runner: {os}\n    secrets: [MISSING_ONE]\n    steps:\n      - run: echo never\n"
+        "jobs:\n  deploy:\n    runner: {os}\n    secrets: [DEPLOY_TOKEN]\n    steps:\n      - run: 'echo \"token=$DEPLOY_TOKEN\" && test \"$DEPLOY_TOKEN\" = \"tk-123456\" && test -z \"$OTHER_SECRET\"'\n      - run: printf \"ci:%s\" \"$DEPLOY_TOKEN\" | base64\n  other:\n    runner: {os}\n    secrets: [MISSING_ONE]\n    steps:\n      - run: echo never\n"
     );
     let (report, lines) = go(&dir, &workflow, |o| {
         o.secrets = vec![
@@ -559,6 +671,11 @@ fn a_job_gets_only_the_secrets_it_names_masked_in_its_log() {
     assert_eq!(status(&report, "deploy"), &Status::Passed);
     assert!(
         lines.contains(&("deploy".into(), "token=***".into())),
+        "{lines:?}"
+    );
+    // As `curl --verbose` says the user and the password it sends.
+    assert!(
+        lines.contains(&("deploy".into(), "Y2k6***".into())),
         "{lines:?}"
     );
     assert!(!notes(&report, "deploy").contains("tk-123456"));
@@ -904,6 +1021,33 @@ fn an_unknown_when_is_refused_when_the_workflow_is_read() {
     assert!(
         error.contains("step 1: when: `on_failure` is not success, failure, always"),
         "{error}"
+    );
+}
+
+/// A job that made none of the folders it names keeps nothing: an archive of nothing
+/// would be the cache of the next runs, for good with the same key.
+#[test]
+fn folders_that_are_not_there_are_not_a_cache() {
+    let dir = project("folders-none");
+    std::fs::write(dir.join("deps.lock"), "v1\n").unwrap();
+    let run = |n: u32, script: &str| {
+        let workflow = format!(
+            "jobs:\n  build:\n    runner: linux\n    cache:\n      directories: [deps]\n      key: [deps.lock]\n    steps:\n      - checkout\n      - run: {script}\n"
+        );
+        let (report, _) = go(&dir, &workflow, |_| {});
+        assert_eq!(*status(&report, "build"), Status::Passed);
+        std::fs::read_to_string(dir.join(format!(".runix/runs/{n}/build.log"))).unwrap()
+    };
+    let first = run(1, "echo nothing");
+    let said = "cache directories: not kept: nothing is there of what it names (deps)";
+    assert!(first.contains(said), "{first}");
+    let second = run(2, "mkdir deps && touch deps/one");
+    assert!(second.contains("none kept yet for this job"), "{second}");
+    assert!(second.contains("directories: deps kept (key "), "{second}");
+    let third = run(3, "test -f deps/one");
+    assert!(
+        third.contains("directories: deps restored (key "),
+        "{third}"
     );
 }
 

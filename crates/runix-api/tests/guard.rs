@@ -184,6 +184,51 @@ fn failed_authentications_lock_the_address_out() {
     assert!((1..=61).contains(&wait), "{wait}");
 }
 
+/// Behind a proxy that is trusted, one address that guesses does not lock the others out,
+/// and says in vain that it is another.
+#[test]
+fn behind_a_trusted_proxy_each_address_is_its_own() {
+    let limits = runix_api::Limits {
+        per_second: 0,
+        burst: 0,
+        auth_failures: 3,
+    };
+    for trusted in [true, false] {
+        let server = start(move || {
+            let mut config = config(&format!("proxy-{trusted}"), limits);
+            if trusted {
+                config.policy.proxies = runix_api::Proxies::parse("127.0.0.0/8").unwrap();
+            }
+            runix_api::router(config)
+        });
+        let ask = |from: &str, token: &str| {
+            http()
+                .delete(format!("{server}{}", protocol::secret("NONE")))
+                .query("repository", "https://example.org/app.git")
+                .header("Authorization", format!("Bearer {token}"))
+                .header("X-Forwarded-For", from)
+                .call()
+                .unwrap()
+                .status()
+                .as_u16()
+        };
+        for guess in ["one", "two", "three"] {
+            assert_eq!(ask("203.0.113.7", guess), 401);
+        }
+        assert_eq!(ask("203.0.113.7", TOKEN), 429);
+        assert_eq!(ask("198.51.100.1, 203.0.113.7", TOKEN), 429);
+        let other = ask("198.51.100.1", TOKEN);
+        if trusted {
+            assert_eq!(other, 404);
+            // Who did it, in the audit trail.
+            assert_eq!(trail(&server)[0].ip, "198.51.100.1");
+        } else {
+            // What anybody writes there is not believed.
+            assert_eq!(other, 429);
+        }
+    }
+}
+
 #[test]
 fn every_action_is_in_the_audit_trail_and_answers_are_guarded() {
     let server = start(|| runix_api::router(config("audit", runix_api::Limits::default())));

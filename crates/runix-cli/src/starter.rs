@@ -4,7 +4,7 @@
 //! `Gemfile`, a `composer.json`, a `Package.swift`, a `pubspec.yaml`, a `mix.exs`, a
 //! `CMakeLists.txt`, a `rythme.toml`), with the commands of that language, and the version of the language
 //! the project pins (`rust-toolchain.toml`, `.nvmrc`, `go.mod`, `.python-version`, the
-//! release of a `pom.xml`, `global.json`, `packageManager` for Bun; else `.tool-versions`)
+//! release of a `pom.xml`, `global.json`, `.fvmrc`, `packageManager` for Bun; else `.tool-versions`)
 //! as its `toolchains:`. Nothing pinned: the tools of the machine. What that tool downloads
 //! is kept (`cache:`).
 
@@ -248,6 +248,8 @@ fn listed(dir: &Path, names: &[&str]) -> Option<String> {
         let mut words = line.split('#').next()?.split_whitespace();
         let name = words.next()?;
         let said = version(words.next()?)?;
+        // `flutter 3.50.4-stable`
+        let said = said.strip_suffix("-stable").unwrap_or(&said).to_owned();
         let number = |v: &str| v.starts_with(|c: char| c.is_ascii_digit());
         (names.contains(&name) && number(&said)).then_some(said)
     })
@@ -268,10 +270,21 @@ fn version(text: &str) -> Option<String> {
     ok.then(|| v.to_owned())
 }
 
+/// A whole version of Flutter: a channel, or a range, pins none.
+fn release(text: &str) -> Option<String> {
+    let said = version(text)?;
+    let said = said.strip_suffix("-stable").unwrap_or(&said);
+    let whole = said.split('.').count() == 3
+        && (said.split('.')).all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    whole.then(|| said.to_owned())
+}
+
 /// The language of the jobs of `template` in `dir`, as `toolchains:` names it.
 pub fn language(template: Template, dir: &Path) -> &'static str {
     match template {
         Template::Node if manager(dir) == "bun" => "bun",
+        // It brings its own Dart.
+        Template::Dart if steps::flutter(dir) => "flutter",
         _ => template.name(),
     }
 }
@@ -286,8 +299,8 @@ pub fn pinned(template: Template, dir: &Path) -> Option<String> {
         "dotnet" => &["dotnet-core", "dotnet"],
         "bun" => &["bun"],
         "deno" => &["deno"],
-        // Flutter brings its own.
-        "dart" if !steps::flutter(dir) => &["dart"],
+        "dart" => &["dart"],
+        "flutter" => &["flutter"],
         // Those of Java begin with who built it.
         _ => &[],
     };
@@ -348,6 +361,21 @@ fn said(template: Template, dir: &Path) -> Option<String> {
                 version(global["sdk"]["version"].as_str()?)
             };
             global().or_else(|| framework(dir))
+        }
+        Template::Dart if steps::flutter(dir) => {
+            // `{ "flutter": "3.50.4" }`, of fvm; else the one version of `environment:`.
+            let fvm = || -> Option<String> {
+                let fvm: serde_json::Value = serde_json::from_str(&read(dir, ".fvmrc")?).ok()?;
+                release(fvm["flutter"].as_str()?)
+            };
+            fvm().or_else(|| {
+                let pubspec = read(dir, "pubspec.yaml")?;
+                let inside = (pubspec.lines()).skip_while(|l| !l.starts_with("environment:"));
+                inside
+                    .skip(1)
+                    .take_while(|l| l.is_empty() || l.starts_with([' ', '#']))
+                    .find_map(|l| release(l.trim().strip_prefix("flutter:")?.split('#').next()?))
+            })
         }
         Template::Deno => [".deno-version", ".dvmrc"].iter().find_map(first),
         Template::Java => {
@@ -977,7 +1005,18 @@ mod tests {
             "pubspec.yaml",
             "name: demo\ndependencies:\n  flutter:\n    sdk: flutter\n",
         );
-        assert_eq!(pinned(Template::Dart, &dir), None);
+        assert_eq!(language(Template::Dart, &dir), "flutter");
+        assert_eq!(pinned(Template::Dart, &dir).as_deref(), Some("3.50.1"));
+        for (said, pin) in [("3.44.0 # ours", "3.44.0"), ("^3.44.0", "3.50.1")] {
+            let of = "dependencies:\n  flutter:\n    sdk: flutter\n";
+            let environment = format!("environment:\n  sdk: ^3.10.0\n  flutter: {said}\n");
+            write("pubspec.yaml", &format!("name: demo\n{environment}{of}"));
+            assert_eq!(pinned(Template::Dart, &dir).as_deref(), Some(pin), "{said}");
+        }
+        for (said, pin) in [("3.41.2", "3.41.2"), ("stable", "3.50.1")] {
+            write(".fvmrc", &format!("{{ \"flutter\": \"{said}\" }}"));
+            assert_eq!(pinned(Template::Dart, &dir).as_deref(), Some(pin), "{said}");
+        }
         assert_eq!(pinned(Template::Node, &dir), None);
         assert_eq!(pinned(Template::Go, &dir), None);
 

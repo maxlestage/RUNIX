@@ -593,6 +593,13 @@ impl Sandbox {
         Ok(())
     }
 
+    /// Lets a job kept apart (Linux) write in `path`, a folder of the machine it would
+    /// only read: what it changes there is kept beside, seen by it alone from one of its
+    /// commands to the next, and goes with it. For the others, nothing to do.
+    pub fn over(&mut self, path: &std::path::Path) -> Result<(), String> {
+        self.apart.as_mut().map_or(Ok(()), |apart| apart.over(path))
+    }
+
     /// Whether its commands are started by a launcher, only to cut their network through
     /// a user namespace: where there is one. The process that makes that namespace must
     /// be one its user may look into, and until it is another program it is a copy of
@@ -636,7 +643,9 @@ impl Sandbox {
         }
         self.apart = Some(view::Apart::new(name, view)?);
         let mut probe = self.command("true", &[]);
+        // Where the agent was started from may be hidden from its jobs (its home).
         let tried = probe
+            .current_dir("/")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())

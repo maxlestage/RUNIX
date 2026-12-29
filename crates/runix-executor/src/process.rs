@@ -15,13 +15,44 @@ use crate::{Output, Stream};
 /// How a command ended.
 pub enum End {
     Exited(i32),
-    /// Stopped by a signal.
-    Killed,
+    /// Stopped by this signal.
+    Killed(i32),
     TimedOut,
     /// Stopped because the job was cancelled.
     Cancelled,
     /// It could not start.
     Error(String),
+}
+
+/// `signal 11 (SIGSEGV)`.
+pub fn signal(number: i32) -> String {
+    #[cfg(unix)]
+    let named = [
+        (libc::SIGHUP, "SIGHUP"),
+        (libc::SIGINT, "SIGINT"),
+        (libc::SIGQUIT, "SIGQUIT"),
+        (libc::SIGILL, "SIGILL"),
+        (libc::SIGTRAP, "SIGTRAP"),
+        (libc::SIGABRT, "SIGABRT"),
+        (libc::SIGBUS, "SIGBUS"),
+        (libc::SIGFPE, "SIGFPE"),
+        (libc::SIGKILL, "SIGKILL"),
+        (libc::SIGSEGV, "SIGSEGV"),
+        (libc::SIGPIPE, "SIGPIPE"),
+        (libc::SIGALRM, "SIGALRM"),
+        (libc::SIGTERM, "SIGTERM"),
+        (libc::SIGXCPU, "SIGXCPU"),
+        (libc::SIGXFSZ, "SIGXFSZ"),
+        (libc::SIGSYS, "SIGSYS"),
+    ]
+    .iter()
+    .find(|(n, _)| *n == number)
+    .map(|(_, name)| format!(" ({name})"))
+    .unwrap_or_default();
+    // Windows has none.
+    #[cfg(not(unix))]
+    let named = String::new();
+    format!("signal {number}{named}")
 }
 
 /// The shell a step runs in (`shell:` of its job).
@@ -251,10 +282,13 @@ struct Printed {
 
 /// Sends every line of `reader` to `to`. Once nobody takes them any more, reads on to the
 /// end all the same: what still writes there would be stopped by it.
+/// A line written over itself (`\r`: a progress bar) is as it was last, as a terminal ends
+/// up showing it.
 fn forward(reader: impl Read, stream: Stream, to: &SyncSender<Printed>) {
     let mut reader = BufReader::new(reader);
     let mut line = Vec::new();
     let mut over = 0;
+    let mut back = false;
     let mut heard = true;
     let mut send = |line: &mut Vec<u8>, over: &mut u64| {
         if *over > 0 {
@@ -267,9 +301,7 @@ fn forward(reader: impl Read, stream: Stream, to: &SyncSender<Printed>) {
             line.truncate(whole);
         }
         if heard {
-            let text = String::from_utf8_lossy(line)
-                .trim_end_matches('\r')
-                .to_owned();
+            let text = String::from_utf8_lossy(line).into_owned();
             let over = *over;
             heard = to.send(Printed { stream, text, over }).is_ok();
         }
@@ -290,12 +322,23 @@ fn forward(reader: impl Read, stream: Stream, to: &SyncSender<Printed>) {
         }
         let end = read.iter().position(|b| *b == b'\n');
         let more = &read[..end.unwrap_or(read.len())];
-        let kept = more.len().min(LONGEST - line.len());
-        line.extend_from_slice(&more[..kept]);
-        over += (more.len() - kept) as u64;
+        for (n, part) in more.split(|b| *b == b'\r').enumerate() {
+            back |= n > 0;
+            if part.is_empty() {
+                continue;
+            }
+            if std::mem::take(&mut back) {
+                line.clear();
+                over = 0;
+            }
+            let kept = part.len().min(LONGEST - line.len());
+            line.extend_from_slice(&part[..kept]);
+            over += (part.len() - kept) as u64;
+        }
         let used = more.len() + usize::from(end.is_some());
         reader.consume(used);
         if end.is_some() {
+            back = false;
             send(&mut line, &mut over);
         }
     }
@@ -314,7 +357,7 @@ fn show(
         match printed.recv_timeout(Duration::from_millis(50)) {
             Ok(Printed { stream, text, over }) => {
                 let text = if over > 0 {
-                    let kept = output.whole(&text);
+                    let kept = output.masks.whole(&text);
                     let all = text.len() as u64 + over;
                     format!("{kept}… (a line of {all} bytes: its end is not kept)")
                 } else {
@@ -594,7 +637,16 @@ fn follow(
     }
     let mut child = match cmd.spawn() {
         Ok(child) => child,
-        Err(e) => return End::Error(e.to_string()),
+        // The system says the same of a program and of a folder that are not there.
+        Err(e) => {
+            return End::Error(match cmd.get_current_dir() {
+                Some(dir) if !dir.is_dir() => format!(
+                    "{} is not there any more: a step before removed it",
+                    dir.display()
+                ),
+                _ => e.to_string(),
+            });
+        }
     };
     if let Some(sandbox) = sandbox {
         sandbox.track(child.id());
@@ -681,8 +733,8 @@ fn wait(
             Ok(Some((code, consumed))) => {
                 return (
                     match code {
-                        Some(code) => End::Exited(code),
-                        None => End::Killed,
+                        Ok(code) => End::Exited(code),
+                        Err(signal) => End::Killed(signal),
                     },
                     consumed,
                 );
@@ -706,12 +758,12 @@ fn wait(
 }
 
 /// The end of the command, once it ended (waiting for it when `block`): its exit code
-/// (none when a signal stopped it), and what it consumed, from `wait4`.
+/// (or the signal that stopped it), and what it consumed, from `wait4`.
 #[cfg(unix)]
 fn reap(
     child: &mut std::process::Child,
     block: bool,
-) -> std::io::Result<Option<(Option<i32>, Consumed)>> {
+) -> std::io::Result<Option<(Result<i32, i32>, Consumed)>> {
     let pid =
         libc::pid_t::try_from(child.id()).map_err(|_| std::io::Error::other("no such process"))?;
     let mut status: libc::c_int = 0;
@@ -734,7 +786,11 @@ fn reap(
         }
         break;
     }
-    let code = libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status));
+    let code = if libc::WIFEXITED(status) {
+        Ok(libc::WEXITSTATUS(status))
+    } else {
+        Err(libc::WTERMSIG(status))
+    };
     let millis = |t: libc::timeval| {
         u64::try_from(t.tv_sec).unwrap_or(0) * 1000 + u64::try_from(t.tv_usec).unwrap_or(0) / 1000
     };
@@ -752,24 +808,69 @@ fn reap(
 }
 
 /// The end of the command, once it ended (waiting for it when `block`): its exit code
-/// (none when a signal stopped it); what it consumed is not said here, but by the Job Object
+/// (or the signal that stopped it); what it consumed is not said here, but by the Job Object
 /// it is in ([`follow`]).
 #[cfg(not(unix))]
 fn reap(
     child: &mut std::process::Child,
     block: bool,
-) -> std::io::Result<Option<(Option<i32>, Consumed)>> {
+) -> std::io::Result<Option<(Result<i32, i32>, Consumed)>> {
     let status = if block {
         Some(child.wait()?)
     } else {
         child.try_wait()?
     };
-    Ok(status.map(|s| (s.code(), None)))
+    Ok(status.map(|s| (s.code().ok_or(0), None)))
+}
+
+/// Gives back to the system the memory this process no longer uses. The allocator of glibc
+/// keeps it, thread by thread: an agent that once read very large reports would hold more
+/// than a gigabyte until it stops, of a machine whose jobs need it.
+pub fn give_back_memory() {
+    // SAFETY: it takes no pointer, and may be called from any thread at any time.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Read by pieces of any size, as a pipe gives them.
+    struct Pieces(Vec<u8>, usize);
+
+    impl Read for Pieces {
+        fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+            let many = self.1.min(self.0.len()).min(into.len());
+            into[..many].copy_from_slice(&self.0[..many]);
+            self.0.drain(..many);
+            Ok(many)
+        }
+    }
+
+    #[test]
+    fn a_line_written_over_itself_is_as_it_was_last() {
+        let lines = |text: &[u8], piece: usize| -> Vec<(String, u64)> {
+            let (to, from) = std::sync::mpsc::sync_channel(100);
+            forward(Pieces(text.to_vec(), piece), Stream::Stdout, &to);
+            drop(to);
+            from.iter().map(|p| (p.text, p.over)).collect()
+        };
+        let text = b"one\r\ntwo\r\r\n\n\r 10%\r 50%\r100%\n1%\r2%\r\nafter\r";
+        for piece in [1, 2, 3, 7, 1000] {
+            let said: Vec<_> = (lines(text, piece).into_iter())
+                .map(|(text, _)| text)
+                .collect();
+            assert_eq!(said, ["one", "two", "", "100%", "2%", "after"], "{piece}");
+        }
+        // The length of the bar is that of its last state, not of all it was.
+        let bar = "[#####]\r".repeat(LONGEST) + "done\n";
+        assert_eq!(lines(bar.as_bytes(), 4096), [("done".to_owned(), 0)]);
+        let long = "a".repeat(LONGEST + 5) + "\r\n";
+        assert_eq!(lines(long.as_bytes(), 4096), [("a".repeat(LONGEST), 5)]);
+    }
 
     #[test]
     fn windows_powershell_is_not_handed_the_modules_of_another() {

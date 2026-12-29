@@ -915,6 +915,14 @@ pub(crate) fn keep(restored: &Restored, workspace: Workspace) -> String {
             if restored.exact.as_ref() == Some(&pieces) {
                 return Ok(None);
             }
+            // An archive of nothing would be found by the next runs, and called a cache;
+            // that of a tool is looked at again when it downloads more.
+            if missing.len() == kit.directories.len()
+                && missing.iter().all(|m| kit.named.contains(m))
+            {
+                let missing = missing.join(", ");
+                return Err(format!("nothing is there of what it names ({missing})"));
+            }
             let archive = Archive {
                 meta: Meta {
                     at: kit.stays().then(|| workspace.path()),

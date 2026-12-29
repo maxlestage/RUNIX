@@ -41,6 +41,9 @@ pub(crate) struct Listed {
     since: Option<u64>,
     /// The name of an artifact (`GET /api/v1/artifacts`).
     artifact: Option<String>,
+    /// Without what the reports of the jobs hold, nor the files of their artifacts.
+    #[serde(default)]
+    pub(crate) brief: bool,
     /// From 1.
     page: Option<usize>,
     per_page: Option<usize>,
@@ -143,6 +146,9 @@ impl Listed {
             if let Some(since) = self.since {
                 query.push(format!("since={since}"));
             }
+            if self.brief {
+                query.push("brief=true".to_owned());
+            }
             query.push(format!("page={n}"));
             query.push(format!("per_page={per_page}"));
             format!("<{path}?{}>; rel=\"{rel}\"", query.join("&"))
@@ -200,6 +206,14 @@ mod tests {
                  </api/v1/pipelines?{q}&page=3&per_page=2>; rel=\"last\""
             )
         );
+        // Asked without the reports, the other pages are too.
+        let brief = Listed {
+            brief: true,
+            page: Some(1),
+            ..Listed::default()
+        };
+        let link = brief.page("/p", vec![1]).1["link"].clone();
+        assert!(link.to_str().unwrap().starts_with("</p?brief=true&page=1&"));
         // Beyond the last page: empty, its previous is the last.
         let beyond = Listed {
             page: Some(9),

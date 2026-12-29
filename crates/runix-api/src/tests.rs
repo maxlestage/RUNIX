@@ -5,6 +5,7 @@
 //! dropped since the pipeline before.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Query, State};
@@ -34,8 +35,33 @@ impl Filter {
     }
 }
 
+/// A pipeline that had tests: its number, its commit, and the tests of its jobs, by name.
+/// They are shared, not copied: there may be very many, and it is asked for under the lock
+/// of the server.
+pub(crate) struct Kept(u32, String, Vec<(String, Arc<[runix_tests::TestCase]>)>);
+
+impl Kept {
+    /// As a run, each test after the job it is of.
+    fn run(self) -> runix_tests::Run {
+        let Kept(run, commit, jobs) = self;
+        let named = |(job, tests): &(String, Arc<[runix_tests::TestCase]>)| {
+            let case = |t: &runix_tests::TestCase| runix_tests::TestCase {
+                suite: format!("{job} › {}", t.suite),
+                ..t.clone()
+            };
+            tests.iter().map(case).collect::<Vec<_>>()
+        };
+        runix_tests::Run {
+            run,
+            // A pipeline runs a commit, as it is: the same code from run to run.
+            commit: Some(commit),
+            cases: jobs.iter().flat_map(named).collect(),
+        }
+    }
+}
+
 /// The runs (pipelines, the latest first) with the tests the filter keeps.
-pub(crate) fn memory(inner: &Inner, filter: &Filter) -> Vec<runix_tests::Run> {
+pub(crate) fn memory(inner: &Inner, filter: &Filter) -> Vec<Kept> {
     let limit = filter.runs.unwrap_or(50).clamp(1, 500);
     let mut runs = Vec::new();
     for pipeline in inner.pipelines.iter().rev() {
@@ -44,7 +70,7 @@ pub(crate) fn memory(inner: &Inner, filter: &Filter) -> Vec<runix_tests::Run> {
         {
             continue;
         }
-        let mut cases = Vec::new();
+        let mut jobs = Vec::new();
         for (job, planned) in pipeline.jobs.iter().zip(&pipeline.plan.jobs) {
             if job.tests.is_empty() {
                 continue;
@@ -64,20 +90,13 @@ pub(crate) fn memory(inner: &Inner, filter: &Filter) -> Vec<runix_tests::Run> {
                     continue;
                 }
             }
-            cases.extend(job.tests.iter().map(|t| runix_tests::TestCase {
-                suite: format!("{} › {}", planned.id, t.suite),
-                ..t.clone()
-            }));
+            jobs.push((planned.id.clone(), job.tests.clone()));
         }
-        if cases.is_empty() {
+        if jobs.is_empty() {
             continue;
         }
-        runs.push(runix_tests::Run {
-            run: u32::try_from(pipeline.id).unwrap_or(u32::MAX),
-            // A pipeline runs a commit, as it is: the same code from run to run.
-            commit: Some(pipeline.source.revision.clone()),
-            cases,
-        });
+        let run = u32::try_from(pipeline.id).unwrap_or(u32::MAX);
+        runs.push(Kept(run, pipeline.source.revision.clone(), jobs));
         if runs.len() >= limit {
             break;
         }
@@ -170,6 +189,7 @@ pub(crate) async fn report(server: &Shared, filter: &Filter, slow: usize) -> run
         (memory(&inner, filter), coverages(&inner, filter))
     };
     crate::aside(move || {
+        let runs: Vec<runix_tests::Run> = runs.into_iter().map(Kept::run).collect();
         let mut report = runix_tests::analyze(&runs, slow);
         report.coverage = runix_tests::coverage_trend(&coverages);
         report

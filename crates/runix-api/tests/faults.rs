@@ -232,14 +232,20 @@ fn injected_faults_have_real_effects_and_clear_away() {
     );
     clear(&server);
 
-    // The artifact store is full: the job passes, its artifacts are not kept (a new
+    // The artifact store is full: the artifacts of the job are not kept, and it fails (a new
     // content: one already stored needs no room, deduplicated).
     fault(&server, FaultKind::DiskFull, None, None, None);
     let fresh = format!(
         "jobs:\n  build:\n    runner: {os}\n    steps:\n      - run: mkdir -p out && od -An -N16 -tx1 /dev/urandom > out/app\n      - artifact: {{ upload: out, name: dist }}\n"
     );
     let full = finished(&server, submit(&server, &fresh, &source));
-    assert_eq!(full.jobs[0].state, JobState::Done(Status::Passed));
+    assert_eq!(
+        full.jobs[0].state,
+        JobState::Done(Status::Failed {
+            step: 0,
+            code: None
+        })
+    );
     assert!(full.jobs[0].artifacts.is_empty());
     assert!(
         log(&server, full.id).contains("disk full"),

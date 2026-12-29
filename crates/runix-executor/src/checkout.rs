@@ -46,6 +46,29 @@ fn entries(dir: &Path, links: bool) -> Vec<PathBuf> {
     found
 }
 
+/// A name as Git gives it: any bytes, where the system takes them.
+fn named(name: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::OsStr::from_bytes(name).into()
+    }
+    #[cfg(not(unix))]
+    {
+        String::from_utf8_lossy(name).into_owned().into()
+    }
+}
+
+/// A path of this machine, its folders apart by `/`: on Windows a `\` is what separates
+/// them; anywhere else it is a letter of a name like the others.
+pub(crate) fn slashes(path: &str) -> String {
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_owned()
+    }
+}
+
 /// The files Git knows in `project`, if it is a Git repository.
 fn git_files(project: &Path) -> Option<Vec<PathBuf>> {
     let output = Command::new("git")
@@ -64,7 +87,7 @@ fn git_files(project: &Path) -> Option<Vec<PathBuf>> {
     }
     let mut files = Vec::new();
     for name in output.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-        let path = project.join(String::from_utf8_lossy(name).as_ref());
+        let path = project.join(named(name));
         // A file deleted but not committed yet is not copied, nor the runs.
         let Ok(meta) = path.symlink_metadata() else {
             continue;
@@ -147,4 +170,36 @@ fn link(file: &Path, target: &Path, project: &Path, _: bool) -> std::io::Result<
         return Ok(false);
     }
     inside::copy(&real, target).map(|()| true)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// A name on Linux is any bytes: none is left out of what a job gets.
+    #[test]
+    fn a_file_whose_name_is_no_text_is_copied_too() {
+        let dir = std::env::temp_dir().join(format!("runix-checkout-names-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (project, workdir) = (dir.join("project"), dir.join("work"));
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&workdir).unwrap();
+        let odd = named(b"od\xffd\nname");
+        fs::write(project.join(&odd), "there").unwrap();
+        fs::write(project.join("été"), "there").unwrap();
+        for repository in [false, true] {
+            if repository {
+                let done = Command::new("git")
+                    .args(["init", "--quiet"])
+                    .current_dir(&project)
+                    .status();
+                assert!(done.unwrap().success());
+            }
+            let mut copied = copy_project(&project, &workdir, true).unwrap();
+            copied.sort();
+            assert_eq!(copied, [odd.clone(), PathBuf::from("été")], "{repository}");
+            assert!(workdir.join(&odd).is_file());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

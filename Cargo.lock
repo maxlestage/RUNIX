@@ -1042,7 +1042,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1836,7 +1836,7 @@ dependencies = [
  "socket2",
  "tokio",
  "url",
- "webpki-roots 1.0.12",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -1920,6 +1920,15 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "lzma-rust2"
+version = "0.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20067898f0c218545f6e00c366a15d9e266ef4214de13dd68923f4d57a62ce9f"
+dependencies = [
+ "sha2",
+]
 
 [[package]]
 name = "matchers"
@@ -2996,6 +3005,7 @@ name = "runix-cli"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "clap",
  "clap_complete",
  "flate2",
@@ -3025,6 +3035,7 @@ dependencies = [
  "runix-toolchains",
  "runix-workflow",
  "rustix",
+ "rustls",
  "semver",
  "serde",
  "serde-saphyr",
@@ -3037,6 +3048,7 @@ dependencies = [
  "tracing-subscriber",
  "tungstenite 0.30.0",
  "ureq",
+ "webpki-roots",
  "windows-service",
 ]
 
@@ -3239,6 +3251,8 @@ name = "runix-secrets"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "aho-corasick",
+ "base64 0.23.1",
  "ed25519-dalek",
  "getrandom 0.4.4",
  "globset",
@@ -3311,6 +3325,7 @@ name = "runix-toolchains"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "lzma-rust2",
  "serde",
  "serde_json",
  "sha2",
@@ -3818,7 +3833,7 @@ dependencies = [
  "tokio-stream",
  "tracing",
  "url",
- "webpki-roots 1.0.12",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -4386,11 +4401,8 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.10.5",
- "rustls",
- "rustls-pki-types",
  "sha1 0.11.0",
  "thiserror",
- "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -4489,7 +4501,7 @@ dependencies = [
  "serde_json",
  "ureq-proto",
  "utf8-zero",
- "webpki-roots 1.0.12",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -4670,15 +4682,6 @@ checksum = "9c9d4be7b2cd23cc3846041f92aad9858065ac34a8c384770c82e5f6a5a2f937"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "webpki-roots"
-version = "0.26.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
-dependencies = [
- "webpki-roots 1.0.12",
 ]
 
 [[package]]

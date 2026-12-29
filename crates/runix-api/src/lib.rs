@@ -17,6 +17,7 @@
 mod access;
 mod advice;
 mod alerts;
+mod arriving;
 mod artifacts;
 mod assistant;
 pub mod backups;
@@ -71,6 +72,7 @@ mod policies;
 pub use policies::parse_version;
 mod projects;
 mod provenance;
+mod proxies;
 mod pypi;
 mod rebuild;
 mod received;
@@ -102,6 +104,7 @@ mod writepage;
 pub use cluster::{Node, node};
 pub use forge::Forge;
 pub use guard::{Addresses, Limits};
+pub use proxies::Proxies;
 pub use retention::Retention;
 pub use room::MAKE_ROOM_AFTER;
 pub use system::{SYSTEM_LOG, SystemLog};
@@ -184,6 +187,8 @@ pub struct Policy {
     pub block_findings: Option<runix_tests::sarif::Severity>,
     /// The OSV API.
     pub osv: String,
+    /// The proxies in front of the server, believed on the address of who asks.
+    pub proxies: Proxies,
     /// How often the releases in service are checked again, under that policy.
     pub recheck_every: Duration,
     /// Nor with a credential of a known service in its files.
@@ -343,6 +348,7 @@ impl Default for Policy {
             block_vulnerabilities: None,
             block_findings: None,
             osv: "https://api.osv.dev".into(),
+            proxies: Proxies::default(),
             recheck_every: Duration::from_secs(86_400),
             block_leaks: false,
             licenses: runix_security::licenses::Policy::default(),
@@ -688,7 +694,7 @@ struct Job {
     /// The system and the tools of the machine that ran it ([`once`]).
     tools: Arc<Vec<protocol::Tool>>,
     /// The tests of its reports.
-    tests: Vec<runix_tests::TestCase>,
+    tests: Arc<[runix_tests::TestCase]>,
     /// Its code coverage, from its reports.
     coverage: Option<runix_tests::coverage::Coverage>,
     /// What the analysis of its code found.
@@ -780,7 +786,7 @@ impl Job {
             waiting: None,
             artifacts: self.artifacts.clone(),
             tools: self.tools.to_vec(),
-            tests: self.tests.clone(),
+            tests: self.tests.to_vec(),
             coverage: self.coverage.clone(),
             findings: self.findings.clone(),
             mutants: self.mutants.clone(),
@@ -1595,7 +1601,7 @@ async fn open_with(
                         },
                         &names,
                     )
-                    .map(|(given, _)| given.into_iter().map(|(_, v)| v.0).collect())
+                    .map(|(given, _)| runix_secrets::written(given.into_iter().map(|(_, v)| v.0)))
                     .unwrap_or_default()
                 } else {
                     Vec::new()
@@ -1631,7 +1637,7 @@ async fn open_with(
                     waiting: row.waiting,
                     masks,
                     artifacts: row.artifacts,
-                    tests: row.tests,
+                    tests: row.tests.into(),
                     coverage: row.coverage,
                     findings: row.findings,
                     mutants: row.mutants,
@@ -1849,7 +1855,7 @@ fn routes(server: Server) -> Router {
         // The files of its artifacts, one by one: a site or a documentation has thousands.
         .route(
             "/api/v1/agents/jobs/{pipeline}/{job}/finish",
-            post(finish).layer(axum::extract::DefaultBodyLimit::max(128 << 20)),
+            post(finish).layer(axum::extract::DefaultBodyLimit::max(protocol::MOST_FINISH)),
         )
         .route(
             "/api/v1/agents/jobs/{pipeline}/{job}/folders",
@@ -2296,6 +2302,10 @@ fn routes(server: Server) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             server.clone(),
             guard::limit,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            server.config.policy.proxies.clone(),
+            proxies::seen_through,
         ))
         .layer(axum::middleware::from_fn(tls::untrusted))
         .with_state(server)
@@ -4124,15 +4134,16 @@ async fn hand_out(
                         })
                         .flatten()
                         .cloned();
-                    job.masks = given
-                        .iter()
-                        .map(|(_, v)| v.0.clone())
-                        .chain(peers.iter().map(|p| p.token.clone()))
-                        .chain(
-                            git.iter()
-                                .flat_map(runix_runner::credentials::GitCredential::secrets),
-                        )
-                        .collect();
+                    job.masks = runix_secrets::written(
+                        given
+                            .iter()
+                            .map(|(_, v)| v.0.clone())
+                            .chain(peers.iter().map(|p| p.token.clone()))
+                            .chain(
+                                git.iter()
+                                    .flat_map(runix_runner::credentials::GitCredential::secrets),
+                            ),
+                    );
                     job.tools = inner.once.tools(tools_of(&agent.profile));
                     agent.running.push(task);
                     let assignment = Assignment {
@@ -4251,7 +4262,8 @@ async fn issue(
     }
     match values {
         Ok(values) => {
-            job.masks.extend(values.iter().map(|(_, v)| v.clone()));
+            let given = values.iter().map(|(_, v)| v.clone());
+            job.masks.extend(runix_secrets::written(given));
             // What it asked for (`DB`) is what it is given (`DB_USERNAME`, `DB_PASSWORD`).
             let names = &mut assignment.job.secrets;
             names.retain(|n| !asked.contains(n));
@@ -4364,9 +4376,10 @@ const APART: usize = 100;
 /// the agent's: no secret value is ever kept in a log, nor a credential of a known
 /// service, which is said.
 fn clean(lines: &[Line], masks: &[String]) -> Vec<(String, Vec<&'static str>)> {
+    let masks = runix_secrets::Masks::new(masks.to_vec());
     lines
         .iter()
-        .map(|line| runix_security::leaks::redact(&runix_secrets::mask(&line.text, masks)))
+        .map(|line| runix_security::leaks::redact(&masks.hide(&line.text)))
         .collect()
 }
 
@@ -4526,16 +4539,20 @@ fn gave(
 async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish) -> Response {
     let Task { pipeline, job } = task;
     let Finish {
-        result,
+        mut result,
         attempt,
         artifacts,
         cache,
     } = finish;
     // Only for the job of the agent that says so: what follows reads the files it names.
+    let masks;
     {
         let mut inner = server.inner.lock().await;
         match running_on(&mut inner, &headers, task, attempt) {
-            Ok(Report::Running(_)) => {}
+            Ok(Report::Running(_)) => {
+                let job = inner.pipeline(pipeline).and_then(|p| p.jobs.get(job));
+                masks = job.map(|j| j.masks.clone()).unwrap_or_default();
+            }
             // Received already: its answer was lost on the way, or it was not written.
             Ok(Report::Again) => {
                 server.persist(&mut inner).await;
@@ -4545,12 +4562,15 @@ async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish)
         }
     }
     // Its files, as the server holds them: without the lock, many or large ones take time.
-    let looked = match artifacts::look(&server, &artifacts).await {
+    let looked = match artifacts::look(&server, &artifacts, &masks).await {
         Ok(looked) => looked,
         Err(e) => {
             return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
         }
     };
+    // As for its log: a second guard, after the agent's.
+    let hidden = runix_secrets::Masks::new(masks);
+    result.hide(|text| runix_security::leaks::redact(&hidden.hide_said(text)).0);
     let mut inner = server.inner.lock().await;
     let me = match running_on(&mut inner, &headers, task, attempt) {
         // A machine cut off by a fault of the lab: its result is lost.
@@ -4628,7 +4648,8 @@ async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish)
             }
             None => (status, artifacts),
         };
-        let (status, outputs) = gave(&p.plan.jobs[job], &mut p.jobs[job], status, result.outputs);
+        let (mut status, outputs) =
+            gave(&p.plan.jobs[job], &mut p.jobs[job], status, result.outputs);
         // A job that failed or ran out of time keeps what tells why: only the
         // artifacts its plan keeps after a failure (`when: failure` or `always`),
         // whatever the agent sends.
@@ -4678,7 +4699,15 @@ async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish)
             artifacts
         };
         if status == Status::Passed || failed {
+            let sent = artifacts.len();
             let mut kept = artifacts::accept(&server, artifacts, &looked, &mut p.jobs[job].log);
+            // It would be green without what it was to give.
+            if status == Status::Passed && kept.len() < sent {
+                status = Status::Failed {
+                    step: 0,
+                    code: None,
+                };
+            }
             let at = retention::now();
             for artifact in &mut kept {
                 artifact.kept_at = Some(at);
@@ -4709,7 +4738,7 @@ async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish)
         }
         // The tests of a job that really ran, failed or not.
         if !simulated {
-            p.jobs[job].tests = result.tests;
+            p.jobs[job].tests = result.tests.into();
             p.jobs[job].coverage = result.coverage;
             p.jobs[job].findings = result.findings;
             p.jobs[job].mutants = result.mutants;
@@ -5218,6 +5247,12 @@ async fn aside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> 
 }
 
 fn view(p: &Pipeline) -> PipelineView {
+    viewed(p, false)
+}
+
+/// The same; `brief`: without what the reports hold nor the files of the artifacts, that
+/// are not even copied.
+fn viewed(p: &Pipeline, brief: bool) -> PipelineView {
     PipelineView {
         id: p.id,
         name: p.plan.name.clone(),
@@ -5255,14 +5290,22 @@ fn view(p: &Pipeline) -> PipelineView {
                 agent: job.agent.clone(),
                 attempts: job.attempts,
                 waiting: job.waiting.clone(),
-                artifacts: job.artifacts.clone(),
+                artifacts: match brief {
+                    true => (job.artifacts.iter())
+                        .map(runix_artifacts::StoredArtifact::brief)
+                        .collect(),
+                    false => job.artifacts.clone(),
+                },
                 tools: job.tools.to_vec(),
-                tests: job.tests.clone(),
-                coverage: job.coverage.as_ref().map(|c| c.counts()),
-                findings: job.findings.clone(),
-                mutants: job.mutants.clone(),
+                tests: match brief {
+                    true => Vec::new(),
+                    false => job.tests.to_vec(),
+                },
+                coverage: (job.coverage.as_ref().filter(|_| !brief)).map(|c| c.counts()),
+                findings: job.findings.clone().filter(|_| !brief),
+                mutants: job.mutants.clone().filter(|_| !brief),
                 outputs: job.outputs.clone(),
-                measures: job.measures.clone(),
+                measures: job.measures.clone().filter(|_| !brief),
                 cache: job.cache.clone(),
                 usage: job.usage,
                 toolchains: job.toolchains.clone(),
@@ -5355,21 +5398,23 @@ async fn pipelines(
         return (
             headers,
             json,
-            by_lots(server, ids, |inner, p| [seen(inner, p)]),
+            by_lots(server, ids, move |inner, p| [seen(inner, p, listed.brief)]),
         )
             .into_response();
     }
     // Only those of the page; and nobody waits while they are written out.
-    let page: Vec<PipelineView> = page.into_iter().map(|p| seen(&inner, p)).collect();
+    let page: Vec<PipelineView> = (page.into_iter())
+        .map(|p| seen(&inner, p, listed.brief))
+        .collect();
     drop(inner);
     (headers, Json(page)).into_response()
 }
 
 /// A pipeline as the lists of the API show it.
-fn seen(inner: &Inner, p: &Pipeline) -> PipelineView {
+fn seen(inner: &Inner, p: &Pipeline, brief: bool) -> PipelineView {
     PipelineView {
         left_ms: advice::left(inner, p),
-        ..view(p)
+        ..viewed(p, brief)
     }
 }
 
@@ -5631,6 +5676,7 @@ async fn pipeline(
     State(server): State<Shared>,
     headers: HeaderMap,
     Path(id): Path<u64>,
+    Query(how): Query<Brief>,
 ) -> Response {
     if let Err(refusal) = server.user(&headers) {
         return refusal.into_response();
@@ -5640,9 +5686,17 @@ async fn pipeline(
     inner.explain();
     server.persist_quietly(&mut inner).await;
     match inner.pipelines.iter().find(|p| p.id == id) {
-        Some(p) => Json(rebuild::view(&inner, p)).into_response(),
+        Some(p) => Json(rebuild::view(&inner, p, how.brief)).into_response(),
         None => refuse(StatusCode::NOT_FOUND, "no such pipeline").into_response(),
     }
+}
+
+/// `?brief=true`: a pipeline without what the reports of its jobs hold, nor the files of
+/// their artifacts.
+#[derive(serde::Deserialize, Default)]
+struct Brief {
+    #[serde(default)]
+    brief: bool,
 }
 
 /// `?timestamps=true`: each line of a log after when it was written; `?level=warning`:

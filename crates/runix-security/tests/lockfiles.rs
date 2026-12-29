@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use runix_security::{everything, lockfiles};
+use runix_security::everything;
 
 struct Folder(PathBuf);
 
@@ -118,7 +118,7 @@ fn links_are_not_followed() {
         project.0.join("web/package-lock.json"),
     )
     .unwrap();
-    let found = lockfiles::find(&project.0).unwrap();
+    let found = runix_security::lockfiles::find(&project.0).unwrap();
     assert_eq!(found.read, ["package-lock.json"]);
     assert!(found.unread.is_empty(), "{found:?}");
 }

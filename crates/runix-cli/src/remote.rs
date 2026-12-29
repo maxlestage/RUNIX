@@ -61,6 +61,7 @@ pub struct ServerOptions {
     pub block_vulnerabilities: Option<String>,
     pub block_findings: Option<String>,
     pub osv: String,
+    pub trusted_proxies: String,
     /// `--recheck-every`.
     pub recheck_every: String,
     pub block_leaks: bool,
@@ -222,6 +223,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         cache_quota,
         audit_retention,
         audit_addresses,
+        trusted_proxies,
         otlp_endpoint,
         require_sbom,
         block_vulnerabilities,
@@ -371,7 +373,15 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let proxies = match runix_api::Proxies::parse(&trusted_proxies) {
+        Ok(proxies) => proxies,
+        Err(e) => {
+            eprintln!("{} --trusted-proxies: {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
     let policy = runix_api::Policy {
+        proxies,
         require_sbom,
         block_vulnerabilities: block,
         block_findings,
@@ -1371,7 +1381,7 @@ fn send(
         },
         Ok(mut r) => {
             let status = r.status();
-            let text = r.body_mut().read_to_string().unwrap_or_default();
+            let text = runix_runner::refusal(&mut r);
             eprintln!("{} refused by the server ({status}):", paint.err("✗"));
             for line in text.lines() {
                 eprintln!("  - {line}");
@@ -1413,12 +1423,12 @@ fn follow(server: &str, token: &str, id: u64, paint: &Paint) -> ExitCode {
     let mut seen: Vec<Option<(JobState, Option<String>)>> = Vec::new();
     let mut waiting = Waiting::on(server, format!("Bearer {token}"), paint);
     loop {
-        let view: PipelineView =
-            match waiting.ask(&protocol::pipeline(id), &format!("pipeline #{id}")) {
-                Ok(Some(view)) => view,
-                Ok(None) => continue,
-                Err(code) => return code,
-            };
+        let view: PipelineView = match waiting.ask(&protocol::brief(id), &format!("pipeline #{id}"))
+        {
+            Ok(Some(view)) => view,
+            Ok(None) => continue,
+            Err(code) => return code,
+        };
         seen.resize(view.jobs.len(), None);
         for (i, job) in view.jobs.iter().enumerate() {
             let now = Some((job.state.clone(), job.waiting.clone()));
@@ -1619,12 +1629,7 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
                     from,
                     value: runix_secrets::Value(value),
                 })
-                .map(|mut r| {
-                    (
-                        r.status().as_u16(),
-                        r.body_mut().read_to_string().unwrap_or_default(),
-                    )
-                })
+                .map(|mut r| (r.status().as_u16(), runix_runner::refusal(&mut r)))
                 .map(|(code, text)| match code {
                     200 => Ok(format!(
                         "{} secret {name}{of} replaced{until}",
@@ -1643,7 +1648,7 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
                     return Err(format!(
                         "refused ({}): {}",
                         r.status(),
-                        r.body_mut().read_to_string().unwrap_or_default()
+                        runix_runner::refusal(&mut r)
                     ));
                 }
                 let text = whole(&mut r)?;
@@ -1743,7 +1748,7 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
                 204 => Ok(format!("{} secret {name} removed", paint.ok("✓"))),
                 code => Err(format!(
                     "refused ({code}): {}",
-                    r.body_mut().read_to_string().unwrap_or_default()
+                    runix_runner::refusal(&mut r)
                 )),
             }),
     };
@@ -1799,7 +1804,7 @@ pub fn replay(
                 "{} refused ({}): {}",
                 paint.err("✗"),
                 r.status(),
-                r.body_mut().read_to_string().unwrap_or_default()
+                runix_runner::refusal(&mut r)
             );
             return ExitCode::FAILURE;
         }
@@ -2004,7 +2009,7 @@ pub fn tests(
                 Err(format!(
                     "refused ({}): {}",
                     r.status(),
-                    r.body_mut().read_to_string().unwrap_or_default()
+                    runix_runner::refusal(&mut r)
                 ))
             }
         });
@@ -2030,8 +2035,7 @@ pub fn control(
         let path = match &job {
             None => format!("{}/{action}", protocol::pipeline(pipeline)),
             Some(name) => {
-                let view: protocol::PipelineView =
-                    parse(calls.get(&protocol::pipeline(pipeline))?)?;
+                let view: protocol::PipelineView = parse(calls.get(&protocol::brief(pipeline))?)?;
                 let index = view
                     .jobs
                     .iter()
@@ -2081,7 +2085,7 @@ pub fn explain(
         return ExitCode::FAILURE;
     };
     let result = (|| -> Result<protocol::Explanation, String> {
-        let view: protocol::PipelineView = parse(calls.get(&protocol::pipeline(pipeline))?)?;
+        let view: protocol::PipelineView = parse(calls.get(&protocol::brief(pipeline))?)?;
         let index = view
             .jobs
             .iter()
@@ -2200,7 +2204,7 @@ pub fn diagnose(
         return ExitCode::FAILURE;
     };
     let result = (|| -> Result<protocol::Diagnosis, String> {
-        let view: protocol::PipelineView = parse(calls.get(&protocol::pipeline(pipeline))?)?;
+        let view: protocol::PipelineView = parse(calls.get(&protocol::brief(pipeline))?)?;
         let index = view
             .jobs
             .iter()
@@ -2272,7 +2276,7 @@ pub fn follow_log(
         return ExitCode::FAILURE;
     };
     let index = match calls
-        .get(&protocol::pipeline(pipeline))
+        .get(&protocol::brief(pipeline))
         .and_then(parse::<protocol::PipelineView>)
         .and_then(|view| {
             view.jobs
@@ -2321,7 +2325,7 @@ pub fn follow_log(
     };
     let code = response.status().as_u16();
     if !(200..300).contains(&code) {
-        let text = response.body_mut().read_to_string().unwrap_or_default();
+        let text = runix_runner::refusal(&mut response);
         eprintln!("{} refused ({code}): {text}", paint.err("✗"));
         return ExitCode::FAILURE;
     }
@@ -2348,7 +2352,7 @@ pub fn follow_log(
     }
     drop(out);
     let state = match calls
-        .get(&protocol::pipeline(pipeline))
+        .get(&protocol::brief(pipeline))
         .and_then(parse::<protocol::PipelineView>)
     {
         Ok(view) => view.jobs.get(index).map(|j| j.state.clone()),
@@ -2383,7 +2387,7 @@ pub fn history(
         return ExitCode::FAILURE;
     };
     let result = (|| -> Result<Vec<protocol::JobRun>, String> {
-        let view: protocol::PipelineView = parse(calls.get(&protocol::pipeline(pipeline))?)?;
+        let view: protocol::PipelineView = parse(calls.get(&protocol::brief(pipeline))?)?;
         let index = view
             .jobs
             .iter()
@@ -2440,20 +2444,8 @@ pub fn events(
     json: bool,
     paint: &Paint,
 ) -> ExitCode {
-    use tungstenite::client::IntoClientRequest;
     let server = server.trim_end_matches('/');
     let Some(token) = self::token(token, Some(server), paint) else {
-        return ExitCode::FAILURE;
-    };
-    let base = if let Some(rest) = server.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if let Some(rest) = server.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else {
-        eprintln!(
-            "{} {server}: an address in http:// or https://",
-            paint.err("✗")
-        );
         return ExitCode::FAILURE;
     };
     let mut query = vec![];
@@ -2463,34 +2455,25 @@ pub fn events(
     if logs {
         query.push("logs=true".into());
     }
-    let url = if query.is_empty() {
-        format!("{base}{}", protocol::EVENTS)
+    let path = if query.is_empty() {
+        protocol::EVENTS.to_owned()
     } else {
-        format!("{base}{}?{}", protocol::EVENTS, query.join("&"))
+        format!("{}?{}", protocol::EVENTS, query.join("&"))
     };
-    let request = url.as_str().into_client_request().and_then(|mut r| {
-        let value = format!("Bearer {token}")
-            .parse()
-            .map_err(|_| tungstenite::Error::Url(tungstenite::error::UrlError::NoHostName))?;
-        r.headers_mut().insert("Authorization", value);
-        Ok(r)
-    });
-    let mut socket = match request.and_then(tungstenite::connect) {
-        Ok((socket, _)) => socket,
-        Err(tungstenite::Error::Http(response)) => {
-            let body = response
-                .body()
-                .as_deref()
-                .map(String::from_utf8_lossy)
-                .unwrap_or_default();
-            eprintln!(
-                "{} refused ({}): {body}",
-                paint.err("✗"),
-                response.status().as_u16()
-            );
+    let mut socket = match crate::socket::open(server, &path, &token) {
+        Ok(socket) => socket,
+        Err(crate::socket::Closed::Refused(code, body)) => {
+            let said = runix_runner::told(code, body);
+            // A proxy that hands over the request, but not that it is to become a WebSocket.
+            let proxy = if said.contains("header did not include") {
+                ": a proxy before the server does not let WebSockets through (it has to pass the headers `Upgrade` and `Connection`)"
+            } else {
+                ""
+            };
+            eprintln!("{} refused ({code}): {said}{proxy}", paint.err("✗"));
             return ExitCode::FAILURE;
         }
-        Err(e) => {
+        Err(crate::socket::Closed::Unreachable(e)) => {
             eprintln!("{} cannot reach {server}: {e}", paint.err("✗"));
             return ExitCode::FAILURE;
         }
@@ -2588,10 +2571,12 @@ pub fn events(
                     job,
                     text,
                     ..
-                } => println!(
-                    "{} {text}",
-                    paint.dim(&format!("#{pipeline} {job:<width$} │"))
-                ),
+                } => {
+                    let job = paint.dim(&format!("#{pipeline} {job:<width$} │"));
+                    for line in text.trim_end_matches('\n').split('\n') {
+                        println!("{job} {line}");
+                    }
+                }
                 protocol::Event::Runner {
                     name,
                     online,
@@ -2683,7 +2668,7 @@ pub fn pipelines(
     paint: &Paint,
 ) -> ExitCode {
     let Some(Listed { text, total, page }) =
-        listed(server, token, protocol::PIPELINES, &filters, paint)
+        listed(server, token, (protocol::PIPELINES, !json), &filters, paint)
     else {
         return ExitCode::FAILURE;
     };
@@ -2747,7 +2732,7 @@ pub fn artifacts(
     paint: &Paint,
 ) -> ExitCode {
     let Some(Listed { text, total, page }) =
-        listed(server, token, protocol::ARTIFACTS, &filters, paint)
+        listed(server, token, (protocol::ARTIFACTS, false), &filters, paint)
     else {
         return ExitCode::FAILURE;
     };
@@ -2826,7 +2811,8 @@ struct Listed {
 fn listed(
     server: &str,
     token: Option<String>,
-    path: &str,
+    // And whether it is asked without what the reports of the jobs hold.
+    (path, brief): (&str, bool),
     filters: &Filters,
     paint: &Paint,
 ) -> Option<Listed> {
@@ -2843,6 +2829,9 @@ fn listed(
         if let Some(v) = value {
             query.push(format!("{key}={}", query_value(v)));
         }
+    }
+    if brief {
+        query.push("brief=true".to_owned());
     }
     let paged = filters.page.is_some() || filters.per_page.is_some();
     let per_page = filters.per_page.unwrap_or(30) as usize;
@@ -3255,7 +3244,7 @@ fn queue_again(
         return ExitCode::FAILURE;
     };
     let result = (|| -> Result<Vec<String>, String> {
-        let before: protocol::PipelineView = parse(calls.get(&protocol::pipeline(pipeline))?)?;
+        let before: protocol::PipelineView = parse(calls.get(&protocol::brief(pipeline))?)?;
         let index = before
             .jobs
             .iter()
@@ -3312,7 +3301,7 @@ pub fn debug(
         return ExitCode::FAILURE;
     };
     let started = (|| -> Result<(Task, String), String> {
-        let view: PipelineView = parse(calls.get(&protocol::pipeline(pipeline))?)?;
+        let view: PipelineView = parse(calls.get(&protocol::brief(pipeline))?)?;
         let index = view
             .jobs
             .iter()
@@ -3382,9 +3371,8 @@ pub fn debug(
                 None => println!("{line}"),
             }
         }
-        let view: Result<PipelineView, String> = calls
-            .get(&protocol::pipeline(task.pipeline))
-            .and_then(parse);
+        let view: Result<PipelineView, String> =
+            calls.get(&protocol::brief(task.pipeline)).and_then(parse);
         match view.map(|v| v.jobs.into_iter().next().map(|j| j.state)) {
             Ok(Some(JobState::Done(status))) if printed >= log.lines().count() => {
                 // The last lines, then its end.
@@ -3994,7 +3982,7 @@ pub fn status(server: &str, token: Option<String>, json: bool, paint: &Paint) ->
         .map_err(|e| format!("cannot reach {}: {e}", calls.server))
         .and_then(|mut r| {
             let code = r.status().as_u16();
-            let text = r.body_mut().read_to_string().unwrap_or_default();
+            let text = runix_runner::refusal(&mut r);
             if code == 200 || code == 503 {
                 parse::<protocol::Health>(text)
             } else {
@@ -4135,7 +4123,7 @@ fn simulate(server: &str, token: &str, request: &Submit, json: bool, paint: &Pai
         },
         Ok(mut r) => {
             let status = r.status();
-            let text = r.body_mut().read_to_string().unwrap_or_default();
+            let text = runix_runner::refusal(&mut r);
             eprintln!("{} refused by the server ({status}):", paint.err("✗"));
             for line in text.lines() {
                 eprintln!("  - {line}");
@@ -4846,7 +4834,10 @@ impl Calls {
         if (200..300).contains(&code) {
             Ok(text)
         } else {
-            Err(format!("refused ({code}): {text}"))
+            Err(format!(
+                "refused ({code}): {}",
+                runix_runner::told(code, text)
+            ))
         }
     }
 
@@ -4863,7 +4854,7 @@ impl Calls {
     /// time after it looks at. A server that does not know `since=` gives them all.
     fn pipelines_since(&self, since: u64) -> Result<Vec<PipelineView>, String> {
         let since = since.saturating_mul(1000);
-        self.get(&format!("{}?since={since}", protocol::PIPELINES))
+        self.get(&format!("{}?since={since}&brief=true", protocol::PIPELINES))
             .and_then(parse)
     }
 
@@ -7139,6 +7130,7 @@ pub fn package(command: crate::PackageCommand, paint: &Paint) -> ExitCode {
             output,
             ..
         } => (|| {
+            named(&package, &version, &file)?;
             let target = output.unwrap_or_else(|| PathBuf::from(&file));
             let got = fetch(
                 &calls,
@@ -7191,6 +7183,23 @@ pub fn package(command: crate::PackageCommand, paint: &Paint) -> ExitCode {
     done(result, paint)
 }
 
+/// Whether the names are those a generic package may have, before they go in an address.
+fn named(package: &str, version: &str, file: &str) -> Result<(), String> {
+    use runix_registry::generic::{valid_file, valid_package, valid_version};
+    for (kind, name, valid, more) in [
+        ("package", package, valid_package(package), ""),
+        ("version", version, valid_version(version), " or `+`"),
+        ("file", file, valid_file(file), ", `+` or `~`"),
+    ] {
+        if !valid {
+            return Err(format!(
+                "`{name}` is not a name of a {kind}: ASCII letters, digits, `.`, `_`, `-`{more}, a letter or a digit first"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Puts the file `path` in a version of a generic package, under its own name.
 pub(crate) fn send_file(
     calls: &Calls,
@@ -7202,6 +7211,7 @@ pub(crate) fn send_file(
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| format!("{}: not a file name", path.display()))?;
+    named(package, version, name)?;
     let url = format!(
         "{}/registry/generic/{package}/{version}/{name}",
         calls.server
@@ -7242,7 +7252,7 @@ pub(crate) fn fetch(calls: &Calls, url: &str, target: &Path) -> Result<String, S
         return Err(format!(
             "refused ({}): {}",
             r.status().as_u16(),
-            r.body_mut().read_to_string().unwrap_or_default()
+            runix_runner::refusal(&mut r)
         ));
     }
     let expected = r
@@ -8711,7 +8721,7 @@ pub fn download_artifacts(
                 let mut response = asked(&agent, &calls, &url)?;
                 let code = response.status().as_u16();
                 if code != 200 {
-                    let text = response.body_mut().read_to_string().unwrap_or_default();
+                    let text = runix_runner::refusal(&mut response);
                     return Err(format!(
                         "{}/{}: refused ({code}): {}",
                         artifact.name,
@@ -8830,7 +8840,7 @@ pub fn archive_artifacts(
             .map_err(|e| format!("cannot reach {}: {e}", calls.server))?;
         let code = response.status().as_u16();
         if code != 200 {
-            let text = response.body_mut().read_to_string().unwrap_or_default();
+            let text = runix_runner::refusal(&mut response);
             return Err(format!("refused ({code}): {}", text.trim()));
         }
         // Beside it first: an archive cut short or changed never takes its place.

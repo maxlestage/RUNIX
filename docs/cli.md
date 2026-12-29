@@ -69,6 +69,10 @@ runix pipeline retry
 runix pipeline retry --run 3
 runix cache inspect
 runix cache inspect --branch main --event push --json
+runix toolchains
+runix toolchains --json
+runix toolchains prune --unused 30d --dry-run
+runix toolchains prune --unused 30d
 runix job logs test
 runix job logs "test (linux, stable)" --run 3
 runix job explain 12 test --server https://ci.example.org
@@ -445,6 +449,7 @@ runix token whoami --server http://127.0.0.1:7878
 runix server --artifact-retention 7d --artifact-quota 50GB
 runix server --cache-retention 14d --cache-quota 5GB
 runix server --audit-retention 365d --audit-addresses masked
+runix server --listen 127.0.0.1:7878 --trusted-proxies 127.0.0.1,10.0.0.0/8
 runix server --require-sbom --block-vulnerabilities critical --block-leaks
 runix server --allow-licenses MIT,Apache-2.0,BSD-3-Clause --deny-licenses GPL-3.0-only
 runix server --min-tests 25 --min-coverage 80
@@ -822,7 +827,12 @@ differs:
 ## Secrets
 
 A secret is encrypted on the server (AES-256-GCM), given only to the jobs that name it
-and whose repository (and branch, when given) it belongs to, and masked in their logs.
+and whose repository (and branch, when given) it belongs to, and masked in their logs: the
+value (each line of it when it has several, from 4 characters), and the same as programs
+write it: in Base64, even within a longer text (`Authorization: Basic …`), in an address
+(`%2F`), in a JSON string, quoted by a shell under `set -x`. So they are in what the reports
+of a job say (the messages of its tests, of an analysis). One that a step encrypts,
+cuts or writes backwards is no longer known to be one.
 Its value is read from the standard input, never from the command line:
 
 ```sh

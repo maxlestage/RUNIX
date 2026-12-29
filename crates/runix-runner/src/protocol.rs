@@ -333,6 +333,9 @@ pub struct Batch {
     pub from: Option<u64>,
 }
 
+/// The most a server reads of a [`Finish`], in bytes: half a million tests, or files.
+pub const MOST_FINISH: usize = 128 << 20;
+
 /// `POST`: the result of a job the agent ran. Body [`Finish`].
 pub fn finish(task: Task) -> String {
     format!("/api/v1/agents/jobs/{}/{}/finish", task.pipeline, task.job)
@@ -341,6 +344,14 @@ pub fn finish(task: Task) -> String {
 /// `GET`: a pipeline, as a [`PipelineView`].
 pub fn pipeline(id: u64) -> String {
     format!("{PIPELINES}/{id}")
+}
+
+/// `GET`: the same, without what the reports of its jobs hold (`tests`, `coverage`,
+/// `findings`, `mutants`, `measures`) nor the `files` of their artifacts, which can be tens
+/// of megabytes: for who asks again and again, or only where the jobs are. A server that
+/// does not know it gives the whole.
+pub fn brief(id: u64) -> String {
+    format!("{}?brief=true", pipeline(id))
 }
 
 /// `POST`: the job run again, alone, to be debugged: its checkouts, then a shell. Body

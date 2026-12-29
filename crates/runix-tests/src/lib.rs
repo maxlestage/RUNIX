@@ -61,7 +61,7 @@ pub fn within(path: &str, roots: &[&str]) -> Option<String> {
     })
 }
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use quick_xml::Reader;
@@ -360,11 +360,24 @@ pub struct Flaky {
 
 /// Flaky tests in `runs`.
 pub fn flaky(runs: &[Run]) -> Vec<Flaky> {
+    // Only those that failed once: most never did, and there may be very many.
+    let failed: HashSet<String> = (runs.iter().filter(|run| run.commit.is_some()))
+        .flat_map(|run| &run.cases)
+        .filter(|case| case.outcome == Outcome::Failed)
+        .map(TestCase::key)
+        .collect();
+    if failed.is_empty() {
+        return Vec::new();
+    }
     let mut seen: BTreeMap<(String, String), (Vec<u32>, Vec<u32>)> = BTreeMap::new();
     for run in runs {
         let Some(commit) = &run.commit else { continue };
         for case in &run.cases {
-            let entry = seen.entry((case.key(), commit.clone())).or_default();
+            let key = case.key();
+            if !failed.contains(&key) {
+                continue;
+            }
+            let entry = seen.entry((key, commit.clone())).or_default();
             match case.outcome {
                 Outcome::Passed => entry.0.push(run.run),
                 Outcome::Failed => entry.1.push(run.run),
@@ -467,7 +480,7 @@ pub fn slowest(cases: &[TestCase], count: usize) -> Vec<&TestCase> {
         .iter()
         .filter(|c| c.outcome != Outcome::Skipped)
         .collect();
-    sorted.sort_by(|a, b| b.duration.cmp(&a.duration).then(a.key().cmp(&b.key())));
+    sorted.sort_by_cached_key(|c| (std::cmp::Reverse(c.duration), c.key()));
     sorted.truncate(count);
     sorted
 }
@@ -497,13 +510,13 @@ pub fn regressions(runs: &[Run]) -> Vec<Regression> {
         return Vec::new();
     };
     // Gone through once, however many tests there are.
-    let mut took: BTreeMap<String, Vec<Duration>> = BTreeMap::new();
+    let mut took: HashMap<String, Vec<Duration>> = HashMap::new();
     for case in earlier.iter().flat_map(|r| &r.cases) {
         if case.outcome == Outcome::Passed {
             took.entry(case.key()).or_default().push(case.duration);
         }
     }
-    let before: BTreeMap<String, Duration> = took
+    let before: HashMap<String, Duration> = took
         .into_iter()
         .filter_map(|(key, durations)| Some((key, median(durations)?)))
         .collect();
@@ -590,14 +603,17 @@ pub fn coverage_trend(runs: &[(u32, coverage::Coverage)]) -> Option<CoverageTren
     Some(trend)
 }
 
+/// A test at its usual duration, its fastest and slowest, and in how many runs it ran.
+type Usual = (TestCase, Duration, Duration, usize);
+
 /// How long each test of the latest run (the first of `runs`) usually takes: its
 /// median, its fastest and slowest, over the runs it ran in (not skipped), and in how
 /// many runs; the slowest first.
-fn usual(runs: &[Run]) -> Vec<(TestCase, Duration, Duration, usize)> {
+fn usual(runs: &[Run]) -> Vec<Usual> {
     let Some(latest) = runs.first() else {
         return Vec::new();
     };
-    let mut seen: BTreeMap<String, Vec<Duration>> = BTreeMap::new();
+    let mut seen: HashMap<String, Vec<Duration>> = HashMap::new();
     for case in runs
         .iter()
         .flat_map(|r| &r.cases)
@@ -624,11 +640,7 @@ fn usual(runs: &[Run]) -> Vec<(TestCase, Duration, Duration, usize)> {
         usual.duration = median(durations).unwrap_or_default();
         out.push((usual, fastest, slowest, count));
     }
-    out.sort_by(|a, b| {
-        b.0.duration
-            .cmp(&a.0.duration)
-            .then(a.0.key().cmp(&b.0.key()))
-    });
+    out.sort_by_cached_key(|(case, ..)| (std::cmp::Reverse(case.duration), case.key()));
     out
 }
 
@@ -651,8 +663,11 @@ pub struct Estimate {
 /// The estimate of the duration of the tests of the latest of `runs` (the latest
 /// first), or nothing when none of them took any time.
 pub fn estimate(runs: &[Run]) -> Option<Estimate> {
+    estimated(runs, &usual(runs))
+}
+
+fn estimated(runs: &[Run], usual: &[Usual]) -> Option<Estimate> {
     let latest = runs.first()?;
-    let usual = usual(runs);
     let total: Duration = usual.iter().map(|u| u.0.duration).sum();
     if total.is_zero() {
         return None;
@@ -694,6 +709,10 @@ pub struct First {
 /// most [`MAX_FIRST`]: those that failed lately and the new ones, the most likely to
 /// fail first, then the fastest. A test that always passed is not among them.
 pub fn first(runs: &[Run]) -> Vec<First> {
+    first_of(runs, &usual(runs))
+}
+
+fn first_of(runs: &[Run], usual: &[Usual]) -> Vec<First> {
     // The runs each one failed in, the latest first, by their rank and their number.
     let mut failures: BTreeMap<String, Vec<(usize, u32)>> = BTreeMap::new();
     for (rank, run) in runs.iter().enumerate() {
@@ -704,12 +723,12 @@ pub fn first(runs: &[Run]) -> Vec<First> {
             }
         }
     }
-    let mut out: Vec<First> = usual(runs)
-        .into_iter()
+    let mut out: Vec<First> = usual
+        .iter()
         .filter_map(|(case, _, _, count)| {
             let key = case.key();
             let failed = failures.get(&key).cloned().unwrap_or_default();
-            let new = count == 1 && runs.len() > 1 && failed.is_empty();
+            let new = *count == 1 && runs.len() > 1 && failed.is_empty();
             let score = failed
                 .iter()
                 .map(|(i, _)| 1.0 / (*i as f64 + 1.0))
@@ -783,10 +802,10 @@ pub fn unneeded(runs: &[Run]) -> Vec<Unneeded> {
         *explained |= case.message.is_some();
     }
     // Those skipped: in how many runs, and since which; and those that ran once.
-    let mut skipped: BTreeMap<String, (usize, u32)> = BTreeMap::new();
-    let mut ran: BTreeSet<String> = BTreeSet::new();
+    let mut skipped: HashMap<String, (usize, u32)> = HashMap::new();
+    let mut ran: HashSet<String> = HashSet::new();
     for run in runs {
-        let mut here: BTreeSet<String> = BTreeSet::new();
+        let mut here: HashSet<String> = HashSet::new();
         for case in &run.cases {
             let key = case.key();
             if !counts.contains_key(&key) {
@@ -886,38 +905,35 @@ pub struct Parallelism {
 
 /// The tests split in `count` shards: each test, the longest first, goes to the
 /// shard that has the least to do so far (a split within 4/3 of the best one).
-fn split(cases: &[&TestCase], count: usize) -> Vec<Shard> {
-    let mut shards = vec![
-        Shard {
-            duration: Duration::ZERO,
-            tests: Vec::new(),
-        };
-        count
-    ];
+fn split<'a>(cases: &[&'a TestCase], count: usize) -> Vec<(Duration, Vec<&'a TestCase>)> {
+    let mut shards = vec![(Duration::ZERO, Vec::new()); count];
     for case in cases {
-        let Some(least) = shards.iter_mut().min_by_key(|s| s.duration) else {
+        let Some(least) = shards.iter_mut().min_by_key(|(duration, _)| *duration) else {
             break;
         };
-        least.duration += case.duration;
-        least.tests.push(case.key());
+        least.0 += case.duration;
+        least.1.push(*case);
     }
-    shards.retain(|s| !s.tests.is_empty());
-    shards.sort_by_key(|s| std::cmp::Reverse(s.duration));
+    shards.retain(|(_, tests)| !tests.is_empty());
+    shards.sort_by_key(|(duration, _)| std::cmp::Reverse(*duration));
     shards
 }
 
 /// The parallelism the tests of the latest of `runs` (the latest first) suggest, each
 /// at its usual duration, or nothing when none of them took any time.
 pub fn parallelism(runs: &[Run]) -> Option<Parallelism> {
+    parallel(runs, &usual(runs))
+}
+
+fn parallel(runs: &[Run], usual: &[Usual]) -> Option<Parallelism> {
     let latest = runs.first()?;
-    let usual: Vec<TestCase> = usual(runs).into_iter().map(|u| u.0).collect();
-    let cases: Vec<&TestCase> = usual.iter().collect();
+    let cases: Vec<&TestCase> = usual.iter().map(|u| &u.0).collect();
     let total: Duration = cases.iter().map(|c| c.duration).sum();
     if total.is_zero() {
         return None;
     }
     let options: Vec<(usize, Duration)> = (1..=MAX_SHARDS.min(cases.len()))
-        .map(|n| (n, split(&cases, n)[0].duration))
+        .map(|n| (n, split(&cases, n)[0].0))
         .collect();
     let mut shards = 1;
     for pair in options.windows(2) {
@@ -934,7 +950,12 @@ pub fn parallelism(runs: &[Run]) -> Option<Parallelism> {
         longest: cases[0].duration,
         options,
         shards,
-        split: split(&cases, shards),
+        split: (split(&cases, shards).into_iter())
+            .map(|(duration, tests)| Shard {
+                duration,
+                tests: tests.into_iter().map(TestCase::key).collect(),
+            })
+            .collect(),
     })
 }
 
@@ -1026,6 +1047,7 @@ pub fn analyze(runs: &[Run], slow: usize) -> Report {
     let Some(latest) = runs.first() else {
         return Report::default();
     };
+    let usual = usual(runs);
     Report {
         runs: runs.len(),
         run: Some(latest.run),
@@ -1040,10 +1062,10 @@ pub fn analyze(runs: &[Run], slow: usize) -> Report {
         flaky: flaky(runs),
         flakiness: flakiness(runs),
         coverage: None,
-        estimate: estimate(runs),
-        first: first(runs),
+        estimate: estimated(runs, &usual),
+        first: first_of(runs, &usual),
         unneeded: unneeded(runs),
-        parallelism: parallelism(runs),
+        parallelism: parallel(runs, &usual),
         regressions: regressions(runs),
     }
 }

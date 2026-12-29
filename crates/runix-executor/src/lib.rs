@@ -27,7 +27,7 @@ pub mod rule;
 pub mod split;
 
 /// How a command of the agent itself is run.
-pub use process::{End, on_path, run_quietly, run_read};
+pub use process::{End, give_back_memory, on_path, run_quietly, run_read};
 /// What the shell of a job run to be debugged reads (see [`Single::input`]).
 pub use process::{Input, Shell};
 pub use received::{Received, ReceivedFile, wanted};
@@ -154,6 +154,30 @@ pub struct JobResult {
     /// that does not know the word, does not.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clean: bool,
+}
+
+impl JobResult {
+    /// What its reports say, without a secret: the names and the messages of its tests, of
+    /// its findings, of its mutants and of its measures.
+    pub fn hide(&mut self, hidden: impl Fn(&str) -> String) {
+        for test in &mut self.tests {
+            for text in [&mut test.suite, &mut test.name]
+                .into_iter()
+                .chain(&mut test.message)
+            {
+                *text = hidden(text);
+            }
+        }
+        for finding in self.findings.iter_mut().flat_map(|f| &mut f.list) {
+            finding.message = hidden(&finding.message);
+        }
+        for survivor in self.mutants.iter_mut().flat_map(|m| &mut m.list) {
+            survivor.change = hidden(&survivor.change);
+        }
+        for measure in self.measures.iter_mut().flat_map(|m| &mut m.list) {
+            measure.name = hidden(&measure.name);
+        }
+    }
 }
 
 /// A toolchain a job was given: its language, the version its workflow asked for
@@ -389,10 +413,16 @@ fn new_run(project: &Path) -> std::io::Result<(u32, PathBuf)> {
         .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
         .max()
         .unwrap_or(0);
-    let run = last + 1;
-    let dir = runs.join(run.to_string());
-    fs::create_dir_all(&dir)?;
-    Ok((run, dir))
+    let mut run = last + 1;
+    loop {
+        let dir = runs.join(run.to_string());
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok((run, dir)),
+            // Another run of the project has begun since.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => run += 1,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Runs a pipeline and returns its report.
@@ -1055,7 +1085,7 @@ struct Output {
     log: Mutex<File>,
     emit: Arc<dyn Fn(&Event) + Send + Sync>,
     /// The values of the secrets of the job, never written.
-    masks: Vec<String>,
+    masks: runix_secrets::Masks,
     /// The tests its reports gave, in its last attempt.
     tests: Mutex<Vec<runix_tests::TestCase>>,
     /// The coverage its reports gave, in its last attempt.
@@ -1092,23 +1122,8 @@ impl Output {
         self.cancel.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The beginning of a line, less the beginning of a secret at its end: cut there, it
-    /// would not be found, nor masked.
-    fn whole<'a>(&self, text: &'a str) -> &'a str {
-        let begun = |mask: &String| {
-            mask.char_indices()
-                .map(|(at, _)| &mask[..at])
-                .skip(1)
-                .filter(|begins| text.ends_with(begins))
-                .map(str::len)
-                .last()
-        };
-        let secret = self.masks.iter().filter_map(begun).max().unwrap_or(0);
-        &text[..text.len() - secret]
-    }
-
     fn line(&self, stream: Stream, text: &str) {
-        let text = runix_secrets::mask(text, &self.masks);
+        let text = self.masks.hide(text);
         let mark = match stream {
             Stream::Runix => "runix",
             Stream::Stdout => "out",
@@ -1146,12 +1161,11 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             job: job.id.clone(),
             log: Mutex::new(file),
             emit: context.emit.clone(),
-            masks: context
-                .secrets_of(job)
-                .into_iter()
-                .map(|(_, v)| v)
-                .chain(context.peers.iter().map(|p| p.token.clone()))
-                .collect(),
+            masks: runix_secrets::Masks::new(runix_secrets::written(
+                (context.secrets_of(job).into_iter())
+                    .map(|(_, v)| v)
+                    .chain(context.peers.iter().map(|p| p.token.clone())),
+            )),
             tests: Mutex::new(Vec::new()),
             coverage: Mutex::new(None),
             findings: Mutex::new(None),
@@ -1344,7 +1358,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             Err(e) => output.line(Stream::Runix, &format!("cache: not recorded: {e}")),
         }
     }
-    JobResult {
+    let mut result = JobResult {
         id: job.id.clone(),
         status: status.0,
         attempts: attempt,
@@ -1374,7 +1388,9 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             .map(|mut i| std::mem::take(&mut *i))
             .unwrap_or_default(),
         clean: job.reproducible && date_of(&context.project).is_some(),
-    }
+    };
+    result.hide(|text| output.masks.hide_said(text));
+    result
 }
 
 /// The tests of a report (see [`runix_tests::parse`]), or of every one of a folder: its
@@ -1615,6 +1631,32 @@ fn copied_out(
 /// What a job kept apart sees of its machine, and the homes of the user it hides.
 pub use runix_runner_agent::Most;
 pub use runix_sandbox::{AUTHORITIES, View, homes};
+
+/// Removes the toolchains of the machine no job has used for `RUNIX_TOOLCHAINS_UNUSED`
+/// (90 days; `never` keeps them all); what to say of it, if there is.
+fn unused_toolchains(home: &Path) -> Option<String> {
+    use runix_toolchains::stored::{UNUSED, prune};
+    let said = std::env::var("RUNIX_TOOLCHAINS_UNUSED").unwrap_or_default();
+    let unused = match said.trim() {
+        "" => UNUSED,
+        "never" => return None,
+        text => match runix_workflow::units::parse_duration(text) {
+            Ok(seconds) => Duration::from_secs(seconds),
+            Err(e) => return Some(format!("RUNIX_TOOLCHAINS_UNUSED: {e}, or never")),
+        },
+    };
+    let gone = prune(home, unused, false);
+    let bytes: u64 = gone.iter().map(|one| one.bytes).sum();
+    let names: Vec<String> = gone.iter().map(|one| one.name()).collect();
+    (!gone.is_empty()).then(|| {
+        format!(
+            "toolchains no job has used for {} days, removed: {} ({:.1} MB)",
+            unused.as_secs() / 86_400,
+            names.join(", "),
+            bytes as f64 / 1e6
+        )
+    })
+}
 
 /// Where the toolchains RUNIX installs on this machine are.
 pub fn toolchains() -> PathBuf {
@@ -2073,11 +2115,14 @@ fn run_attempt(
     for (axis, value) in &job.matrix {
         env.push((format!("RUNIX_MATRIX_{}", variable(axis)), value.clone()));
     }
-    // Its toolchains, from the cache of the machine or installed there, first in its PATH.
+    // Its toolchains, from the cache of the machine or installed there, first in its PATH;
+    // nobody removes them until it ends.
+    let mut in_use = Vec::new();
     if !job.toolchains.is_empty() {
         let home = runix_toolchains::home();
         let mut bins = Vec::new();
         let mut used = Vec::new();
+        let mut installed = false;
         for one in given {
             let ready = match &one.locked {
                 Some(locked) => runix_toolchains::ensure_locked(&home, locked),
@@ -2100,9 +2145,21 @@ fn run_attempt(
                         url: toolchain.url.clone(),
                         locked: one.locked.is_some(),
                     });
+                    installed |= matches!(toolchain.how, runix_toolchains::How::Installed { .. });
+                    // Flutter writes in its own folder, `npm install -g` in that of Node.js:
+                    // a job kept apart does it for itself alone.
+                    if let Some(sandbox) = &mut sandbox
+                        && let Err(e) = sandbox.over(&toolchain.at)
+                    {
+                        output.line(
+                            Stream::Runix,
+                            &format!("its toolchains stay read-only: {e}"),
+                        );
+                    }
                     env.extend(toolchain.env);
                     bins.push(toolchain.bin);
                     bins.extend(toolchain.scripts);
+                    in_use.push(toolchain.hold);
                 }
                 Err(e) => {
                     output.line(Stream::Runix, &e);
@@ -2116,6 +2173,10 @@ fn run_attempt(
         }
         if let Ok(mut t) = output.toolchains.lock() {
             *t = used;
+        }
+        // One more on the disk: those no job has used for long make room.
+        if installed && let Some(line) = unused_toolchains(&home) {
+            output.line(Stream::Runix, &line);
         }
         let path = std::env::var_os("PATH").unwrap_or_default();
         let joined = std::env::join_paths(bins.into_iter().chain(std::env::split_paths(&path)))
@@ -2603,7 +2664,7 @@ fn run_attempt(
                 match read {
                     Ok(mut findings) => {
                         for finding in &mut findings.list {
-                            finding.message = runix_secrets::mask(&finding.message, &output.masks);
+                            finding.message = output.masks.hide(&finding.message);
                         }
                         let refused = (fail_on.as_deref())
                             .and_then(runix_tests::sarif::Severity::parse)
@@ -2672,7 +2733,7 @@ fn run_attempt(
                 let failed = match read {
                     Ok(mut mutants) => {
                         for survivor in &mut mutants.list {
-                            survivor.change = runix_secrets::mask(&survivor.change, &output.masks);
+                            survivor.change = output.masks.hide(&survivor.change);
                         }
                         output.line(Stream::Runix, &format!("mutants: {}", mutants.summary()));
                         for survivor in mutants.list.iter().take(FINDINGS_SAID) {
@@ -2758,7 +2819,7 @@ fn run_attempt(
                 let failed = match read {
                     Ok(mut measures) => {
                         for measure in &mut measures.list {
-                            measure.name = runix_secrets::mask(&measure.name, &output.masks);
+                            measure.name = output.masks.hide(&measure.name);
                         }
                         measures.against(&context.usual);
                         let failed = measured(&measures, *worse_by, output);
@@ -3106,8 +3167,9 @@ fn ended(end: process::End, step: usize, output: &Output) -> Option<Attempt> {
                 code: Some(code),
             })
         }
-        process::End::Killed => {
-            output.line(Stream::Runix, "stopped by a signal");
+        process::End::Killed(by) => {
+            let by = process::signal(by);
+            output.line(Stream::Runix, &format!("stopped by {by}"));
             Some(Attempt::Failed { step, code: None })
         }
         process::End::TimedOut => {
@@ -3199,7 +3261,7 @@ fn give(job: &PlannedJob, variables: &[(String, String)], output: &Output) -> Re
         return Ok(());
     };
     for (name, value) in given {
-        if runix_secrets::mask(value, &output.masks) != *value {
+        if output.masks.hide(value) != *value {
             return Err(format!(
                 "`{name}` holds a secret, and the job gives it to others (`outputs:`)"
             ));
@@ -3327,7 +3389,7 @@ fn keep_artifact(
                 }
                 Some((
                     relative.join(inside),
-                    inside.to_string_lossy().replace('\\', "/"),
+                    checkout::slashes(&inside.to_string_lossy()),
                 ))
             })
             .collect()
@@ -3346,6 +3408,18 @@ fn keep_artifact(
     let mut left_out = Vec::new();
     let mut files = Vec::new();
     for (path, inside) in list {
+        // Never kept under another name, that two of them could share.
+        let named = path.file_name().map(std::ffi::OsStr::to_str);
+        let why = match named {
+            Some(None) => Some("is no text (UTF-8)"),
+            _ if inside.chars().any(char::is_control) => Some("holds a control character"),
+            _ => None,
+        };
+        if let Some(why) = why {
+            return Err(format!(
+                "the name {inside:?} {why}, which its checksums cannot carry: rename the file"
+            ));
+        }
         // In a folder, a link is kept as the file it leads to in the workspace; one to
         // a folder, to nothing or out of it is left out, and said.
         let link = source.is_dir()
@@ -3424,6 +3498,26 @@ fn keep_artifact(
 
 #[cfg(test)]
 mod tests {
+    /// Two runs begun together in a project, by two terminals: each has its own folder.
+    #[test]
+    fn runs_begun_together_have_numbers_of_their_own() {
+        let project = std::env::temp_dir().join(format!("runix-exec-runs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&project);
+        let begin = std::sync::Barrier::new(8);
+        let one = || {
+            begin.wait();
+            let runs = (0..20).map(|_| super::new_run(&project).unwrap().0);
+            runs.collect::<Vec<_>>()
+        };
+        let mut runs: Vec<u32> = std::thread::scope(|s| {
+            let all: Vec<_> = (0..8).map(|_| s.spawn(one)).collect();
+            all.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        });
+        runs.sort_unstable();
+        assert_eq!(runs, (1..=160).collect::<Vec<u32>>());
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
     #[test]
     fn a_job_gets_no_more_than_the_owner_of_its_machine_gives() {
         let workflow = runix_workflow::parse(
@@ -3462,7 +3556,7 @@ mod tests {
             job: "a".into(),
             log: Mutex::new(File::from(std::os::fd::OwnedFd::from(log))),
             emit: Arc::new(|_| {}),
-            masks: vec!["hunter22".into()],
+            masks: runix_secrets::Masks::new(vec!["hunter22".into()]),
             tests: Mutex::default(),
             coverage: Mutex::default(),
             findings: Mutex::default(),

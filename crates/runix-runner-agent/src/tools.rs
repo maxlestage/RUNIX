@@ -29,11 +29,44 @@ pub fn output(program: &str, args: &[&str]) -> Option<String> {
     ask(program, args, PATIENCE).ok()
 }
 
+/// The temporary folder of a tool while it answers, removed with what it leaves there:
+/// each `swift --version` leaves a folder, on Linux.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    /// None on a Mac, where what `xcrun` finds is kept in the usual one, and is slow to
+    /// find again.
+    fn new() -> Option<Scratch> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        let next = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("runix-asks-{}-{next}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&folder).ok()?;
+        Some(Scratch(folder))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// What `program args` prints, or why it says nothing.
 fn ask(program: &str, args: &[&str], patience: Duration) -> Result<String, Silent> {
+    let scratch = Scratch::new();
     let mut child = Command::new(program)
         .args(args)
         .envs(NO_DOWNLOAD)
+        .envs(scratch.as_ref().map(|s| ("TMPDIR", &s.0)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -419,6 +452,12 @@ mod tests {
             // Nor does it install anything.
             let asked = "echo $RUSTUP_AUTO_INSTALL $GOTOOLCHAIN $COREPACK_ENABLE_NETWORK";
             assert_eq!(output("sh", &["-c", asked]).as_deref(), Some("0 local 0\n"));
+            // Nor does it leave anything.
+            #[cfg(target_os = "linux")]
+            {
+                let leaves = output("sh", &["-c", "touch $TMPDIR/left && echo $TMPDIR"]);
+                assert!(!std::path::Path::new(leaves.unwrap().trim()).exists());
+            }
             assert_eq!(
                 version("sh", &["-c", "echo; echo v1.2"], PATIENCE).as_deref(),
                 Ok("v1.2")

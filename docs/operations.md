@@ -69,13 +69,18 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   them again): a node whose machine died does not keep a small result from the next one.
   When the delivery of a result fails while the server answers everything else, it is
   tried ten times, less and less often (over some minutes); the others do not wait for
-  it. Then a job whose files do not pass ends as it did, without its artifacts, and its
-  log says so (`artifacts not sent, tried 10 times: …`); a result the server never takes
+  it. Then a job whose files do not pass has no artifacts, and fails if it had passed; its
+  log says why (`artifacts not sent, tried 10 times: …`), at once when the disk of the
+  server is full, of which nothing half received stays there; a result the server never takes
   is set aside in the `queue`
   folder of an agent that keeps its identity, delivered at its next start, and the
   server gives the job back as an orphan. A result the server refuses as it is (4xx) is
-  dropped at once; the log of the agent says each of these. A result names up to some
-  hundred thousand files (128 MB of names).
+  dropped at once; the log of the agent says each of these. A result larger than the server
+  takes (128 MB: some half a million tests, or names of files), or than a proxy before it
+  does (413), goes without what its reports hold, then without its artifacts, and the job
+  fails for these if it had passed; its log says so (`reports not kept …`). A proxy that
+  takes small requests only (nginx: 1 MB unless `client_max_body_size` says more) is to be
+  told to take larger ones.
 - **An agent out of touch** (its network cut, its machine asleep) for longer than
   `--offline-after`: the server sees it by itself, whether or not anybody asks it for
   anything, and tells the channels that asked for it; it gives its jobs back, and those with `retry: { on:
@@ -619,6 +624,13 @@ which agent.
 - **Its disk.** A machine with less than 500 MB free on the disk of its working folder
   takes no new job, and the jobs waiting say so (`mac-mini: its disk is nearly full (80 MB
   free of 50 GB)`), until there is room.
+  What fills it slowly is what the jobs share: the toolchains (those no job asked for in
+  90 days are removed, `runix toolchains prune` removes sooner), the images of the jobs in
+  containers, which Docker keeps (`docker image prune --all --filter until=720h`, in a
+  timer of the machine, removes those made more than 30 days ago that no container uses:
+  the next job pulls what it needs), and what the programs of the jobs leave in the
+  temporary folder of the machine (Swift leaves empty folders there), unless its jobs are
+  kept apart (`--isolate`): theirs goes with them.
 - **Its clock.** One wrong by more than 30 seconds is said (`runix agent list`, the page of
   the agent, the alert `agent-clock-wrong`), never refused; the lines of the log of the
   agent are then dated by the clock of the server.
@@ -822,8 +834,10 @@ root), made by the program of the agent run again as its launcher:
   and every socket something listens on at a path of the machine when the job starts
   (Docker, LXD, systemd, the agents of keys, a database: each of them may be a way out. A
   job reaches a database through the network, or declares it in `services:`);
-- its tools are still there, read-only: the folders of the `PATH` of the agent, the
-  toolchains and the plugins of the machine, `~/.rustup`. A tool that keeps the rest of
+- its toolchains (`toolchains:`) are its own to change: what it writes in them (`npm
+  install -g`, Flutter that keeps its cache there) is seen by it alone, and goes with it;
+- its other tools are still there, read-only: the folders of the `PATH` of the agent, the
+  plugins of the machine, `~/.rustup`. A tool that keeps the rest of
   itself somewhere else in the home (`pipx`) is not: install it for the machine. As they
   are read-only, what installs in them fails (`cargo install`, `rustup component add`,
   a toolchain named by `rust-toolchain.toml` that is not there): install it beforehand,
@@ -1119,6 +1133,104 @@ RUNIX_TOKEN=rnxi_… runix agent install --server https://ci.example.org --start
   the certificate of the agent must reach `runix server` itself.
 - An `http://` address that is not of the machine itself is warned about: the credential of
   the agent, the secrets and the results of its jobs would go in the clear.
+
+### Behind a reverse proxy
+
+A proxy in front of the server (for its certificate, its name, a port of 443) hands
+everything over to it, and has to let through what a page of the web does not need: large
+files, requests that wait, a WebSocket. Each of these does, over HTTPS, tested with an
+agent, artifacts, packages, `runix events` and the web interface.
+
+nginx (its default is 1 MB a request, no WebSocket, and answers written whole on its disk
+first):
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+server {
+    listen 443 ssl;
+    server_name ci.example.org;
+    ssl_certificate     /etc/ssl/ci.pem;
+    ssl_certificate_key /etc/ssl/ci.key;
+    client_max_body_size 0;
+    location / {
+        proxy_pass http://127.0.0.1:7878;
+        proxy_http_version 1.1;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+    }
+}
+```
+
+HAProxy:
+
+```haproxy
+defaults
+    mode http
+    timeout connect 5s
+    timeout client 2m
+    timeout server 2m
+    timeout tunnel 1h
+frontend ci
+    bind :443 ssl crt /etc/ssl/ci-and-key.pem
+    option forwardfor
+    http-request set-header X-Forwarded-Proto https
+    default_backend runix
+backend runix
+    server runix 127.0.0.1:7878
+```
+
+Caddy needs nothing more:
+
+```caddyfile
+ci.example.org {
+    reverse_proxy 127.0.0.1:7878
+}
+```
+
+Apache (2.4.47 or later, with `mod_ssl`, `mod_headers` and `mod_proxy_http`):
+
+```apache
+<VirtualHost *:443>
+    ServerName ci.example.org
+    SSLEngine on
+    SSLCertificateFile /etc/ssl/ci.pem
+    SSLCertificateKeyFile /etc/ssl/ci.key
+    LimitRequestBody 0
+    ProxyPreserveHost On
+    ProxyTimeout 3600
+    RequestHeader set X-Forwarded-Proto https
+    AllowEncodedSlashes NoDecode
+    ProxyPass / http://127.0.0.1:7878/ upgrade=websocket nocanon
+</VirtualHost>
+```
+
+The server is told which proxies it has, by address or network:
+
+```sh
+runix server --listen 127.0.0.1:7878 --trusted-proxies 127.0.0.1
+```
+
+Who asks is then the last address of `X-Forwarded-For` that is none of these proxies, for
+the [limits of each address and the audit trail](#limits-and-audit). Without it, everybody
+behind the proxy has its address: one of them who gives twenty wrong tokens locks all the
+others out for a minute. The header is believed from these proxies only, and what a client
+writes in it itself never is.
+
+An error of the proxy itself is told as such (`413 Request Entity Too Large (said by a
+proxy before the server: …)`). With certificates you make yourself, that of the proxy (or
+of `--tls-cert`) must not be one of an authority, as `openssl req -x509` alone makes it:
+add `-addext basicConstraints=critical,CA:FALSE` and `-addext subjectAltName=DNS:ci.example.org`,
+or the agents refuse it (`CaUsedAsEndEntity`).
 
 ## A cluster of nodes
 
@@ -1674,7 +1786,9 @@ says so; `GET /api/v1/alerts` raises `secrets-in-logs` with the jobs concerned: 
 credential is to be revoked. (The secrets a job was given are masked anyway.) The text
 files of an artifact (up to 5 MB each) are checked when it is received: what is found is
 kept with the artifact (`PATH:LINE RULE` and the first characters, never the
-credential), said in the log, and raised by the `secrets-in-artifacts` alert.
+credential), said in the log, and raised by the `secrets-in-artifacts` alert. So is where
+such a file holds a secret its job was given (from 8 characters), in any of the forms
+masked in a log.
 
 ## Release policies
 
@@ -2191,6 +2305,8 @@ is told are insecure (`insecure-registries` in `daemon.json`).
 
 ## Limits and audit
 
+- Behind a proxy, the address of a client is its own only when the server knows the proxy
+  (`--trusted-proxies`: see [behind a reverse proxy](#behind-a-reverse-proxy)).
 - Every client address has a budget of requests (`--rate-limit`, 200 per second by
   default, twice as many at once): beyond, 429 with `Retry-After`, which agents wait out.
   An agent has a budget of its own, as large, once its secret was accepted: the machines

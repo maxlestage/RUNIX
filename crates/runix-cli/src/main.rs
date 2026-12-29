@@ -44,6 +44,7 @@ mod plugin;
 mod profile;
 mod remote;
 mod service;
+mod socket;
 mod starter;
 mod verify;
 
@@ -74,7 +75,7 @@ enum Command {
     /// pom.xml or build.gradle, a project of .NET, deno.json, Gemfile, composer.json,
     /// Package.swift, pubspec.yaml, mix.exs, CMakeLists.txt, rythme.toml), with the version
     /// of the language it pins (rust-toolchain.toml, .nvmrc, go.mod, .python-version,
-    /// pom.xml, global.json, .tool-versions) as its toolchains.
+    /// pom.xml, global.json, .fvmrc, .tool-versions) as its toolchains.
     Init {
         /// Replace the file if it exists.
         #[arg(long)]
@@ -614,6 +615,16 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// The toolchains this machine keeps for its jobs (`toolchains:`), with their size and
+    /// when a job last used them (in ~/.cache/runix/toolchains, or RUNIX_TOOLCHAINS).
+    #[command(args_conflicts_with_subcommands = true)]
+    Toolchains {
+        #[command(subcommand)]
+        command: Option<ToolchainsCommand>,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// How the caches of the jobs did over a period, from the pipelines of a server:
     /// how often each job that keeps a cache was reused (on its machine, or from
     /// another one through the server), the machine time that saved, what made it run
@@ -972,6 +983,17 @@ enum Command {
         /// (its network: /24, /48) or `none`.
         #[arg(long, default_value = "full")]
         audit_addresses: String,
+        /// The proxies in front of the server (nginx, HAProxy, a load balancer…), by address
+        /// or network (`127.0.0.1,10.0.0.0/8`): the address of who asks is then the one
+        /// their `X-Forwarded-For` gives, for the limits of each address and the audit
+        /// trail. Nobody else is believed.
+        #[arg(
+            long,
+            default_value = "",
+            hide_default_value = true,
+            value_name = "ADDRESSES"
+        )]
+        trusted_proxies: String,
         /// An OpenTelemetry collector the traces of the pipelines go to, over OTLP/HTTP
         /// (e.g. http://localhost:4318; or OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, or
         /// OTEL_EXPORTER_OTLP_ENDPOINT).
@@ -3159,6 +3181,25 @@ enum JobCommand {
         server: String,
         #[arg(long)]
         token: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ToolchainsCommand {
+    /// Removes the toolchains no job has used for a while, and what an installation
+    /// killed in its middle left. One a job is using stays. RUNIX does it by itself when
+    /// it installs one, after 90 days (RUNIX_TOOLCHAINS_UNUSED: another duration, or
+    /// `never`).
+    Prune {
+        /// How long without a job: 90d, 12h…
+        #[arg(long, default_value = "90d")]
+        unused: String,
+        /// Says which, and removes nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -5474,17 +5515,20 @@ fn run_pipeline(
             }
             Event::Started { .. } => {}
             Event::Line { job, stream, text } => {
-                let text = match stream {
-                    Stream::Runix => paint.dim(text),
-                    Stream::Stderr => paint.wrap("33", text),
-                    Stream::Stdout => text.clone(),
-                };
+                // A command of several lines is one entry.
+                let lines = text.trim_end_matches('\n').split('\n');
+                let lines = lines.map(|line| match stream {
+                    Stream::Runix => paint.dim(line),
+                    Stream::Stderr => paint.wrap("33", line),
+                    Stream::Stdout => line.to_owned(),
+                });
                 if ci.is_some() {
                     if let Ok(mut held) = held_by_print.lock() {
-                        held.entry(job.clone()).or_default().push(text);
+                        held.entry(job.clone()).or_default().extend(lines);
                     }
                 } else {
-                    println!("{} {text}", paint.dim(&format!("{job:<width$} │")));
+                    let job = paint.dim(&format!("{job:<width$} │"));
+                    lines.for_each(|line| println!("{job} {line}"));
                 }
             }
             Event::Finished(result) => {
@@ -6610,6 +6654,7 @@ fn main() -> ExitCode {
             json,
             &paint,
         ),
+        Command::Toolchains { command, json } => toolchains(command, json, &paint),
         Command::Cache {
             command:
                 Some(CacheCommand::Inspect {
@@ -6956,6 +7001,7 @@ fn main() -> ExitCode {
             cache_quota,
             audit_retention,
             audit_addresses,
+            trusted_proxies,
             backup_dir,
             backup_every,
             backup_keep,
@@ -7040,6 +7086,7 @@ fn main() -> ExitCode {
                 cache_quota,
                 audit_retention,
                 audit_addresses,
+                trusted_proxies,
                 backup_dir,
                 backup_every,
                 backup_keep,
@@ -7258,6 +7305,104 @@ pub(crate) fn size(bytes: u64) -> String {
     } else {
         format!("{:.1} MB", bytes as f64 / f64::from(1u32 << 20))
     }
+}
+
+/// `runix toolchains`, and `prune`.
+fn toolchains(command: Option<ToolchainsCommand>, json: bool, paint: &Paint) -> ExitCode {
+    use runix_toolchains::stored::{Stored, prune, stored};
+    let home = runix_toolchains::home();
+    let days = |s: &Stored| Some(s.used?.elapsed().unwrap_or_default().as_secs() / 86_400);
+    let print = |all: &[Stored]| {
+        let all: Vec<_> = all
+            .iter()
+            .map(|s| {
+                let used = s
+                    .used
+                    .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
+                serde_json::json!({
+                    "language": s.language,
+                    "version": (!s.locked).then_some(&s.version),
+                    "sha256": s.locked.then_some(&s.version),
+                    "url": s.url,
+                    "folder": s.folder,
+                    "bytes": s.bytes,
+                    "used_at": used.map(|at| at.as_secs()),
+                })
+            })
+            .collect();
+        println!("{:#}", serde_json::Value::from(all));
+        ExitCode::SUCCESS
+    };
+    let total = |all: &[Stored]| size(all.iter().map(|s| s.bytes).sum());
+    let lines = |all: &[Stored]| {
+        let width = all
+            .iter()
+            .map(|s| s.name().chars().count())
+            .max()
+            .unwrap_or(0);
+        for s in all {
+            let used = match days(s) {
+                None => "used before RUNIX wrote it down".to_owned(),
+                Some(0) => "used today".to_owned(),
+                Some(n) => format!("used {} ago", plural(n as usize, "day")),
+            };
+            println!(
+                "  {:<width$}  {:>9}  {}",
+                s.name(),
+                size(s.bytes),
+                paint.dim(&used)
+            );
+        }
+    };
+    let Some(ToolchainsCommand::Prune {
+        unused,
+        dry_run,
+        json,
+    }) = command
+    else {
+        let all = stored(&home);
+        if json {
+            return print(&all);
+        }
+        if all.is_empty() {
+            println!("no toolchain in {}", home.display());
+            return ExitCode::SUCCESS;
+        }
+        println!(
+            "{} in {}, {}",
+            plural(all.len(), "toolchain"),
+            home.display(),
+            total(&all)
+        );
+        lines(&all);
+        return ExitCode::SUCCESS;
+    };
+    let age = match runix_workflow::units::parse_duration(&unused) {
+        Ok(seconds) => Duration::from_secs(seconds),
+        Err(e) => {
+            eprintln!("{} --unused: {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let gone = prune(&home, age, dry_run);
+    if json {
+        return print(&gone);
+    }
+    if gone.is_empty() {
+        println!("no toolchain unused for {unused} in {}", home.display());
+        return ExitCode::SUCCESS;
+    }
+    let (mark, done) = match dry_run {
+        true => (paint.dim("·"), "would be removed"),
+        false => (paint.ok("✓"), "removed"),
+    };
+    println!(
+        "{mark} {} {done}, {}",
+        plural(gone.len(), "toolchain"),
+        total(&gone)
+    );
+    lines(&gone);
+    ExitCode::SUCCESS
 }
 
 fn agent_status(json: bool, paint: &Paint) -> ExitCode {
@@ -7636,21 +7781,16 @@ fn changed_since(reference: &str) -> Option<(PathBuf, Vec<String>)> {
     };
     let root = PathBuf::from(git(&["rev-parse", "--show-toplevel"])?.trim());
     let root_text = root.to_string_lossy().into_owned();
-    let mut files: Vec<String> = git(&["-C", &root_text, "diff", "--name-only", reference, "--"])?
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    files.extend(
-        git(&[
-            "-C",
-            &root_text,
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-        ])?
-        .lines()
-        .map(str::to_owned),
-    );
+    // `-z`: the names as they are, never quoted (`"caf\303\251/a.js"`).
+    let mut files = Vec::new();
+    for list in [
+        &["diff", "--name-only", "-z", reference, "--"][..],
+        &["ls-files", "-z", "--others", "--exclude-standard"],
+    ] {
+        let names = git(&[&["-C", &root_text], list].concat())?;
+        let names = names.split('\0').filter(|name| !name.is_empty());
+        files.extend(names.map(str::to_owned));
+    }
     files.sort();
     files.dedup();
     Some((root, files))

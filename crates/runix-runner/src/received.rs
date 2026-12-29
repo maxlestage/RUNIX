@@ -164,10 +164,7 @@ fn answered(
             "{} answers {code}",
             client.server()
         ))),
-        code => Err(Error::Refused(
-            code,
-            answer.body_mut().read_to_string().unwrap_or_default(),
-        )),
+        code => Err(Error::Refused(code, crate::refusal(&mut answer))),
     }
 }
 

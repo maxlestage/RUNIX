@@ -16,7 +16,6 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use http_body_util::BodyExt;
 use runix_registry::maven::{self, Hasher, Kind, Stored};
-use tokio::io::AsyncWriteExt;
 
 use crate::Shared;
 
@@ -180,37 +179,11 @@ async fn fetch(server: &Shared, path: &str, kind: &Kind, head: bool) -> Response
 /// Writes the body to `part` as it arrives; its checksums and size, or why not.
 async fn receive(
     part: &std::path::Path,
-    mut body: Body,
+    body: Body,
 ) -> Result<(maven::Checksums, u64), (StatusCode, String)> {
-    let failed = |e: std::io::Error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("the file cannot be kept: {e}"),
-        )
-    };
-    if let Some(dir) = part.parent() {
-        tokio::fs::create_dir_all(dir).await.map_err(failed)?;
-    }
-    let mut out = tokio::fs::File::create(part).await.map_err(failed)?;
     let mut hasher = Hasher::default();
-    let mut size = 0u64;
-    while let Some(frame) = body.frame().await {
-        let frame =
-            frame.map_err(|e| (StatusCode::BAD_REQUEST, format!("the upload was cut: {e}")))?;
-        if let Ok(data) = frame.into_data() {
-            size += data.len() as u64;
-            if size > maven::MAX_FILE {
-                return Err((
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    format!("a file is at most {} bytes", maven::MAX_FILE),
-                ));
-            }
-            hasher.update(&data);
-            out.write_all(&data).await.map_err(failed)?;
-        }
-    }
-    out.flush().await.map_err(failed)?;
-    out.sync_all().await.map_err(failed)?;
+    let size =
+        crate::arriving::keep(part, body, maven::MAX_FILE, |data| hasher.update(data)).await?;
     Ok((hasher.finish(), size))
 }
 
@@ -232,10 +205,7 @@ async fn put(server: &Shared, by: &str, path: &str, kind: &Kind, body: Body) -> 
     ));
     let (checksums, size) = match receive(&part, body).await {
         Ok(r) => r,
-        Err((status, why)) => {
-            let _ = tokio::fs::remove_file(&part).await;
-            return error(status, why);
-        }
+        Err((status, why)) => return error(status, why),
     };
     let _alone = server.publishing.lock().await;
     let known = server.inner.lock().await.maven.get(path).cloned();
@@ -261,7 +231,7 @@ async fn put(server: &Shared, by: &str, path: &str, kind: &Kind, body: Body) -> 
     if let Err(e) = placed {
         let _ = tokio::fs::remove_file(&part).await;
         return error(
-            StatusCode::INTERNAL_SERVER_ERROR,
+            crate::arriving::status(&e),
             format!("the file cannot be kept: {e}"),
         );
     }

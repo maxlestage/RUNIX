@@ -342,7 +342,9 @@ impl Client {
         self.watch(id, at_most, |_| {})
     }
 
-    /// The same, each view of the pipeline shown to `seen` on the way.
+    /// The same, each view of the pipeline shown to `seen` on the way; what the reports of
+    /// its jobs hold (`tests`, `coverage`…) and the files of their artifacts are in the last
+    /// one only.
     pub fn watch(
         &self,
         id: u64,
@@ -352,7 +354,12 @@ impl Client {
         let until = Instant::now() + at_most;
         let mut apart = Duration::from_millis(100);
         loop {
-            let view = self.pipeline(id)?;
+            let view: PipelineView = self.get(&protocol::brief(id))?;
+            // Ended: with what its reports hold.
+            let view = match view.outcome {
+                Some(_) => self.pipeline(id)?,
+                None => view,
+            };
             seen(&view);
             if view.outcome.is_some() {
                 return Ok(view);

@@ -182,18 +182,29 @@ impl Coverage {
     /// Adds another report: of one job, or of another. A line of a file seen twice counts
     /// once, and ran when it did in one of them; when which lines ran is not known, the best
     /// of the two is that of the file.
-    pub fn merge(&mut self, other: Coverage) {
+    pub fn merge(&mut self, mut other: Coverage) {
+        let files = std::mem::take(&mut other.files).into_iter();
+        let more = files.map(|(path, covered, lines)| {
+            let ran = other.ran.remove(&path);
+            (path, covered, lines, ran)
+        });
+        self.add(more);
+    }
+
+    /// Adds files, each with which of its lines ran when it is known: all at once, whatever
+    /// their number (tens of thousands in a large project).
+    fn add(&mut self, more: impl Iterator<Item = (String, u64, u64, Option<String>)>) {
         let mut files: BTreeMap<String, (u64, u64)> =
             self.files.drain(..).map(|(p, c, l)| (p, (c, l))).collect();
-        for (path, covered, lines) in other.files {
+        for (path, covered, lines, ran) in more {
             let Some(here) = files.get_mut(&path) else {
-                if let Some(ran) = other.ran.get(&path) {
-                    self.ran.insert(path.clone(), ran.clone());
+                if let Some(ran) = ran {
+                    self.ran.insert(path.clone(), ran);
                 }
                 files.insert(path, (covered, lines));
                 continue;
             };
-            let both = self.ran.get(&path).zip(other.ran.get(&path));
+            let both = self.ran.get(&path).zip(ran.as_ref());
             *here = match both.map(|(a, b)| (a == b, long(a), long(b))) {
                 Some((true, ..)) => *here,
                 Some((false, mut all, more)) => {
@@ -245,16 +256,12 @@ impl Coverage {
     /// Its files under other names, for those that have one; two that get the same are one.
     pub fn renamed(mut self, name: impl Fn(&str) -> Option<String>) -> Coverage {
         let mut ran = std::mem::take(&mut self.ran);
+        let files = std::mem::take(&mut self.files).into_iter();
         let mut all = Coverage::default();
-        for (path, covered, lines) in std::mem::take(&mut self.files) {
+        all.add(files.map(|(path, covered, lines)| {
             let lines_of = ran.remove(&path);
-            let path = name(&path).unwrap_or(path);
-            all.merge(Coverage {
-                ran: lines_of.map(|r| (path.clone(), r)).into_iter().collect(),
-                files: vec![(path, covered, lines)],
-                ..Coverage::default()
-            });
-        }
+            (name(&path).unwrap_or(path), covered, lines, lines_of)
+        }));
         all
     }
 
@@ -511,6 +518,24 @@ mod tests {
         assert_eq!(c.files[1], ("/src/util.rs".into(), 0, 2));
         assert!((c.percent() - 40.0).abs() < 1e-9);
         assert!(parse("nothing").is_err());
+    }
+
+    /// Work that grows with the square of the files would take minutes here.
+    #[test]
+    fn the_coverage_of_a_very_large_project() {
+        let lcov: String = (0..60_000)
+            .map(|i| format!("SF:/work/src/{i}.js\nDA:1,1\nDA:2,0\nend_of_record\n"))
+            .collect();
+        let started = std::time::Instant::now();
+        let mut c = parse(&lcov).unwrap().inside(&["/work"]);
+        c.merge(c.clone());
+        assert_eq!(
+            (c.covered, c.lines, c.files.len()),
+            (60_000, 120_000, 60_000)
+        );
+        assert!(c.ran.contains_key("src/0.js"));
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(60), "{took:?}");
     }
 
     #[test]

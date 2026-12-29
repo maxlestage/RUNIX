@@ -14,10 +14,8 @@ use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use http_body_util::BodyExt;
 use runix_runner::protocol::{ATTACHED, Asset, Attached, Release, ReleaseState};
 use serde::Serialize;
-use tokio::io::AsyncWriteExt;
 
 use crate::{Refusal, Shared, refuse};
 
@@ -256,7 +254,7 @@ async fn attach(
     headers: &HeaderMap,
     version: &str,
     file: &str,
-    mut body: Body,
+    body: Body,
 ) -> Result<Response, Refusal> {
     if !runix_registry::generic::valid_file(file) {
         return Err(refuse(
@@ -281,44 +279,16 @@ async fn attach(
     };
     attachable(&server.inner.lock().await.releases, version, file)?;
     // Written beside the store (the same disk), then moved into it.
-    let failed = |e: std::io::Error| {
-        refuse(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("the file cannot be kept: {e}"),
-        )
-    };
     let dir = server.config.data.join("artifacts").join("incoming");
-    tokio::fs::create_dir_all(&dir).await.map_err(failed)?;
     let mut nonce = [0u8; 8];
     let _ = getrandom::fill(&mut nonce);
     let part = dir.join(format!(
         "attached.{}",
         nonce.iter().map(|b| format!("{b:02x}")).collect::<String>()
     ));
-    let received = async {
-        let mut out = tokio::fs::File::create(&part).await.map_err(failed)?;
-        let mut size = 0u64;
-        while let Some(frame) = body.frame().await {
-            let frame = frame
-                .map_err(|e| refuse(StatusCode::BAD_REQUEST, format!("the upload was cut: {e}")))?;
-            if let Ok(data) = frame.into_data() {
-                size += data.len() as u64;
-                if size > server.store.max_size {
-                    return Err(refuse(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        format!("a file is at most {} bytes", server.store.max_size),
-                    ));
-                }
-                out.write_all(&data).await.map_err(failed)?;
-            }
-        }
-        out.flush().await.map_err(failed)?;
-        out.sync_all().await.map_err(failed)
-    };
-    if let Err(r) = received.await {
-        let _ = tokio::fs::remove_file(&part).await;
-        return Err(r);
-    }
+    crate::arriving::keep(&part, body, server.store.max_size, |_| {})
+        .await
+        .map_err(|(status, why)| refuse(status, why))?;
     let store = server.store.clone();
     let kept = part.clone();
     let (sha256, size) = match tokio::task::spawn_blocking(move || store.adopt(&kept)).await {

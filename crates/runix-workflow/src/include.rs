@@ -157,7 +157,17 @@ fn includes(document: &Document, within: Option<&Include>) -> Vec<Include> {
 fn read(text: &str) -> Result<Document, Error> {
     // `retries: "2"` is that number, as in the tools these files come from.
     let options = serde_saphyr::options! { coerce_quoted_scalars: true };
-    serde_saphyr::from_str_with_options(text, options).map_err(|e| Error::Syntax(e.to_string()))
+    serde_saphyr::from_str_with_options(text, options).map_err(|e| {
+        // Without what it says to whoever calls it, not to whoever writes a workflow.
+        let said = e
+            .to_string()
+            .replace(", set DuplicateKeyPolicy in Options if acceptable", "")
+            .replace(
+                "recursive references require weak recursion types",
+                "an anchor cannot hold itself",
+            );
+        Error::Syntax(said)
+    })
 }
 
 /// The files a workflow includes, those they include too, each once: `found` gives the

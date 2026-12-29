@@ -191,7 +191,7 @@ async fn publish(server: &Shared, by: &str, name: &str, body: axum::body::Bytes)
     let kept = tarball_path(&accepted.name, &accepted.file);
     if let Err(e) = crate::keep_registry_file(server, &kept, accepted.tarball.clone()).await {
         return error(
-            StatusCode::INTERNAL_SERVER_ERROR,
+            crate::arriving::status(&e),
             format!("the tarball cannot be kept: {e}"),
         );
     }

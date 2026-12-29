@@ -29,6 +29,18 @@ fn the_toolchains_of_a_job_are_installed_once_and_first_in_its_path() {
 "#,
     )
     .unwrap();
+    // Two are there already: no job has used the first one for 100 days.
+    let of = |name: &str, days: u64| {
+        let at = home.join(name);
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join(".runix-installed"), "https://example.org/a\nabc\n").unwrap();
+        std::fs::create_dir_all(home.join(".used")).unwrap();
+        let used = std::fs::File::create(home.join(".used").join(name.replace('/', "-")));
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
+        used.unwrap().set_modified(then).unwrap();
+        at
+    };
+    let (old, recent) = (of("java/17.0.1", 100), of("java/21.0.1", 80));
     let mut runs = Vec::new();
     for _ in 0..2 {
         let lines = Arc::new(Mutex::new(Vec::new()));
@@ -59,6 +71,16 @@ fn the_toolchains_of_a_job_are_installed_once_and_first_in_its_path() {
         "{:?}",
         runs[0]
     );
+    assert!(
+        says(
+            &runs[0],
+            "toolchains no job has used for 90 days, removed: java 17.0.1 ("
+        ),
+        "{:?}",
+        runs[0]
+    );
+    assert!(!old.exists() && recent.exists());
+    assert!(!says(&runs[1], "removed"), "{:?}", runs[1]);
     // The second: from the cache of the machine.
     assert!(
         says(&runs[1], "toolchain go 1.23.4: in the cache of the machine"),

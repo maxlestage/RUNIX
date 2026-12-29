@@ -163,8 +163,12 @@ pub(crate) fn of(inner: &Inner, original: &Pipeline) -> Vec<Option<Rebuilt>> {
 
 /// The view of `pipeline`, with the second builds of its jobs, and how long it still has
 /// to go.
-pub(crate) fn view(inner: &Inner, pipeline: &Pipeline) -> runix_runner::protocol::PipelineView {
-    let mut view = crate::view(pipeline);
+pub(crate) fn view(
+    inner: &Inner,
+    pipeline: &Pipeline,
+    brief: bool,
+) -> runix_runner::protocol::PipelineView {
+    let mut view = crate::viewed(pipeline, brief);
     for (job, rebuilt) in view.jobs.iter_mut().zip(of(inner, pipeline)) {
         job.rebuilt = rebuilt;
     }

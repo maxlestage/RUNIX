@@ -9,7 +9,9 @@
 //!   ([`View::hide`]: the home of the user, `/run`, the temporary folders, the folder of
 //!   the agent) are, for it, empty ones of its own it may write in, removed with it;
 //!   what is to be seen inside them is shown as it is ([`View::write`], its workspace)
-//!   or read-only ([`View::read`], the tools of its `PATH`). Its `/dev` holds the usual
+//!   or read-only ([`View::read`], the tools of its `PATH`). Its toolchains are its own to
+//!   change ([`crate::Sandbox::over`]): what it writes in them is kept beside, seen by it
+//!   alone, and goes with it. Its `/dev` holds the usual
 //!   harmless devices only: neither the disks nor the terminal of the agent;
 //! - **processes**: it sees its own only, in a `/proc` of its own. Not those of the
 //!   machine, through which (`/proc/PID/root`, `/proc/PID/cwd`) the files hidden could
@@ -58,6 +60,11 @@ pub struct View {
 /// Where the launcher writes the number of the first process of the namespace of its
 /// command, in the folder of the empty ones: read by the agent only.
 const FIRST: &str = "first";
+
+/// In the folder of the changes of a job to one of the machine: they, and what the system
+/// needs to make them.
+const UPPER: &str = "changes";
+const WORK: &str = "work";
 
 /// Between the fields of what the launcher is told, and between the items of a field.
 const FIELD: char = '\u{1f}';
@@ -132,6 +139,8 @@ pub(crate) struct Apart {
     hidden: Vec<(PathBuf, PathBuf)>,
     read: Vec<PathBuf>,
     write: Vec<PathBuf>,
+    /// The folders it changes for itself alone, with where its changes are.
+    over: Vec<(PathBuf, PathBuf)>,
     pub(crate) home: Option<PathBuf>,
 }
 
@@ -203,6 +212,7 @@ impl Apart {
             hidden: Vec::new(),
             read: Vec::new(),
             write: Vec::new(),
+            over: Vec::new(),
             home: view.home.as_deref().map(real).transpose()?.flatten(),
         };
         for (n, target) in hide.into_iter().enumerate() {
@@ -238,6 +248,27 @@ impl Apart {
             apart.write.push(path);
         }
         Ok(apart)
+    }
+
+    /// Lets the job write in the folder `path` as if it were its own: see
+    /// [`crate::Sandbox::over`].
+    pub(crate) fn over(&mut self, path: &Path) -> Result<(), String> {
+        let Some(path) = real(path)? else {
+            return Ok(());
+        };
+        if self.over.iter().any(|(known, _)| *known == path) {
+            return Ok(());
+        }
+        let changes = self.root.join(format!("over-{}", self.over.len()));
+        for folder in [changes.clone(), changes.join(UPPER), changes.join(WORK)] {
+            private(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        }
+        // Its folder keeps the rights it has: that of the changes stands for it.
+        if let Ok(m) = std::fs::metadata(&path) {
+            let _ = std::fs::set_permissions(changes.join(UPPER), m.permissions());
+        }
+        self.over.push((path, changes));
+        Ok(())
     }
 
     /// The empty one that stands for what hides `path`, and where `path` is in it.
@@ -346,6 +377,9 @@ impl Apart {
             .iter()
             .flat_map(|(blank, target)| [blank.clone(), target.clone()])
             .collect();
+        let over: Vec<PathBuf> = (self.over.iter())
+            .flat_map(|(path, changes)| [path.clone(), changes.clone()])
+            .collect();
         [
             KIND.to_owned(),
             format!("{}{}", u8::from(net), u8::from(filter)),
@@ -353,6 +387,7 @@ impl Apart {
             list(&hidden),
             list(&self.read),
             list(&self.write),
+            list(&over),
             command(program, args),
         ]
         .join(&FIELD.to_string())
@@ -459,7 +494,7 @@ mod imp {
     use std::os::unix::process::CommandExt;
     use std::process::Command;
 
-    use super::{CUT, FIELD, GIVEN, ITEM};
+    use super::{CUT, FIELD, GIVEN, ITEM, UPPER, WORK};
 
     const OPEN_TREE_CLONE: libc::c_uint = 1;
     const AT_RECURSIVE: libc::c_uint = 0x8000;
@@ -625,8 +660,8 @@ mod imp {
         let fields: Vec<&str> = spec.split(FIELD).collect();
         let done = match fields[..] {
             [CUT, command] => without_network(command),
-            [_, flags, number, hidden, read, write, command] => {
-                apart(flags, number, hidden, read, write, command)
+            [_, flags, number, hidden, read, write, over, command] => {
+                apart(flags, number, [hidden, read, write, over], command)
             }
             _ => {
                 eprintln!("runix: what the launcher of a job was told is not read");
@@ -681,9 +716,7 @@ mod imp {
     fn apart(
         flags: &str,
         number: &str,
-        hidden: &str,
-        read: &str,
-        write: &str,
+        [hidden, read, write, over]: [&str; 4],
         command: &str,
     ) -> Result<i32, i32> {
         let (net, filter) = (flags.starts_with('1'), flags.ends_with('1'));
@@ -758,6 +791,19 @@ mod imp {
             harmless(tree)?;
             trees.push((tree, path, false));
         }
+        for pair in items(over).chunks(2) {
+            let [path, changes] = pair else {
+                return Err(failed("what it changes"));
+            };
+            // Where that cannot be done, it only reads it, as the rest of the machine.
+            if let Err(why) = own_changes(path, changes, root) {
+                eprintln!("runix: {path} stays read-only for this job: {why}");
+                continue;
+            }
+            let tree = take(path)?;
+            harmless(tree)?;
+            trees.push((tree, path.clone(), false));
+        }
         let mut devices = Vec::new();
         for name in DEVICES {
             devices.push((take(&format!("/dev/{name}"))?, (*name).to_owned()));
@@ -812,6 +858,44 @@ mod imp {
                 drop(writes);
                 Ok(wait(child))
             }
+        }
+    }
+
+    /// Mounts over `path` what it holds with the changes of the job, kept in `changes`.
+    fn own_changes(path: &str, changes: &str, root: bool) -> std::io::Result<()> {
+        // `:` and `,` separate in what is told.
+        let said = |path: &str| {
+            let mut out = String::new();
+            for c in path.chars() {
+                if matches!(c, '\\' | ':' | ',') {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
+            out
+        };
+        let options = format!(
+            "lowerdir={},upperdir={},workdir={}{}",
+            said(path),
+            said(&format!("{changes}/{UPPER}")),
+            said(&format!("{changes}/{WORK}")),
+            // What only root may note on a file, another user notes otherwise.
+            if root { "" } else { ",userxattr" }
+        );
+        // SAFETY: valid C strings; it acts on the mount namespace of this process.
+        let done = unsafe {
+            libc::mount(
+                c"overlay".as_ptr(),
+                c(path).as_ptr(),
+                c"overlay".as_ptr(),
+                0,
+                c(&options).as_ptr().cast(),
+            )
+        };
+        if done == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
         }
     }
 

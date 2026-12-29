@@ -226,7 +226,7 @@ async fn publish(server: &Shared, stored: Stored, bytes: &[u8]) -> Response {
     let kept = file_path(&stored.filename);
     if let Err(e) = crate::keep_registry_file(server, &kept, bytes.to_vec()).await {
         return error(
-            StatusCode::INTERNAL_SERVER_ERROR,
+            crate::arriving::status(&e),
             format!("the file cannot be kept: {e}"),
         );
     }
