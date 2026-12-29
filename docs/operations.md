@@ -1030,10 +1030,11 @@ processor are: `runix-linux-aarch64`, `runix-macos-aarch64`, `runix-macos-x86_64
 when it has none for the machine; a Windows on ARM takes that of x86-64 when there is no
 other, and its jobs are then given the toolchains of x86-64.
 
-A program built on a Linux needs at least the glibc of that Linux (that of the image, built
-on Debian 13, does not start on Debian 11, Ubuntu 22.04 or RHEL 9), and Alpine has none. One
-built so runs on every Linux of its processor, Alpine included (`musl-tools` is the package
-of Debian and Ubuntu that has `musl-gcc`):
+A program built on a Linux needs at least the glibc of that Linux (one built on Ubuntu 24.04
+does not start on Ubuntu 22.04, Debian 12 or RHEL 9), and Alpine has none. One built so runs
+on every Linux of its processor, Alpine included (with the packages `musl-tools` and `cmake`
+of Debian and Ubuntu); the image of RUNIX already gives such a one to the machines that join
+its server:
 
 ```text
 rustup target add x86_64-unknown-linux-musl
@@ -1042,7 +1043,10 @@ cp target/x86_64-unknown-linux-musl/release/runix DATA/programs/runix-linux-x86_
 ```
 
 What is in `programs` for the system of the server is given rather than its own program:
-build it again when the server is upgraded. On an Alpine, the toolchains RUNIX installs that need
+build it again when the server is upgraded (`RUNIX_PROGRAMS` names a second folder of
+programs, as the image does with its own). A server runs better from the usual program: this
+one answers about a quarter fewer requests a second, and takes more memory; an agent sees no
+difference. On an Alpine, the toolchains RUNIX installs that need
 glibc (all but Go and Rythme) are refused, which the job says: such a job has an image with
 `container:`.
 

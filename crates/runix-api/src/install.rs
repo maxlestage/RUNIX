@@ -3,7 +3,8 @@
 //! /install/runix-OS-ARCH` the program. The server has its own,
 //! for the system and the processor it runs on; those of the others are put in the folder
 //! `programs` of its data, under the same names, and one of its own system there is given
-//! rather than its own.
+//! rather than its own. Those `RUNIX_PROGRAMS` names a folder of come before its own too:
+//! the image of RUNIX has there one that runs on every Linux.
 //!
 //! Without a token: a machine that joins has none yet, and nothing of what the server holds
 //! is in there.
@@ -52,8 +53,11 @@ fn own() -> Option<PathBuf> {
 }
 
 fn programs(folder: &Path) -> Programs {
+    let with_it = std::env::var_os("RUNIX_PROGRAMS").filter(|f| !f.is_empty());
     let mut out = Programs::new();
-    for file in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+    // The folder of its data has the last word.
+    let folders = with_it.iter().map(Path::new).chain([folder]);
+    for file in folders.flat_map(std::fs::read_dir).flatten().flatten() {
         let Ok(name) = file.file_name().into_string() else {
             continue;
         };

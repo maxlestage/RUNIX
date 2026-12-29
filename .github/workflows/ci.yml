@@ -402,6 +402,12 @@ jobs:
           docker run --rm runix --version
           docker run --rm runix agent status
           test "$(docker run --rm --entrypoint id runix -u)" = 10001
+      - name: Older systems and Alpine take runix from the server of the image, and run a job
+        run: bash tests/systems/try.sh runix
+      - name: The image of the agents that compile
+        run: |
+          docker build --target agent --tag runix-agent .
+          bash tests/systems/toolchains.sh runix-agent
 
   merge:
     name: Merge into master

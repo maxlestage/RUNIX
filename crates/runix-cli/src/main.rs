@@ -29,6 +29,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// A program that runs on every Linux (`--target x86_64-unknown-linux-musl`): with the
+/// allocator of musl, a server answers half as many requests.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 // Those of the standard library end the program in the middle of what it does when nobody
 // reads it any more: here, and in the modules below, `printed` says what happens then.
 macro_rules! print {

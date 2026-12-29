@@ -55,6 +55,10 @@ ureq = { version = "3", features = ["json", "socks-proxy"] }
 libc = "0.2"
 rustix = { version = "1", features = ["process"] }
 
+# The allocator of musl halves what a server answers.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = "0.1.52"
+
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8.1"
 

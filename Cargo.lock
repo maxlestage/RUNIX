@@ -3013,6 +3013,7 @@ dependencies = [
  "flate2",
  "hmac",
  "libc",
+ "mimalloc",
  "rcgen",
  "rpassword",
  "runix-api",
