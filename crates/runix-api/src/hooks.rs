@@ -1854,8 +1854,13 @@ fn changed_between(
             ],
             credential,
         )?;
-        let names = run_git(dir, &["diff", "--name-only", "--no-renames", before, after])?;
-        Ok(names.lines().map(str::to_owned).collect())
+        // `-z`: as they are, never quoted (`"caf\303\251/a.js"`).
+        let names = run_git(
+            dir,
+            &["diff", "--name-only", "-z", "--no-renames", before, after],
+        )?;
+        let names = names.split('\0').filter(|name| !name.is_empty());
+        Ok(names.map(str::to_owned).collect())
     })
 }
 
@@ -2016,6 +2021,28 @@ fn read_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_names_of_the_files_changed_are_those_of_the_repository() {
+        let dir = std::env::temp_dir().join(format!("runix-hooks-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("café")).unwrap();
+        let git = |args: &[&str]| {
+            let who = ["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"];
+            run_git(&dir, &[&who, args].concat()).unwrap()
+        };
+        git(&["init", "--quiet"]);
+        let commit = |text: &str| {
+            std::fs::write(dir.join("café/a b.js"), text).unwrap();
+            git(&["add", "."]);
+            git(&["commit", "--quiet", "-m", text]);
+            git(&["rev-parse", "HEAD"]).trim().to_owned()
+        };
+        let (before, after) = (commit("one"), commit("two"));
+        let names = changed_between(&dir.display().to_string(), &before, &after, None);
+        assert_eq!(names.unwrap(), ["café/a b.js"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_signature_is_checked() {

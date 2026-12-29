@@ -980,6 +980,20 @@ fn a_change_runs_only_the_jobs_of_what_it_touches() {
     let out = runix(&dir, &["affected", "--json"]);
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(value["graph"]["packages"].as_array().unwrap().len(), 3);
+
+    // A name with an accent, that Git quotes unless told not to: new, then changed.
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "lock"]);
+    let accented = dir.join("crates/cli/src/été.rs");
+    std::fs::write(&accented, "").unwrap();
+    for _ in 0..2 {
+        let text = self::text(&runix(&dir, &["affected"]).stdout);
+        assert!(text.contains("● cli changed"), "{text}");
+        assert!(text.contains("2 packages untouched"), "{text}");
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "accent"]);
+        std::fs::write(&accented, "// changed\n").unwrap();
+    }
 }
 
 #[test]

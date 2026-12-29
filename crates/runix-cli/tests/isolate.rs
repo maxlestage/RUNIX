@@ -589,8 +589,12 @@ fn what_a_job_changes_in_its_toolchains_is_its_own() {
         .unwrap_or_else(|| panic!("{first}"))
         .to_owned();
     let said = dir.0.join("agent.txt");
+    // Started from a folder its jobs do not see.
+    let from = home.join("projects/mine");
+    std::fs::create_dir_all(&from).unwrap();
     let mut agent = Running(
         runix(&home)
+            .current_dir(&from)
             .env("RUNIX_TOOLCHAINS", &toolchains)
             .args(["agent", "run", "--isolate", "--server", &address, "--work"])
             .arg(&work)

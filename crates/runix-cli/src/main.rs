@@ -7767,21 +7767,16 @@ fn changed_since(reference: &str) -> Option<(PathBuf, Vec<String>)> {
     };
     let root = PathBuf::from(git(&["rev-parse", "--show-toplevel"])?.trim());
     let root_text = root.to_string_lossy().into_owned();
-    let mut files: Vec<String> = git(&["-C", &root_text, "diff", "--name-only", reference, "--"])?
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    files.extend(
-        git(&[
-            "-C",
-            &root_text,
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-        ])?
-        .lines()
-        .map(str::to_owned),
-    );
+    // `-z`: the names as they are, never quoted (`"caf\303\251/a.js"`).
+    let mut files = Vec::new();
+    for list in [
+        &["diff", "--name-only", "-z", reference, "--"][..],
+        &["ls-files", "-z", "--others", "--exclude-standard"],
+    ] {
+        let names = git(&[&["-C", &root_text], list].concat())?;
+        let names = names.split('\0').filter(|name| !name.is_empty());
+        files.extend(names.map(str::to_owned));
+    }
     files.sort();
     files.dedup();
     Some((root, files))

@@ -643,7 +643,9 @@ impl Sandbox {
         }
         self.apart = Some(view::Apart::new(name, view)?);
         let mut probe = self.command("true", &[]);
+        // Where the agent was started from may be hidden from its jobs (its home).
         let tried = probe
+            .current_dir("/")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())

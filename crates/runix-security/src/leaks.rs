@@ -349,6 +349,19 @@ pub fn in_text(file: &str, text: &str) -> Vec<Leak> {
         .collect()
 }
 
+/// A name as Git gives it: any bytes, where the system takes them.
+fn named(name: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::OsStr::from_bytes(name).into()
+    }
+    #[cfg(not(unix))]
+    {
+        String::from_utf8_lossy(name).into_owned().into()
+    }
+}
+
 /// The files of a project: those Git knows or would add, in a repository; all of them
 /// otherwise.
 pub(crate) fn files(root: &Path) -> Vec<PathBuf> {
@@ -369,7 +382,7 @@ pub(crate) fn files(root: &Path) -> Vec<PathBuf> {
             .stdout
             .split(|b| *b == 0)
             .filter(|p| !p.is_empty())
-            .map(|p| PathBuf::from(String::from_utf8_lossy(p).into_owned()))
+            .map(named)
             .collect();
     }
     fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
