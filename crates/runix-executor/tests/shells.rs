@@ -3,11 +3,17 @@
 
 use std::sync::{Arc, Mutex};
 
-use runix_executor::{Event, Options, Status, Stream, run};
+use runix_executor::{Event, JobResult, Options, Status, Stream, run};
 use runix_workflow::{Context, parse, plan};
 
 /// Runs the one job of `workflow`: how it ended and the lines of its log.
 fn job(name: &str, workflow: &str) -> (Status, Vec<(Stream, String)>) {
+    let (result, lines) = result(name, workflow);
+    (result.status, lines)
+}
+
+/// The same, with all that is said of the job.
+fn result(name: &str, workflow: &str) -> (JobResult, Vec<(Stream, String)>) {
     let dir = std::env::temp_dir().join(format!("runix-shells-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -26,7 +32,7 @@ fn job(name: &str, workflow: &str) -> (Status, Vec<(Stream, String)>) {
     .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     let lines = lines.lock().unwrap().clone();
-    (report.jobs[0].status.clone(), lines)
+    (report.jobs[0].clone(), lines)
 }
 
 fn printed(lines: &[(Stream, String)]) -> Vec<&str> {
@@ -263,4 +269,34 @@ fn a_windows_job_is_held_in_a_job_object_and_what_it_leaves_is_stopped() {
         "{lines:?}"
     );
     assert!(says(&lines, "left running, stopped"), "{lines:?}");
+}
+
+/// What the Job Object of a job says of all that ran in it, the programs its steps
+/// started included.
+#[cfg(windows)]
+#[test]
+fn what_the_steps_of_a_job_consume_is_measured_on_windows() {
+    let (result, lines) = result(
+        "consumed",
+        r#"jobs:
+  heavy:
+    runner: windows
+    steps:
+      - run: |
+          $watch = [Diagnostics.Stopwatch]::StartNew()
+          while ($watch.ElapsedMilliseconds -lt 1500) { $x = [Math]::Sqrt($watch.ElapsedTicks) }
+          $held = [byte[]]::new(200MB)
+          for ($i = 0; $i -lt $held.Length; $i += 4096) { $held[$i] = 1 }
+          Write-Output "held $($held.Length)"
+      - run: '[IO.File]::WriteAllBytes("$PWD\big.bin", [byte[]]::new(3000000))'
+"#,
+    );
+    assert_eq!(result.status, Status::Passed, "{lines:?}");
+    let usage = result.usage.expect("measured");
+    assert!((1000..600_000).contains(&usage.cpu_ms), "{usage:?}");
+    assert!(
+        (200_000_000..2_000_000_000).contains(&usage.memory),
+        "{usage:?}"
+    );
+    assert_eq!(usage.disk, Some(3_000_000), "{usage:?}");
 }

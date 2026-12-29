@@ -518,7 +518,7 @@ pub struct MachineLoad {
     pub memory_total: u64,
     /// Bytes of memory new work can still have.
     pub memory_available: u64,
-    /// Load averages over 1, 5 and 15 minutes; none on Windows.
+    /// Load averages over 1, 5 and 15 minutes; none before the agent knows them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load: Option<[f64; 3]>,
     /// The disk the agent works on: its size, and what can still be written.

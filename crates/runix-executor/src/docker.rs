@@ -1076,6 +1076,30 @@ impl Drop for DiskWatch {
     }
 }
 
+/// Asks a container what it consumed: a name and a number by line, the files of cgroup v2
+/// then those of v1.
+const CONSUMED: &str = "cd /sys/fs/cgroup 2>/dev/null && {
+  grep ^usage_usec cpu.stat
+  echo \"usage_nsec $(cat cpuacct/cpuacct.usage)\"
+  echo \"memory $(cat memory.peak || cat memory/memory.max_usage_in_bytes)\"
+} 2>/dev/null
+cd - >/dev/null
+echo \"disk $(du -sk . 2>/dev/null | cut -f1)\"";
+
+/// What [`CONSUMED`] answered.
+fn told(answer: &str) -> Option<(u64, u64, Option<u64>)> {
+    let read = |name: &str| {
+        answer.lines().find_map(|line| {
+            let (said, number) = line.split_once(' ')?;
+            (said == name).then(|| number.trim().parse::<u64>().ok())?
+        })
+    };
+    let cpu_ms = read("usage_usec")
+        .map(|us| us / 1000)
+        .or_else(|| read("usage_nsec").map(|ns| ns / 1_000_000))?;
+    Some((cpu_ms, read("memory")?, read("disk").map(|kb| kb * 1024)))
+}
+
 impl Container {
     /// Pulls the image if needed, then starts a container that waits for the steps; of
     /// the architecture `arch`, when the job names one.
@@ -1357,6 +1381,24 @@ impl Container {
         }
     }
 
+    /// What ran in it consumed: the CPU time in milliseconds, the most memory it held at
+    /// once and what its workspace holds, in bytes. The kernel says it to the container
+    /// itself, wherever its Docker is; none when its image has no `cat`, or its runtime a
+    /// kernel of its own.
+    pub(crate) fn consumed(&self) -> Option<(u64, u64, Option<u64>)> {
+        let mut asked = docker();
+        asked.args([
+            "exec",
+            "--workdir",
+            WORKSPACE,
+            &self.name,
+            "sh",
+            "-c",
+            CONSUMED,
+        ]);
+        told(&looked(asked, Duration::from_secs(10))?)
+    }
+
     /// The variables the step that ended gives to those after it ([`crate::handed`]):
     /// what it wrote, no longer there then.
     pub(crate) fn handed(
@@ -1514,6 +1556,22 @@ mod tests {
 
     /// With the real Docker: networks set as an administrator sets the usual one, and
     /// those made on their model.
+    #[test]
+    fn what_a_container_says_it_consumed_is_read_with_either_cgroup() {
+        let two = "usage_usec 1234567\nusage_nsec \nmemory 104857600\ndisk 2048\n";
+        assert_eq!(told(two), Some((1234, 104_857_600, Some(2_097_152))));
+        let one = "usage_nsec 2500000000\nmemory 4096\ndisk \n";
+        assert_eq!(told(one), Some((2500, 4096, None)));
+        // A kernel of its own, that says nothing.
+        for nothing in [
+            "",
+            "usage_nsec \nmemory \ndisk 12\n",
+            "usage_usec 12\nmemory \n",
+        ] {
+            assert_eq!(told(nothing), None);
+        }
+    }
+
     #[test]
     fn gvisor_shares_its_files_or_is_refused() {
         let runtime =

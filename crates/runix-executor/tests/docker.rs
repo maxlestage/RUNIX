@@ -370,9 +370,34 @@ fn the_variables_of_a_job_reach_its_container() {
             && lines.join("\n").contains("ours, the same\ncontainer"),
         "{lines:#?}"
     );
-    // What runs in a container is not measured from the machine (its `docker exec`).
-    assert_eq!(report.jobs[0].usage, None);
     assert_eq!(leftover_containers("vars"), "");
+}
+
+/// What the kernel says to the container of a job of what ran in it.
+#[test]
+fn what_a_container_consumed_is_measured() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = project("consumed");
+    let (report, lines) = go(
+        &dir,
+        &format!(
+            "jobs:\n  heavy:\n    runner: linux\n    container: {IMAGE}\n    steps:\n      - run: awk 'BEGIN {{ for (i = 0; i < 5000000; i++) x += i; print \"summed\" }}'\n      - run: awk 'BEGIN {{ s = \"x\"; while (length(s) < 40000000) s = s s; print length(s) }}'\n      - run: head -c 3000000 /dev/zero > big.bin\n      - run: exit 3\n"
+        ),
+    );
+    // Of a job that failed too.
+    assert_ne!(report.outcome, Outcome::Passed, "{lines:#?}");
+    let usage = report.jobs[0].usage.expect("measured");
+    assert!(usage.cpu_ms >= 100, "{usage:?}");
+    assert!(
+        (40_000_000..2_000_000_000).contains(&usage.memory),
+        "{usage:?}"
+    );
+    assert!(
+        (usage.disk).is_some_and(|d| (3_000_000..4_000_000).contains(&d)),
+        "{usage:?}"
+    );
 }
 
 /// The `docker` command runs on the machine, as the agent: a variable of a workflow it

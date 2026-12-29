@@ -506,6 +506,16 @@ impl Sandbox {
         self.groups.as_ref()
     }
 
+    /// What all that ran in it consumed, where only it can say (its Job Object, on
+    /// Windows): the CPU time, user and system, in milliseconds, and the most memory one
+    /// of its processes held, in bytes.
+    pub fn consumed(&self) -> Option<(u64, u64)> {
+        #[cfg(windows)]
+        return self.groups.as_ref().and_then(imp::consumed);
+        #[cfg(not(windows))]
+        None
+    }
+
     /// How its network is cut, if it is.
     pub fn network(&self) -> Option<Isolation> {
         self.network
@@ -1985,19 +1995,27 @@ mod imp {
             }
         }
 
-        /// How many of its processes are running.
-        fn active(&self) -> u32 {
-            let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        /// What Windows says of it: the structure of `class`.
+        fn get<T: Default>(&self, class: i32) -> Option<T> {
+            let mut info = T::default();
             let ok = unsafe {
                 QueryInformationJobObject(
                     self.job,
-                    JobObjectBasicAccountingInformation,
+                    class,
                     (&raw mut info).cast(),
-                    size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                    size_of::<T>() as u32,
                     std::ptr::null_mut(),
                 )
             };
-            if ok == 0 { 0 } else { info.ActiveProcesses }
+            (ok != 0).then_some(info)
+        }
+
+        /// How many of its processes are running.
+        fn active(&self) -> u32 {
+            self.get(JobObjectBasicAccountingInformation)
+                .map_or(0, |info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION| {
+                    info.ActiveProcesses
+                })
         }
 
         /// Counts what Windows posted since the last time: refusals of memory and of
@@ -2031,6 +2049,17 @@ mod imp {
             Groups::Job(job) => Some(job),
             _ => None,
         }
+    }
+
+    pub(super) fn consumed(groups: &Groups) -> Option<(u64, u64)> {
+        let job = job(groups)?;
+        let times: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION =
+            job.get(JobObjectBasicAccountingInformation)?;
+        let held: JOBOBJECT_EXTENDED_LIMIT_INFORMATION =
+            job.get(JobObjectExtendedLimitInformation)?;
+        // By 100 nanoseconds; those that ended are counted too.
+        let time = u64::try_from(times.TotalUserTime + times.TotalKernelTime).unwrap_or(0);
+        (times.TotalProcesses > 0).then_some((time / 10_000, held.PeakProcessMemoryUsed as u64))
     }
 
     pub(super) fn probe_groups() -> Result<&'static str, String> {

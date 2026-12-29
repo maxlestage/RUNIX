@@ -730,7 +730,8 @@ allow is said in the log.
 Between the compatible machines that have room, those under strain come last: a load over
 one minute of at least twice their CPUs, or less memory available than the job asks for,
 as their agent measured them with its last heartbeat (a measure older than
-`--offline-after` says nothing; there is no load on Windows). It only orders them: when all
+`--offline-after` says nothing; Windows keeps no load: its agent makes one as the others
+do, of the CPUs that work and the programs that wait for one). It only orders them: when all
 are under strain, or none says, the rest decides alone, and an idle machine is never
 refused a job for it. A machine that already runs a job is refused one that asks for more
 memory than it has available (`linux-01: 2 GB of memory available now, the job asks for
@@ -1313,7 +1314,7 @@ runix status --server http://127.0.0.1:7878
   `process_virtual_memory_bytes`, `process_start_time_seconds`, and on Linux
   `process_open_fds`, `process_threads`) and its machine (`runix_system_cpus`,
   `runix_system_memory_bytes` total and available, `runix_system_load` over 1, 5 and
-  15 minutes outside Windows, `runix_data_disk_bytes`: the disk of `--data`, its size
+  15 minutes, `runix_data_disk_bytes`: the disk of `--data`, its size
   and what can still be written); what the machine of each agent uses, measured by the
   agent on its machine and sent with each heartbeat (`runix_agent_memory_bytes`,
   `runix_agent_disk_bytes` of the disk it works on, `runix_agent_load`).

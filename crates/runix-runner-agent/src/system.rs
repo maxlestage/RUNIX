@@ -91,7 +91,8 @@ pub struct Host {
     pub memory_total: u64,
     /// Bytes of memory that can be given to new work without swapping.
     pub memory_available: u64,
-    /// Load averages over 1, 5 and 15 minutes; none where the system has none (Windows).
+    /// Load averages over 1, 5 and 15 minutes; on Windows, that has none, those this
+    /// process makes, none in its first seconds.
     pub load: Option<[f64; 3]>,
 }
 
@@ -101,13 +102,12 @@ pub fn host() -> Host {
         system.refresh_memory();
         memory(&system)
     });
-    let load = if cfg!(windows) {
-        None
-    } else {
-        System::load_average()
-            .ok()
-            .map(|l| [l.one, l.five, l.fifteen])
-    };
+    #[cfg(windows)]
+    let load = crate::load::average();
+    #[cfg(not(windows))]
+    let load = System::load_average()
+        .ok()
+        .map(|l| [l.one, l.five, l.fifteen]);
     Host {
         cpus: std::thread::available_parallelism().map_or(1, |n| n.get()),
         memory_total,
@@ -185,10 +185,16 @@ mod tests {
         assert!(host.cpus >= 1);
         assert!(host.memory_total > 0);
         assert!(host.memory_available <= host.memory_total);
-        if cfg!(unix) {
-            let load = host.load.expect("a load average on Unix");
-            assert!(load.iter().all(|l| *l >= 0.0));
+        let mut load = host.load;
+        // A Windows is looked at for a second first.
+        for _ in 0..100 {
+            if load.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                load = super::host().load;
+            }
         }
+        let load = load.expect("a load average");
+        assert!(load.iter().all(|l| *l >= 0.0));
         // Spend some CPU time, so that it shows.
         let mut x = 0u64;
         for i in 0..20_000_000u64 {

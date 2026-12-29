@@ -185,14 +185,15 @@ pub struct UsedImage {
     pub locked: bool,
 }
 
-/// What the steps of a job consumed on their machine (Linux, macOS), all its attempts
-/// together. Not measured for the steps that run in a container.
+/// What the steps of a job consumed, all its attempts together: on their machine, or in
+/// their container.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Usage {
     /// CPU time, user and system, of its steps and the processes they waited for, in
     /// milliseconds.
     pub cpu_ms: u64,
-    /// The most memory one of its processes held at once (its resident set), in bytes.
+    /// The most memory held at once, in bytes: by one of its processes (its resident
+    /// set; on Windows, what it was given), or by its whole container.
     pub memory: u64,
     /// What its workspace held once its steps ended, in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2753,6 +2754,22 @@ fn run_attempt(
             },
         };
         output.line(Stream::Runix, &folders::keep(kept, workspace));
+    }
+    // What its steps consumed, when it is not their machine that said it, one by one.
+    let told = match &container {
+        Some(container) => container.consumed(),
+        None => sandbox
+            .as_ref()
+            .and_then(|s| s.consumed())
+            .map(|(cpu, memory)| (cpu, memory, None)),
+    };
+    if let Some((cpu_ms, memory, disk)) = told {
+        output.consumed(cpu_ms, memory);
+        if let (Some(disk), Ok(mut usage)) = (disk, output.usage.lock())
+            && let Some(u) = usage.as_mut()
+        {
+            u.disk = Some(disk);
+        }
     }
     // What the job left running is stopped with it.
     if let Some(sandbox) = sandbox.take() {

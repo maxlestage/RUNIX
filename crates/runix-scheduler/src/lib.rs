@@ -351,7 +351,7 @@ impl std::iter::Sum for Taken {
 /// What a machine uses now, as its agent measured it a moment ago.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Measured {
-    /// Its load average over one minute; none on Windows.
+    /// Its load average over one minute, once it is known.
     pub load: Option<f64>,
     /// The memory new work can still have, in bytes; none when it was not measured.
     pub memory: Option<u64>,

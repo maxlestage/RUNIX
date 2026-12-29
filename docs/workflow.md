@@ -1185,15 +1185,18 @@ itself has counts in its `disk`.
 
 ### What a job consumes
 
-The machine that runs a job measures what its steps consume, on Linux and macOS: the
+The machine that runs a job measures what its steps consume: the
 CPU time of each step (user and system, with the processes it waited for) added up, the
-most memory one of its processes held at once (its peak resident set), and what its
-workspace holds once its steps ended. `runix pipeline run` prints it after each job
+most memory one of its processes held at once (its peak resident set; on Windows, the
+memory it was given), and what its workspace holds once its steps ended. `runix pipeline run` prints it after each job
 (`CPU 0.46s · peak memory 105.8 MB · workspace 2.9 MB`), the report of the run
 (`run.json`) keeps it, and on a server the page of the job shows it (with the CPUs it
 kept busy on average), as `GET /api/v1/pipelines/{pipeline}` does, kept in PostgreSQL.
-The steps of a job in a `container:` are not measured from the machine; nor is a job
-on Windows.
+For a job in a `container:`, it is what the kernel says of the container: the CPU time of
+all that ran in it, and the most memory it held as a whole, the files it read or wrote that
+stay in memory included, which it gives back when it needs room. It is not measured when its
+image has no `cat`, nor when its runtime has a kernel of its own that does not say it
+(gVisor).
 
 ## Steps
 
