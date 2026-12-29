@@ -122,6 +122,12 @@ pub struct Environment {
     /// deployment.
     #[serde(default)]
     pub check: Option<String>,
+    /// How long an instance has to pass its check, in seconds: what was just started is
+    /// not ready yet, and the check is tried again until then. When none,
+    /// [`CHECK_TIMEOUT`] for the containers of Docker and the services of systemd, and
+    /// once for the others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_timeout: Option<u64>,
     /// Stops everything (`recreate`).
     #[serde(default)]
     pub stop: Option<String>,
@@ -191,6 +197,23 @@ pub struct Environment {
     pub files: Option<String>,
 }
 
+/// How long what was just started has to pass its check when nothing says it, in seconds.
+pub const CHECK_TIMEOUT: u64 = 60;
+
+/// How long a container has to be healthy by its own `HEALTHCHECK` when nothing says it, in
+/// seconds: Docker says it is not, long before.
+const HEALTHY_WITHIN: u64 = 600;
+
+/// `check`, tried again until it passes, for `seconds`: what it says the last time is
+/// printed, then `told`, why it may be. In a shell of its own that stops at the first
+/// command that fails, as a step does. One line: a step is.
+fn patient(check: &str, seconds: u64, told: &str) -> String {
+    let check = shell(check);
+    format!(
+        "runix_end=$(($(date +%s) + {seconds})); while :; do runix_code=0; runix_said=$(sh -ec {check} 2>&1) || runix_code=$?; if [ $runix_code -eq 0 ] || [ $(date +%s) -ge $runix_end ]; then break; fi; sleep 2; done; [ -z \"$runix_said\" ] || printf '%s\\n' \"$runix_said\"; if [ $runix_code -ne 0 ]; then echo \"the check still fails after {seconds} s\" >&2; {told}exit $runix_code; fi"
+    )
+}
+
 /// What is wrong in an image named without its tag, if anything.
 fn image_problems(image: &str) -> Vec<String> {
     if image.is_empty()
@@ -253,16 +276,29 @@ impl Docker {
         out
     }
 
+    /// Has the image of the version on this machine, before what runs is touched: a version
+    /// that has none, or a registry that does not answer, stops nothing.
+    fn image(&self) -> String {
+        let image = format!("\"{}:$RUNIX_WITH_VERSION\"", self.image);
+        format!(
+            "docker image inspect {image} >/dev/null 2>&1 || docker pull -q {image} || {{ echo {image} \"cannot be had: what runs is left as it is\" >&2; exit 1; }}; "
+        )
+    }
+
     /// The command that deploys an instance: its container, replaced.
-    pub fn deploy(&self, environment: &str) -> String {
+    pub fn deploy(&self, environment: &str, instances: u32) -> String {
         let name = Self::NAME;
-        let mut run = format!(
+        let mut run = self.image();
+        run += &format!(
             "docker rm -f \"{name}\" >/dev/null 2>&1 || true; docker run -d --name \"{name}\" --label runix.environment={environment} --label \"runix.version=$RUNIX_WITH_VERSION\" --restart unless-stopped"
         );
+        // In blue/green both colours run at once: blue is after green.
+        let after =
+            format!("${{RUNIX_WITH_SLOT:+$([ $RUNIX_WITH_SLOT = green ] || echo + {instances})}}");
         for p in &self.publish {
             if let Some((host, container)) = p.split_once(':') {
                 run.push_str(&format!(
-                    " -p \"$(({host} + RUNIX_WITH_INSTANCE - 1)):{container}\""
+                    " -p \"$(({host} + RUNIX_WITH_INSTANCE - 1 {after})):{container}\""
                 ));
             }
         }
@@ -272,19 +308,38 @@ impl Docker {
 
     /// The health check of an instance when none is given: its container still runs a
     /// second after it started, and never restarted (`--restart` brings a container that
-    /// stops back, so running alone could be its next try).
-    pub fn check(&self) -> String {
+    /// stops back, so running alone could be its next try); healthy too when its image has
+    /// a `HEALTHCHECK`, waited for within `timeout` seconds.
+    pub fn check(&self, timeout: Option<u64>) -> String {
+        let name = Self::NAME;
         format!(
-            "sleep 1; [ \"$(docker inspect -f '{{{{.State.Running}}}} {{{{.RestartCount}}}}' \"{}\" 2>/dev/null)\" = 'true 0' ]",
-            Self::NAME
+            "sleep 1; runix_end=$(($(date +%s) + {})); while :; do runix_state=$(docker inspect -f '{{{{.State.Status}}}} {{{{.RestartCount}}}} {{{{if .State.Health}}}}{{{{.State.Health.Status}}}}{{{{end}}}}' \"{name}\" 2>/dev/null) || true; case \"$runix_state\" in 'running 0 '|'running 0 healthy') exit 0 ;; 'running 0 starting') if [ $(date +%s) -ge $runix_end ]; then break; fi; sleep 1 ;; *) break ;; esac; done; {}exit 1",
+            timeout.unwrap_or(HEALTHY_WITHIN),
+            self.told()
+        )
+    }
+
+    /// Says what became of the container of an instance: its state, and the end of its log.
+    fn told(&self) -> String {
+        let name = Self::NAME;
+        format!(
+            "docker inspect -f 'the container {{{{.Name}}}}: {{{{.State.Status}}}}, exit code {{{{.State.ExitCode}}}}, restarted {{{{.RestartCount}}}} times{{{{if .State.Health}}}}, health: {{{{.State.Health.Status}}}}{{{{range .State.Health.Log}}}}{{{{\"\\n\"}}}}{{{{.Output}}}}{{{{end}}}}{{{{end}}}}' \"{name}\" >&2 || true; echo \"the end of its log:\" >&2; docker logs --tail 50 \"{name}\" >&2 || true; "
         )
     }
 
     /// The command that stops everything (`recreate`): every container of the
-    /// environment.
+    /// environment, once the image of the version is there.
     pub fn stop(&self, environment: &str) -> String {
         format!(
-            "docker ps -aq --filter label=runix.environment={environment} | xargs -r docker rm -f"
+            "{}docker ps -aq --filter label=runix.environment={environment} | xargs -r docker rm -f",
+            self.image()
+        )
+    }
+
+    /// Removes the instances beyond the last one: those of an environment that had more.
+    fn beyond(&self, environment: &str, instances: u32) -> String {
+        format!(
+            "runix_of=\"runix-$RUNIX_WITH_ENVIRONMENT${{RUNIX_WITH_SLOT:+-$RUNIX_WITH_SLOT}}-\"; for runix_c in $(docker ps -a --filter label=runix.environment={environment} --format '{{{{.Names}}}}'); do runix_n=${{runix_c#\"$runix_of\"}}; case \"$runix_n\" in ''|*[!0-9]*) ;; *) if [ \"$runix_n\" -gt {instances} ]; then docker rm -f \"$runix_c\" >/dev/null; echo \"$runix_c removed: {environment} has {instances} instance(s)\"; fi ;; esac; done"
         )
     }
 }
@@ -386,9 +441,21 @@ impl Kubernetes {
         let container = self.container.as_deref().unwrap_or("*");
         let timeout = self.timeout.unwrap_or(Self::TIMEOUT);
         self.with_config(&format!(
-            "set -e; kubectl --namespace {ns} set image deployment/{d} \"{container}={}:$RUNIX_WITH_VERSION\"; kubectl --namespace {ns} annotate deployment/{d} --overwrite \"runix/version=$RUNIX_WITH_VERSION\" \"kubernetes.io/change-cause=runix: $RUNIX_WITH_VERSION to $RUNIX_WITH_ENVIRONMENT\"; kubectl --namespace {ns} rollout status deployment/{d} --timeout={timeout}s",
-            self.image
+            "set -e; kubectl --namespace {ns} set image deployment/{d} \"{container}={}:$RUNIX_WITH_VERSION\"; kubectl --namespace {ns} annotate deployment/{d} --overwrite \"runix/version=$RUNIX_WITH_VERSION\" \"kubernetes.io/change-cause=runix: $RUNIX_WITH_VERSION to $RUNIX_WITH_ENVIRONMENT\"; kubectl --namespace {ns} rollout status deployment/{d} --timeout={timeout}s || {{ runix_code=$?; {}exit $runix_code; }}",
+            self.image,
+            self.told()
         ))
+    }
+}
+
+impl Kubernetes {
+    /// Says why a rollout did not end: its pods, the state of the containers of the newest
+    /// one (an image that cannot be pulled, a container that stops), and the end of its log.
+    fn told(&self) -> String {
+        let (ns, d) = (self.namespace(), &self.deployment);
+        format!(
+            "( runix_l=$(kubectl --namespace {ns} get deployment/{d} -o go-template='{{{{range $k, $v := .spec.selector.matchLabels}}}}{{{{$k}}}}={{{{$v}}}},{{{{end}}}}'); runix_l=${{runix_l%,}}; kubectl --namespace {ns} get pods -l \"$runix_l\"; runix_p=$(kubectl --namespace {ns} get pods -l \"$runix_l\" --sort-by=.metadata.creationTimestamp -o name | tail -n 1); echo \"the newest, $runix_p:\"; kubectl --namespace {ns} get \"$runix_p\" -o jsonpath='{{range .status.containerStatuses[*]}}{{.name}}: {{.state}}{{\"\\n\"}}{{end}}'; kubectl --namespace {ns} logs \"$runix_p\" --all-containers --tail=50 ) >&2 || true; "
+        )
     }
 }
 
@@ -461,13 +528,31 @@ impl Service {
         )
     }
 
-    /// The health check when none is given: the unit still active a second after.
+    /// The health check when none is given: the unit still active a second after, and not
+    /// since systemd started it again (`Restart=`).
     pub fn check(&self) -> String {
+        let (systemctl, unit) = (self.systemctl(), self.instance());
         format!(
-            "sleep 1; {} is-active --quiet \"{}\"",
+            "sleep 1; runix_code=0; {systemctl} is-active --quiet \"{unit}\" || runix_code=$?; if [ $runix_code -eq 0 ]; then case $({systemctl} show --property NRestarts --value \"{unit}\") in ''|0) exit 0 ;; esac; runix_code=1; fi; {}exit $runix_code",
+            self.told()
+        )
+    }
+
+    /// Says what became of the unit of an instance: its state, and the end of its log.
+    fn told(&self) -> String {
+        format!(
+            "{} status --no-pager --lines 50 \"{}\" >&2 || true; ",
             self.systemctl(),
             self.instance()
         )
+    }
+
+    /// Stops the instances beyond the last one: those of an environment that had more.
+    fn beyond(&self, instances: u32) -> Option<String> {
+        let (systemctl, name) = (self.systemctl(), self.template()?);
+        Some(format!(
+            "for runix_u in $({systemctl} list-units --plain --no-legend '{name}@*.service' | cut -d ' ' -f 1); do runix_n=${{runix_u#'{name}@'}}; runix_n=${{runix_n%.service}}; case \"$runix_n\" in ''|*[!0-9]*) ;; *) if [ \"$runix_n\" -gt {instances} ]; then {systemctl} stop \"$runix_u\"; echo \"$runix_u stopped: there are {instances} instance(s)\"; fi ;; esac; done"
+        ))
     }
 
     /// The command that stops everything (`recreate`): every unit of the service.
@@ -986,6 +1071,16 @@ impl Environment {
                 );
             }
         }
+        if let Some(seconds) = self.check_timeout {
+            let checked = self.check.is_some() || self.docker.is_some();
+            if self.plugin.is_some() || !checked {
+                out.push("check-timeout: there is no check of a container or a command".into());
+            } else if self.runner == "windows" {
+                out.push("check-timeout: from a linux or macos runner".into());
+            } else if seconds > 3600 {
+                out.push("check-timeout: an hour at most".into());
+            }
+        }
         if !valid_name(&self.name) {
             out.push("the name is in lowercase letters, digits and `-`".into());
         }
@@ -1088,7 +1183,9 @@ impl Environment {
             None => {
                 match &self.docker {
                     Some(docker) => {
-                        out.extend(docker.problems(self.instances));
+                        // In blue/green, those of both colours.
+                        let colours = 1 + u32::from(self.strategy == Strategy::BlueGreen);
+                        out.extend(docker.problems(self.instances.saturating_mul(colours)));
                         if !self.deploy.trim().is_empty() {
                             out.push(
                                 "docker: RUNIX deploys the containers: no deploy command beside it"
@@ -1203,6 +1300,21 @@ impl Environment {
             }
         }
         out
+    }
+
+    /// The check `command` of an instance, given the time it has to pass; as it is when it
+    /// is made once.
+    fn patiently(&self, command: &str) -> String {
+        let told = match (&self.docker, &self.service) {
+            (Some(docker), _) => docker.told(),
+            (None, Some(service)) => service.told(),
+            (None, None) => String::new(),
+        };
+        match self.check_timeout {
+            Some(seconds) => patient(command, seconds, &told),
+            None if !told.is_empty() => patient(command, CHECK_TIMEOUT, &told),
+            None => command.to_owned(),
+        }
     }
 
     /// The colour a blue/green deployment goes to: the one that does not serve now.
@@ -1493,7 +1605,7 @@ pub fn workflow(env: &Environment, version: &str, kind: Kind) -> String {
     let deploy_and_check = |i: u32, slot: Option<&str>| {
         let values = with_files(values(version, &env.name, Some(i), slot));
         let deploy = match (&env.docker, &env.kubernetes, &env.service) {
-            (Some(docker), _, _) => docker.deploy(&env.name),
+            (Some(docker), _, _) => docker.deploy(&env.name, env.instances.max(1)),
             (None, Some(k), _) => k.deploy(),
             (None, None, Some(service)) => service.deploy(&env.deploy),
             (None, None, None) => env.deploy.clone(),
@@ -1515,11 +1627,23 @@ pub fn workflow(env: &Environment, version: &str, kind: Kind) -> String {
         if env.plugin.is_some() {
             steps.push(step(env, "check", "", &values));
         } else if let Some(check) = &env.check {
-            steps.push(step(env, "check", &there(check, None), &values));
+            let check = env.patiently(check);
+            steps.push(step(env, "check", &there(&check, None), &values));
         } else if let Some(docker) = &env.docker {
-            steps.push(step(env, "check", &there(&docker.check(), None), &values));
+            let check = docker.check(env.check_timeout);
+            steps.push(step(env, "check", &there(&check, None), &values));
         } else if let Some(service) = &env.service {
             steps.push(step(env, "check", &there(&service.check(), None), &values));
+        }
+        // Once the last one is deployed, those the environment had beyond it go: they
+        // would serve the version before for ever. A server has the one of its own.
+        if i == env.instances.max(1) && env.ssh.is_none() {
+            let beyond = match (&env.docker, &env.service) {
+                (Some(docker), _) => Some(docker.beyond(&env.name, i)),
+                (None, Some(service)) => service.beyond(i),
+                (None, None) => None,
+            };
+            steps.extend(beyond.map(|command| step(env, "tidy", &command, &values)));
         }
         steps
     };
@@ -1681,7 +1805,7 @@ pub fn preview_workflow(env: &Environment, number: u64, commit: &str, teardown: 
         if env.plugin.is_some() {
             out.push_str(&one("check", ""));
         } else if let Some(check) = &env.check {
-            out.push_str(&one("check", &format!("{lookup}{check}")));
+            out.push_str(&one("check", &env.patiently(&format!("{lookup}{check}"))));
         }
         // Tested once deployed and checked; their report read even when they fail.
         if let Some(tests) = &preview.tests {
@@ -1719,6 +1843,7 @@ mod tests {
             approval: false,
             locked: false,
             published_only: true,
+            check_timeout: None,
             auto_rollback: true,
             active: None,
             slot: None,
@@ -1916,6 +2041,52 @@ mod tests {
             .collect()
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_check_is_tried_again_until_what_was_started_is_ready() {
+        let dir = std::env::temp_dir().join(format!("runix-patient-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |command: &str| {
+            let out = std::process::Command::new("sh")
+                .args(["-ec", command])
+                .current_dir(&dir)
+                .env("RUNIX_WITH_INSTANCE", "1")
+                .output()
+                .unwrap();
+            (
+                out.status.code().unwrap(),
+                String::from_utf8(out.stdout).unwrap(),
+                String::from_utf8(out.stderr).unwrap(),
+            )
+        };
+        // Ready the second time; what it said the last time only.
+        let check = r#"echo "it's try $(echo . >> tries; wc -l < tries | tr -d ' ')"; [ "$(wc -l < tries)" -ge 2 ]"#;
+        let (code, said, _) = run(&patient(check, 30, "echo why >&2; "));
+        assert_eq!((code, said.as_str()), (0, "it's try 2\n"));
+        // Never: its own exit code, what it said, and why. Stopped at the first command
+        // that fails, as a step is.
+        let (code, said, wrong) = run(&patient("echo no; (exit 7); echo yes", 1, "echo why >&2; "));
+        assert_eq!((code, said.as_str()), (7, "no\n"));
+        assert_eq!(wrong, "the check still fails after 1 s\nwhy\n");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Of a command, made once unless told how long.
+        let mut e = env(Strategy::Rolling);
+        assert!(
+            workflow(&e, "1.2.0", Kind::Deploy).contains(&quote("curl -f http://localhost/health"))
+        );
+        e.check_timeout = Some(90);
+        assert_eq!(e.problems(), Vec::<String>::new());
+        assert!(workflow(&e, "1.2.0", Kind::Deploy).contains("+ 90))"));
+        e.check = None;
+        assert!(
+            e.problems()[0].starts_with("check-timeout: "),
+            "{:?}",
+            e.problems()
+        );
+    }
+
     #[test]
     fn docker_deploys_one_container_per_instance() {
         let mut e = env(Strategy::Recreate);
@@ -1940,15 +2111,19 @@ mod tests {
                 })
                 .collect()
         };
-        // Stopped: every container of the environment.
-        assert_eq!(
-            commands(0),
-            ["docker ps -aq --filter label=runix.environment=production | xargs -r docker rm -f"]
+        // Stopped: every container of the environment, once the image is there.
+        let had = "docker image inspect \"registry.local:5000/acme/app:$RUNIX_WITH_VERSION\" >/dev/null 2>&1 || docker pull -q ";
+        let stop = &commands(0)[0];
+        assert!(
+            stop.starts_with(had)
+                && stop.ends_with("; docker ps -aq --filter label=runix.environment=production | xargs -r docker rm -f"),
+            "{stop}"
         );
         let instance = commands(1);
         assert!(
-            instance[0].contains("docker run -d --name \"runix-$RUNIX_WITH_ENVIRONMENT${RUNIX_WITH_SLOT:+-$RUNIX_WITH_SLOT}-$RUNIX_WITH_INSTANCE\"")
-                && instance[0].contains("-p \"$((8080 + RUNIX_WITH_INSTANCE - 1)):80\"")
+            instance[0].starts_with(had)
+                && instance[0].contains("docker run -d --name \"runix-$RUNIX_WITH_ENVIRONMENT${RUNIX_WITH_SLOT:+-$RUNIX_WITH_SLOT}-$RUNIX_WITH_INSTANCE\"")
+                && instance[0].contains("-p \"$((8080 + RUNIX_WITH_INSTANCE - 1 ")
                 && instance[0].ends_with(" \"registry.local:5000/acme/app:$RUNIX_WITH_VERSION\""),
             "{}",
             instance[0]
@@ -1957,7 +2132,11 @@ mod tests {
         assert!(instance[1].contains("{{.RestartCount}}"), "{}", instance[1]);
         e.check = Some("curl -fs localhost:8080".into());
         let text = workflow(&e, "1.2.0", Kind::Deploy);
-        assert!(text.contains("curl -fs localhost:8080") && !text.contains("RestartCount"));
+        assert!(
+            text.contains("sh -ec ''curl -fs localhost:8080''") && !text.contains("running 0"),
+            "{text}"
+        );
+        assert!(text.contains("+ 60))"), "{text}");
 
         let wrong = |change: &dyn Fn(&mut Environment), why: &str| {
             let mut w = e.clone();
@@ -2026,9 +2205,12 @@ mod tests {
             second,
             [
                 "{ ./install.sh \"$RUNIX_WITH_VERSION\"; } && systemctl --user daemon-reload && systemctl --user restart \"web@$RUNIX_WITH_INSTANCE.service\"",
-                "sleep 1; systemctl --user is-active --quiet \"web@$RUNIX_WITH_INSTANCE.service\"",
+                "sleep 1; runix_code=0; systemctl --user is-active --quiet \"web@$RUNIX_WITH_INSTANCE.service\" || runix_code=$?; if [ $runix_code -eq 0 ]; then case $(systemctl --user show --property NRestarts --value \"web@$RUNIX_WITH_INSTANCE.service\") in ''|0) exit 0 ;; esac; runix_code=1; fi; systemctl --user status --no-pager --lines 50 \"web@$RUNIX_WITH_INSTANCE.service\" >&2 || true; exit $runix_code",
+                // The last instance: those beyond it, which the environment had, go.
+                "for runix_u in $(systemctl --user list-units --plain --no-legend 'web@*.service' | cut -d ' ' -f 1); do runix_n=${runix_u#'web@'}; runix_n=${runix_n%.service}; case \"$runix_n\" in ''|*[!0-9]*) ;; *) if [ \"$runix_n\" -gt 2 ]; then systemctl --user stop \"$runix_u\"; echo \"$runix_u stopped: there are 2 instance(s)\"; fi ;; esac; done",
             ]
         );
+        assert_eq!(commands(1).len(), 2);
 
         // Run as a job runs it: restarted only when the version is in place.
         #[cfg(unix)]
@@ -2095,7 +2277,7 @@ mod tests {
         assert_eq!(one.stop(), "systemctl stop 'api.service'");
         assert_eq!(
             one.check(),
-            "sleep 1; systemctl is-active --quiet \"api.service\""
+            "sleep 1; runix_code=0; systemctl is-active --quiet \"api.service\" || runix_code=$?; if [ $runix_code -eq 0 ]; then case $(systemctl show --property NRestarts --value \"api.service\") in ''|0) exit 0 ;; esac; runix_code=1; fi; systemctl status --no-pager --lines 50 \"api.service\" >&2 || true; exit $runix_code"
         );
 
         let wrong = |change: &dyn Fn(&mut Environment), why: &str| {
@@ -2240,8 +2422,18 @@ mod tests {
             timeout: None,
             kubeconfig: None,
         };
+        // When it does not end, why: its pods, the newest one, its log.
+        let (deploy, why) = k
+            .deploy()
+            .split_once(" || ")
+            .map(|(a, b)| (a.to_owned(), b.to_owned()))
+            .unwrap();
+        assert!(
+            why.contains(" logs \"$runix_p\" ") && why.ends_with("exit $runix_code; }"),
+            "{why}"
+        );
         assert_eq!(
-            k.deploy(),
+            deploy,
             "set -e; kubectl --namespace default set image deployment/web \"*=acme/web:$RUNIX_WITH_VERSION\"; kubectl --namespace default annotate deployment/web --overwrite \"runix/version=$RUNIX_WITH_VERSION\" \"kubernetes.io/change-cause=runix: $RUNIX_WITH_VERSION to $RUNIX_WITH_ENVIRONMENT\"; kubectl --namespace default rollout status deployment/web --timeout=300s"
         );
 

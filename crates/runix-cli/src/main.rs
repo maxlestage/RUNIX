@@ -1924,6 +1924,10 @@ pub(crate) enum EnvCommand {
         /// The health check of an instance, after it is deployed.
         #[arg(long)]
         check: Option<String>,
+        /// How long an instance has to pass its check, tried again until then (60s by
+        /// default with --docker and --service, once otherwise; 0s: once).
+        #[arg(long, value_name = "DURATION", conflicts_with = "plugin")]
+        check_timeout: Option<String>,
         /// rolling, blue-green, canary, recreate or progressive.
         #[arg(long, default_value = "rolling")]
         strategy: String,

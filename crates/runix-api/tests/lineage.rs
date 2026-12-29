@@ -248,6 +248,7 @@ fn a_release_is_traced_from_its_commit_to_where_it_runs() {
         approval: false,
         locked: false,
         published_only: true,
+        check_timeout: None,
         auto_rollback: false,
         active: None,
         slot: None,

@@ -6528,6 +6528,7 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
             service,
             user_service,
             check,
+            check_timeout,
             strategy,
             instances,
             waves,
@@ -6607,16 +6608,16 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
             } else {
                 u32::try_from(ssh.len()).unwrap_or(u32::MAX)
             });
-            let timeout = match rollout_timeout
-                .as_deref()
-                .map(runix_workflow::units::parse_duration)
-                .transpose()
-            {
-                Ok(t) => t,
-                Err(e) => {
-                    eprintln!("{} --rollout-timeout: {e}", paint.err("✗"));
-                    return ExitCode::FAILURE;
-                }
+            let seconds = |option: &str, given: Option<String>| {
+                let read = given.as_deref().map(runix_workflow::units::parse_duration);
+                read.transpose()
+                    .map_err(|e| eprintln!("{} {option}: {e}", paint.err("✗")))
+            };
+            let (Ok(timeout), Ok(check_timeout)) = (
+                seconds("--rollout-timeout", rollout_timeout),
+                seconds("--check-timeout", check_timeout),
+            ) else {
+                return ExitCode::FAILURE;
             };
             let service = service.map(|unit| runix_deploy::Service {
                 unit,
@@ -6647,6 +6648,7 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                 kubernetes,
                 service,
                 check,
+                check_timeout,
                 stop,
                 switch,
                 runner,

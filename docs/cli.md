@@ -932,6 +932,7 @@ runix env set api --server http://127.0.0.1:7878 --docker ghcr.io/acme/api --pub
 runix env set web --server http://127.0.0.1:7878 --deploy "./deploy.sh" --check "./check.sh" --ssh deploy@web-1.example.org --ssh deploy@web-2.example.org:2222 --ssh-key DEPLOY_KEY --ssh-known-hosts KNOWN_HOSTS
 runix env set cluster --server http://127.0.0.1:7878 --kubernetes web --image ghcr.io/acme/web --namespace shop --container app --rollout-timeout 5m --kubeconfig KUBECONFIG_PROD --auto-rollback
 runix env set api --server http://127.0.0.1:7878 --deploy "./install.sh" --service api@.service --user-service --instances 2 --auto-rollback
+runix env set shop --server http://127.0.0.1:7878 --docker ghcr.io/acme/shop --publish 8080:80 --check "curl -fsS --max-time 5 http://localhost:8080/health" --check-timeout 2m
 runix env set fleet --server http://127.0.0.1:7878 --deploy "./deploy.sh" --check "./check.sh" --strategy progressive --instances 10 --waves 10,50,100
 runix env set production --server http://127.0.0.1:7878 --deploy "./deploy.sh" --after staging --window "mon-fri 09:00-17:00"
 runix env incidents --server http://127.0.0.1:7878
@@ -1032,10 +1033,17 @@ resolved (`--all` for every one); `runix env acknowledge ID` says someone is on 
 of the image at the version of the release, its tag (`ghcr.io/acme/api:1.2.0`), named
 `runix-ENV-N` (`runix-ENV-SLOT-N` in blue/green), labelled `runix.environment` and
 `runix.version`, run with `--restart unless-stopped` on the machine of the deployment,
-the one before of the same name replaced. `--publish HOST:CONTAINER` (again for each)
-gives the first instance HOST, the next HOST + 1… Unless `--check` says how, an instance
-is healthy when its container still runs a second after it started and never restarted;
-`recreate` removes every container of the environment first. The image has no tag of its own.
+the one before of the same name replaced. The image is there before anything is touched
+(pulled when this machine does not have it): a version that has none leaves what runs as it
+is. `--publish HOST:CONTAINER` (again for each) gives the first instance HOST, the next
+HOST + 1…; in blue/green, where both colours run at once, those are the ports of green, and
+blue has the ones after them (with 2 instances from 8080: green on 8080 and 8081, blue on
+8082 and 8083). Unless `--check` says how, an instance is healthy when its container still
+runs a second after it started and never restarted, and, when its image has a
+`HEALTHCHECK`, once Docker says it is healthy; one that is not has its state and the end of
+its log in the log of the deployment. `recreate` removes every container of the environment
+first. An environment given fewer instances loses those beyond the last at its next
+deployment. The image has no tag of its own.
 
 `--ssh USER@HOST[:PORT]` (again for each, one server per instance, in order) deploys on
 servers: the commands that deploy, check and stop (`--deploy`, `--check`, `--stop`, or
@@ -1055,7 +1063,8 @@ instances is that of the servers unless `--instances` says it.
 tag (`kubectl set image`, for `--container` or else every container), is annotated
 `runix/version` and `kubernetes.io/change-cause`, then RUNIX waits for its rollout
 (`kubectl rollout status`, `--rollout-timeout`, 5 minutes by default): a version whose
-pods do not come up in time fails, and with `--auto-rollback` the version before is put
+pods do not come up in time fails (its log then has the pods, why the newest one waits and
+the end of its log), and with `--auto-rollback` the version before is put
 back the same way. Kubernetes rolls the pods itself: the strategy is `rolling`, with one
 instance. `--kubeconfig SECRET` names the secret that holds the kubeconfig of the cluster
 (written for the time of the step only, readable by its owner alone; `--check` gets it
@@ -1065,7 +1074,8 @@ too), else the one of the machine of the deployment is used.
 (it gets `RUNIX_WITH_VERSION`), the unit is reloaded and restarted (`systemctl
 daemon-reload`, `systemctl restart`), and only if that command succeeded; unless
 `--check` says otherwise, an instance is healthy when its unit is still active a second
-later. A template, `api@.service`, is one unit per instance (`api@1.service`,
+later, without systemd having started it again; else `systemctl status` says why in the log
+of the deployment. A template, `api@.service`, is one unit per instance (`api@1.service`,
 `api@2.service`…), which several instances on one machine need; `recreate` stops every
 unit of the service first. `--user-service` takes a unit of the user (`systemctl
 --user`) rather than one of the system, for which the user of the agent needs the right.
@@ -1076,7 +1086,12 @@ as the job `verify`, before any instance (it gets `RUNIX_WITH_VERSION` and
 `RUNIX_WITH_ENVIRONMENT`); when it fails, the deployment fails with nothing deployed
 (`verify failed at step 2 (exit code 1): nothing was deployed`), and so it neither rolls
 back nor opens an incident. A rollback does not run it. `--check CMD` checks each
-instance once it is deployed: its health.
+instance once it is deployed: its health. What was just started does not answer yet: the
+check is tried again every two seconds until it passes, for `--check-timeout` at most (60s
+by default for the containers of `--docker` and the units of `--service`; a check of what
+`--deploy` deployed is made once, unless told how long). What it says the last time is in
+the log. A command that may wait for ever is given a limit of its own (`curl -fsS
+--max-time 5 http://localhost:8080/health`).
 
 A deployment can be conditional: with `--after staging` (again for each), a version
 goes to the environment only once it was deployed to staging with success; with

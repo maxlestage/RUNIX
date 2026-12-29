@@ -784,6 +784,7 @@ async fn environments_and_the_journal_are_kept() {
         approval: true,
         locked: false,
         published_only: true,
+        check_timeout: None,
         auto_rollback: true,
         active: Some("1.0.0".into()),
         slot: None,

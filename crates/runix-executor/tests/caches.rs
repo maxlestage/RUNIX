@@ -1108,7 +1108,8 @@ fn mix_downloads_once() {
         );
     let home = project.home();
     let env = [("HOME", home.as_str())];
-    let script = "cd app\nmix local.hex --force --if-missing\nmix local.rebar --force --if-missing\nmix deps.get\nmix run -e 'IO.puts(Jason.encode!([1, 2]))'\n";
+    // Mix, unlike the others, does not ask again after a connection that was cut.
+    let script = "cd app\nmix local.hex --force --if-missing || { sleep 5; mix local.hex --force --if-missing; }\nmix local.rebar --force --if-missing\nmix deps.get\nmix run -e 'IO.puts(Jason.encode!([1, 2]))'\n";
     if let Some((first, second)) = twice(&project, "mix", "", &env, script) {
         assert!(
             first.contains("runix: cache mix: HEX_HOME in .runix-cache/mix; key: app/mix.lock"),

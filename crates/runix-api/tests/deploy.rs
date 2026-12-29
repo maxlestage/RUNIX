@@ -105,6 +105,16 @@ impl Api {
             .unwrap()
     }
 
+    /// The log of a deployment.
+    fn said(&self, d: &runix_deploy::Deployment) -> String {
+        let of = format!("{}/log", protocol::pipeline(d.pipeline.unwrap()));
+        let asked = Api::http()
+            .get(format!("{}{of}", self.0))
+            .header("Authorization", format!("Bearer {TOKEN}"));
+        let mut answer = asked.call().unwrap();
+        answer.body_mut().read_to_string().unwrap()
+    }
+
     /// Deploys, and waits for the end of the deployment (and of its rollback, if any).
     fn finished(&self, id: u64) -> DeploymentView {
         let started = Instant::now();
@@ -278,6 +288,7 @@ esac
         approval: true,
         locked: false,
         published_only: true,
+        check_timeout: None,
         auto_rollback: true,
         active: None,
         slot: None,
@@ -529,6 +540,7 @@ esac
         stop: None,
         approval: false,
         published_only: false,
+        check_timeout: None,
         auto_rollback: false,
         ..production.clone()
     };
@@ -572,6 +584,7 @@ esac
             "case \"$RUNIX_WITH_VERSION\" in *bad*) exit 1;; esac; test \"$(cat {s}/fleet-$RUNIX_WITH_INSTANCE)\" = \"$RUNIX_WITH_VERSION\""
         )),
         approval: false,
+        check_timeout: None,
         auto_rollback: false,
         ..production.clone()
     };
@@ -649,6 +662,7 @@ esac
         service: None,
         check: None,
         approval: false,
+        check_timeout: None,
         auto_rollback: false,
         after: vec!["fleet".into()],
         window: Some(format!("{far} 00:00-24:00")),
@@ -724,6 +738,7 @@ esac
         verify: Some("case \"$RUNIX_WITH_VERSION\" in *bad*) echo refused; exit 1;; esac".into()),
         check: None,
         approval: false,
+        check_timeout: None,
         auto_rollback: true,
         after: Vec::new(),
         window: None,
@@ -965,6 +980,7 @@ fn an_environment_gives_its_secrets_to_its_deployments_only() {
         approval: false,
         locked: false,
         published_only: false,
+        check_timeout: None,
         auto_rollback: false,
         active: None,
         slot: None,
@@ -1124,7 +1140,19 @@ fn a_docker_environment_runs_one_container_per_instance() {
     for (tag, command) in [
         ("1.0.0", "[\"sleep\", \"600\"]"),
         ("1.1.0", "[\"sleep\", \"600\"]"),
-        ("2.0.0-bad", "[\"sh\", \"-c\", \"exit 3\"]"),
+        (
+            "2.0.0-bad",
+            "[\"sh\", \"-c\", \"echo no database; exit 3\"]",
+        ),
+        // Healthy after a while, by its own HEALTHCHECK; and never.
+        (
+            "3.0.0",
+            "[\"sh\", \"-c\", \"sleep 3; touch /ready; sleep 600\"]\nHEALTHCHECK --interval=1s --start-period=30s CMD test -e /ready",
+        ),
+        (
+            "3.1.0-bad",
+            "[\"sleep\", \"600\"]\nHEALTHCHECK --interval=1s --retries=2 CMD echo not ready; exit 1",
+        ),
     ] {
         let mut build = Command::new("docker")
             .args(["build", "-q", "-t", &format!("{image}:{tag}"), "-"])
@@ -1134,7 +1162,7 @@ fn a_docker_environment_runs_one_container_per_instance() {
             .unwrap();
         std::io::Write::write_all(
             build.stdin.as_mut().unwrap(),
-            format!("FROM alpine:3\nCMD {command}\n").as_bytes(),
+            format!("FROM alpine:3\nSTOPSIGNAL SIGKILL\nCMD {command}\n").as_bytes(),
         )
         .unwrap();
         drop(build.stdin.take());
@@ -1143,13 +1171,10 @@ fn a_docker_environment_runs_one_container_per_instance() {
             return;
         }
     }
-    // Two host ports free one after the other, for its two instances.
+    // Four host ports free one after the other: two instances, of two colours.
     let port = (20_000..60_000)
         .step_by(7)
-        .find(|p| {
-            std::net::TcpListener::bind(("0.0.0.0", *p)).is_ok()
-                && std::net::TcpListener::bind(("0.0.0.0", p + 1)).is_ok()
-        })
+        .find(|p| (0..4).all(|n| std::net::TcpListener::bind(("0.0.0.0", *p + n)).is_ok()))
         .unwrap();
 
     let server = start_in("docker-data");
@@ -1214,7 +1239,14 @@ fn a_docker_environment_runs_one_container_per_instance() {
         assert!(started.elapsed() < Duration::from_secs(60));
         std::thread::sleep(Duration::from_millis(100));
     }
-    for version in ["1.0.0", "1.1.0", "2.0.0-bad"] {
+    for version in [
+        "1.0.0",
+        "1.1.0",
+        "2.0.0-bad",
+        "3.0.0",
+        "3.1.0-bad",
+        "4.0.0-lost",
+    ] {
         let release = NewRelease {
             version: version.into(),
             pipeline,
@@ -1247,6 +1279,7 @@ fn a_docker_environment_runs_one_container_per_instance() {
         approval: false,
         locked: false,
         published_only: false,
+        check_timeout: None,
         auto_rollback: true,
         active: None,
         slot: None,
@@ -1293,6 +1326,12 @@ fn a_docker_environment_runs_one_container_per_instance() {
     // before back by itself.
     let done = deployed("2.0.0-bad");
     assert_eq!(done.state, DeploymentState::Failed);
+    // Its log says why: how it stopped, and what it said.
+    let said = api.said(&done);
+    assert!(
+        said.contains("exit code 3") && said.contains("no database"),
+        "{said}"
+    );
     assert_eq!(
         done.reason.as_deref(),
         Some("instance-1 failed at step 3 (exit code 1)")
@@ -1332,6 +1371,68 @@ fn a_docker_environment_runs_one_container_per_instance() {
     ])
     .unwrap();
     assert_eq!(all.lines().count(), 2, "{all}");
+
+    // A version whose image is nowhere: what runs is left as it is, not stopped first.
+    env.auto_rollback = false;
+    assert_eq!(api.put(&protocol::environment(&name), &env).0, 200);
+    let first = format!("runix-{name}-1");
+    let since = || docker(&["inspect", "-f", "{{.State.StartedAt}}", &first]);
+    let before = since();
+    assert_eq!(deployed("4.0.0-lost").state, DeploymentState::Failed);
+    running("1.1.0");
+    assert_eq!(since(), before);
+
+    // Healthy when its image says so, and not before; then only as many as there are.
+    env.strategy = Strategy::Rolling;
+    env.instances = 1;
+    assert_eq!(api.put(&protocol::environment(&name), &env).0, 200);
+    let done = deployed("3.0.0");
+    assert_eq!(done.state, DeploymentState::Succeeded, "{done:?}");
+    let left = || {
+        let label = format!("label=runix.environment={name}");
+        let format = "{{.Names}} {{.Status}}";
+        let all = docker(&["ps", "-a", "--filter", &label, "--format", format]).unwrap();
+        all.lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert!(
+        left().len() == 1 && left()[0].contains("(healthy)"),
+        "{:?}",
+        left()
+    );
+    let done = deployed("3.1.0-bad");
+    assert_eq!(done.state, DeploymentState::Failed, "{done:?}");
+    let said = api.said(&done);
+    assert!(
+        said.contains("health: unhealthy") && said.contains("not ready"),
+        "{said}"
+    );
+
+    // A check of its own passes once the application is there.
+    env.check = Some("docker exec \"runix-$RUNIX_WITH_ENVIRONMENT-1\" test -e /ready".into());
+    assert_eq!(api.put(&protocol::environment(&name), &env).0, 200);
+    let done = deployed("3.0.0");
+    assert_eq!(done.state, DeploymentState::Succeeded, "{done:?}");
+
+    // Blue/green: both colours run at once, each on ports of its own.
+    docker(&["rm", "-f", &first]);
+    env.check = None;
+    env.strategy = Strategy::BlueGreen;
+    env.instances = 2;
+    env.switch = Some("true".into());
+    assert_eq!(api.put(&protocol::environment(&name), &env).0, 200);
+    for (version, slot, from) in [("1.0.0", "green", port), ("1.1.0", "blue", port + 2)] {
+        let done = deployed(version);
+        assert_eq!(done.state, DeploymentState::Succeeded, "{slot}: {done:?}");
+        for i in 1..=2 {
+            let container = format!("runix-{name}-{slot}-{i}");
+            let ports = docker(&["port", &container, "8080"]).unwrap();
+            assert!(
+                ports.contains(&format!(":{}", from + i - 1)),
+                "{slot}: {ports}"
+            );
+        }
+    }
+    assert_eq!(left().len(), 4, "{:?}", left());
 
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();
@@ -1579,6 +1680,7 @@ fn servers_are_deployed_through_ssh() {
         approval: false,
         locked: false,
         published_only: false,
+        check_timeout: None,
         auto_rollback: false,
         active: None,
         slot: None,
@@ -1888,6 +1990,7 @@ fn a_kubernetes_deployment_is_rolled_out_and_back() {
         approval: false,
         locked: false,
         published_only: false,
+        check_timeout: None,
         auto_rollback: true,
         active: None,
         slot: None,
@@ -1915,6 +2018,12 @@ fn a_kubernetes_deployment_is_rolled_out_and_back() {
     // the version before back by itself.
     let done = deployed("9.9.9");
     assert_eq!(done.state, DeploymentState::Failed, "{done:?}");
+    // Its log says why: the newest pod waits, and for what.
+    let log = api.said(&done);
+    assert!(
+        log.contains("the newest, pod/") && log.contains("waiting"),
+        "{log}"
+    );
     let started = Instant::now();
     loop {
         let view: EnvironmentView = api.get(&protocol::environment("cluster"));
@@ -2103,6 +2212,7 @@ fn a_service_of_systemd_is_deployed_restarted_and_rolled_back() {
         approval: false,
         locked: false,
         published_only: false,
+        check_timeout: None,
         auto_rollback: true,
         active: None,
         slot: None,
@@ -2168,6 +2278,18 @@ fn a_service_of_systemd_is_deployed_restarted_and_rolled_back() {
     let done = deployed("1.1.0");
     assert_eq!(done.state, DeploymentState::Succeeded, "{done:?}");
     running("1.1.0");
+
+    // Of an environment that has one instance less, the one beyond it stops.
+    env.strategy = Strategy::Rolling;
+    env.instances = 1;
+    assert_eq!(api.put(&protocol::environment("services"), &env).0, 200);
+    let done = deployed("1.0.0");
+    assert_eq!(done.state, DeploymentState::Succeeded, "{done:?}");
+    let state = |i: u32| systemctl(&["is-active", &format!("{template}@{i}.service")]);
+    assert_eq!(
+        (state(1).as_str(), state(2).as_str()),
+        ("active", "inactive")
+    );
 
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();
@@ -2291,6 +2413,7 @@ fn what_is_deployed_is_what_was_published() {
         approval: false,
         locked: false,
         published_only: false,
+        check_timeout: None,
         auto_rollback: false,
         active: None,
         slot: None,
