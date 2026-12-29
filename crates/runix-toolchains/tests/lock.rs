@@ -57,7 +57,7 @@ fn what_is_locked_is_what_is_installed_elsewhere() {
     // Nothing was installed to know it, and the file says it all.
     assert!(!home.exists());
     let lock = Lock::parse(&lock.text()).unwrap();
-    for (language, wanted, program, arg) in asked {
+    let each = &|(language, wanted, program, arg): (&str, &str, &str, &str)| {
         let one = lock.toolchain(language, wanted).unwrap();
         for platform in PLATFORMS {
             // Temurin builds its Java for a Windows on ARM after the others, or not.
@@ -69,7 +69,7 @@ fn what_is_locked_is_what_is_installed_elsewhere() {
         if one.sum(here().unwrap().name).is_none() {
             let e = ensure_locked(&home, one).unwrap_err();
             assert!(e.contains("is not locked for windows-arm64"), "{e}");
-            continue;
+            return;
         }
         assert_eq!(one.build.is_some(), language == "python", "{one:?}");
         let got = ensure_locked(&home, one).unwrap();
@@ -105,7 +105,13 @@ fn what_is_locked_is_what_is_installed_elsewhere() {
         if language == "rust" {
             let _ = std::fs::remove_dir_all(home.join("locked/rust"));
         }
-    }
+    };
+    // At the same time, as the jobs of a machine do.
+    std::thread::scope(|scope| {
+        for one in asked {
+            scope.spawn(move || each(one));
+        }
+    });
 
     // Asked by its precise version, as a replay does on another machine: the same build.
     for language in ["python", "java"] {
@@ -154,12 +160,11 @@ fn what_is_locked_is_what_is_installed_elsewhere() {
         ..node.clone()
     };
     // Nor with another SHA-512.
-    let dotnet = lock.toolchain("dotnet", "10").unwrap();
     let wrong = Locked {
-        sha512: (dotnet.sha512.keys())
+        sha512: (node.sha256.keys())
             .map(|p| (p.clone(), "0".repeat(128)))
             .collect(),
-        ..dotnet.clone()
+        ..none.clone()
     };
     let e = ensure_locked(&home, &wrong).unwrap_err();
     assert!(e.contains("its SHA-512 is"), "{e}");
