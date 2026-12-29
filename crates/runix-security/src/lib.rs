@@ -22,6 +22,7 @@ pub mod licenses;
 pub mod lockfiles;
 mod named;
 pub mod outdated;
+mod published;
 pub mod scripts;
 mod sources;
 pub mod terraform;

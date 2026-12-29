@@ -278,9 +278,10 @@ enum Command {
         json: bool,
     },
     /// The packages of the project (its lockfiles) at risk, as their registries tell
-    /// (the sparse index of crates.io, the npm registry): high, a version yanked from
+    /// (the sparse index of crates.io, the npm registry, Packagist, pub.dev, hex.pm, and
+    /// deps.dev for Python, Go, Ruby, Maven and NuGet): high, a version yanked from
     /// crates.io or a package (or version) its registry no longer has; medium, a version
-    /// marked deprecated; low, an npm package that runs a script when installed. The exit
+    /// marked deprecated, retired or abandoned; low, an npm package that runs a script when installed. The exit
     /// code is 1 when one is at --fail-on or above.
     Risky {
         /// The project.
@@ -289,18 +290,15 @@ enum Command {
         /// high, medium, low, or never.
         #[arg(long, default_value = "high")]
         fail_on: String,
-        /// The sparse index of crates.io (or RUNIX_CRATES_INDEX).
-        #[arg(long)]
-        crates_index: Option<String>,
-        /// The npm registry (or RUNIX_NPM_REGISTRY).
-        #[arg(long)]
-        npm_registry: Option<String>,
+        #[command(flatten)]
+        sites: RegistrySites,
         /// Every package at risk, as JSON.
         #[arg(long)]
         json: bool,
     },
     /// The packages of the project (its lockfiles) behind their latest version, as
-    /// their registries publish it (the sparse index of crates.io, the npm registry):
+    /// their registries publish it (the sparse index of crates.io, the npm registry,
+    /// Packagist, pub.dev, hex.pm, and deps.dev for Python, Go, Ruby, Maven and NuGet):
     /// how far behind (major, minor, patch) and whether the update is breaking (out of
     /// a caret requirement). With --fail-on any or breaking, the exit code is then 1.
     Outdated {
@@ -310,12 +308,8 @@ enum Command {
         /// any, breaking, or never.
         #[arg(long, default_value = "never")]
         fail_on: String,
-        /// The sparse index of crates.io (or RUNIX_CRATES_INDEX).
-        #[arg(long)]
-        crates_index: Option<String>,
-        /// The npm registry (or RUNIX_NPM_REGISTRY).
-        #[arg(long)]
-        npm_registry: Option<String>,
+        #[command(flatten)]
+        sites: RegistrySites,
         /// Every package, as JSON.
         #[arg(long)]
         json: bool,
@@ -4121,22 +4115,47 @@ fn dast(
     }
 }
 
+/// Where what is published of a package is asked.
+#[derive(clap::Args, Debug)]
+struct RegistrySites {
+    /// The sparse index of crates.io (or RUNIX_CRATES_INDEX).
+    #[arg(long)]
+    crates_index: Option<String>,
+    /// The npm registry (or RUNIX_NPM_REGISTRY).
+    #[arg(long)]
+    npm_registry: Option<String>,
+    /// deps.dev (or RUNIX_DEPS_DEV_URL), for Python, Go, Ruby, Maven and NuGet.
+    #[arg(long)]
+    deps_dev: Option<String>,
+    /// The registry of Composer (or RUNIX_PACKAGIST_URL).
+    #[arg(long)]
+    packagist: Option<String>,
+    /// The registry of Dart (or RUNIX_PUB_URL).
+    #[arg(long)]
+    pub_dev: Option<String>,
+    /// The registry of Elixir (or RUNIX_HEX_URL).
+    #[arg(long)]
+    hex: Option<String>,
+}
+
 /// The packages of the lockfiles of `project`, looked up in their registries.
 fn looked_up(
     project: &Path,
-    crates_index: Option<String>,
-    npm_registry: Option<String>,
+    sites: RegistrySites,
 ) -> Result<Vec<runix_security::outdated::Package>, String> {
     use runix_security::outdated::Registries;
     let inventory = runix_security::inventory(project)?;
-    let defaults = Registries::default();
+    let own = Registries::default();
+    let of = |given: Option<String>, key: &str, own: String| {
+        given.or_else(|| std::env::var(key).ok()).unwrap_or(own)
+    };
     let registries = Registries {
-        crates_index: crates_index
-            .or_else(|| std::env::var("RUNIX_CRATES_INDEX").ok())
-            .unwrap_or(defaults.crates_index),
-        npm: npm_registry
-            .or_else(|| std::env::var("RUNIX_NPM_REGISTRY").ok())
-            .unwrap_or(defaults.npm),
+        crates_index: of(sites.crates_index, "RUNIX_CRATES_INDEX", own.crates_index),
+        npm: of(sites.npm_registry, "RUNIX_NPM_REGISTRY", own.npm),
+        deps_dev: of(sites.deps_dev, "RUNIX_DEPS_DEV_URL", own.deps_dev),
+        packagist: of(sites.packagist, "RUNIX_PACKAGIST_URL", own.packagist),
+        pub_dev: of(sites.pub_dev, "RUNIX_PUB_URL", own.pub_dev),
+        hex: of(sites.hex, "RUNIX_HEX_URL", own.hex),
     };
     runix_security::outdated::outdated(&inventory.components, &registries)
 }
@@ -4145,8 +4164,7 @@ fn looked_up(
 fn risky(
     project: &Path,
     fail_on: &str,
-    crates_index: Option<String>,
-    npm_registry: Option<String>,
+    sites: RegistrySites,
     json: bool,
     paint: &Paint,
 ) -> ExitCode {
@@ -4163,7 +4181,7 @@ fn risky(
         );
         return ExitCode::FAILURE;
     }
-    let packages = match looked_up(project, crates_index, npm_registry) {
+    let packages = match looked_up(project, sites) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
@@ -4248,8 +4266,7 @@ fn risky(
 fn outdated(
     project: &Path,
     fail_on: &str,
-    crates_index: Option<String>,
-    npm_registry: Option<String>,
+    sites: RegistrySites,
     json: bool,
     paint: &Paint,
 ) -> ExitCode {
@@ -4260,7 +4277,7 @@ fn outdated(
         );
         return ExitCode::FAILURE;
     }
-    let packages = match looked_up(project, crates_index, npm_registry) {
+    let packages = match looked_up(project, sites) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
@@ -6294,17 +6311,15 @@ fn main() -> ExitCode {
         Command::Risky {
             project,
             fail_on,
-            crates_index,
-            npm_registry,
+            sites,
             json,
-        } => risky(&project, &fail_on, crates_index, npm_registry, json, &paint),
+        } => risky(&project, &fail_on, sites, json, &paint),
         Command::Outdated {
             project,
             fail_on,
-            crates_index,
-            npm_registry,
+            sites,
             json,
-        } => outdated(&project, &fail_on, crates_index, npm_registry, json, &paint),
+        } => outdated(&project, &fail_on, sites, json, &paint),
         Command::Licenses {
             project,
             deny,

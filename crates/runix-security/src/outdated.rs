@@ -1,7 +1,8 @@
 //! The dependencies behind their latest version. For each package of the lockfiles,
 //! the latest version its registry publishes, asked where its clients ask: the sparse
 //! index of crates.io (as Cargo reads it, yanked versions left out) and the npm
-//! registry (its `latest` tag, as `npm view` gives it). A pre-release is the latest only
+//! registry (its `latest` tag, as `npm view` gives it); those of the other languages are
+//! asked of deps.dev or of their registry ([`crate::published`]). A pre-release is the latest only
 //! for a package already on a pre-release. How far behind a package is: `major`,
 //! `minor` or `patch`, the first number of the version that differs, and whether the
 //! update is `breaking`, that is out of the range a caret requirement (`^1.2.3`, the
@@ -17,7 +18,7 @@ use std::time::Duration;
 use semver::Version;
 use serde_json::Value;
 
-use crate::Component;
+use crate::{Component, published};
 
 /// Where the registries are asked.
 #[derive(Clone, Debug)]
@@ -26,6 +27,14 @@ pub struct Registries {
     pub crates_index: String,
     /// The npm registry.
     pub npm: String,
+    /// deps.dev, for the packages of Python, Go, Ruby, Maven and NuGet.
+    pub deps_dev: String,
+    /// The registry of Composer.
+    pub packagist: String,
+    /// That of Dart.
+    pub pub_dev: String,
+    /// That of Elixir and Erlang.
+    pub hex: String,
 }
 
 impl Default for Registries {
@@ -33,6 +42,10 @@ impl Default for Registries {
         Registries {
             crates_index: "https://index.crates.io".into(),
             npm: "https://registry.npmjs.org".into(),
+            deps_dev: "https://api.deps.dev".into(),
+            packagist: crate::languages::PACKAGIST.into(),
+            pub_dev: "https://pub.dev".into(),
+            hex: "https://hex.pm".into(),
         }
     }
 }
@@ -81,7 +94,8 @@ pub enum Risk {
     Yanked,
     /// Its registry no longer has the package, or this version of it.
     Missing,
-    /// Marked deprecated in its npm registry, with the message of its authors.
+    /// Marked deprecated in its registry (or abandoned, or retracted), with the message of
+    /// its authors.
     Deprecated(String),
     /// Runs a script when installed (`preinstall`, `install`, `postinstall`, or a
     /// native build).
@@ -340,6 +354,30 @@ pub fn outdated(components: &[Component], registries: &Registries) -> Result<Vec
             note: None,
             risks: Vec::new(),
         };
+        if !matches!(c.ecosystem, "cargo" | "npm") {
+            let json = |url: &str| -> Result<Option<Value>, String> {
+                let body = get(&agent, url, "application/json")?;
+                body.map(|body| serde_json::from_str(&body).map_err(|e| format!("{url}: {e}")))
+                    .transpose()
+            };
+            match published::asked(json, registries, c)? {
+                Ok(found) => {
+                    let far =
+                        (found.latest.as_deref()).and_then(|l| published::behind(&c.version, l));
+                    if let Some((level, breaking)) = far {
+                        package.behind = Some(level);
+                        package.breaking = breaking;
+                    }
+                    if found.risks.contains(&Risk::Missing) {
+                        package.note = Some("not found in its registry".into());
+                    }
+                    package.latest = found.latest;
+                    package.risks = found.risks;
+                }
+                Err(why) => package.note = Some(why),
+            }
+            return Ok(package);
+        }
         let asked = match c.ecosystem {
             "cargo" => c.source.as_deref().is_some_and(from_crates_io),
             "npm" => from_npm_registry(c.source.as_deref()),
@@ -348,8 +386,7 @@ pub fn outdated(components: &[Component], registries: &Registries) -> Result<Vec
         if !asked {
             package.note = Some(match c.ecosystem {
                 "cargo" => "not from crates.io".into(),
-                "npm" => "not from the npm registry".into(),
-                other => format!("{other} packages are not looked up"),
+                _ => "not from the npm registry".into(),
             });
             return Ok(package);
         }

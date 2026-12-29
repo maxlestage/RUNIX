@@ -236,6 +236,15 @@ fn is_private(module: &str, patterns: &str) -> bool {
         })
 }
 
+/// Whether a module is not to be asked of others: Go is told so, or it is of no site.
+pub(crate) fn is_private_module(module: &str) -> bool {
+    ["GOPRIVATE", "GONOPROXY"]
+        .iter()
+        .filter_map(|key| go_env(key))
+        .any(|patterns| is_private(module, &patterns))
+        || !module.split('/').next().is_some_and(|s| s.contains('.'))
+}
+
 /// `*` for any characters, `?` for one. One of a range (`[a-z]`), which nobody writes, is
 /// taken as any: a module is then private rather than told.
 fn fits(pattern: &[u8], text: &[u8]) -> bool {
@@ -252,7 +261,7 @@ fn fits(pattern: &[u8], text: &[u8]) -> bool {
 }
 
 /// A part of the path of an address.
-fn part(text: &str) -> String {
+pub(crate) fn part(text: &str) -> String {
     text.bytes()
         .map(|b| match b {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'@' => {
@@ -324,12 +333,7 @@ pub(crate) fn asked(agent: &ureq::Agent, sites: &Sites, c: &Component) -> Result
             }
         }
         "golang" => {
-            let private = ["GOPRIVATE", "GONOPROXY"]
-                .iter()
-                .filter_map(|key| go_env(key))
-                .any(|patterns| is_private(&c.name, &patterns));
-            // A public module is of a site.
-            if private || !c.name.split('/').next().is_some_and(|s| s.contains('.')) {
+            if is_private_module(&c.name) {
                 return Ok(Err("a private module, not asked of deps.dev".to_owned()));
             }
             on_deps_dev(agent, sites, "go", c)?

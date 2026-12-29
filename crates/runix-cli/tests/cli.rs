@@ -7830,6 +7830,72 @@ fn registry(files: Vec<(&'static str, String)>) -> String {
     address
 }
 
+/// Those whose versions are not all semantic, each asked of its registry; one that is not
+/// from there is not asked about.
+#[test]
+fn the_packages_of_the_other_languages_are_looked_up_too() {
+    let dir = folder("outdated-languages");
+    std::fs::write(
+        dir.join("Gemfile.lock"),
+        "GEM\n  remote: https://gems.example.com/\n  specs:\n    secret (1.0)\n\nGEM\n  remote: https://rubygems.org/\n  specs:\n    rack (2.2.3)\n\nDEPENDENCIES\n  rack\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("composer.lock"),
+        r#"{"packages":[{"name":"a/mailer","version":"v6.3.0","notification-url":"https://packagist.org/downloads/"},
+            {"name":"a/gone","version":"1.0.0","notification-url":"https://packagist.org/downloads/"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("mix.lock"),
+        "%{\n  \"cowboy\": {:hex, :cowboy, \"2.2.0\", \"aa\", [:make], [], \"hexpm\", \"bb\"},\n}\n",
+    )
+    .unwrap();
+    let server = registry(vec![
+        (
+            "/v3/systems/rubygems/packages/rack",
+            r#"{"versions":[{"versionKey":{"version":"2.2.3"}},{"versionKey":{"version":"2.2.3.1"},"isDefault":true}]}"#.to_owned(),
+        ),
+        (
+            "/p2/a/mailer.json",
+            r#"{"packages":{"a/mailer":[{"version":"v6.3.0","abandoned":"b/mailer"}]}}"#.to_owned(),
+        ),
+        (
+            "/api/packages/cowboy",
+            r#"{"latest_stable_version":"3.0.0","releases":[{"version":"3.0.0"},{"version":"2.2.0"}],
+                "retirements":{"2.2.0":{"reason":"security","message":""}}}"#.to_owned(),
+        ),
+    ]);
+    let run = |command: &str| {
+        let sites = ["--deps-dev", "--packagist", "--pub-dev", "--hex"];
+        let mut args = vec![command, "."];
+        args.extend(sites.iter().flat_map(|site| [*site, &server]));
+        let out = runix(&dir, &args);
+        (out.status.success(), text(&out.stdout).to_owned())
+    };
+    let (ok, said) = run("outdated");
+    assert!(ok, "{said}");
+    assert_eq!(
+        said,
+        "! cowboy 2.2.0 → 3.0.0 · major, breaking\n\
+         · rack 2.2.3 → 2.2.3.1 · patch\n\
+         ? a/gone 1.0.0 · not found in its registry\n\
+         ? secret 1.0 · not from rubygems.org\n\
+         ! 2 of 5 packages behind their latest version, 1 of them breaking\n"
+    );
+    let (ok, said) = run("risky");
+    assert!(!ok, "{said}");
+    for line in [
+        "✗ high · a/gone 1.0.0 · no longer in its registry\n",
+        "! medium · a/mailer v6.3.0 · deprecated: abandoned, b/mailer is suggested\n",
+        "! medium · cowboy 2.2.0 · deprecated: retired: security\n",
+        "? secret 1.0 · not from rubygems.org\n",
+        "✗ 3 of 5 packages at risk: 1 high, 2 medium, 0 low\n",
+    ] {
+        assert!(said.contains(line), "{line}: {said}");
+    }
+}
+
 #[test]
 fn outdated_packages_and_how_far_behind_they_are() {
     let dir = folder("outdated");
