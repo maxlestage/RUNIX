@@ -1409,7 +1409,7 @@ image has no `cat`, nor when its runtime has a kernel of its own that does not s
 | `coverage: PATH` | A coverage report: LCOV (cargo-llvm-cov, grcov, Istanbul/Jest, c8), Cobertura XML (coverage.py, cargo-llvm-cov, Istanbul, coverlet), Clover XML (PHPUnit, Istanbul), the XML of JaCoCo, or the profile of `go test -coverprofile`; read even when a step before it failed: the lines that ran, file by file. The reports of a job, and those of the jobs of a pipeline (the parts of a `parallel:` one, unit and integration tests), are added up line by line: a line counts once, and ran when it did in one of them. The page of the job, and that of the pipeline, show the files that miss the most lines, and which lines, as `runix pipeline coverage` does. `at_least: 80` fails the job when less than 80 % of the lines of this report ran; not in a `parallel` job, whose parts are judged together by `--min-coverage` ([Releases](operations.md)) |
 | `sarif: PATH` | What an analysis of the code found, in SARIF, the format most tools write (Semgrep, CodeQL, Bandit, Ruff, gosec, ESLint, Clippy through `clippy-sarif`…), read even when a step before it failed; `fail_on: high` (or `critical`, `medium`, `low`) fails the job on a finding that serious, or more (see [Analysis of the code](#analysis-of-the-code)) |
 | `mutants: PATH` | What the tests let through, from the report of a tool that changes the code to try them (cargo-mutants, Stryker, PIT), read even when a step before it failed; `at_least: 80` fails the job when fewer than 80 % of the mutants are noticed (see [Mutants](#mutants)) |
-| `measures: PATH` | What a benchmark or a load test measured, from the report of its tool (Criterion, `go test -bench`, hyperfine, pytest-benchmark, Google Benchmark, JMH, k6) or from a list of your own, read even when a step before it failed, and compared with what the branch usually gives; `worse_by: 10` fails the job when a measure is worse by more than 10 % (see [Measures](#measures)) |
+| `measures: PATH` | What a benchmark or a load test measured, from the report of its tool (Criterion, `go test -bench`, hyperfine, pytest-benchmark, Google Benchmark, JMH, BenchmarkDotNet, Vitest, k6, Locust, autocannon) or from a list of your own, read even when a step before it failed, and compared with what the branch usually gives; `worse_by: 10` fails the job when a measure is worse by more than 10 % (see [Measures](#measures)) |
 | `split: { files: PATTERNS, to: FILE }` | The share of this part (all of it, when the job is not `parallel`) of the files of the project that match (or `names: FILE`, of the lines of a file), by how long their tests usually take, those that failed lately first ([above](#parts-that-share-the-tests-out)) |
 | `plugin: NAME` | A plugin (below), `NAME` or `NAME@1.2` for the versions it takes, with its inputs under `with:` |
 | `federate: { peer: NAME }` | A pipeline run by another RUNIX, a peer (below), at the same commit: the step waits for it and passes when it passes; with `artifacts: [NAME]`, its artifacts come into the workspace |
@@ -1590,7 +1590,11 @@ jobs:
 | pytest-benchmark | `--benchmark-json FILE` |
 | Google Benchmark | `--benchmark_out=FILE --benchmark_out_format=json` |
 | JMH | `-rf json -rff FILE` |
+| BenchmarkDotNet | `--exporters json`: `BenchmarkDotNet.Artifacts/results/…-report-full-compressed.json`; with `[MemoryDiagnoser]`, the memory allocated too |
+| Vitest | `vitest bench --run --reporter=json --outputFile=FILE` since Vitest 5, `vitest bench --run --outputJson FILE` before |
 | k6 | `--summary-export FILE`: the median and the 95th percentile of the durations, the requests a second, the share that failed |
+| Locust | `--headless --json --json-file NAME` (it writes `NAME.json`): the same, for each request |
+| autocannon | what `autocannon --json URL` writes: the same, the 97.5th percentile in place of the 95th |
 | anything else | a list your script writes: `[{ "name": "binary", "value": 4096, "unit": "B" }]`, with `"better": "higher"` when more is better |
 
 What a measure usually is: its median over the last five runs of the same job on the

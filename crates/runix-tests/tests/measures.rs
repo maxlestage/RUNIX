@@ -1,11 +1,12 @@
 //! The reports the real tools wrote: Criterion, `go test -bench`, hyperfine 1 and 2,
-//! pytest-benchmark, Google Benchmark, JMH and k6 (a load on a local web server).
+//! pytest-benchmark, Google Benchmark, JMH, BenchmarkDotNet (without the list of all it
+//! measured), Vitest 3 and 5; k6, Locust and autocannon (a load on a local web server).
 
 use runix_tests::measures::{Measures, parse};
 
 fn read(file: &str) -> Measures {
     let path = format!("{}/tests/measures/{file}", env!("CARGO_MANIFEST_DIR"));
-    parse(&std::fs::read_to_string(path).unwrap()).unwrap()
+    parse(&std::fs::read_to_string(path).unwrap(), &["/tmp/shop"]).unwrap()
 }
 
 #[test]
@@ -71,6 +72,56 @@ fn the_reports_of_the_tools_are_read() {
                 "iterations: 451 /s",
             ],
         ),
+        (
+            "benchmarkdotnet.json",
+            "BenchmarkDotNet",
+            &[
+                "Shop.Sum.Linq(N: 10): 4.65 ns",
+                "Shop.Sum.Linq(N: 10) (B/op): 0 B/op",
+                "Shop.Sum.Linq(N: 100): 9.78 ns",
+                "Shop.Sum.Linq(N: 100) (B/op): 0 B/op",
+                "Shop.Sum.Text(N: 10): 112 ns",
+                "Shop.Sum.Text(N: 10) (B/op): 96 B/op",
+                "Shop.Sum.Text(N: 100): 992 ns",
+                "Shop.Sum.Text(N: 100) (B/op): 632 B/op",
+            ],
+        ),
+        (
+            "vitest-3.json",
+            "Vitest",
+            &[
+                "src/sum.bench.js > sum > for of: ",
+                "src/sum.bench.js > sum > reduce: ",
+            ],
+        ),
+        (
+            "vitest-5.json",
+            "Vitest",
+            &[
+                "src/sum.bench.js > sum > of a list > for of: ",
+                "src/sum.bench.js > sum > of a list > reduce: ",
+                "src/sum.bench.js > sum > sort > a copy: ",
+            ],
+        ),
+        (
+            "locust.json",
+            "Locust",
+            &[
+                "GET /: 717 /s",
+                "GET / failed: 0",
+                "GET / median: 1 ms",
+                "GET / p95: 2 ms",
+                "GET /bad: 708 /s",
+                "GET /bad failed: 1",
+                "GET /bad median: 1 ms",
+                "GET /bad p95: 2 ms",
+            ],
+        ),
+        (
+            "autocannon.json",
+            "autocannon",
+            &["/: 49840 /s", "/ failed: 0", "/ median: 0", "/ p97.5: 0"],
+        ),
     ] {
         let measures = read(file);
         assert!(measures.tools.contains(tool), "{:?}", measures.tools);
@@ -84,7 +135,8 @@ fn the_reports_of_the_tools_are_read() {
         for m in &measures.list {
             let more = ["perSecond", "checks", "http_reqs", "iterations"]
                 .iter()
-                .any(|n| m.name.contains(n));
+                .any(|n| m.name.contains(n))
+                || m.unit == "/s";
             assert_eq!(m.more_is_better, more, "{}", m.name);
         }
     }

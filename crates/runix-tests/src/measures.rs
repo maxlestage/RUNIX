@@ -1,7 +1,7 @@
 //! What a job measured: how long its benchmarks take, how much its load test serves, how
 //! big what it builds is. Read from the reports of the usual tools (`cargo bench` and
 //! Criterion with `--output-format bencher`, `go test -bench`, hyperfine, pytest-benchmark,
-//! Google Benchmark, JMH, k6), or from a list of its own for anything else:
+//! Google Benchmark, JMH, BenchmarkDotNet, Vitest, k6, Locust, autocannon), or from a list of its own for anything else:
 //! `[{ "name": "binary", "value": 1234, "unit": "B" }]`.
 //!
 //! A measure is compared with what it usually is: the median of the last runs that have it,
@@ -372,8 +372,9 @@ fn nanoseconds(unit: &str) -> Option<f64> {
     })
 }
 
-/// The measures of a report.
-pub fn parse(text: &str) -> Result<Measures, String> {
+/// The measures of a report. `roots`: where the project is on the machine of the tool, for
+/// the paths it writes whole ([`crate::within`]).
+pub fn parse(text: &str, roots: &[&str]) -> Result<Measures, String> {
     let text = text.trim_start_matches('\u{feff}').trim();
     if !text.starts_with(['{', '[']) {
         return lines(text);
@@ -384,6 +385,9 @@ pub fn parse(text: &str) -> Result<Measures, String> {
         if list.iter().any(|b| b.get("primaryMetric").is_some()) {
             return jmh(list);
         }
+        if list.iter().any(|b| b.get("response_times").is_some()) {
+            return locust(list);
+        }
         return own(list);
     }
     if let Some(list) = of("benchmarks") {
@@ -392,6 +396,18 @@ pub fn parse(text: &str) -> Result<Measures, String> {
         } else {
             google(list)
         };
+    }
+    if let Some(list) = of("Benchmarks") {
+        return dotnet(list);
+    }
+    if let Some(files) = of("files") {
+        return vitest(files);
+    }
+    if let Some(files) = of("testResults") {
+        return vitest_5(files, roots);
+    }
+    if report.get("latency").is_some() && report.get("requests").is_some() {
+        return autocannon(&report);
     }
     if let Some(list) = of("results") {
         return hyperfine(list, report["primary_metric"].as_str());
@@ -403,7 +419,8 @@ pub fn parse(text: &str) -> Result<Measures, String> {
 }
 
 const UNKNOWN: &str = "not a report of cargo bench, Criterion (--output-format bencher), \
-     go test -bench, hyperfine, pytest-benchmark, Google Benchmark, JMH or k6, nor a list of \
+     go test -bench, hyperfine, pytest-benchmark, Google Benchmark, JMH, BenchmarkDotNet, \
+     Vitest, k6, Locust or autocannon, nor a list of \
      { \"name\", \"value\", \"unit\" }";
 
 /// The lines of `cargo bench` (and of Criterion with `--output-format bencher`) and those of
@@ -560,6 +577,135 @@ fn jmh(list: &[Value]) -> Result<Measures, String> {
     read.done("JMH")
 }
 
+/// Every duration of BenchmarkDotNet is in nanoseconds.
+fn dotnet(list: &[Value]) -> Result<Measures, String> {
+    let mut read = Read::default();
+    for run in list {
+        let name = text(run, "FullName");
+        // One that failed has none.
+        if let Some(value) = run["Statistics"]["Median"].as_f64() {
+            read.add(name, "ns", value, false);
+        }
+        // With `[MemoryDiagnoser]`.
+        if let Some(value) = run["Memory"]["BytesAllocatedPerOperation"].as_f64() {
+            read.add(&format!("{name} (B/op)"), "B/op", value, false);
+        }
+    }
+    read.done("BenchmarkDotNet")
+}
+
+/// `vitest bench --outputJson`, up to Vitest 4. Its durations are in milliseconds.
+fn vitest(files: &[Value]) -> Result<Measures, String> {
+    let mut read = Read::default();
+    let of = |value: &Value, name: &str| value[name].as_array().cloned().unwrap_or_default();
+    for group in files.iter().flat_map(|file| of(file, "groups")) {
+        // `src/sum.bench.js > sum`
+        let within = text(&group, "fullName");
+        for run in of(&group, "benchmarks") {
+            // Its first versions wrote no median.
+            let value = run["median"].as_f64().or(run["mean"].as_f64());
+            if let Some(value) = value {
+                read.add(
+                    &format!("{within} > {}", text(&run, "name")),
+                    "ms",
+                    value,
+                    false,
+                );
+            }
+        }
+    }
+    read.done("Vitest")
+}
+
+/// `vitest bench --reporter=json`, since Vitest 5: the benchmarks of each test.
+fn vitest_5(files: &[Value], roots: &[&str]) -> Result<Measures, String> {
+    let mut read = Read::default();
+    let of = |value: &Value, name: &str| value[name].as_array().cloned().unwrap_or_default();
+    for file in files {
+        let path = text(file, "name");
+        // Outside of the project, its name alone: its folder may be another one next time.
+        let last = || path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
+        let path = crate::within(path, roots).unwrap_or_else(last);
+        for test in of(file, "assertionResults") {
+            for group in of(&test, "benchmarks") {
+                for run in of(&group, "tasks") {
+                    if let Some(value) = run["latency"]["p50"].as_f64() {
+                        let name =
+                            format!("{path} > {} > {}", text(&group, "name"), text(&run, "name"));
+                        read.add(&name, "ms", value, false);
+                    }
+                }
+            }
+        }
+    }
+    read.done("Vitest")
+}
+
+/// `locust --json`: how many answers took each number of milliseconds, request by request.
+fn locust(list: &[Value]) -> Result<Measures, String> {
+    let mut read = Read::default();
+    for request in list {
+        let name = format!("{} {}", text(request, "method"), text(request, "name"));
+        let count = |field: &str| request[field].as_f64().unwrap_or_default();
+        let mut times: Vec<(f64, f64)> = (request["response_times"].as_object().into_iter())
+            .flatten()
+            .filter_map(|(time, n)| Some((time.parse().ok()?, n.as_f64()?)))
+            .collect();
+        times.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let all: f64 = times.iter().map(|(_, n)| n).sum();
+        for (said, share) in [("median", 0.5), ("p95", 0.95)] {
+            let mut before = 0.0;
+            let at = times.iter().find(|(_, n)| {
+                before += n;
+                before >= all * share
+            });
+            if let Some((time, _)) = at {
+                read.add(&format!("{name} {said}"), "ms", *time, false);
+            }
+        }
+        let requests = count("num_requests");
+        if requests > 0.0 {
+            let failed = count("num_failures") / requests;
+            read.add(&format!("{name} failed"), "", failed, false);
+        }
+        let lasted = count("last_request_timestamp") - count("start_time");
+        if lasted > 0.0 {
+            read.add(&name, "/s", requests / lasted, true);
+        }
+    }
+    read.done("Locust")
+}
+
+/// `autocannon --json`: a load on one address.
+fn autocannon(report: &Value) -> Result<Measures, String> {
+    let mut read = Read::default();
+    // The path alone: a port chosen by the machine is another one next time.
+    let url = text(report, "url");
+    let path = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let path = path.find('/').map_or("/", |at| &path[at..]);
+    let name = match text(report, "title") {
+        "" => path,
+        title => title,
+    };
+    let of = |field: &str| report[field].as_f64().unwrap_or_default();
+    if let Some(rate) = report["requests"]["average"].as_f64() {
+        read.add(name, "/s", rate, true);
+    }
+    for (field, said) in [("p50", "median"), ("p97_5", "p97.5")] {
+        if let Some(value) = report["latency"][field].as_f64() {
+            read.add(&format!("{name} {said}"), "ms", value, false);
+        }
+    }
+    // Those without an answer, and those answered otherwise than by a success.
+    let lost = of("errors") + of("timeouts");
+    let all = of("2xx") + of("non2xx") + lost;
+    if all > 0.0 {
+        let failed = (of("non2xx") + lost) / all;
+        read.add(&format!("{name} failed"), "", failed, false);
+    }
+    read.done("autocannon")
+}
+
 /// Both of its forms: `--summary-export`, and the data of `handleSummary`. Its durations are
 /// in milliseconds; what a request is made of (its connection, its wait…) is left to it.
 fn k6(metrics: &serde_json::Map<String, Value>) -> Result<Measures, String> {
@@ -633,6 +779,10 @@ fn own(list: &[Value]) -> Result<Measures, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(text: &str) -> Result<Measures, String> {
+        super::parse(text, &[])
+    }
 
     fn one(value: f64, more_is_better: bool, before: Option<f64>) -> Measure {
         Measure {

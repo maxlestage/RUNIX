@@ -4308,9 +4308,9 @@ mod tests {
     fn what_a_job_measured_is_shown_the_worst_first_and_never_run() {
         use runix_tests::measures;
         let report = r#"[{"name":"<script>a","value":120},{"name":"b","value":300},{"name":"c","value":90},{"name":"new","value":1}]"#;
-        let mut found = measures::parse(report).unwrap();
+        let mut found = measures::parse(report, &[]).unwrap();
         let before = r#"[{"name":"<script>a","value":100},{"name":"b","value":100},{"name":"c","value":100}]"#;
-        found.against(&measures::parse(before).unwrap().list);
+        found.against(&measures::parse(before, &[]).unwrap().list);
         let mut body = String::new();
         super::measured(&mut body, &found);
         let at = |text: &str| body.find(text).unwrap_or_else(|| panic!("{text}: {body}"));

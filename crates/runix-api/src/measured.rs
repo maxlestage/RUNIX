@@ -318,7 +318,7 @@ mod tests {
 
     #[test]
     fn a_measure_is_drawn_over_its_runs_and_its_name_is_never_run() {
-        let measure = measures::parse(r#"[{"name":"<script>a","value":1}]"#).unwrap();
+        let measure = measures::parse(r#"[{"name":"<script>a","value":1}]"#, &[]).unwrap();
         let points = |values: &[f64]| {
             (values.iter().zip(1..))
                 .map(|(value, run)| Point {

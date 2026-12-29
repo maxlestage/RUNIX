@@ -2740,6 +2740,7 @@ fn run_attempt(
             }
             Action::Measures { report, worse_by } => {
                 output.line(Stream::Runix, &format!("$ measures {report}"));
+                let names = names_of(container.is_some(), &workdir);
                 let read = safe_relative(report).and_then(|relative| {
                     let text = match &container {
                         Some(c) => {
@@ -2749,7 +2750,8 @@ fn run_attempt(
                         }
                         None => inside::text(&workdir, relative, held)?,
                     };
-                    runix_tests::measures::parse(&text)
+                    let roots: Vec<&str> = names.iter().map(String::as_str).collect();
+                    runix_tests::measures::parse(&text, &roots)
                 });
                 let failed = match read {
                     Ok(mut measures) => {
