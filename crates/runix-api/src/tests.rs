@@ -112,7 +112,7 @@ pub(crate) fn times(
 }
 
 /// The coverage of the last two pipelines the filter keeps that had a coverage report
-/// (the latest first): their jobs' reports added up.
+/// (the latest first): their jobs' reports added up, line by line.
 pub(crate) fn coverages(
     inner: &Inner,
     filter: &Filter,

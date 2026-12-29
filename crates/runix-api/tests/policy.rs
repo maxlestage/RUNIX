@@ -306,13 +306,13 @@ fn a_release_is_published_only_as_the_policies_say() {
     };
     let os = std::env::consts::OS;
     // A pipeline that keeps `file` (or nothing) as its artifacts, done.
-    let run_steps = |steps: String| -> u64 {
+    let run_workflow = |workflow: String| -> u64 {
         let (code, body) = call(
             "POST",
             &format!("{server}{}", protocol::PIPELINES),
             Some(
                 serde_json::to_value(Submit {
-                    workflow: format!("jobs:\n  build:\n    runner: {os}\n    steps:\n{steps}"),
+                    workflow,
                     source: source.clone(),
                     branch: None,
                     tag: None,
@@ -337,6 +337,11 @@ fn a_release_is_published_only_as_the_policies_say() {
             assert!(started.elapsed() < Duration::from_secs(60), "{v:?}");
             std::thread::sleep(Duration::from_millis(100));
         }
+    };
+    let run_steps = |steps: String| -> u64 {
+        run_workflow(format!(
+            "jobs:\n  build:\n    runner: {os}\n    steps:\n{steps}"
+        ))
     };
     let run = |file: Option<&str>| -> u64 {
         run_steps(match file {
@@ -572,6 +577,13 @@ fn a_release_is_published_only_as_the_policies_say() {
     let (code, body) = publish("2.1.0");
     assert_eq!(code, 409, "{body}");
     assert!(body.contains("has no coverage report"), "{body}");
+    // Two parts of a job that ran half of the lines each: 90% together, not 50%.
+    let shared = run_workflow(format!(
+        "jobs:\n  build:\n    runner: {os}\n    steps:\n      - checkout\n      - run: mkdir -p dist sbom && echo app > dist/app && cp clean.spdx.json sbom/\n      - artifact: {{ upload: dist, name: dist }}\n      - artifact: {{ upload: sbom, name: sbom }}\n  test:\n    runner: {os}\n    parallel: 2\n    steps:\n      - run: |\n          echo \"SF:$PWD/src/lib.rs\" > lcov.info\n          for n in 1 2 3 4 5 6 7 8 9 10; do\n            ran=0\n            if [ \"$RUNIX_SHARD\" = 1 ]; then test $n -gt 5 || ran=1; elif test $n -gt 5 && test $n -lt 10; then ran=1; fi\n            echo \"DA:$n,$ran\" >> lcov.info\n          done\n          echo end_of_record >> lcov.info\n      - coverage: lcov.info\n"
+    ));
+    release("2.2.0", shared);
+    let (code, body) = publish("2.2.0");
+    assert_eq!(code, 200, "{body}");
     // 70% required: published.
     let (code, body) = call("PUT", &policies, Some(json!({ "min_coverage": 70 })));
     assert_eq!(code, 200, "{body}");

@@ -1355,7 +1355,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             .lock()
             .map(|mut t| std::mem::take(&mut *t))
             .unwrap_or_default(),
-        coverage: output.coverage.lock().ok().and_then(|mut c| c.take()),
+        coverage: (output.coverage.lock().ok().and_then(|mut c| c.take())).map(|c| c.kept()),
         findings: output.findings.lock().ok().and_then(|mut f| f.take()),
         mutants: output.mutants.lock().ok().and_then(|mut m| m.take()),
         outputs: gave(&output),
@@ -2521,16 +2521,17 @@ fn run_attempt(
             }
             Action::Coverage { report } => {
                 output.line(Stream::Runix, &format!("$ coverage {report}"));
+                let here = workdir.display().to_string();
                 let read = safe_relative(report).and_then(|relative| {
-                    let text = match &container {
+                    let (text, root) = match &container {
                         Some(c) => {
                             let base = workdir.join(".runix-reports");
                             copied_out(c, report, &base, relative)?;
-                            inside::text(&base, relative, held)?
+                            (inside::text(&base, relative, held)?, docker::WORKSPACE)
                         }
-                        None => inside::text(&workdir, relative, held)?,
+                        None => (inside::text(&workdir, relative, held)?, here.as_str()),
                     };
-                    runix_tests::coverage::parse(&text)
+                    runix_tests::coverage::parse(&text).map(|c| c.inside(root))
                 });
                 match read {
                     Ok(coverage) => {

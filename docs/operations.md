@@ -1754,7 +1754,8 @@ runix server --min-tests 25 --min-coverage 80
 The thresholds of the tests: with `--min-tests N`, the jobs of its pipeline reported at
 least N passing tests (`tests:` steps; skipped and failed ones do not count); with
 `--min-coverage PERCENT`, they covered that share of their lines, all their reports
-together (`coverage:` steps), and a pipeline without a coverage report is refused. The
+together (`coverage:` steps; a line counts once, and is covered when a job covered it), and
+a pipeline without a coverage report is refused. The
 refusal says how many tests passed, or how many lines were covered (`pipeline #12
 covered 70.0% of its lines (7 of 10), below the 80% required`).
 

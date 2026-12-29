@@ -9,6 +9,7 @@ use std::fmt::Write;
 
 use runix_security::Component;
 use runix_security::vulns::{Finding, Severity};
+use runix_tests::coverage::Coverage;
 
 use crate::Pipeline;
 use crate::policies::Rules;
@@ -164,7 +165,7 @@ pub(crate) struct Check {
     osv: String,
     store: runix_artifacts::Store,
     passed: u64,
-    coverage: Option<(u64, u64)>,
+    coverage: Option<Coverage>,
     findings: Option<runix_tests::sarif::Findings>,
     leaked: Vec<String>,
     unsigned: Vec<String>,
@@ -198,7 +199,6 @@ pub(crate) fn gather(server: &crate::Server, pipeline: &Pipeline) -> Option<Chec
         return None;
     }
     let mut passed = 0;
-    let mut coverage: Option<(u64, u64)> = None;
     let mut leaked = Vec::new();
     let mut unsigned = Vec::new();
     let mut candidates = Vec::new();
@@ -208,10 +208,6 @@ pub(crate) fn gather(server: &crate::Server, pipeline: &Pipeline) -> Option<Chec
             .iter()
             .filter(|t| t.outcome == runix_tests::Outcome::Passed)
             .count() as u64;
-        if let Some(c) = &job.coverage {
-            let (covered, lines) = coverage.unwrap_or((0, 0));
-            coverage = Some((covered + c.covered, lines + c.lines));
-        }
         for artifact in &job.artifacts {
             leaked.extend(
                 artifact
@@ -244,7 +240,7 @@ pub(crate) fn gather(server: &crate::Server, pipeline: &Pipeline) -> Option<Chec
         store: server.store.clone(),
         rules,
         passed,
-        coverage,
+        coverage: Coverage::together(pipeline.jobs.iter().filter_map(|j| j.coverage.as_ref())),
         findings: analysed(pipeline),
         leaked,
         unsigned,
@@ -273,17 +269,12 @@ impl Check {
             ));
         }
         if let Some(least) = rules.min_coverage {
-            match self.coverage {
+            match &self.coverage {
                 None => refusals.push(format!(
                     "no coverage report (a `coverage:` step), {least} % of the lines required"
                 )),
-                Some((covered, lines)) => {
-                    let percent = runix_tests::coverage::Coverage {
-                        covered,
-                        lines,
-                        files: Vec::new(),
-                    }
-                    .percent();
+                Some(all) => {
+                    let (percent, covered, lines) = (all.percent(), all.covered, all.lines);
                     if percent < f64::from(least) {
                         refusals.push(format!(
                             "{percent:.1} % of its lines covered ({covered} of {lines}), {least} % required"

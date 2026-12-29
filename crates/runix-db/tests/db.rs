@@ -176,6 +176,7 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
             covered: 3,
             lines: 4,
             files: vec![("src/lib.rs".into(), 3, 4)],
+            ran: [("src/lib.rs".to_owned(), "2n3cu".to_owned())].into(),
         }),
         findings: Some(runix_tests::sarif::Findings {
             tools: ["Semgrep".to_owned()].into(),
@@ -389,7 +390,7 @@ async fn thousands_of_jobs_are_written_together_each_with_its_own() {
             .then(|| runix_tests::coverage::Coverage {
                 covered: i as u64,
                 lines: JOBS as u64,
-                files: Vec::new(),
+                ..Default::default()
             }),
         received: i as u64,
         queued_at: Some(1_764_000_000_000 + i as u64),

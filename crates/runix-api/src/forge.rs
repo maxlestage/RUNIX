@@ -10,6 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use runix_executor::Outcome;
 
 use crate::Pipeline;
+use runix_tests::coverage::Coverage;
+use runix_workflow::PlannedJob;
 
 /// How to reach the forge, and the pipelines.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1245,15 +1247,25 @@ fn compare(
             crate::ui::took(here.abs_diff(there))
         );
     }
-    for (j, planned) in pipeline.jobs.iter().zip(&pipeline.plan.jobs) {
-        if let (Some(c), Some(b)) = (
-            j.coverage.as_ref(),
-            job(base, &planned.id).and_then(|b| b.coverage.as_ref()),
-        ) {
+    // The parts of a job (`parallel:`) are not the same ones from run to run: together.
+    let covered = |of: &Pipeline, planned: &PlannedJob| {
+        let jobs = of.jobs.iter().zip(&of.plan.jobs);
+        let same = jobs.filter(|(_, p)| match planned.shard {
+            Some(_) => p.job == planned.job && p.shard.is_some(),
+            None => p.id == planned.id,
+        });
+        Coverage::together(same.filter_map(|(j, _)| j.coverage.as_ref()))
+    };
+    let mut told = std::collections::BTreeSet::new();
+    for planned in &pipeline.plan.jobs {
+        let name = planned.shard.map_or(&planned.id, |_| &planned.job);
+        if !told.insert(name) {
+            continue;
+        }
+        if let (Some(c), Some(b)) = (covered(pipeline, planned), covered(base, planned)) {
             let _ = writeln!(
                 out,
-                "- coverage of {}: {:.1} % against {:.1} % ({:+.1})",
-                planned.id,
+                "- coverage of {name}: {:.1} % against {:.1} % ({:+.1})",
                 c.percent(),
                 b.percent(),
                 c.percent() - b.percent()

@@ -5254,7 +5254,7 @@ fn view(p: &Pipeline) -> PipelineView {
                 artifacts: job.artifacts.clone(),
                 tools: job.tools.to_vec(),
                 tests: job.tests.clone(),
-                coverage: job.coverage.clone(),
+                coverage: job.coverage.as_ref().map(|c| c.counts()),
                 findings: job.findings.clone(),
                 mutants: job.mutants.clone(),
                 outputs: job.outputs.clone(),

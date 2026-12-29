@@ -443,7 +443,7 @@ pub fn coverage_trend(runs: &[(u32, coverage::Coverage)]) -> Option<CoverageTren
         coverage::Coverage {
             covered,
             lines,
-            files: Vec::new(),
+            ..Default::default()
         }
         .percent()
     };
@@ -1308,6 +1308,7 @@ more</error></testcase></testsuite></testsuites>"#;
                     .iter()
                     .map(|(p, covered, lines)| ((*p).to_owned(), *covered, *lines))
                     .collect(),
+                ..Default::default()
             });
             c
         };
