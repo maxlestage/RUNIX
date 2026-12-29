@@ -158,8 +158,8 @@ fn the_toolchains_of_a_job_are_installed_and_read_even_without_network() {
           node -p "'apart, node ' + process.version"
           python3 -c "print('apart, python', 6 * 7)"
           $bin = Split-Path (Get-Command node).Source
-          try { [IO.File]::WriteAllText("$bin\left.txt", 'x'); 'the toolchain was written' }
-          catch { 'the toolchain is not to write' }
+          try { [IO.File]::WriteAllText("$bin\left.txt", 'x'); "written $(6 * 7)" }
+          catch { "not to write $(6 * 7)" }
 "#,
     )
     .unwrap();
@@ -189,7 +189,7 @@ fn the_toolchains_of_a_job_are_installed_and_read_even_without_network() {
         &format!("{}\\node\\22.", home.display()),
         "apart, node v22.",
         "apart, python 42",
-        "the toolchain is not to write",
+        "not to write 42",
     ] {
         assert!(stdout.contains(said), "{said}: {stdout}");
     }
