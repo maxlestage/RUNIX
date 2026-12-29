@@ -49,7 +49,7 @@ fn a_whole_project_is_read_and_what_is_not_is_named() {
         "web/admin/npm-shrinkwrap.json",
         &LODASH.replace("4.17.20", "4.17.19"),
     );
-    for unread in ["docs/bun.lock", "api/pdm.lock", "ios/Package.resolved"] {
+    for unread in ["docs/bun.lockb", "api/deno.lock", "ios/Podfile.lock"] {
         project.write(unread, "");
     }
     // Before Go 1.17, it names a part of the modules only.
@@ -75,10 +75,10 @@ fn a_whole_project_is_read_and_what_is_not_is_named() {
     assert_eq!(
         found.unread,
         [
-            "api/pdm.lock",
-            "docs/bun.lock",
+            "api/deno.lock",
+            "docs/bun.lockb",
             "go.mod",
-            "ios/Package.resolved",
+            "ios/Podfile.lock",
             "tools/requirements-dev.txt"
         ]
     );
@@ -103,7 +103,7 @@ fn a_whole_project_is_read_and_what_is_not_is_named() {
 #[test]
 fn links_are_not_followed() {
     let elsewhere = Folder::new("elsewhere");
-    elsewhere.write("bun.lock", "");
+    elsewhere.write("bun.lockb", "");
     let project = Folder::new("links");
     project.write("package-lock.json", LODASH);
     project.write("web/README.md", "");

@@ -140,7 +140,10 @@ plugin](workflow.md#sharing-a-plugin)).
 
 `runix sbom` writes the software bill of materials of the project, from the lockfiles at
 its root (`Cargo.lock`, `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`,
-`yarn.lock`, `uv.lock`, `poetry.lock`, `go.mod`), which it names, as it
+`yarn.lock`, `bun.lock`, `uv.lock`, `poetry.lock`, `pdm.lock`, `pylock.toml`,
+`Pipfile.lock`, `go.mod`, `Gemfile.lock`, `gems.locked`, `composer.lock`,
+`packages.lock.json`, `gradle.lockfile`, `Package.resolved`, `pubspec.lock`, `mix.lock`),
+which it names, as it
 names on the error output those it does not hold (in sub-folders, or of tools it does not
 read): every third-party package, its exact version,
 package URL, checksum and dependencies, as CycloneDX 1.6 (by default) or SPDX 2.3, in
@@ -157,15 +160,20 @@ default, or `high`, `medium`, `low`, `never`). A package known to be malicious (
 id, of the OpenSSF) is said first and fails at every level but `never`; a vulnerability
 nobody rated fails at `low`; a crate said to be unmaintained is a notice, and fails at
 none. What it cannot answer about is never passed over: a lockfile it does not read
-(`bun.lock`, `pdm.lock`, `Gemfile.lock`, `composer.lock`…) is
+(`Podfile.lock`, `deno.lock`, `conan.lock`, the binary `bun.lockb`…) is
 named and fails too, unless `--allow-unread` is given, and the packages OSV does not cover
 (of a kind it does not know, or without a version) are counted and named. An npm package
 installed under another name is asked about by its own, and by the address it is
 downloaded from. The packages whose lockfile holds no checksum, nor the commit they are
 at, are counted and named too: what is downloaded under their name may change unseen.
 The lockfiles read are those of Cargo, npm (version 2 and later), pnpm (8 and later), yarn
-(1, and 2 to 4), uv, Poetry (1 and 2) and Go: a `go.mod` of before Go 1.17, which names
-only a part of its modules, counts as one that is not read. A version of a format that is
+(1, and 2 to 4), Bun (1.2 and later), uv, Poetry (1 and 2), pdm 2, Pipenv, the standard
+one of Python (`pylock.toml`, `pylock.NAME.toml`), Go, Bundler, Composer (the packages of
+development included), NuGet (`packages.PROJECT.lock.json` too), Gradle, SwiftPM and Xcode,
+Dart and Mix: a `go.mod` of before Go 1.17, which names
+only a part of its modules, counts as one that is not read. The lockfile of Gradle holds
+no checksum: all its packages are counted as without one. A package locked at a commit or
+on a branch, without a version, is counted among those OSV does not cover. A version of a format that is
 not known is an error that gives its number. RUNIX does not check that what is installed
 is what the lockfile says: their tools do, asked for what is locked (`cargo --locked`,
 `npm ci`, `pnpm install --frozen-lockfile`). With `--sbom FILE`, it reads the packages
@@ -186,16 +194,24 @@ the registry of the package:
 | Packages | On this machine | Else |
 |---|---|---|
 | crates | the `Cargo.toml` of the crate as Cargo unpacked it (its registry, or the checkout of its Git repository) | crates.io (`--crates-io` or `RUNIX_CRATES_URL`), one request a second, as it asks of programs |
-| npm, pnpm, yarn | `package-lock.json`, `node_modules` | the npm registry (`--npm-registry` or `RUNIX_NPM_REGISTRY`) |
-| uv, poetry | the virtual environment (`.venv`, `venv` or `VIRTUAL_ENV`) | PyPI (`--pypi` or `RUNIX_PYPI_URL`), then the licence file of the sources it has |
+| npm, pnpm, yarn, Bun | `package-lock.json`, `node_modules` | the npm registry (`--npm-registry` or `RUNIX_NPM_REGISTRY`) |
+| uv, Poetry, pdm, Pipenv, `pylock.toml` | the virtual environment (`.venv`, `venv` or `VIRTUAL_ENV`) | PyPI (`--pypi` or `RUNIX_PYPI_URL`), then the licence file of the sources it has |
 | Go | the licence file of the module, in the module cache | deps.dev (`--deps-dev` or `RUNIX_DEPS_DEV_URL`) |
+| Composer | `composer.lock` | |
+| Bundler, Gradle, NuGet | | deps.dev |
+
+Those of SwiftPM, Dart and Mix are not looked up: they are told as unknown. Several
+licences that a gem names are taken as all applying, as nothing says that one may be
+chosen.
 
 A package that names no licence, or one that may be several (`BSD License` on PyPI), is
 known by the text of its licence file, when it is word for word that of a common licence
 (MIT, BSD, ISC, Apache, MPL, GPL…) and holds nothing more: a licence with a condition
 added is told as unknown, never as the one it looks like. A package of another registry
 than the public one is not asked of it, nor a Go module that is private (`GOPRIVATE`,
-`GONOPROXY`): their names do not leave the machine.
+`GONOPROXY`), nor a gem of another source than rubygems.org: their names do not leave the
+machine. The lockfiles of Gradle and of NuGet do not say which repository a package is
+from: deps.dev is asked about all of them.
 
 With `--deny` (licences refused) or `--allow` (the only ones accepted, a package without
 an SPDX licence then refused too), a package is refused when no way its expression allows

@@ -16,6 +16,7 @@ pub mod dast;
 pub mod formats;
 pub mod iac;
 pub mod image;
+pub mod languages;
 pub mod leaks;
 pub mod licenses;
 pub mod lockfiles;
@@ -71,6 +72,11 @@ impl Component {
             ]
             .iter()
             .any(|registry| source.starts_with(registry)),
+            // Of Composer, the address of its public registry stands for it.
+            "composer" => source.starts_with(languages::PACKAGIST),
+            "gem" => source.starts_with("https://rubygems.org"),
+            "pub" => ["https://pub.dev", "https://pub.dartlang.org"].contains(&source),
+            "hex" => source == "hexpm",
             _ => return None,
         };
         (!official).then_some(source)
@@ -303,7 +309,7 @@ fn npm_address(address: &str) -> Option<(String, String)> {
 /// The packages of a lockfile, from its name and its text; `sum` is the `go.sum` beside a
 /// `go.mod`.
 pub fn parse(name: &str, text: &str, sum: Option<&str>) -> Result<Vec<Component>, String> {
-    match name {
+    match lockfiles::kind(name) {
         "Cargo.lock" => cargo_lock(text),
         "pnpm-lock.yaml" => formats::pnpm_lock(text),
         "yarn.lock" => formats::yarn_lock(text),
@@ -311,6 +317,19 @@ pub fn parse(name: &str, text: &str, sum: Option<&str>) -> Result<Vec<Component>
         "poetry.lock" => formats::poetry_lock(text),
         "go.mod" => formats::go_mod(text, sum),
         "package-lock.json" | "npm-shrinkwrap.json" => npm_lock(text),
+        "bun.lock" => languages::bun_lock(text),
+        "pdm.lock" => languages::pdm_lock(text),
+        "pylock.toml" => languages::pylock(text),
+        "Pipfile.lock" => languages::pipfile_lock(text),
+        "Gemfile.lock" | "gems.locked" => languages::gemfile_lock(text),
+        "composer.lock" => languages::composer_lock(text),
+        "packages.lock.json" => languages::nuget_lock(text),
+        "gradle.lockfile" | "buildscript-gradle.lockfile" | "settings-gradle.lockfile" => {
+            languages::gradle_lock(text)
+        }
+        "Package.resolved" => languages::swift_resolved(text),
+        "pubspec.lock" => languages::pubspec_lock(text),
+        "mix.lock" => languages::mix_lock(text),
         _ => Err(format!("{name}: not a lockfile that is read")),
     }
 }
@@ -366,21 +385,24 @@ pub fn inventory(project: &Path) -> Result<Inventory, String> {
             }
         }
     }
-    // npm reads its shrinkwrap first, when there is one.
-    let npm = ["npm-shrinkwrap.json", "package-lock.json"]
-        .into_iter()
-        .find(|l| project.join(l).is_file());
-    let others = [
-        "pnpm-lock.yaml",
-        "yarn.lock",
-        "uv.lock",
-        "poetry.lock",
-        "go.mod",
-    ];
-    for lockfile in npm.into_iter().chain(others) {
-        if project.join(lockfile).is_file() && lockfiles::whole(&project.join(lockfile)) {
-            components.extend(read(project, lockfile)?);
-            lockfiles.push(lockfile.to_owned());
+    // The others at the root; npm reads its shrinkwrap first, when there is one.
+    let mut others: Vec<String> = std::fs::read_dir(project)
+        .map_err(|e| format!("{}: {e}", project.display()))?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name != "Cargo.lock" && lockfiles::READ.contains(&lockfiles::kind(name)))
+        .filter(|name| project.join(name).is_file())
+        .collect();
+    others.sort_by_key(|name| {
+        let place = |kind: &&str| *kind == lockfiles::kind(name);
+        (lockfiles::READ.iter().position(place), name.clone())
+    });
+    if others.iter().any(|name| name == "npm-shrinkwrap.json") {
+        others.retain(|name| name != "package-lock.json");
+    }
+    for lockfile in others {
+        if lockfiles::whole(&project.join(&lockfile)) {
+            components.extend(read(project, &lockfile)?);
+            lockfiles.push(lockfile);
         }
     }
     if lockfiles.is_empty() {

@@ -1,4 +1,4 @@
-//! Where the licences of the packages of npm, Python and Go are found: first in what their
+//! Where the licences of the packages that are not crates are found: first in what their
 //! tools installed on this machine (`node_modules`, the virtual environment, the module
 //! cache of Go), then in their registry. A package that is not from its public registry, or
 //! that Go is told is private, is never asked of it: its very name may be a secret, and the
@@ -332,22 +332,38 @@ pub(crate) fn asked(agent: &ureq::Agent, sites: &Sites, c: &Component) -> Result
             if private || !c.name.split('/').next().is_some_and(|s| s.contains('.')) {
                 return Ok(Err("a private module, not asked of deps.dev".to_owned()));
             }
-            let url = format!(
-                "{}/v3/systems/go/packages/{}/versions/{}",
-                at(&sites.deps_dev),
-                part(&c.name),
-                part(&c.version)
-            );
-            match get(agent, &url)? {
-                None => Err("not on deps.dev".to_owned()),
-                Some(module) => of_deps_dev(&module),
-            }
+            on_deps_dev(agent, sites, "go", c)?
         }
+        "gem" if c.from_elsewhere().is_some() => Err("not from rubygems.org".to_owned()),
+        "gem" => on_deps_dev(agent, sites, "rubygems", c)?,
+        // Their lockfiles do not say which repository they come from.
+        "maven" => on_deps_dev(agent, sites, "maven", c)?,
+        "nuget" => on_deps_dev(agent, sites, "nuget", c)?,
         other => Err(format!("licences of {other} packages are not read")),
     })
 }
 
-/// The licences deps.dev found in the files of a module, which all apply.
+/// What deps.dev says of a package of one of its systems.
+fn on_deps_dev(
+    agent: &ureq::Agent,
+    sites: &Sites,
+    system: &str,
+    c: &Component,
+) -> Result<Found, String> {
+    let url = format!(
+        "{}/v3/systems/{system}/packages/{}/versions/{}",
+        sites.deps_dev.trim_end_matches('/'),
+        part(&c.name),
+        part(&c.version)
+    );
+    Ok(match get(agent, &url)? {
+        None => Err("not on deps.dev".to_owned()),
+        Some(package) => of_deps_dev(&package),
+    })
+}
+
+/// The licences deps.dev found in the files of a module, or that a package names, which all
+/// apply: nothing says that one may be chosen.
 fn of_deps_dev(module: &Value) -> Found {
     let ids: Vec<&str> = module["licenses"]
         .as_array()

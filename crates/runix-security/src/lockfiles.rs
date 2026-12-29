@@ -7,45 +7,41 @@ use std::path::{Path, PathBuf};
 
 use crate::Component;
 
-/// Those that are read ([`crate::read`]).
-pub const READ: [&str; 8] = [
+/// Those that are read ([`crate::read`]), by their [`kind`].
+pub const READ: [&str; 22] = [
     "Cargo.lock",
     "package-lock.json",
     "npm-shrinkwrap.json",
     "pnpm-lock.yaml",
     "yarn.lock",
+    "bun.lock",
     "uv.lock",
     "poetry.lock",
-    "go.mod",
-];
-
-/// Those other tools write, which nothing here reads.
-const UNREAD: [&str; 22] = [
-    // JavaScript.
-    "bun.lock",
-    "bun.lockb",
-    "deno.lock",
-    // Python.
     "pdm.lock",
     "pylock.toml",
     "Pipfile.lock",
-    // Ruby.
+    "go.mod",
     "Gemfile.lock",
     "gems.locked",
-    // PHP.
     "composer.lock",
-    // The JVM.
+    "packages.lock.json",
     "gradle.lockfile",
     "buildscript-gradle.lockfile",
-    // .NET.
-    "packages.lock.json",
-    // Apple.
+    "settings-gradle.lockfile",
     "Package.resolved",
+    "pubspec.lock",
+    "mix.lock",
+];
+
+/// Those other tools write, which nothing here reads.
+const UNREAD: [&str; 9] = [
+    // JavaScript.
+    "bun.lockb",
+    "deno.lock",
+    // Apple.
     "Podfile.lock",
     "Cartfile.resolved",
-    // Elixir, Dart, Haskell, C and C++.
-    "mix.lock",
-    "pubspec.lock",
+    // Haskell, C and C++.
     "cabal.project.freeze",
     "stack.yaml.lock",
     "conan.lock",
@@ -53,6 +49,23 @@ const UNREAD: [&str; 22] = [
     "Chart.lock",
     "rythme.lock",
 ];
+
+/// The name of the lockfiles of a kind, for one that has its own: `pylock.dev.toml` is a
+/// `pylock.toml`, `packages.app.lock.json` a `packages.lock.json`.
+pub fn kind(name: &str) -> &str {
+    let named = |start: &str, end: &str| {
+        (name.strip_prefix(start))
+            .and_then(|rest| rest.strip_suffix(end))
+            .is_some_and(|own| own.starts_with('.') && own.len() > 1)
+    };
+    if named("pylock", ".toml") {
+        "pylock.toml"
+    } else if named("packages", ".lock.json") {
+        "packages.lock.json"
+    } else {
+        name
+    }
+}
 
 /// Folders that hold no lockfile of the project: what its tools installed or built, whose
 /// packages are in the lockfile that installed them, and the history.
@@ -133,7 +146,7 @@ pub fn of_files(files: &[String], mut text: impl FnMut(&str) -> Result<String, S
             if text(path).map_or(true, |t| t.contains("==")) {
                 said.unread.push(path.clone());
             }
-        } else if READ.contains(&&*name) {
+        } else if READ.contains(&kind(&name)) {
             let sum = format!("{folder}go.sum");
             let packages = text(path).and_then(|t| {
                 if name == "go.mod" && !crate::formats::go_mod_is_whole(&t) {
@@ -183,9 +196,9 @@ pub fn find(project: &Path) -> Result<Lockfiles, String> {
             let name = entry.file_name();
             let path = folder.join(&name);
             // A link is not followed: what it leads to is elsewhere, or read there.
-            let kind = entry.file_type().map_err(said)?;
+            let is = entry.file_type().map_err(said)?;
             let name = name.to_string_lossy();
-            if kind.is_dir() {
+            if is.is_dir() {
                 // A folder of build outputs says so itself (cargo's `target`).
                 if !PASSED.contains(&&*name) && !at.join(&*name).join("CACHEDIR.TAG").exists() {
                     folders.push(path);
@@ -193,11 +206,11 @@ pub fn find(project: &Path) -> Result<Lockfiles, String> {
                 continue;
             }
             // At the root, a linked one is read all the same, as its tool does.
-            if kind.is_symlink() && !folder.as_os_str().is_empty() {
+            if is.is_symlink() && !folder.as_os_str().is_empty() {
                 continue;
             }
             let partial = !whole(&project.join(&path));
-            let list = if READ.contains(&&*name) && !partial {
+            let list = if READ.contains(&kind(&name)) && !partial {
                 &mut found.read
             } else if partial
                 || UNREAD.contains(&&*name)

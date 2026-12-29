@@ -203,7 +203,7 @@ enum Command {
     /// as serious as --fail-on: a step that blocks a release. A package known to be
     /// malicious fails at every level but never, and a vulnerability nobody rated at low.
     /// The lockfiles of its sub-folders are read too; one that RUNIX does not read
-    /// (Gemfile.lock, bun.lock…) is named, and fails as well: nothing is known of its packages.
+    /// (Podfile.lock, conan.lock…) is named, and fails as well: nothing is known of its packages.
     /// With --image, those of the packages installed in a container image (Alpine, Debian,
     /// Ubuntu); with --sbom, those an SBOM lists.
     Vulns {
