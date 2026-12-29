@@ -263,9 +263,14 @@ retracted, one of Elixir retired, one of
 CocoaPods deprecated; low, an npm package that runs a script when installed
 (`preinstall`, `install`, `postinstall`, or a native build). The exit code is 1 when a
 risk is at `--fail-on` or above (`high` by default; `medium`, `low`, or `never`).
-`runix leaks` looks for credentials of
-known services (AWS, GitHub, GitLab, Slack, Stripe, npm, PyPI, SendGrid, Google API keys,
-private keys) in the files of the project, and with `--history` in every commit of
+`runix leaks` looks for the credentials of
+about fifty services, by the format each gives them and never by a guess: private keys;
+clouds (AWS, Google, Azure, Alibaba, DigitalOcean, Heroku, Fly.io, Cloudflare); forges and
+registries (GitHub, GitLab, npm, PyPI, crates.io, RubyGems, NuGet, Docker Hub, Hugging
+Face); Vault, Terraform Cloud, Pulumi, Doppler, Databricks, PlanetScale; Slack, Discord,
+Telegram, Twilio, SendGrid, Brevo, Mailchimp; Stripe, Shopify, Sentry, Grafana, Postman,
+Linear, Notion, Airtable, OpenAI; and the tokens of RUNIX. It reads the files of the
+project (up to 5 MiB each, texts only), and with `--history` every commit of
 every branch, with the commit that added each one; it never shows them whole, ignores a
 line marked `runix:allow`, and exits with 1 when it finds one. `runix dast URL` is the dynamic analysis of a running application, in a controlled
 environment (a preview, a staging, a container of the pipeline): only that origin is
