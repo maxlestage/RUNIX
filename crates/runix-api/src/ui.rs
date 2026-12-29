@@ -1213,6 +1213,48 @@ fn analysis(body: &mut String, found: &runix_tests::sarif::Findings) {
     body.push_str("</div>");
 }
 
+/// What the tests of a job let through: the share of the mutants they noticed, then those
+/// they did not, each with its place.
+fn unnoticed(body: &mut String, mutants: &runix_tests::mutants::Mutants) {
+    const SHOWN: usize = 100;
+    let tools: Vec<&str> = mutants.tools.iter().map(String::as_str).collect();
+    let _ = write!(
+        body,
+        "<h2>Mutants</h2><div class=\"card\"><div class=\"row\"><span class=\"name\">{}</span>",
+        esc(&tools.join(", "))
+    );
+    badge(body, ("ok", &format!("{} noticed", mutants.killed)));
+    if mutants.survived > 0 {
+        badge(body, ("wait", &format!("{} not noticed", mutants.survived)));
+    }
+    let _ = write!(
+        body,
+        "</div><p class=\"meta\">{}</p><ul class=\"files\">",
+        esc(&mutants.summary())
+    );
+    for survivor in mutants.list.iter().take(SHOWN) {
+        let _ = write!(
+            body,
+            "<li><div class=\"row\"><span class=\"name\">{}</span>",
+            esc(&survivor.place())
+        );
+        if survivor.unseen {
+            badge(body, ("off", "no test runs it"));
+        }
+        let _ = write!(
+            body,
+            "</div><p class=\"why\">{}</p></li>",
+            esc(&survivor.change)
+        );
+    }
+    body.push_str("</ul>");
+    let more = mutants.survived - mutants.list.len().min(SHOWN) as u64;
+    if more > 0 {
+        let _ = write!(body, "<p class=\"meta\">And {more} more.</p>");
+    }
+    body.push_str("</div>");
+}
+
 /// The memory of the tests: failed, slowest, flaky, slower than before.
 pub(crate) async fn tests(
     State(server): State<Shared>,
@@ -2927,6 +2969,9 @@ pub(crate) async fn job(
     if let Some(found) = &job.findings {
         analysis(&mut body, found);
     }
+    if let Some(mutants) = &job.mutants {
+        unnoticed(&mut body, mutants);
+    }
     // What its steps are given: its variables, then its secrets (their values kept back).
     if !planned.env.is_empty() || !planned.secrets.is_empty() {
         body.push_str("<h2>Environment</h2><div class=\"card\"><dl class=\"env\">");
@@ -4115,6 +4160,26 @@ mod tests {
         for raw in ["<script", "<b>", "<i>"] {
             assert!(!body.contains(raw), "{raw}: {body}");
         }
+    }
+
+    #[test]
+    fn the_mutants_no_test_noticed_are_shown_and_never_run() {
+        let text = r#"{"outcomes":[
+            {"scenario":{"Mutant":{"name":"a.rs:3:5: replace <b> with <script>","file":"a.rs","span":{"start":{"line":3}}}},"summary":"MissedMutant"},
+            {"scenario":{"Mutant":{"name":"a.rs:9:1: x","file":"a.rs"}},"summary":"CaughtMutant"}]}"#;
+        let mutants = runix_tests::mutants::parse(text, &[]).unwrap();
+        let mut body = String::new();
+        super::unnoticed(&mut body, &mutants);
+        for told in [
+            "1 noticed",
+            "1 not noticed",
+            "a.rs:3</span>",
+            "(50.0 %)",
+            "&lt;b&gt;",
+        ] {
+            assert!(body.contains(told), "{told}: {body}");
+        }
+        assert!(!body.contains("<script") && !body.contains("<b>"), "{body}");
     }
 
     #[test]

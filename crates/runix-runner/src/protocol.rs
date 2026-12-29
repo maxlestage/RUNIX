@@ -758,6 +758,9 @@ pub struct JobView {
     /// What the analysis of its code found, from its reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub findings: Option<runix_tests::sarif::Findings>,
+    /// What its tests let through, from the reports of its `mutants:` steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutants: Option<runix_tests::mutants::Mutants>,
     /// What its cache decided, when it keeps one: reused (from this machine or
     /// another), or what invalidated it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

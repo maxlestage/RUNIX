@@ -579,6 +579,10 @@ pub enum Step {
     /// before it failed.
     #[serde(deserialize_with = "keyed")]
     Sarif(SarifStep),
+    /// `mutants: mutants.out/outcomes.json`: what the tests let through, read even when a
+    /// step before it failed.
+    #[serde(deserialize_with = "keyed")]
+    Mutants(MutantsStep),
     /// `plugin: greet@1.2`, with its inputs under `with:`.
     #[serde(deserialize_with = "keyed")]
     Plugin(PluginStep),
@@ -659,6 +663,17 @@ pub struct SarifStep {
     /// more.
     #[serde(default)]
     pub fail_on: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MutantsStep {
+    /// A report file in the working directory.
+    pub mutants: String,
+    /// The job fails when fewer than this share of the mutants, in percent, is noticed by
+    /// the tests.
+    #[serde(default)]
+    pub at_least: Option<u8>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]

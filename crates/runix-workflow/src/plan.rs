@@ -85,6 +85,14 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fail_on: Option<String>,
     },
+    /// The report of a tool that changes the code to try its tests (cargo-mutants, Stryker,
+    /// PIT).
+    Mutants {
+        report: String,
+        /// The job fails when fewer of the mutants, in percent, are noticed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_least: Option<u8>,
+    },
     /// A plugin (`greet`, `greet@1.2`), found in the project or on the machine, with
     /// its inputs.
     Plugin {
@@ -575,6 +583,10 @@ fn action(step: &Step, values: &IndexMap<String, String>) -> Option<Action> {
             report: fill(&s.sarif, values),
             fail_on: s.fail_on.clone(),
         },
+        Step::Mutants(m) => Action::Mutants {
+            report: fill(&m.mutants, values),
+            at_least: m.at_least,
+        },
         Step::Plugin(p) => Action::Plugin {
             plugin: fill(&p.plugin, values),
             with: p
@@ -685,6 +697,7 @@ fn step_text(step: &Step, values: &IndexMap<String, String>) -> String {
         },
         Step::Coverage(c) => format!("coverage {}", fill(&c.coverage, values)),
         Step::Sarif(s) => format!("sarif {}", fill(&s.sarif, values)),
+        Step::Mutants(m) => format!("mutants {}", fill(&m.mutants, values)),
         Step::Plugin(p) => format!("plugin {}", fill(&p.plugin, values)),
         Step::Federate(f) => format!(
             "federate {} to {}",

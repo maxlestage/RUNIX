@@ -270,6 +270,7 @@ pub fn play(
                 tests: Vec::new(),
                 coverage: None,
                 findings: None,
+                mutants: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
@@ -312,6 +313,7 @@ pub fn play(
                                 tests: Vec::new(),
                                 coverage: None,
                                 findings: None,
+                                mutants: None,
                                 cache: None,
                                 usage: None,
                                 toolchains: Vec::new(),
@@ -327,6 +329,9 @@ pub fn play(
             }
             Action::Sarif { report, .. } => {
                 say(format!("$ sarif {report} (simulated: no report read)"));
+            }
+            Action::Mutants { report, .. } => {
+                say(format!("$ mutants {report} (simulated: no report read)"));
             }
             Action::Tests { report, .. } => {
                 say(format!("$ tests {report} (simulated: no report read)"));
@@ -367,6 +372,7 @@ pub fn play(
                 tests: Vec::new(),
                 coverage: None,
                 findings: None,
+                mutants: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
@@ -389,6 +395,7 @@ pub fn play(
         tests: Vec::new(),
         coverage: None,
         findings: None,
+        mutants: None,
         cache: None,
         usage: None,
         toolchains: Vec::new(),

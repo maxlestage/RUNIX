@@ -238,7 +238,7 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
     std::fs::write(
         repo.join(".runix/pipeline.yml"),
         format!(
-            "pipeline:\n  name: app\n  trigger:\n    push:\n      branches: [main]\n    pull_request: true\n  jobs:\n    test:\n      runner: {os}\n      steps:\n        - checkout\n        - artifact:\n            upload: report.xml\n            name: report\n            when: always\n        - run: test -f ok || cp more.sarif found.sarif && test -f ok\n        - tests: report.xml\n        - coverage: lcov.info\n        - sarif: found.sarif\n"
+            "pipeline:\n  name: app\n  trigger:\n    push:\n      branches: [main]\n    pull_request: true\n  jobs:\n    test:\n      runner: {os}\n      steps:\n        - checkout\n        - artifact:\n            upload: report.xml\n            name: report\n            when: always\n        - run: test -f ok || {{ cp more.sarif found.sarif; cp more.json outcomes.json; }}; test -f ok\n        - tests: report.xml\n        - coverage: lcov.info\n        - sarif: found.sarif\n        - mutants: outcomes.json\n"
         ),
     )
     .unwrap();
@@ -248,6 +248,25 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
     std::fs::write(
         repo.join("lcov.info"),
         "SF:src/lib.rs\nDA:1,1\nDA:2,1\nDA:3,0\nLF:3\nLH:2\nend_of_record\nSF:src/main.rs\nDA:1,3\nDA:2,1\nend_of_record\n",
+    )
+    .unwrap();
+    // As cargo-mutants writes it: one mutant not noticed on `main`; without `ok`, the same,
+    // moved, and another.
+    let missed = |line: u32, change: &str| {
+        json!({ "summary": "MissedMutant", "scenario": { "Mutant": { "file": "src/lib.rs",
+            "name": format!("src/lib.rs:{line}:5: {change}"), "span": { "start": { "line": line } } } } })
+    };
+    let caught =
+        json!({ "summary": "CaughtMutant", "scenario": { "Mutant": { "file": "src/lib.rs" } } });
+    std::fs::write(
+        repo.join("outcomes.json"),
+        json!({ "outcomes": [caught, missed(3, "replace > with >=")] }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("more.json"),
+        json!({ "outcomes": [caught, missed(8, "replace > with >="), missed(9, "replace f with `0` @someone")] })
+            .to_string(),
     )
     .unwrap();
     // One finding on `main`; without `ok`, the same, moved, and another, whose words are those
@@ -385,6 +404,13 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
         "{body}"
     );
 
+    assert!(
+        body.contains(
+            "**Mutants**: 1 of 3 mutants noticed by the tests (33.3 %), 2 not:\n\n- `src/lib.rs:8` · `replace > with >=`\n- `src/lib.rs:9` · `replace f with '0' @someone`\n"
+        ),
+        "{body}"
+    );
+
     // `main` passes.
     let base = push(&server, &forge, &repo, &main);
     let started = Instant::now();
@@ -430,6 +456,10 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
         body.contains(
             "2 findings: 2 high; 1 that `main` does not have:\n\n- high · `src/run.py:9` · "
         ),
+        "{body}"
+    );
+    assert!(
+        body.contains("2 not; 1 not noticed that `main` does not have:\n\n- `src/lib.rs:9` · "),
         "{body}"
     );
     assert!(

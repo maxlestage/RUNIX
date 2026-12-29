@@ -1389,6 +1389,85 @@ fn the_findings_of_an_analysis_are_read_and_may_fail_the_job() {
     assert!(!said.contains("refused: not this"), "{said}");
 }
 
+/// `mutants:` reads what the tests let through, after a failure too; `at_least` fails the job
+/// when too few are noticed, and a report that cannot be read always does.
+#[test]
+fn the_mutants_no_test_noticed_are_read_and_may_fail_the_job() {
+    let dir = project("mutants");
+    let mutant = |summary: &str| {
+        format!(
+            r#"{{"summary":"{summary}","scenario":{{"Mutant":{{"file":"src/a.rs","name":"src/a.rs:4:2: replace hush-hush with 0","span":{{"start":{{"line":4}}}}}}}}}}"#
+        )
+    };
+    let half = format!(
+        r#"{{"outcomes":[{},{}]}}"#,
+        mutant("CaughtMutant"),
+        mutant("MissedMutant")
+    );
+    std::fs::write(dir.join("half.json"), half).unwrap();
+    std::fs::write(dir.join("none.json"), r#"{"outcomes":[]}"#).unwrap();
+    std::fs::write(dir.join("bad.json"), "{}").unwrap();
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let sink = said.clone();
+    let (report, _) = go(
+        &dir,
+        r#"jobs:
+  told: { runner: linux, secrets: [WORD], steps: [checkout, { mutants: half.json, at_least: 50 }, { mutants: half.json }] }
+  refused: { runner: linux, steps: [checkout, { mutants: half.json, at_least: 51 }, { run: echo not this }] }
+  failed: { runner: linux, steps: [checkout, { run: exit 3 }, { mutants: half.json, at_least: 100 }] }
+  none: { runner: linux, steps: [checkout, { mutants: none.json, at_least: 100 }] }
+  unread: { runner: linux, steps: [checkout, { mutants: bad.json }] }
+  absent: { runner: linux, steps: [checkout, { mutants: absent.json }] }
+"#,
+        |options| {
+            options.secrets = vec![(
+                "WORD".to_owned(),
+                runix_secrets::Value("hush-hush".to_owned()),
+            )];
+            options.on_event = Arc::new(move |event| {
+                if let Event::Line { job, text, .. } = event {
+                    sink.lock().unwrap().push(format!("{job}: {text}"));
+                }
+            });
+        },
+    );
+    let said = said.lock().unwrap().join("\n");
+    assert_eq!(status(&report, "told"), &Status::Passed, "{said}");
+    assert_eq!(status(&report, "none"), &Status::Passed, "{said}");
+    for (job, step, code) in [
+        ("refused", 2, None),
+        ("failed", 2, Some(3)),
+        ("unread", 2, None),
+        ("absent", 2, None),
+    ] {
+        assert_eq!(
+            status(&report, job),
+            &Status::Failed { step, code },
+            "{said}"
+        );
+    }
+    let of = |id: &str| {
+        let job = report.jobs.iter().find(|j| j.id == id).unwrap();
+        job.mutants.clone()
+    };
+    let told = of("told").unwrap();
+    assert_eq!((told.killed, told.survived), (2, 2));
+    assert_eq!(told.list[0].place(), "src/a.rs:4");
+    assert_eq!(told.list[0].change, "replace *** with 0");
+    assert_eq!(of("failed").unwrap().survived, 1);
+    assert_eq!(of("unread"), None);
+    for line in [
+        "told: mutants: 1 of 2 mutants noticed by the tests (50.0 %), 1 not",
+        "told: not noticed: src/a.rs:4: replace *** with 0",
+        "refused: mutants: fewer than 51 % noticed: the job fails (at_least)",
+        "none: mutants: no mutant",
+        "unread: mutants: not a report of cargo-mutants, of Stryker or of PIT",
+    ] {
+        assert!(said.contains(line), "{line}: {said}");
+    }
+    assert!(!said.contains("refused: not this"), "{said}");
+}
+
 /// Each step is a process of its own: what it writes in `$RUNIX_ENV` is given to those
 /// after it, of the same job, whether it passed or not.
 #[test]

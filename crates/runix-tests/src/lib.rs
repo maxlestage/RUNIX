@@ -26,6 +26,7 @@
 //!   at their usual durations, how long each would take, and which tests go in which.
 
 pub mod coverage;
+pub mod mutants;
 pub mod rythme;
 pub mod sarif;
 

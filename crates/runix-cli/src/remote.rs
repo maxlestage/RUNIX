@@ -2932,6 +2932,60 @@ pub fn approve(
     queue_again(pipeline, job, server, token, paint, ("approve", "approved"))
 }
 
+/// `runix pipeline mutants PIPELINE`.
+pub fn mutants(
+    pipeline: u64,
+    json: bool,
+    server: &str,
+    token: Option<String>,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let view: protocol::PipelineView =
+        match calls.get(&protocol::pipeline(pipeline)).and_then(parse) {
+            Ok(view) => view,
+            Err(e) => return done(Err(e), paint),
+        };
+    let jobs: Vec<(String, runix_tests::mutants::Mutants)> = (view.jobs.into_iter())
+        .filter_map(|job| Some((job.id, job.mutants?)))
+        .collect();
+    if json {
+        let all: Vec<_> = (jobs.iter())
+            .map(|(job, mutants)| serde_json::json!({ "job": job, "mutants": mutants }))
+            .collect();
+        return done(print_json(serde_json::json!(all).to_string()), paint);
+    }
+    if jobs.is_empty() {
+        println!(
+            "pipeline #{pipeline}: its tests were not tried with mutants (a `mutants: REPORT` step reads the report of a tool)"
+        );
+        return ExitCode::SUCCESS;
+    }
+    for (job, mutants) in &jobs {
+        let tools: Vec<&str> = mutants.tools.iter().map(String::as_str).collect();
+        println!("{job} · {} · {}", tools.join(", "), mutants.summary());
+        for survivor in &mutants.list {
+            println!(
+                "  {}  {}{}",
+                paint.wrap("33", &survivor.place()),
+                survivor.change,
+                if survivor.unseen {
+                    paint.dim(" (no test runs it)")
+                } else {
+                    String::new()
+                }
+            );
+        }
+        let left = mutants.survived - mutants.list.len() as u64;
+        if left > 0 {
+            println!("  and {left} more, not kept");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 /// `runix pipeline findings PIPELINE`.
 pub fn findings(
     pipeline: u64,

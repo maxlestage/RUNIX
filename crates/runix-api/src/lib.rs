@@ -692,6 +692,8 @@ struct Job {
     coverage: Option<runix_tests::coverage::Coverage>,
     /// What the analysis of its code found.
     findings: Option<runix_tests::sarif::Findings>,
+    /// What its tests let through.
+    mutants: Option<runix_tests::mutants::Mutants>,
     /// What its cache decided, when it keeps one.
     cache: Option<runix_cache::Note>,
     /// What its steps consumed on their machine, when it was measured.
@@ -776,6 +778,7 @@ impl Job {
             tests: self.tests.clone(),
             coverage: self.coverage.clone(),
             findings: self.findings.clone(),
+            mutants: self.mutants.clone(),
             cache: self.cache.clone(),
             usage: self.usage,
             toolchains: self.toolchains.clone(),
@@ -1624,6 +1627,7 @@ async fn open_with(
                     tests: row.tests,
                     coverage: row.coverage,
                     findings: row.findings,
+                    mutants: row.mutants,
                     cache: row.cache,
                     usage: row.usage,
                     toolchains: row.toolchains,
@@ -4626,6 +4630,7 @@ async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish)
             p.jobs[job].tests = result.tests;
             p.jobs[job].coverage = result.coverage;
             p.jobs[job].findings = result.findings;
+            p.jobs[job].mutants = result.mutants;
             p.jobs[job].cache = result.cache.clone();
             p.jobs[job].usage = result.usage;
             p.jobs[job].toolchains = result.toolchains.clone();
@@ -5167,6 +5172,7 @@ fn view(p: &Pipeline) -> PipelineView {
                 tests: job.tests.clone(),
                 coverage: job.coverage.clone(),
                 findings: job.findings.clone(),
+                mutants: job.mutants.clone(),
                 cache: job.cache.clone(),
                 usage: job.usage,
                 toolchains: job.toolchains.clone(),

@@ -1192,6 +1192,7 @@ on Windows.
 | `tests: PATH` | A JUnit XML report, or that of `rythme test` or `rythme verify` with `--format json` (or a folder of them), read even when a step before it failed: the tests, the failed ones, the slowest, the flaky ones and how each evolved over the commits (and, with `coverage:`, whether the coverage dropped since the run before, and where), which tests to run first and which may be useless, how long the tests would take on the next run, and how many shards they would split into with a real gain. With `artifact: NAME` beside it, the reports are kept too, as an artifact of that name, whether the job passes or fails |
 | `coverage: PATH` | A coverage report, LCOV (cargo-llvm-cov, grcov, Istanbul/Jest, c8) or Cobertura XML (coverage.py, cargo-llvm-cov, Istanbul), read even when a step before it failed: the lines that ran, file by file; several reports of a job add up |
 | `sarif: PATH` | What an analysis of the code found, in SARIF, the format most tools write (Semgrep, CodeQL, Bandit, Ruff, gosec, ESLint, Clippy through `clippy-sarif`…), read even when a step before it failed; `fail_on: high` (or `critical`, `medium`, `low`) fails the job on a finding that serious, or more (see [Analysis of the code](#analysis-of-the-code)) |
+| `mutants: PATH` | What the tests let through, from the report of a tool that changes the code to try them (cargo-mutants, Stryker, PIT), read even when a step before it failed; `at_least: 80` fails the job when fewer than 80 % of the mutants are noticed (see [Mutants](#mutants)) |
 | `plugin: NAME` | A plugin (below), `NAME` or `NAME@1.2` for the versions it takes, with its inputs under `with:` |
 | `federate: { peer: NAME }` | A pipeline run by another RUNIX, a peer (below), at the same commit: the step waits for it and passes when it passes; with `artifacts: [NAME]`, its artifacts come into the workspace |
 
@@ -1288,10 +1289,49 @@ The comment of a pull request says those the branch it targets does not have (th
 file and message at another line is the same finding). A server can refuse to publish a
 release whose code has too serious a finding ([`--block-findings`](operations.md#release-policies)).
 
+### Mutants
+
+A covered line is not a tested one. A mutation tool makes a small change to the code (a
+mutant: `>` made `>=`, a function made to answer 0), runs the tests, and starts again with
+another: a mutant that no test notices is a bug that none would. RUNIX does not make them,
+the tool of your choice does, and `mutants:` reads its report:
+
+```yaml
+jobs:
+  mutants:
+    runner: linux
+    steps:
+      - checkout
+      - run: cargo mutants || test $? -eq 2    # 2: some were not noticed
+      - mutants: mutants.out/outcomes.json
+        at_least: 80
+```
+
+| Tool | Its report |
+|---|---|
+| cargo-mutants (Rust) | `mutants.out/outcomes.json` |
+| StrykerJS, Stryker.NET, Stryker4s | the `json` reporter: `reports/mutation/mutation.json` |
+| PIT (Java, Kotlin) | the `XML` output format: `target/pit-reports/mutations.xml` |
+
+A mutant that makes the tests time out is noticed. One in code that no test runs is not, and
+it is said. Those that do not compile, or that the code asks to ignore, are counted apart
+and change nothing to the share. Without any mutant (a change of the documentation),
+`at_least` fails nothing; a report that cannot be read fails the step, as does one whose
+tests failed before any mutant.
+
+The log of the job has the first 20 that were not noticed, each with its file, its line and
+what was changed. The job keeps 500 of them, and how many there were: on its page in the web
+interface, in `GET /api/v1/pipelines/{id}` (`mutants`), in the comment of a pull request
+(those that the branch it targets does not have), and with
+
+```sh
+runix pipeline mutants 42 --server http://127.0.0.1:7878
+```
+
 ### After a failure
 
 A failed step stops its job: the steps after it do not run, except the reports of
-the tests, of the coverage and of the analysis (`tests:`, `coverage:`, `sarif:`), and the `run` steps whose `when:` says so. `when: failure` runs only once
+the tests, of the coverage, of the analysis and of the mutants (`tests:`, `coverage:`, `sarif:`, `mutants:`), and the `run` steps whose `when:` says so. `when: failure` runs only once
 a step failed (to print a log, keep what explains the failure), `when: always` whether
 they passed or not (to clean up, stop what was started). The job still fails at its
 first failure, with its exit code, whatever fails after it; a job out of time runs

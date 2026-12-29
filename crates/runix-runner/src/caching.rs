@@ -250,6 +250,7 @@ mod tests {
             tests: Vec::new(),
             coverage: None,
             findings: None,
+            mutants: None,
             cache: note,
             runner: Some("macos".into()),
             queued_at: Some(times[0]),

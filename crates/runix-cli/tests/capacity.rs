@@ -347,6 +347,7 @@ fn a_loaded_machine_that_holds_the_cache_comes_after_an_idle_one() {
         tests: Vec::new(),
         coverage: None,
         findings: None,
+        mutants: None,
         cache: None,
         usage: None,
         toolchains: Vec::new(),

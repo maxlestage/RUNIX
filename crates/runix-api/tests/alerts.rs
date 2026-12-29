@@ -203,6 +203,7 @@ fn passed(agent: &Client, given: &Assignment) {
         tests: Vec::new(),
         coverage: None,
         findings: None,
+        mutants: None,
         cache: None,
         usage: None,
         toolchains: Vec::new(),

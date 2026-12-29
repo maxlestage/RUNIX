@@ -628,6 +628,7 @@ mod tests {
             tests: Vec::new(),
             coverage: None,
             findings: None,
+            mutants: None,
             runner: None,
             queued_at: None,
             ready_at: None,

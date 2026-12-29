@@ -125,6 +125,9 @@ pub struct JobResult {
     /// What the analysis of its code found (`sarif:` steps).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub findings: Option<runix_tests::sarif::Findings>,
+    /// What its tests let through (`mutants:` steps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutants: Option<runix_tests::mutants::Mutants>,
     /// What its cache decided, when it keeps one: reused, or what invalidated it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<runix_cache::Note>,
@@ -483,6 +486,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                         tests: Vec::new(),
                         coverage: None,
                         findings: None,
+                        mutants: None,
                         cache: None,
                         usage: None,
                         toolchains: Vec::new(),
@@ -523,6 +527,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                         tests: Vec::new(),
                         coverage: None,
                         findings: None,
+                        mutants: None,
                         cache: None,
                         usage: None,
                         toolchains: Vec::new(),
@@ -589,6 +594,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                 tests: Vec::new(),
                 coverage: None,
                 findings: None,
+                mutants: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
@@ -971,6 +977,7 @@ struct Output {
     coverage: Mutex<Option<runix_tests::coverage::Coverage>>,
     /// What its analyses found, in its last attempt.
     findings: Mutex<Option<runix_tests::sarif::Findings>>,
+    mutants: Mutex<Option<runix_tests::mutants::Mutants>>,
     /// Set when the job is cancelled.
     cancel: Arc<std::sync::atomic::AtomicBool>,
     /// What its steps consumed, once one was measured.
@@ -1060,6 +1067,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             tests: Mutex::new(Vec::new()),
             coverage: Mutex::new(None),
             findings: Mutex::new(None),
+            mutants: Mutex::new(None),
             cancel: context.cancel.clone(),
             usage: Mutex::new(None),
             toolchains: Mutex::new(Vec::new()),
@@ -1085,6 +1093,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                 tests: Vec::new(),
                 coverage: None,
                 findings: None,
+                mutants: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
@@ -1111,6 +1120,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                 tests: Vec::new(),
                 coverage: None,
                 findings: None,
+                mutants: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
@@ -1156,6 +1166,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                             tests: Vec::new(),
                             coverage: None,
                             findings: None,
+                            mutants: None,
                             cache: Some(runix_cache::Note::hit(run, saved)),
                             usage: None,
                             toolchains: Vec::new(),
@@ -1241,6 +1252,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             .unwrap_or_default(),
         coverage: output.coverage.lock().ok().and_then(|mut c| c.take()),
         findings: output.findings.lock().ok().and_then(|mut f| f.take()),
+        mutants: output.mutants.lock().ok().and_then(|mut m| m.take()),
         cache: note,
         usage: output.usage.lock().ok().and_then(|u| *u),
         toolchains: output
@@ -1652,6 +1664,9 @@ fn run_attempt(
     if let Ok(mut findings) = output.findings.lock() {
         *findings = None;
     }
+    if let Ok(mut mutants) = output.mutants.lock() {
+        *mutants = None;
+    }
     let unique = ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tag = leftovers::tag();
     let name = format!(
@@ -2009,7 +2024,10 @@ fn run_attempt(
         }
         let report = matches!(
             action,
-            Action::Tests { .. } | Action::Coverage { .. } | Action::Sarif { .. }
+            Action::Tests { .. }
+                | Action::Coverage { .. }
+                | Action::Sarif { .. }
+                | Action::Mutants { .. }
         );
         let when = match action {
             Action::Run { when, .. } | Action::Artifact { when, .. } => *when,
@@ -2476,6 +2494,69 @@ fn run_attempt(
                             result = Some(Attempt::Failed { step, code: None });
                         }
                     }
+                }
+            }
+            Action::Mutants { report, at_least } => {
+                output.line(Stream::Runix, &format!("$ mutants {report}"));
+                let here = workdir.display().to_string();
+                let read = safe_relative(report).and_then(|relative| {
+                    let (text, root) = match &container {
+                        Some(c) => {
+                            let base = workdir.join(".runix-reports");
+                            copied_out(c, report, &base, relative)?;
+                            (inside::text(&base, relative, held)?, docker::WORKSPACE)
+                        }
+                        None => (inside::text(&workdir, relative, held)?, here.as_str()),
+                    };
+                    runix_tests::mutants::parse(&text, &[root])
+                });
+                let failed = match read {
+                    Ok(mut mutants) => {
+                        for survivor in &mut mutants.list {
+                            survivor.change = runix_secrets::mask(&survivor.change, &output.masks);
+                        }
+                        output.line(Stream::Runix, &format!("mutants: {}", mutants.summary()));
+                        for survivor in mutants.list.iter().take(FINDINGS_SAID) {
+                            let unseen = if survivor.unseen {
+                                " (no test runs it)"
+                            } else {
+                                ""
+                            };
+                            output.line(
+                                Stream::Runix,
+                                &format!(
+                                    "not noticed: {}: {}{unseen}",
+                                    survivor.place(),
+                                    survivor.change
+                                ),
+                            );
+                        }
+                        let more = mutants.survived - mutants.list.len().min(FINDINGS_SAID) as u64;
+                        if more > 0 {
+                            output.line(Stream::Runix, &format!("mutants: and {more} more"));
+                        }
+                        let below = at_least.filter(|percent| mutants.below(*percent));
+                        if let Some(percent) = below {
+                            output.line(
+                                Stream::Runix,
+                                &format!("mutants: fewer than {percent} % noticed: the job fails (at_least)"),
+                            );
+                        }
+                        if let Ok(mut m) = output.mutants.lock() {
+                            match m.as_mut() {
+                                Some(m) => m.merge(mutants),
+                                None => *m = Some(mutants),
+                            }
+                        }
+                        below.is_some()
+                    }
+                    Err(e) => {
+                        output.line(Stream::Runix, &format!("mutants: {e}"));
+                        true
+                    }
+                };
+                if failed && result.is_none() {
+                    result = Some(Attempt::Failed { step, code: None });
                 }
             }
             Action::Download {
@@ -3084,6 +3165,7 @@ mod tests {
             tests: Mutex::default(),
             coverage: Mutex::default(),
             findings: Mutex::default(),
+            mutants: Mutex::default(),
             cancel: Arc::default(),
             usage: Mutex::default(),
             toolchains: Mutex::default(),

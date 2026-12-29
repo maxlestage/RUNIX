@@ -151,6 +151,7 @@ fn pass(agent: &Client, task: protocol::Task) {
         tests: Vec::new(),
         coverage: None,
         findings: None,
+        mutants: None,
         cache: None,
         usage: None,
         toolchains: Vec::new(),

@@ -3425,6 +3425,18 @@ enum PipelineCommand {
         #[arg(long)]
         token: Option<String>,
     },
+    /// The mutants of the code the tests of a pipeline of a RUNIX server did not notice (its
+    /// `mutants:` steps): each with its place, what was changed and its job.
+    Mutants {
+        pipeline: u64,
+        /// As JSON, job by job.
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// What the analysis of the code found in a pipeline of a RUNIX server (its `sarif:`
     /// steps): each finding, the most serious first, with its place, its rule and its job.
     Findings {
@@ -6382,6 +6394,15 @@ fn main() -> ExitCode {
             token,
             &paint,
         ),
+        Command::Pipeline {
+            command:
+                PipelineCommand::Mutants {
+                    pipeline,
+                    json,
+                    server,
+                    token,
+                },
+        } => remote::mutants(pipeline, json, &server, token, &paint),
         Command::Pipeline {
             command:
                 PipelineCommand::Findings {

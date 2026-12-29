@@ -219,6 +219,7 @@ mod tests {
             tests: Vec::new(),
             coverage: None,
             findings: None,
+            mutants: None,
             runner: Some(runner.into()),
             queued_at: Some(times[0]),
             ready_at: Some(times[0]),

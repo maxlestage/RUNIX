@@ -360,6 +360,7 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
             }
             Step::Coverage(c) => texts.push(&c.coverage),
             Step::Sarif(s) => texts.push(&s.sarif),
+            Step::Mutants(m) => texts.push(&m.mutants),
             Step::Federate(f) => {
                 texts.push(&f.federate.peer);
                 texts.extend(f.federate.workflow.as_deref());
@@ -382,7 +383,7 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
 
 /// How each step that is not an action is written: what to say of one that has a key too
 /// many, or lacks one.
-const WRITTEN: [(&str, &str); 7] = [
+const WRITTEN: [(&str, &str); 8] = [
     (
         "run",
         "`run: COMMAND`, with `name`, `with` and `when` when needed",
@@ -397,6 +398,7 @@ const WRITTEN: [(&str, &str); 7] = [
     ),
     ("coverage", "`coverage: REPORT`"),
     ("sarif", "`sarif: REPORT`, with `fail_on` when needed"),
+    ("mutants", "`mutants: REPORT`, with `at_least` when needed"),
     (
         "plugin",
         "`plugin: NAME@VERSION`, with `name` and `with` when needed",
@@ -862,6 +864,21 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                         "step {n}: `fail_on` is one of {}, not `{}`",
                         SEVERITIES.join(", "),
                         s.fail_on.as_deref().unwrap_or_default()
+                    ));
+                }
+                Step::Mutants(m)
+                    if m.mutants.trim().is_empty()
+                        || m.mutants.starts_with('/')
+                        || m.mutants.split('/').any(|p| p == "..") =>
+                {
+                    say(format!(
+                        "step {n}: `mutants` is a path inside the working directory, not `{}`",
+                        m.mutants
+                    ));
+                }
+                Step::Mutants(m) if m.at_least.is_some_and(|percent| percent > 100) => {
+                    say(format!(
+                        "step {n}: `at_least` is a share of the mutants, from 0 to 100"
                     ));
                 }
                 // A plugin of a matrix is checked once filled in, when it runs.
@@ -1465,5 +1482,31 @@ mod gpus {
             problems.contains("resources: gpu must be at least 1"),
             "{problems}"
         );
+    }
+
+    #[test]
+    fn the_report_and_the_share_of_mutants_are_checked() {
+        let problems = |step: &str| {
+            let text = format!(
+                "jobs:\n  t:\n    runner: linux\n    steps:\n      - checkout\n      - {step}\n"
+            );
+            super::parse(&text).map_or_else(|e| e.to_string(), |_| String::new())
+        };
+        assert_eq!(problems("{ mutants: out/m.json, at_least: 100 }"), "");
+        for (step, why) in [
+            ("{ mutants: /m.json }", "path inside the working directory"),
+            (
+                "{ mutants: ../m.json }",
+                "path inside the working directory",
+            ),
+            ("{ mutants: m.json, at_least: 101 }", "from 0 to 100"),
+            (
+                "{ mutants: m.json, atleast: 80 }",
+                "`mutants: REPORT`, with `at_least`",
+            ),
+        ] {
+            let said = problems(step);
+            assert!(said.contains(why), "{step}: {said}");
+        }
     }
 }

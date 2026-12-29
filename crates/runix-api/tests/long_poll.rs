@@ -226,6 +226,7 @@ fn finish(client: &Client, given: &Assignment, status: Status) {
                 tests: Vec::new(),
                 coverage: None,
                 findings: None,
+                mutants: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),

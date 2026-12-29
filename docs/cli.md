@@ -373,6 +373,7 @@ runix policy set --allow-licenses MIT,Apache-2.0 --deny-licenses none --server h
 runix policy set --min-tests 0 --min-coverage 70 --server http://127.0.0.1:7878
 runix policy set --block-findings medium --server http://127.0.0.1:7878
 runix pipeline findings 42 --severity medium --server http://127.0.0.1:7878
+runix pipeline mutants 42 --server http://127.0.0.1:7878
 runix policy set --approve-forks off --server http://127.0.0.1:7878
 runix policy set --runner-capabilities docker --min-agent-version off --server http://127.0.0.1:7878
 runix policy set --offline-jobs none --server http://127.0.0.1:7878

@@ -230,6 +230,7 @@ fn work(agent: &Client, status: Status) -> Vec<u64> {
             tests: Vec::new(),
             coverage: None,
             findings: None,
+            mutants: None,
             cache: None,
             usage: None,
             toolchains: Vec::new(),
