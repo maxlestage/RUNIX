@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use crate::fresh::{self, Lost};
 use crate::{LANGUAGES, MARK, Toolchain, installed};
 
 /// How long a toolchain no job uses is kept, unless told otherwise.
@@ -73,6 +74,16 @@ pub(crate) fn held(
         // removed by who could not write there.
         found.hold = Hold(marker(home, &found.at).and_then(|marker| {
             let file = open(&marker).ok()?;
+            // Alone with it: as installed. Else it waits for the next job that is.
+            if file.try_lock().is_ok() {
+                match fresh::restore(&found.at) {
+                    Ok(undone) => found.undone = undone,
+                    // Installed again, at the next turn.
+                    Err(Lost::Changed) => _ = remove(home, &found.at),
+                    Err(Lost::Kept) => {}
+                }
+                let _ = file.unlock();
+            }
             file.lock_shared().ok()?;
             let _ = file.set_modified(SystemTime::now());
             Some(Arc::new(Held(file)))
@@ -111,10 +122,12 @@ impl Stored {
     }
 }
 
-/// What is under a folder, links not followed.
+/// What is under a folder, links not followed: what is kept of an installation is its
+/// files themselves.
 fn weight(dir: &Path) -> u64 {
     let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
     entries
+        .filter(|e| e.file_name() != fresh::AS_INSTALLED)
         .filter_map(|e| Some((e.path(), e.metadata().ok()?)))
         .map(|(path, m)| if m.is_dir() { weight(&path) } else { m.len() })
         .sum()
@@ -182,14 +195,7 @@ pub fn prune(home: &Path, unused: Duration, asked: bool) -> Vec<Stored> {
             }
             continue;
         }
-        let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-        let name = format!(
-            "{}-{}",
-            std::process::id(),
-            since.map_or(0, |d| d.as_nanos())
-        );
-        let _ = std::fs::create_dir_all(&removed);
-        if std::fs::rename(&one.folder, removed.join(name)).is_ok() {
+        if remove(home, &one.folder).is_ok() {
             gone.push(one);
         }
     }
@@ -198,6 +204,19 @@ pub fn prune(home: &Path, unused: Duration, asked: bool) -> Vec<Stored> {
         let _ = std::fs::remove_dir_all(&removed);
     }
     gone
+}
+
+/// Takes a toolchain away at once; it is erased by the next [`prune`].
+fn remove(home: &Path, folder: &Path) -> std::io::Result<()> {
+    let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let name = format!(
+        "{}-{}",
+        std::process::id(),
+        since.map_or(0, |d| d.as_nanos())
+    );
+    let removed = home.join(REMOVED);
+    std::fs::create_dir_all(&removed)?;
+    std::fs::rename(folder, removed.join(name))
 }
 
 /// Erases what installations killed in their middle left.

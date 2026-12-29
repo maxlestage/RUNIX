@@ -53,6 +53,72 @@ fn node_and_go_are_installed_once_then_found_in_the_cache() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// What a job installs in its Node.js or its Python is not there for the jobs that follow.
+#[test]
+fn what_a_job_installs_in_its_toolchain_does_not_reach_the_next() {
+    let home = std::env::temp_dir().join(format!("runix-toolchains-own-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let python = ensure(&home, "python", "3.13").unwrap();
+    assert!(python.undone.is_empty());
+    let program = if cfg!(windows) {
+        "python.exe"
+    } else {
+        "python3"
+    };
+    let pip = |args: &[&str]| {
+        let out = Command::new(python.bin.join(program))
+            .args(["-m", "pip"])
+            .args(args)
+            .env("PYTHONNOUSERSITE", "1")
+            .env_remove("PIP_USER")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    // Another version of pip itself: other files in the place of those there.
+    let before = pip(&["--version"]);
+    pip(&["install", "--quiet", "six", "pip==25.0"]);
+    let installed = pip(&["list", "--format", "freeze"]);
+    assert!(installed.contains("six==") && installed.contains("pip==25.0"));
+
+    // Another job, while this one is at work: nothing changes under it.
+    let beside = ensure(&home, "python", &python.version).unwrap();
+    assert!(beside.undone.is_empty());
+    assert!(pip(&["list", "--format", "freeze"]).contains("six=="));
+    drop(beside);
+    let version = python.version.clone();
+    let mut python = python;
+    python.hold = Default::default();
+
+    let next = ensure(&home, "python", &version).unwrap();
+    assert_eq!(next.how, How::Kept);
+    assert!(!next.undone.is_empty());
+    assert!(
+        (next.describe()).contains("what a job before had changed in it is undone"),
+        "{}",
+        next.describe()
+    );
+    let list = Command::new(next.bin.join(program))
+        .args(["-m", "pip", "list", "--format", "freeze"])
+        .env("PYTHONNOUSERSITE", "1")
+        .output()
+        .unwrap();
+    let list = String::from_utf8_lossy(&list.stdout).into_owned();
+    assert!(!list.contains("six==") && list.contains("pip=="), "{list}");
+    let again = Command::new(next.bin.join(program))
+        .args(["-m", "pip", "--version"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&again.stdout), before);
+    drop(next);
+    let started = std::time::Instant::now();
+    let last = ensure(&home, "python", &version).unwrap();
+    assert!(last.undone.is_empty(), "{:?}", last.undone);
+    eprintln!("found as installed in {:?}", started.elapsed());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// Runs `program` from `bin` with `args`; its standard output (a JVM may say on its
 /// error output that it read `JAVA_TOOL_OPTIONS`).
 fn run(bin: &Path, program: &str, args: &[&str], env: &[(String, String)], dir: &Path) -> String {

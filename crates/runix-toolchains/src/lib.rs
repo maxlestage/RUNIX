@@ -21,7 +21,8 @@
 //!   `RUNIX_TOOLCHAINS`), one folder per version: the jobs that follow, of any
 //!   pipeline, find it there. A whole version found there needs no network; a partial one
 //!   is resolved again, and without network the newest one kept that matches is used. One
-//!   that no job has used for long is removed ([`stored`]).
+//!   that no job has used for long is removed ([`stored`]). Node.js and Python are put
+//!   back as installed for a job alone with them (`fresh`).
 //!
 //! With a `.runix/lock.toml` in the repository ([`lock`]), the very build it says, checked
 //! against its SHA-256, in a folder named by it: a job without a lock never gets that one.
@@ -38,6 +39,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256, Sha512};
 
 mod again;
+mod fresh;
 pub mod lock;
 mod rythme;
 pub mod stored;
@@ -117,6 +119,8 @@ pub struct Toolchain {
     pub how: How,
     /// Its folder in the cache of the machine.
     pub at: PathBuf,
+    /// What the jobs before had changed in it, put back as installed for this one.
+    pub undone: Vec<PathBuf>,
     /// Nobody removes it as long as this lives.
     pub hold: stored::Hold,
 }
@@ -148,10 +152,21 @@ impl Toolchain {
         } else {
             format!("{} {} → {}", self.language, self.wanted, self.version)
         };
+        let undone = match &self.undone[..] {
+            [] => String::new(),
+            [first, others @ ..] => format!(
+                "; put back as installed: what a job before had changed in it is undone ({}{})",
+                first.display(),
+                match others.len() {
+                    0 => String::new(),
+                    n => format!(" and {n} more"),
+                }
+            ),
+        };
         match &self.how {
-            How::Kept => format!("toolchain {name}: in the cache of the machine"),
+            How::Kept => format!("toolchain {name}: in the cache of the machine{undone}"),
             How::KeptOffline(why) => format!(
-                "toolchain {name}: in the cache of the machine (its index could not be read: {why})"
+                "toolchain {name}: in the cache of the machine (its index could not be read: {why}){undone}"
             ),
             How::KeptUnlisted(latest) => format!(
                 "toolchain {name}: in the cache of the machine (the newest there that matches: the latest is {latest}, and there is no index of the others)"
@@ -484,6 +499,7 @@ fn ready(at: &Path, language: &str, wanted: &str, version: &str, how: How) -> To
         },
         how,
         at: at.to_path_buf(),
+        undone: Vec::new(),
         hold: Default::default(),
     }
 }
@@ -1478,6 +1494,8 @@ fn install(
             }
             Holds::Bare => unpack(&archive, &partial, 0)?,
         }
+        let language = dir.file_name().unwrap_or_default().to_string_lossy();
+        fresh::keep(&partial, &language);
         std::fs::write(partial.join(MARK), format!("{}\n{sha256}\n", release.url))
             .map_err(|e| e.to_string())?;
         let folder = named.unwrap_or(&version);

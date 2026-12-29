@@ -1069,6 +1069,14 @@ installs one, a machine removes those no job has used for 90 days
 server keeps the version each job got (`toolchains` in the view of its jobs), and a
 replay of the pipeline asks for that very one (see `runix pipeline replay`).
 
+What a job installs in its Node.js or its Python (`npm install -g`, `pip install`,
+`corepack enable`) is for that job: the next one finds them as they were installed (`put
+back as installed: what a job before had changed in it is undone (…)`), so that it never
+passes thanks to another. A machine that runs several jobs at a time puts them back once
+none is using them; jobs that run together see what each other installs there, unless the
+agent keeps them apart (`--isolate`): each then changes its toolchains for itself alone.
+To give programs to every job, install them on the machine, or in the image of the job.
+
 ```yaml
 jobs:
   test:
