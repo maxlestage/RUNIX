@@ -520,6 +520,23 @@ jobs:
       - run: cargo build --locked
 ```
 
+Each job of a matrix has folders, a key and `inputs` of its own when their paths name one
+of its values:
+
+```yaml
+jobs:
+  test:
+    runner: linux
+    matrix:
+      package: [api, web]
+    cache:
+      directories: ["packages/${{ matrix.package }}/node_modules"]
+      key: ["packages/${{ matrix.package }}/package-lock.json"]
+    steps:
+      - checkout
+      - run: cd packages/${{ matrix.package }} && npm ci && npm test
+```
+
 The log of each run says what happened: `none kept yet for this job`, `restored (key
 3f2a…)`, `no archive of key 9c01…; restored from the newest, of key 3f2a… (changed since:
 Cargo.lock)`, `kept (key 9c01…, 41.2 MB, 1.3 MB of it new)`; and on a server `fetched and
@@ -683,7 +700,7 @@ Those RUNIX gives to every step:
 Only `${{ matrix.NAME }}` and `${{ parameters.NAME }}` are filled in: any other `${{ … }}`,
 as `${{ github.sha }}` or `${{ secrets.TOKEN }}` of GitHub Actions, is refused when the
 workflow is read, with the variable to use instead. So is any of them in the values of a
-matrix, in `cache:` and in the paths of `volumes:`. A command that writes one for another
+matrix and in the paths of `volumes:`, and a parameter in `cache:`. A command that writes one for another
 tool has it between single quotes, or in a here-document whose word is quoted
 (`<<'EOF'`): it is left as it is.
 

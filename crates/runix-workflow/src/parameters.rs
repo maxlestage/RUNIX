@@ -339,6 +339,11 @@ fn texts(job: &mut Job) -> Vec<&mut String> {
         texts.extend(machine.pool.as_mut());
         texts.extend(machine.architecture.as_mut());
     }
+    if let Some(crate::model::Cache::Spec(cache)) = &mut job.cache {
+        texts.extend(cache.inputs.iter_mut().flatten());
+        texts.extend(cache.directories.iter_mut());
+        texts.extend(cache.key.iter_mut());
+    }
     for step in &mut job.steps {
         match step {
             Step::Action(action) => texts.push(action),

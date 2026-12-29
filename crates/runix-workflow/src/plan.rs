@@ -449,7 +449,7 @@ fn product(axes: &IndexMap<String, Vec<Scalar>>) -> Vec<IndexMap<String, String>
 }
 
 /// `text` with every `${{ matrix.NAME }}` replaced by its value.
-fn fill(text: &str, values: &IndexMap<String, String>) -> String {
+pub(crate) fn fill(text: &str, values: &IndexMap<String, String>) -> String {
     replace(text, "matrix.", values)
 }
 
@@ -829,7 +829,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                     Some(crate::model::Cache::On(true)) => Some(CacheRule { inputs: Vec::new() }),
                     Some(crate::model::Cache::Spec(spec)) => match &spec.inputs {
                         Some(inputs) => Some(CacheRule {
-                            inputs: inputs.clone(),
+                            inputs: inputs.iter().map(|i| fill(i, &values)).collect(),
                         }),
                         None if spec.directories.is_empty() && spec.tools.is_empty() => {
                             Some(CacheRule { inputs: Vec::new() })
@@ -844,8 +844,13 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                     .as_ref()
                     .filter(|_| job.reproducible != Some(true))
                     .and_then(|cache| {
-                        let (directories, key) = match cache {
-                            crate::model::Cache::Spec(s) => (s.directories.clone(), s.key.clone()),
+                        let (directories, key): (Vec<String>, Vec<String>) = match cache {
+                            crate::model::Cache::Spec(s) => {
+                                let each = |paths: &[String]| {
+                                    paths.iter().map(|p| fill(p, &values)).collect()
+                                };
+                                (each(&s.directories), each(&s.key))
+                            }
                             _ => Default::default(),
                         };
                         let tools = cache.tools();
@@ -1123,6 +1128,17 @@ mod tests {
             (folders.directories, folders.key),
             (vec!["out".into()], vec!["v".into()])
         );
+        // Each job of a matrix has those of its values.
+        let of = "[{ run: make }]\n    matrix: { of: [api, web/app] }\n    cache:\n      inputs: ['${{ matrix.of }}/**']\n      directories: ['${{ matrix.of }}/out']\n      key: ['${{ matrix.of }}/lock']";
+        let source = format!("jobs:\n  a:\n    runner: linux\n    steps: {of}\n");
+        let both = plan(&crate::parse(&source).unwrap(), &Context::default()).jobs;
+        for (job, of) in both.iter().zip(["api", "web/app"]) {
+            let folders = job.folders.as_ref().unwrap();
+            assert_eq!(job.cache.as_ref().unwrap().inputs, [format!("{of}/**")]);
+            assert_eq!(folders.directories, [format!("{of}/out")]);
+            assert_eq!(folders.key, [format!("{of}/lock")]);
+        }
+        assert_eq!(both.len(), 2);
         // The key of a tool may have more files, without any folder.
         assert!(planned("{ tools: [cargo], key: [rust-toolchain.toml] }").is_ok());
         // A plan made before there were tools.

@@ -334,6 +334,15 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
         texts.extend(machine.pool.as_deref());
         texts.extend(machine.architecture.as_deref());
     }
+    if let Some(model::Cache::Spec(cache)) = &job.cache {
+        let inputs = cache.inputs.iter().flatten();
+        texts.extend(
+            inputs
+                .chain(&cache.directories)
+                .chain(&cache.key)
+                .map(String::as_str),
+        );
+    }
     for step in &job.steps {
         match step {
             Step::Action(action) => texts.push(action),
@@ -532,8 +541,29 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
             }
         }
         if let Some(model::Cache::Spec(spec)) = &job.cache {
-            for pattern in spec.inputs.iter().flatten() {
-                if let Err(e) = trigger::glob(pattern) {
+            // Each as every job of the matrix has it: a value is a part of a path, or
+            // several (`services/api`), and `..` is not one.
+            let combos: Vec<_> = (job.matrix.as_ref())
+                .filter(|m| size::combinations(m) <= MAX_MATRIX && m.include.len() <= MAX_MATRIX)
+                .map(plan::combinations)
+                .unwrap_or_default();
+            let named = spec.inputs.iter().flatten();
+            let named = named.chain(&spec.directories).chain(&spec.key);
+            if named.filter(|t| t.contains("${{")).count() > MAX_MATRIX {
+                say(format!(
+                    "cache: more than {MAX_MATRIX} of its paths have a value of the matrix"
+                ));
+                continue;
+            }
+            let each = |text: &String| -> std::collections::BTreeSet<String> {
+                if text.contains("${{") {
+                    combos.iter().map(|c| plan::fill(text, c)).collect()
+                } else {
+                    [text.clone()].into()
+                }
+            };
+            for pattern in spec.inputs.iter().flatten().flat_map(each) {
+                if let Err(e) = trigger::glob(&pattern) {
                     say(format!("cache: {e}"));
                 }
             }
@@ -551,15 +581,15 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                     && p.components()
                         .any(|c| matches!(c, std::path::Component::Normal(_)))
             };
-            for dir in &spec.directories {
-                if !inside(dir) {
+            for dir in spec.directories.iter().flat_map(each) {
+                if !inside(&dir) {
                     say(format!(
                         "cache: directories: `{dir}` is not a folder of the workspace (a relative path, without `..`)"
                     ));
                 }
             }
-            for file in &spec.key {
-                if !inside(file) {
+            for file in spec.key.iter().flat_map(each) {
+                if !inside(&file) {
                     say(format!(
                         "cache: key: `{file}` is not a file of the project (a relative path, without `..`)"
                     ));
