@@ -308,6 +308,7 @@ project that includes it starts from, and each says what is its own.
 | `shell` | The shell its steps run in: `sh` (by default), `bash`, `pwsh`, `powershell` or `cmd` (below) |
 | `depends_on` (or `needs`) | The jobs that must pass first: a list, or the name of one; the jobs form a DAG, run in stages |
 | `if` | A condition on `branch`, `tag`, `event`, the [parameters](#parameters) (`parameters.NAME`) and what the jobs before it gave ([`outputs.NAME`](#from-one-job-to-another)), with `==`, `!=`, `&&`, `\|\|`, `!` and parentheses |
+| `when` | `success` (when it is not said): once every job it depends on let it through; `failure`: once one before it failed; `always`: once they ended, however they did ([below](#after-the-others-however-they-ended)) |
 | `manual` | Waits for an approval: given in advance (`--approve NAME` or `--approve all`), or, on a server, once it waits (`runix job approve PIPELINE JOB`, the button of its page in the web interface, or the API), with the `approve` permission; it then runs, and so do the jobs left out because it waited. Run again after it failed or was cancelled, it waits for an approval again, unless who asks may give it |
 | `matrix` | One job per combination of the values of its axes; `${{ matrix.NAME }}` in the steps; `exclude`, `include` and `allow_failures`: the combinations removed, added and allowed to fail (below) |
 | `allow_failure` | `true`: its failure does not fail the pipeline, nor stop the jobs that depend on it; it is shown as allowed to fail |
@@ -696,6 +697,7 @@ Those RUNIX gives to every step:
 | `RUNIX_DELETED_BRANCH` | for the event `branch_deleted`, the branch that is no more |
 | `RUNIX_PARAMETER_*` | the [parameters](#parameters) |
 | `RUNIX_UPSTREAM_*` | the pipeline whose end started this one |
+| `RUNIX_BEFORE_STATUS` | for a job that says [`when`](#after-the-others-however-they-ended), how those before it ended |
 | `RUNIX_JOB_STATUS` | for its last steps, how the job ended |
 
 Only `${{ matrix.NAME }}` and `${{ parameters.NAME }}` are filled in: any other `${{ … }}`,
@@ -842,6 +844,54 @@ server, lets it. A `cache:` compares the files downloaded as it does the inputs 
 job run again alone (`runix pipeline replay 12 --job test`), or opened in a shell, works on those of its first
 pipeline. A job that downloads what a [simulated job](#machines-that-are-not-there) would have
 made is simulated too.
+
+### After the others, however they ended
+
+A job that failed stops those that depend on it. `when:` says otherwise, with the words of
+the [steps](#after-a-failure): what must be taken down, or told, whatever became of the
+rest.
+
+```yaml
+jobs:
+  up:
+    runner: linux
+    outputs: [PLACE]
+    steps:
+      - checkout
+      - run: echo "PLACE=$(./environment.sh up)" >> "$RUNIX_ENV"
+  test:
+    runner: linux
+    depends_on: up
+    steps:
+      - checkout
+      - run: make test-against "$PLACE"
+  explain:
+    runner: linux
+    depends_on: test
+    when: failure
+    steps:
+      - checkout
+      - run: ./environment.sh logs "$PLACE"
+  down:
+    runner: linux
+    depends_on: [test, explain]
+    when: always
+    steps:
+      - checkout
+      - run: ./environment.sh down "$PLACE"
+      - run: echo "the jobs before ended with $RUNIX_BEFORE_STATUS"
+```
+
+- `failure`: once a job before it, near or far, failed, ran out of time or found no
+  machine; not when only jobs allowed to fail did. Otherwise it is skipped, and says so.
+- `always`: also when those before it were skipped or cancelled. Both wait until every job
+  before them, near or far, ended, and an approval one of them waits for.
+- Their steps are given `RUNIX_BEFORE_STATUS`: `success`, or `failure` where `when:
+  failure` would run.
+- The pipeline still fails for the job that failed; it ends once they ended.
+- A job that is run again takes them with it: they run again, or are skipped, once it
+  ended. While one of them runs, it is refused.
+- A pipeline that is cancelled runs nothing more, not even them.
 
 ### Parameters
 

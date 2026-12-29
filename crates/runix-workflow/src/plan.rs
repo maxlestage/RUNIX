@@ -123,7 +123,7 @@ pub enum Action {
     },
 }
 
-/// When a `run` step runs, after the steps before it.
+/// When a `run` step runs, after the steps before it; or a job, after those it depends on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum When {
@@ -249,6 +249,9 @@ pub struct PlannedJob {
     pub retry: Option<RetryPolicy>,
     pub resources: Option<Resources>,
     pub skip: Option<Skip>,
+    /// When it runs, after the jobs it depends on.
+    #[serde(default, skip_serializing_if = "When::is_success")]
+    pub when: When,
     /// Its condition, when what the jobs before it give decides it: read once they ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub condition: Option<String>,
@@ -400,6 +403,11 @@ impl Plan {
             condition.eval_with(&self.context, &self.parameters, &given.collect())
         });
         (!holds).then_some(text)
+    }
+
+    /// The jobs `job` waits for, and those they wait for, in the order of the plan.
+    pub fn before(&self, job: usize) -> Vec<usize> {
+        crate::downloads::before(&self.jobs, job)
     }
 
     /// The jobs, each after those it needs: what one decides is known by the next.
@@ -907,6 +915,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                 manual: job.manual == Some(true),
                 reproducible: job.reproducible == Some(true),
                 skip,
+                when: (job.when.as_deref().and_then(When::named)).unwrap_or_default(),
                 condition: undecided,
             });
         }
@@ -952,7 +961,8 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
             .map(|n| Skip::Dependency(jobs[n].id.clone()));
         for &i in &instances[job] {
             jobs[i].stage = stage;
-            if jobs[i].skip.is_none() {
+            // After a failure, or always: what becomes of those before says it then.
+            if jobs[i].skip.is_none() && jobs[i].when.is_success() {
                 jobs[i].skip = blocked.clone();
             }
         }

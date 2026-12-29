@@ -4908,6 +4908,9 @@ fn print_plan(plan: &Plan, here: Option<&runix_runner_agent::Profile>, paint: &P
             if job.manual {
                 line.push_str(" · manual approval");
             }
+            if !job.when.is_success() {
+                line.push_str(&paint.dim(&format!("  when: {}", job.when)));
+            }
             if let Some(condition) = &job.condition {
                 line.push_str(&paint.dim(&format!("  decided then: if {condition}")));
             }

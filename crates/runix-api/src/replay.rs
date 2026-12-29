@@ -413,6 +413,7 @@ pub(crate) fn again(original: &Pipeline, asked: Rebuild) -> Pipeline {
         // Those before it do not run again: what they gave then.
         alone.env.extend(given);
         alone.condition = None;
+        alone.when = Default::default();
         alone.needs.clear();
         crate::received::apart(&mut alone, original.id);
         alone.stage = 0;

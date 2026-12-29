@@ -234,6 +234,10 @@ pub struct Job {
     /// A condition, e.g. `branch == "main"`.
     #[serde(default, rename = "if")]
     pub condition: Option<String>,
+    /// When it runs, after the jobs it depends on: `success` (each let it through, as when
+    /// it is not said), `failure` (one before it failed), `always` (however they ended).
+    #[serde(default)]
+    pub when: Option<String>,
     /// Waits for an approval before it runs.
     #[serde(default)]
     pub manual: Option<bool>,

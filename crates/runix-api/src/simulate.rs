@@ -102,9 +102,10 @@ pub(crate) async fn simulate(
             Some(Skip::Dependency(other)) => format!("skipped: {other} will not run"),
             Some(Skip::Unaffected(why)) => format!("skipped: not affected: {why}"),
             None if planned.manual && !approved => "waits for an approval".into(),
-            None => match &planned.condition {
-                Some(c) => format!("decided then: if {c}"),
-                None => "runs".into(),
+            None => match (&planned.condition, planned.when) {
+                (Some(c), _) => format!("decided then: if {c}"),
+                (None, runix_workflow::When::Failure) => "runs only after a failure".into(),
+                (None, _) => "runs".into(),
             },
         };
         let runs = planned.skip.is_none();

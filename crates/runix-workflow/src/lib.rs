@@ -1024,6 +1024,18 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                 ));
             }
         }
+        if let Some(when) = &job.when {
+            match plan::When::named(when) {
+                None => say(format!(
+                    "when: `{when}` is not {}",
+                    plan::When::NAMES.join(", ")
+                )),
+                Some(when) if !when.is_success() && job.depends_on.is_empty() => say(format!(
+                    "when: {when}: it depends on no job (`depends_on: [JOB]`)"
+                )),
+                Some(_) => {}
+            }
+        }
         if let Some(condition) = &job.condition {
             match condition::parse(condition) {
                 Ok(read) => {

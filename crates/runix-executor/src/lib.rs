@@ -566,6 +566,9 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
             runix_workflow::outputs::give(&mut job, &plan.jobs, i, |n| {
                 results[n].as_ref().map(|r| &r.outputs)
             });
+            rule::tell(&mut job, plan, i, |n| {
+                results[n].as_ref().map(|r| &r.status)
+            });
             let context = RunContext {
                 cancel: stops[i].clone(),
                 received: received_from(&job, &results),
@@ -713,7 +716,19 @@ fn decide(
         Fate::Ready => {}
     }
     let job = &plan.jobs[i];
+    // What ran because of how the others ended does not stand for a run where one of them
+    // runs again; nor does what came after it.
+    let stands = || {
+        let before = plan.before(i);
+        let after = |n: &usize| !plan.jobs[*n].when.is_success();
+        !(after(&i) || before.iter().any(after))
+            || before.iter().all(|&n| {
+                let status = results[n].as_ref().map(|r| &r.status);
+                matches!(status, Some(Status::Reused(_) | Status::Skipped(_)))
+            })
+    };
     if let Some(previous) = &options.retry
+        && stands()
         && let Some(done) = previous.jobs.iter().find(|j| j.id == job.id)
     {
         match done.status {

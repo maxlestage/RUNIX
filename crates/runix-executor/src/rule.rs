@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use runix_workflow::{Plan, Skip};
+use runix_workflow::{Plan, PlannedJob, Skip, When};
 
 use crate::Status;
 
@@ -37,7 +37,24 @@ pub fn fate<'a>(
         }));
     }
     let mut fate = Fate::Ready;
-    for &n in &job.needs {
+    if !job.when.is_success() {
+        // However those it depends on ended, but for one that waits for somebody: it is as
+        // if it had not ended.
+        let before = plan.before(i);
+        let waits = |n: &&usize| ended(**n) == Some(&Status::WaitingApproval);
+        if let Some(&n) = before.iter().find(waits) {
+            let other = &plan.jobs[n].id;
+            return Fate::Left(Status::Skipped(format!("{other} waits for an approval")));
+        }
+        // Near or far: one its own condition leaves out has ended before those it needs.
+        if before.iter().any(|&n| ended(n).is_none()) {
+            return Fate::NotYet;
+        }
+        if job.when == When::Failure && !failed_before(plan, i, &ended) {
+            return Fate::Left(Status::Skipped("no job before it failed".to_owned()));
+        }
+    }
+    for &n in job.needs.iter().filter(|_| job.when.is_success()) {
         match ended(n) {
             None => fate = Fate::NotYet,
             Some(status) if status.lets_through_as(plan.jobs[n].allow_failure) => {}
@@ -65,6 +82,38 @@ pub fn fate<'a>(
         return Fate::Left(Status::Skipped(format!("if {condition}")));
     }
     fate
+}
+
+/// Whether a job before `i`, near or far, failed without being allowed to, or found no
+/// machine.
+fn failed_before<'a>(plan: &Plan, i: usize, ended: impl Fn(usize) -> Option<&'a Status>) -> bool {
+    plan.before(i).into_iter().any(|n| match ended(n) {
+        Some(Status::Unavailable(_)) => true,
+        Some(status) => status.is_failure() && !plan.jobs[n].allow_failure,
+        None => false,
+    })
+}
+
+/// The variable that says how the jobs before one that runs after a failure, or always,
+/// ended: `success` or `failure`.
+pub const BEFORE_STATUS: &str = "RUNIX_BEFORE_STATUS";
+
+/// Tells it to `planned`, the job `i` of the plan, about to start.
+pub fn tell<'a>(
+    planned: &mut PlannedJob,
+    plan: &Plan,
+    i: usize,
+    ended: impl Fn(usize) -> Option<&'a Status>,
+) {
+    if !planned.when.is_success() {
+        let status = match failed_before(plan, i, ended) {
+            true => When::Failure,
+            false => When::Success,
+        };
+        planned
+            .env
+            .insert(BEFORE_STATUS.to_owned(), status.to_string());
+    }
 }
 
 #[cfg(test)]
@@ -217,6 +266,59 @@ mod tests {
             }
         });
         assert_eq!(seen, 8 * 32 * 32 * 32);
+    }
+
+    /// A job that runs after a failure, or always, after two others that need each other or
+    /// not, in every way they may end.
+    #[test]
+    fn a_job_runs_after_a_failure_only_or_always() {
+        let mut turns = [0; 2];
+        every_pipeline(|plan, endings| {
+            // The kinds of the last are those of this test.
+            if plan.jobs[2].allow_failure || plan.jobs[2].skip.is_some() {
+                return;
+            }
+            let mut plan = plan.clone();
+            for (when, turns) in [When::Failure, When::Always].into_iter().zip(&mut turns) {
+                plan.jobs[2].when = when;
+                let ended = run(&plan, endings, false);
+                assert!(
+                    run(&plan, endings, true)
+                        .iter()
+                        .zip(&ended)
+                        .all(|(one, other)| one == other
+                            || matches!((one, other), (Status::Skipped(_), Status::Skipped(_))))
+                );
+                let before = plan.before(2);
+                let any = |what: &dyn Fn(usize) -> bool| before.iter().any(|&n| what(n));
+                let waits = any(&|n| ended[n] == Status::WaitingApproval);
+                let failed = any(&|n| match &ended[n] {
+                    Status::Failed { .. } | Status::TimedOut { .. } => !plan.jobs[n].allow_failure,
+                    Status::Unavailable(_) => true,
+                    _ => false,
+                });
+                let turn = !waits && (failed || when == When::Always);
+                if turn {
+                    assert_eq!(&ended[2], endings[2], "{when} {ended:?}");
+                    *turns += 1;
+                } else {
+                    let why = if waits {
+                        "waits for an approval"
+                    } else {
+                        "no job before it failed"
+                    };
+                    assert!(
+                        matches!(&ended[2], Status::Skipped(said) if said.ends_with(why)),
+                        "{when} {ended:?}"
+                    );
+                }
+                // It hides nothing of what it runs after.
+                if failed && !waits {
+                    assert_eq!(outcome(&plan, &ended), Outcome::Failed, "{ended:?}");
+                }
+            }
+        });
+        assert!(turns.iter().all(|&n| n > 1000), "{turns:?}");
     }
 
     #[test]

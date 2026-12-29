@@ -1935,3 +1935,66 @@ fn a_condition_on_what_a_simulated_job_gives_leaves_nothing_out() {
     assert_eq!(report.outcome, Outcome::Hybrid);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// `when:` of a job: after a failure, or however those before it ended; run again with
+/// them, never in place of them.
+#[test]
+fn a_job_cleans_up_after_the_others_however_they_ended() {
+    let dir = project("after");
+    let os = std::env::consts::OS;
+    let text = format!(
+        r#"jobs:
+  build:
+    runner: {os}
+    outputs: [PLACE]
+    steps:
+      - run: echo "PLACE=here" >> "$RUNIX_ENV"
+      - run: test -e {fixed}
+  test:
+    runner: {os}
+    depends_on: build
+    steps: [run: echo tested]
+  explain:
+    runner: {os}
+    depends_on: test
+    when: failure
+    steps: [run: 'echo "explained: $RUNIX_BEFORE_STATUS"']
+  clean:
+    runner: {os}
+    depends_on: test
+    when: always
+    steps: [run: 'echo "cleaned: $RUNIX_BEFORE_STATUS"']
+  last:
+    runner: {os}
+    depends_on: clean
+    steps: [run: echo last]
+"#,
+        fixed = dir.join("fixed").display()
+    );
+    let (first, lines) = go(&dir, &text, |_| {});
+    let said = |lines: Vec<(_, String)>| {
+        let mut lines: Vec<String> = lines.into_iter().map(|(_, l)| l).collect();
+        lines.sort();
+        lines
+    };
+    assert_eq!(first.outcome, Outcome::Failed);
+    assert_eq!(
+        said(lines),
+        ["cleaned: failure", "explained: failure", "last"]
+    );
+    let left = Status::Skipped("build did not pass".into());
+    assert_eq!(status(&first, "test"), &left);
+
+    std::fs::write(dir.join("fixed"), "").unwrap();
+    let (second, lines) = go(&dir, &text, |o| o.retry = Some(first.clone()));
+    assert_eq!(second.outcome, Outcome::Passed, "{lines:#?}");
+    assert_eq!(said(lines), ["cleaned: success", "last", "tested"]);
+    let left = Status::Skipped("no job before it failed".into());
+    assert_eq!(status(&second, "explain"), &left);
+
+    // Nothing ran again before them: they stand.
+    let (third, lines) = go(&dir, &text, |o| o.retry = Some(second.clone()));
+    assert_eq!(said(lines), [""; 0]);
+    assert!(matches!(status(&third, "clean"), Status::Reused(_)));
+    let _ = std::fs::remove_dir_all(dir);
+}

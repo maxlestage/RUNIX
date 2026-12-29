@@ -51,6 +51,7 @@ pub(crate) fn extend(
             ("depends_on", !defaults.depends_on.is_empty()),
             ("steps", !defaults.steps.is_empty()),
             ("outputs", !defaults.outputs.is_empty()),
+            ("when", defaults.when.is_some()),
         ] {
             if said {
                 problems.push(format!(
@@ -171,6 +172,7 @@ fn under(job: &mut Job, template: &Job, copied: &mut size::Copied) -> Result<(),
         container,
         depends_on,
         condition,
+        when,
         manual,
         matrix,
         allow_failure,
@@ -211,6 +213,7 @@ fn under(job: &mut Job, template: &Job, copied: &mut size::Copied) -> Result<(),
     option(&mut job.container, container);
     list(&mut job.depends_on, depends_on);
     option(&mut job.condition, condition);
+    option(&mut job.when, when);
     option(&mut job.manual, manual);
     option(&mut job.matrix, matrix);
     option(&mut job.allow_failure, allow_failure);

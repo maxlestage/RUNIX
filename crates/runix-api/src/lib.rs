@@ -4473,6 +4473,10 @@ fn given_to(plan: &Plan, i: usize, jobs: &Jobs) -> runix_workflow::PlannedJob {
     runix_workflow::outputs::give(&mut planned, &plan.jobs, i, |n| {
         jobs.get(n).map(|j| &j.outputs)
     });
+    runix_executor::rule::tell(&mut planned, plan, i, |n| match &jobs.get(n)?.state {
+        JobState::Done(status) => Some(status),
+        JobState::Queued | JobState::Running => None,
+    });
     planned
 }
 

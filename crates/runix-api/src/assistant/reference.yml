@@ -57,3 +57,9 @@ pipeline:
         - checkout
         - artifact: { download: app, to: bin }   # what a job it depends on kept: bin/app
         - run: ./deploy.sh bin/app "$VERSION"      # given by package
+    clean:
+      runner: linux
+      depends_on: [deploy]
+      when: always          # or failure: after one before it failed; success otherwise
+      steps:
+        - run: echo "the jobs before ended with $RUNIX_BEFORE_STATUS"

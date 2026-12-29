@@ -2073,7 +2073,12 @@ pub(crate) async fn pipeline(
             })
             .unwrap_or_default();
         if !needs.is_empty() {
-            meta.push(format!("after {}", esc(&needs.join(", "))));
+            let when = match plan.jobs.get(index).map(|p| p.when) {
+                Some(runix_workflow::When::Failure) => ", once one before it failed",
+                Some(runix_workflow::When::Always) => ", however they end",
+                _ => "",
+            };
+            meta.push(format!("after {}{when}", esc(&needs.join(", "))));
         }
         if let (Some(start), end) = (job.started_at, job.ended_at) {
             meta.push(took(Duration::from_millis(
