@@ -5390,9 +5390,10 @@ fn viewed(p: &Pipeline, brief: bool) -> PipelineView {
                 tools: job.tools.to_vec(),
                 tests: match brief {
                     true => Vec::new(),
-                    false => job.tests.open().to_vec(),
+                    // Folded again: a list goes through very many.
+                    false => job.tests.glance().to_vec(),
                 },
-                coverage: (job.coverage.as_ref().filter(|_| !brief)).map(|c| c.open().counts()),
+                coverage: (job.coverage.as_ref().filter(|_| !brief)).map(|c| c.glance().counts()),
                 findings: job.findings.clone().filter(|_| !brief),
                 mutants: job.mutants.clone().filter(|_| !brief),
                 outputs: job.outputs.clone(),
