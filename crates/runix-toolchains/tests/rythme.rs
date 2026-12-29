@@ -43,11 +43,13 @@ struct Site {
     failing: Arc<Mutex<std::collections::VecDeque<Failing>>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Failing {
     No,
     Gateway,
     Cut,
+    /// The rest is given, when that is asked for.
+    Rest,
 }
 
 /// The name of the archive for this machine.
@@ -120,9 +122,14 @@ impl Site {
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+        let mut rest = None;
         while line.trim() != "" {
             line.clear();
             reader.read_line(&mut line).unwrap();
+            let asked = line.trim().to_lowercase();
+            if let Some(from) = asked.strip_prefix("range: bytes=") {
+                rest = from.trim_end_matches('-').parse::<usize>().ok();
+            }
         }
         let body = self.files.lock().unwrap().get(&path).cloned();
         let (status, body) = match body {
@@ -136,7 +143,19 @@ impl Site {
         drop(then);
         self.asked.lock().unwrap().push(path);
         let failing = self.failing.lock().unwrap().pop_front();
+        let mut body = body;
+        let mut part = String::new();
+        if failing == Some(Failing::Rest) {
+            let from = rest.expect("only the rest of it is asked for");
+            part = format!(
+                "Content-Range: bytes {from}-{}/{}\r\n",
+                body.len() - 1,
+                body.len()
+            );
+            body.drain(..from);
+        }
         let (status, sent) = match failing.unwrap_or(Failing::No) {
+            Failing::Rest => ("206 Partial Content", &body[..]),
             Failing::No => (status, &body[..]),
             Failing::Gateway => ("504 Gateway Time-out", &body[..0]),
             Failing::Cut => (status, &body[..body.len() / 2]),
@@ -148,7 +167,7 @@ impl Site {
         };
         let _ = write!(
             stream,
-            "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 {status}\r\nContent-Length: {length}\r\n{part}Connection: close\r\n\r\n"
         );
         let _ = stream.write_all(sent);
         // Read to its end: the answer is not cut.
@@ -427,11 +446,18 @@ fn a_site_that_fails_is_asked_again_unless_what_is_kept_will_do() {
     let asked = || std::mem::take(&mut *site.asked.lock().unwrap()).len();
 
     // Its sums, then its program: each fails, then each is cut.
-    use Failing::{Cut, Gateway, No};
+    use Failing::{Cut, Gateway, No, Rest};
     failing(&[Gateway, Cut, No, Gateway, Cut, No]);
     assert_eq!(says(&get("4.0.0").unwrap()), "rythme 4.0.0");
     assert_eq!(asked(), 6);
     assert_eq!(kept(&home), ["4.0.0"]);
+    // One that is cut goes on from there, where the site allows it.
+    let other = temp("failing-rest");
+    failing(&[No, Cut, Gateway, Rest]);
+    let found = ensure_rythme_from(&releases, &other, "4.0.0").unwrap();
+    assert_eq!(says(&found), "rythme 4.0.0");
+    assert_eq!(asked(), 4);
+    let _ = std::fs::remove_dir_all(other);
     // One is kept: the job does not wait.
     failing(&[Gateway, No]);
     let found = get("4").unwrap();

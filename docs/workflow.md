@@ -1025,8 +1025,8 @@ have the same values. They are not secrets: the page of the pipeline shows them,
 job resolves each version from the official index of the language, downloads it for its
 system and processor (Linux, macOS or Windows, x86-64 or ARM64), and checks its SHA-256
 (its SHA-512, for .NET) against the one its source publishes: a mismatch fails the job and installs nothing. A site that
-fails, or cuts an archive in its middle, is asked again for some forty seconds before the
-job fails; when a version that matches is on the machine, the job uses it without waiting.
+fails is asked again for some forty seconds before the job fails, and an archive it cuts
+in its middle goes on from there, as long as more of it comes each time; when a version that matches is on the machine, the job uses it without waiting.
 
 | Language | Versions | From |
 |---|---|---|

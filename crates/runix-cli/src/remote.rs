@@ -7219,28 +7219,53 @@ pub(crate) fn send_file(
         "{}/registry/generic/{package}/{version}/{name}",
         calls.server
     );
-    // Asked first: a file already there is never sent again (the server refuses it before
-    // reading it, and the upload of a large one would be cut).
-    let there = transfers()
-        .head(&url)
-        .header("Authorization", &calls.auth)
-        .call()
-        .map_err(|e| format!("cannot reach {}: {e}", calls.server))?;
-    if there.status() == 200 {
-        return Err(format!(
-            "{package} {version} already has {name}: a file is never replaced"
-        ));
+    let unread = |e: std::io::Error| format!("{}: {e}", path.display());
+    let agent = transfers();
+    let sha = runix_artifacts::sha256_of(path).map_err(unread)?;
+    let mut waits = [1, 3, 10].into_iter();
+    let mut cut = false;
+    loop {
+        // Asked first: a file already there is never sent again (the server refuses it
+        // before reading it, and the upload of a large one would be cut).
+        let there = agent.head(&url).header("Authorization", &calls.auth);
+        let sent = match there.call() {
+            // Its answer was cut, not the file.
+            Ok(there) if there.status() == 200 && !cut => {
+                return Err(format!(
+                    "{package} {version} already has {name}: a file is never replaced"
+                ));
+            }
+            Ok(there) if there.status() == 200 => {
+                let kept = there.headers().get("x-checksum-sha256");
+                if kept.and_then(|v| v.to_str().ok()) != Some(&sha) {
+                    return Err(format!(
+                        "{package} {version} already has another {name}: a file is never replaced"
+                    ));
+                }
+                let path = format!("/registry/generic/{package}");
+                let all: runix_registry::generic::Package = calls.get(&path).and_then(parse)?;
+                let stored = all.versions.into_iter().filter(|v| v.version == version);
+                return stored
+                    .flat_map(|v| v.files)
+                    .find(|f| f.file == name)
+                    .ok_or_else(|| format!("{name} was sent, and is not there any more"));
+            }
+            Ok(_) => agent
+                .put(&url)
+                .header("Authorization", &calls.auth)
+                .header("X-Checksum-Sha256", &sha)
+                .send(std::fs::File::open(path).map_err(unread)?),
+            Err(e) => Err(e),
+        };
+        match (sent, waits.next()) {
+            // Cut on its way: it is sent again.
+            (Err(ureq::Error::Io(_) | ureq::Error::Protocol(_)), Some(wait)) => {
+                cut = true;
+                std::thread::sleep(Duration::from_secs(wait));
+            }
+            (sent, _) => return parse(calls.answer(sent)?),
+        }
     }
-    let sha = runix_artifacts::sha256_of(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let text = calls.answer(
-        transfers()
-            .put(&url)
-            .header("Authorization", &calls.auth)
-            .header("X-Checksum-Sha256", &sha)
-            .send(file),
-    )?;
-    parse(text)
 }
 
 /// A file of the generic registry written to `target` only once its SHA-256 is the
@@ -8576,6 +8601,8 @@ impl<'a> GoingOn<'a> {
 
     /// Asks for what did not come; whether the server gives it.
     fn again(&mut self) -> bool {
+        // Hung up first.
+        self.body = Box::new(std::io::empty());
         let rest = self
             .agent
             .get(self.url)

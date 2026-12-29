@@ -51,6 +51,64 @@ fn blob(path: &Path, size: usize, seed: u8) -> Vec<u8> {
     bytes
 }
 
+/// A link to `to` that cuts its connections as `cuts` says, one after the other: after
+/// so many bytes sent (`Up`) or once all came, before the answer (`Answer`).
+#[derive(Clone, Copy, PartialEq)]
+enum Cut {
+    Up(usize),
+    Answer,
+    No,
+}
+
+fn link(to: String, cuts: Vec<Cut>) -> String {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let cuts = std::sync::Mutex::new(cuts.into_iter());
+        let one = |mut near: TcpStream| {
+            let mut far = TcpStream::connect(to.trim_start_matches("http://")).unwrap();
+            // A connection is one of the cuts once it sends a file.
+            let mut cut = None;
+            let (mut back, mut to_near) = (far.try_clone().unwrap(), near.try_clone().unwrap());
+            let (tell, told) = std::sync::mpsc::channel::<Cut>();
+            std::thread::spawn(move || {
+                let mut buffer = [0; 4096];
+                let mut kept = Cut::No;
+                while let Ok(n @ 1..) = back.read(&mut buffer) {
+                    kept = told.try_iter().last().unwrap_or(kept);
+                    if kept == Cut::Answer || to_near.write_all(&buffer[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = to_near.shutdown(Shutdown::Both);
+            });
+            let mut buffer = [0; 4096];
+            let mut sent = 0;
+            while let Ok(n @ 1..) = near.read(&mut buffer) {
+                if cut.is_none() && buffer.starts_with(b"PUT ") {
+                    cut = cuts.lock().unwrap().next();
+                    let _ = tell.send(cut.unwrap_or(Cut::No));
+                }
+                sent += n;
+                let over = matches!(cut, Some(Cut::Up(most)) if sent > most);
+                if over || far.write_all(&buffer[..n]).is_err() {
+                    break;
+                }
+            }
+            let _ = far.shutdown(Shutdown::Both);
+            let _ = near.shutdown(Shutdown::Both);
+        };
+        std::thread::scope(|s| {
+            for near in listener.incoming() {
+                s.spawn(|| one(near.unwrap()));
+            }
+        });
+    });
+    address
+}
+
 #[test]
 fn runix_package_pushes_lists_and_pulls() {
     let dir = folder("package");
@@ -176,5 +234,25 @@ fn runix_package_pushes_lists_and_pulls() {
     assert!(!ok);
     assert!(said.contains("refused (404)"), "{said}");
     assert!(!dir.join("tool-linux").exists());
+
+    // Cut on its way, a file is sent again; cut after it, it is there and not sent twice.
+    let blob_of = |name: &str, seed| blob(&dist.join(name), 3_000_000, seed);
+    let (one, two) = (blob_of("one", 3), blob_of("two", 4));
+    for (name, bytes, cuts) in [
+        ("one", one, vec![Cut::Up(1_000_000), Cut::No]),
+        ("two", two, vec![Cut::Answer]),
+    ] {
+        let through = link(address.clone(), cuts);
+        let file = format!("dist/{name}");
+        let push = [
+            "package", "push", "cut", "1.0.0", &file, "--server", &through,
+        ];
+        let (ok, said) = runix(&dir, &push);
+        assert!(ok, "{name}: {said}");
+        let sha = runix_artifacts::sha256_of_bytes(&bytes);
+        assert!(said.contains(&sha), "{name}: {said}");
+        let kept = dir.join("runix-data/registry/generic/cut/1.0.0").join(name);
+        assert_eq!(std::fs::read(kept).unwrap(), bytes);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

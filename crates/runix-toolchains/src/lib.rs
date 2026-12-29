@@ -659,29 +659,70 @@ struct Got {
     bytes: u64,
 }
 
-/// Downloads `url` into the file `to`.
+/// The waits before the rest of a file is asked for, when it was cut.
+const REST: [u64; 3] = [1, 2, 5];
+
+/// Downloads `url` into the file `to`. Cut, it goes on from what came, for as long as more
+/// of it does each time: an archive of gigabytes is not begun again for a second without
+/// network.
 fn download_to(url: &str, to: &Path) -> Result<Got, Fault> {
-    let mut response = agent(time(url))
-        .get(url)
-        .call()
-        .map_err(|e| Fault::asked(url, &e))?;
-    let mut reader = response.body_mut().as_reader();
+    let agent = agent(time(url));
     let here = |e: std::io::Error| Fault::last(format!("{}: {e}", to.display()));
+    let mut response = agent.get(url).call().map_err(|e| Fault::asked(url, &e))?;
+    // The same file, for the rest of it: not another put there since.
+    let mut tag = response.headers().get("etag").cloned();
     let mut file = std::fs::File::create(to).map_err(here)?;
     let (mut sha256, mut sha512) = (Sha256::new(), Sha512::new());
-    let mut bytes = 0u64;
+    // How much came, and the most that did.
+    let (mut bytes, mut most) = (0u64, 0u64);
     let mut buffer = vec![0u8; 1 << 16];
+    let mut stuck = 0;
     loop {
-        let n = reader
-            .read(&mut buffer)
-            .map_err(|e| Fault::cut(url, &ureq::Error::from(e)))?;
-        if n == 0 {
-            break;
-        }
-        sha256.update(&buffer[..n]);
-        sha512.update(&buffer[..n]);
-        std::io::Write::write_all(&mut file, &buffer[..n]).map_err(here)?;
-        bytes += n as u64;
+        let mut reader = response.body_mut().as_reader();
+        let cut = loop {
+            let n = match reader.read(&mut buffer) {
+                Ok(0) => break None,
+                Ok(n) => n,
+                Err(e) => break Some(Fault::cut(url, &ureq::Error::from(e))),
+            };
+            sha256.update(&buffer[..n]);
+            sha512.update(&buffer[..n]);
+            std::io::Write::write_all(&mut file, &buffer[..n]).map_err(here)?;
+            bytes += n as u64;
+            if bytes > most {
+                (most, stuck) = (bytes, 0);
+            }
+        };
+        let Some(cut) = cut else { break };
+        // Hung up first: the site may serve one at a time.
+        drop(response);
+        response = loop {
+            let Some(wait) = REST.get(stuck).filter(|_| bytes > 0) else {
+                return Err(cut);
+            };
+            stuck += 1;
+            std::thread::sleep(Duration::from_secs(*wait));
+            let mut rest = agent.get(url).header("Range", format!("bytes={bytes}-"));
+            if let Some(tag) = &tag {
+                rest = rest.header("If-Range", tag);
+            }
+            let Ok(rest) = rest.call() else { continue };
+            let from = rest.headers().get("content-range");
+            let from = from.and_then(|v| v.to_str().ok());
+            if rest.status() != 206
+                || !from.is_some_and(|v| v.starts_with(&format!("bytes {bytes}-")))
+            {
+                // A site that gives whole files only, or another file since: this one.
+                if rest.status() != 200 {
+                    return Err(cut);
+                }
+                file.set_len(0).map_err(here)?;
+                std::io::Seek::rewind(&mut file).map_err(here)?;
+                (sha256, sha512, bytes) = (Sha256::new(), Sha512::new(), 0);
+                tag = rest.headers().get("etag").cloned();
+            }
+            break rest;
+        };
     }
     let hex = |sum: &[u8]| sum.iter().map(|b| format!("{b:02x}")).collect();
     Ok(Got {
