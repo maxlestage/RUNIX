@@ -32,6 +32,7 @@
     "GET /api/v1/incidents": "token",
     "GET /api/v1/invitations": "token",
     "GET /api/v1/lab/faults": "token",
+    "GET /api/v1/measures": "token",
     "GET /api/v1/nodes": "token",
     "GET /api/v1/notifications": "token",
     "GET /api/v1/openapi.json": "anyone",
@@ -441,6 +442,9 @@
       }
     ],
     "GET /api/v1/lab/faults": [
+      "any"
+    ],
+    "GET /api/v1/measures": [
       "any"
     ],
     "GET /api/v1/notifications": [

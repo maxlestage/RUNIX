@@ -88,6 +88,10 @@ pub struct SimulatedJob {
 /// `GET`: what the server remembers of the tests (`?branch=&runner=&platform=&runs=`),
 /// a `runix_tests::Report`.
 pub const TESTS: &str = "/api/v1/tests";
+/// `GET`: how what the jobs measured changed over the runs of each branch
+/// (`?project=&branch=&job=&name=&runs=`), a list of [`runix_tests::measures::Trend`], the
+/// worst change first.
+pub const MEASURES: &str = "/api/v1/measures";
 /// `GET`: the agents and their state, a list of [`AgentView`].
 pub const AGENTS: &str = "/api/v1/agents";
 

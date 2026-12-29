@@ -1378,6 +1378,14 @@ comment of a pull request (those that changed by 5 % or more), and with
 runix pipeline measures 42 --server http://127.0.0.1:7878
 ```
 
+A job that becomes 2 % slower at each commit is never 10 % slower than its last five runs.
+How each measure changed over the runs of a branch is on the page `/measures` of the web
+interface, a line for each, the worst change first, and in a terminal:
+
+```sh
+runix measures --branch main --name BenchmarkSum --server http://127.0.0.1:7878
+```
+
 ### After a failure
 
 A failed step stops its job: the steps after it do not run, except the reports of

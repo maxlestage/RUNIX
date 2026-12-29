@@ -209,6 +209,96 @@ pub fn usual<'a>(runs: impl IntoIterator<Item = &'a Measures>) -> Vec<Measure> {
     medians(all)
 }
 
+/// A measure on one run.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Point {
+    pub run: u64,
+    pub commit: String,
+    pub value: f64,
+}
+
+/// How a measure of a job changed over the runs of a branch: what a comparison with the last
+/// runs does not see, a little worse each time.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Trend {
+    pub project: String,
+    pub workflow: String,
+    pub branch: String,
+    pub job: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub unit: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more_is_better: bool,
+    /// The oldest first.
+    pub points: Vec<Point>,
+    /// What it was at the beginning and what it is now: the medians of the first and of the
+    /// last [`RUNS`] runs, or of half of them when they are fewer than twice that.
+    pub first: f64,
+    pub last: f64,
+    /// How much worse it became, in percent; negative when better, left out when it was 0
+    /// and is not any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worse: Option<f64>,
+}
+
+impl Trend {
+    /// The trend of `measure` over `points`, the oldest first: at least one.
+    pub fn new(of: [&str; 4], measure: &Measure, points: Vec<Point>) -> Trend {
+        let each = (points.len() / 2).clamp(1, RUNS);
+        let median = |points: &[Point]| {
+            let values = points.iter().map(|p| p.value).collect();
+            medians([(("", "", false), values)])[0].value
+        };
+        let first = median(&points[..each.min(points.len())]);
+        let last = median(&points[points.len().saturating_sub(each)..]);
+        let [project, workflow, branch, job] = of.map(str::to_owned);
+        let compared = Measure {
+            value: last,
+            before: Some(first),
+            ..measure.clone()
+        };
+        Trend {
+            project,
+            workflow,
+            branch,
+            job,
+            name: measure.name.clone(),
+            unit: measure.unit.clone(),
+            more_is_better: measure.more_is_better,
+            points,
+            first,
+            last,
+            worse: compared.worse().filter(|w| w.is_finite()),
+        }
+    }
+
+    fn compared(&self) -> Measure {
+        Measure {
+            name: self.name.clone(),
+            unit: self.unit.clone(),
+            value: self.last,
+            more_is_better: self.more_is_better,
+            before: Some(self.first),
+        }
+    }
+
+    /// How much worse it became; what was 0 and is not any more, infinitely.
+    pub fn drift(&self) -> f64 {
+        self.compared().worse().unwrap_or(0.0)
+    }
+
+    /// `352 ns, was 289 ns (+21.9 %)`.
+    pub fn told(&self) -> String {
+        self.compared().compared()
+    }
+}
+
+/// A value with its unit, as [`Measure::told`] says it.
+pub fn value_text(value: f64, unit: &str) -> String {
+    told(value, unit)
+}
+
 fn medians<N: Into<String>, U: Into<String>>(
     all: impl IntoIterator<Item = ((N, U, bool), Vec<f64>)>,
 ) -> Vec<Measure> {
@@ -649,6 +739,37 @@ mod tests {
             let said = parse(report).unwrap_err();
             assert!(said.contains(why), "{report}: {said}");
         }
+    }
+
+    #[test]
+    fn a_little_worse_each_time_is_seen_over_the_runs() {
+        let points: Vec<Point> = (0..20)
+            .map(|n| Point {
+                run: n,
+                commit: "c".into(),
+                value: 100.0 * 1.02_f64.powi(n as i32),
+            })
+            .collect();
+        // Never 10 % worse than its last five runs.
+        for n in 5..20 {
+            let mut now = one(points[n].value, false, None);
+            let before = points[n - 5..n].iter().map(|p| p.value).collect();
+            now.before = Some(medians([(("a", "ns", false), before)])[0].value);
+            assert!(now.worse().unwrap() < 10.0);
+        }
+        let of = ["acme/app", "ci", "main", "bench"];
+        let trend = Trend::new(of, &one(0.0, false, None), points.clone());
+        assert!((trend.worse.unwrap() - 34.6).abs() < 0.1, "{trend:?}");
+        assert_eq!(trend.told(), "140 ns, was 104 ns (+34.6 %)");
+        let alone = Trend::new(of, &one(0.0, true, None), points[..1].to_vec());
+        assert_eq!((alone.drift(), alone.first), (0.0, 100.0));
+        // From nothing to something: JSON has no infinity.
+        let from_none = [0.0, 0.0, 1.0, 1.0].map(|value| Point {
+            value,
+            ..points[0].clone()
+        });
+        let trend = Trend::new(of, &one(0.0, false, None), from_none.to_vec());
+        assert_eq!((trend.worse, trend.drift()), (None, f64::INFINITY));
     }
 
     #[test]

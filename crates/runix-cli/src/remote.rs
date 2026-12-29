@@ -2932,6 +2932,73 @@ pub fn approve(
     queue_again(pipeline, job, server, token, paint, ("approve", "approved"))
 }
 
+/// A character a run, the higher the greater, from the lowest of them to the highest.
+fn drawn(values: &[f64]) -> String {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let low = values.iter().copied().fold(f64::MAX, f64::min);
+    let high = values.iter().copied().fold(f64::MIN, f64::max);
+    // A change of nothing does not look like one.
+    let room = (high - low).max(high.abs() * 0.1);
+    (values.iter())
+        .map(|v| match (v - low) / room {
+            share if share.is_finite() => BARS[((share * 7.0).round() as usize).min(7)],
+            _ => BARS[0],
+        })
+        .collect()
+}
+
+/// `runix measures`.
+pub fn trends(
+    server: &str,
+    token: Option<String>,
+    asked: &[(&str, Option<&str>)],
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
+    use runix_tests::measures::{NOTABLE, Trend};
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let query: Vec<String> = (asked.iter())
+        .filter_map(|(name, value)| Some(format!("{name}={}", protocol::encode((*value)?))))
+        .collect();
+    let answer = calls.get(&format!("{}?{}", protocol::MEASURES, query.join("&")));
+    if json {
+        return done(answer.and_then(print_json), paint);
+    }
+    let result = answer.and_then(parse::<Vec<Trend>>).map(|all| {
+        if all.is_empty() {
+            println!(
+                "nothing measured (a `measures: REPORT` step reads the report of a benchmark or of a load test)"
+            );
+        }
+        for t in &all {
+            let told = match t.drift() {
+                d if d >= NOTABLE => paint.wrap("31", &t.told()),
+                d if d <= -NOTABLE => paint.wrap("32", &t.told()),
+                _ => t.told(),
+            };
+            println!("{}  {told}", paint.wrap("1", &t.name));
+            let last = &t.points[t.points.len().saturating_sub(40)..];
+            let values: Vec<f64> = last.iter().map(|p| p.value).collect();
+            println!(
+                "    {} {}",
+                drawn(&values),
+                paint.dim(&format!(
+                    "{} run{} · {} · {} · {} · {}",
+                    t.points.len(),
+                    if t.points.len() == 1 { "" } else { "s" },
+                    t.project,
+                    t.workflow,
+                    t.branch,
+                    t.job
+                ))
+            );
+        }
+    });
+    done(result, paint)
+}
+
 /// `runix pipeline measures PIPELINE`.
 pub fn measures(
     pipeline: u64,

@@ -720,6 +720,31 @@ enum Command {
         #[arg(long)]
         first: bool,
     },
+    /// How what the jobs measured (`measures:` steps: benchmarks, load tests) changed over
+    /// the runs of each branch, the worst change first: a job that is a little slower each
+    /// time is never much slower than its last runs.
+    Measures {
+        /// Of these projects only (`acme/app`, `acme/*`).
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        job: Option<String>,
+        /// Only those whose name has this in it.
+        #[arg(long)]
+        name: Option<String>,
+        /// Over how many of the last runs of each job.
+        #[arg(long, default_value_t = 50)]
+        runs: usize,
+        /// As the server gives them, each with its runs.
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// Releases: a version made from a pipeline that is done, with its notes, the
     /// checksums of its files and its provenance; draft, published, unpublished.
     Release {
@@ -6366,6 +6391,26 @@ fn main() -> ExitCode {
             Ok(report) => print_tests(&report, first, &paint),
             Err(code) => code,
         },
+        Command::Measures {
+            project,
+            branch,
+            job,
+            name,
+            runs,
+            json,
+            server,
+            token,
+        } => {
+            let runs = runs.to_string();
+            let asked = [
+                ("project", project.as_deref()),
+                ("branch", branch.as_deref()),
+                ("job", job.as_deref()),
+                ("name", name.as_deref()),
+                ("runs", Some(runs.as_str())),
+            ];
+            remote::trends(&server, token, &asked, json, &paint)
+        }
         Command::Tests { runs, first, .. } => tests_report(runs, first, &paint),
         Command::Simulator { command } => remote::simulator(command, &paint),
         Command::Pipeline {

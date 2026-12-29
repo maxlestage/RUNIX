@@ -1985,6 +1985,7 @@ fn routes(server: Server) -> Router {
         )
         .route("/api/v1/hooks/git", post(hooks::git))
         .route(protocol::TESTS, get(tests::api))
+        .route(protocol::MEASURES, get(measured::list))
         .route(protocol::ENVIRONMENTS, get(deploys::list))
         .route(
             "/api/v1/environments/{name}",
@@ -2054,6 +2055,7 @@ fn routes(server: Server) -> Router {
         .route("/pipelines/{pipeline}", get(ui::pipeline))
         .route("/pipelines/{pipeline}/replay", post(ui::replay))
         .route("/tests", get(ui::tests))
+        .route("/measures", get(measured::page))
         .route("/start", get(startpage::form).post(startpage::start))
         .route("/write", get(writepage::form).post(writepage::write))
         .route("/analytics", get(ui::analytics))

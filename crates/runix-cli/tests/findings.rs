@@ -261,6 +261,32 @@ fn a_benchmark_that_became_slower_fails_its_job() {
         (&list[0]["value"], &list[0]["before"]),
         (&200.0.into(), &320.0.into())
     );
+    // Over the runs of the branch: 310 at first, 271 now, whatever each was compared with.
+    let trends = |more: &[&str]| {
+        done(
+            runix(&home)
+                .args(["measures", "--server", &address])
+                .args(more),
+        )
+    };
+    let all = trends(&["--branch", "main"]);
+    assert!(
+        all.starts_with(
+            "shop.BenchmarkSum (allocs/op)  0.5000 allocs/op, was 0 allocs/op\n    ▁▁▁█ 4 runs · "
+        ),
+        "{all}"
+    );
+    let sum = trends(&["--name", "benchmarksum", "--job", "bench", "--json"]);
+    let sum: serde_json::Value = serde_json::from_str(&sum).unwrap();
+    let sum = (sum.as_array().unwrap().iter()).find(|t| t["name"] == "shop.BenchmarkSum");
+    let sum = sum.unwrap();
+    assert_eq!(
+        (&sum["first"], &sum["last"]),
+        (&310.0.into(), &271.0.into())
+    );
+    assert_eq!(sum["points"].as_array().unwrap().len(), 4);
+    assert_eq!(sum["points"][3]["run"], 4);
+    assert_eq!(trends(&["--name", "nothing", "--json"]).trim(), "[]");
     // Another branch has its own.
     git(&["checkout", "-q", "-b", "other"]);
     let other = run(900.0, 1);
