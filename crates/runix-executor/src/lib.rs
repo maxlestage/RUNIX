@@ -3398,6 +3398,18 @@ fn keep_artifact(
     let mut left_out = Vec::new();
     let mut files = Vec::new();
     for (path, inside) in list {
+        // Never kept under another name, that two of them could share.
+        let named = path.file_name().map(std::ffi::OsStr::to_str);
+        let why = match named {
+            Some(None) => Some("is no text (UTF-8)"),
+            _ if inside.chars().any(char::is_control) => Some("holds a control character"),
+            _ => None,
+        };
+        if let Some(why) = why {
+            return Err(format!(
+                "the name {inside:?} {why}, which its checksums cannot carry: rename the file"
+            ));
+        }
         // In a folder, a link is kept as the file it leads to in the workspace; one to
         // a folder, to nothing or out of it is left out, and said.
         let link = source.is_dir()

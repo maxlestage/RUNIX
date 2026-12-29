@@ -323,6 +323,39 @@ fn artifacts_are_kept_with_their_sha256() {
     );
 }
 
+/// Kept under another name, two of them could be one.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_whose_name_is_no_text_is_not_kept_under_another() {
+    let dir = project("artifact-names");
+    for (made, why) in [
+        (r"od\377d", "is no text (UTF-8)"),
+        (r"new\nline", "holds a control character"),
+    ] {
+        let said = Arc::new(Mutex::new(String::new()));
+        let sink = said.clone();
+        let workflow = format!(
+            "jobs:\n  a:\n    runner: linux\n    steps:\n      - run: mkdir out && touch \"$(printf 'out/{made}')\"\n      - artifact: {{ upload: out, name: out }}\n"
+        );
+        let (report, _) = go(&dir, &workflow, |options| {
+            options.on_event = Arc::new(move |event| {
+                if let Event::Line { text, .. } = event {
+                    sink.lock().unwrap().push_str(text);
+                }
+            });
+        });
+        assert!(matches!(
+            status(&report, "a"),
+            Status::Failed { step: 2, .. }
+        ));
+        let said = said.lock().unwrap().clone();
+        assert!(
+            said.contains(why) && said.contains("rename the file"),
+            "{said}"
+        );
+    }
+}
+
 #[test]
 fn an_artifact_outside_the_working_directory_is_refused() {
     let dir = project("escape");
