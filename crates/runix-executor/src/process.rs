@@ -823,6 +823,17 @@ fn reap(
     Ok(status.map(|s| (s.code().ok_or(0), None)))
 }
 
+/// Gives back to the system the memory this process no longer uses. The allocator of glibc
+/// keeps it, thread by thread: an agent that once read very large reports would hold more
+/// than a gigabyte until it stops, of a machine whose jobs need it.
+pub fn give_back_memory() {
+    // SAFETY: it takes no pointer, and may be called from any thread at any time.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

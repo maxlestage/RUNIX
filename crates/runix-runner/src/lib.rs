@@ -2227,6 +2227,9 @@ fn serve_agent(
                 let client = client.clone();
                 asking = Some(Aside::start(&bell, move || client.next_having(wait, has)));
             }
+            if !over.is_empty() {
+                runix_executor::give_back_memory();
+            }
             for dir in over {
                 let _ = runix_executor::remove(&dir);
             }
