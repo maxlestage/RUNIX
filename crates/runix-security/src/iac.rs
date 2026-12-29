@@ -7,7 +7,7 @@
 //!
 //! A file ignores a rule with a comment that names it: `# runix:allow dockerfile-root`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use regex::Regex;
@@ -332,10 +332,13 @@ pub fn dockerfile_findings(file: &str, text: &str) -> Vec<Finding> {
             });
         }
     };
-    let mut stages: HashSet<String> = HashSet::new();
+    // The user of a stage, with its line.
+    type User = Option<(usize, String)>;
+    // The stages so far, by name (Docker takes them in any case), each with its user.
+    let mut stages: HashMap<String, User> = HashMap::new();
     let mut count = 0;
-    // The last stage: where it starts, its name, and its user (with its line).
-    type Stage = (usize, String, Option<(usize, String)>);
+    // The last stage: where it starts, its name, and its user.
+    type Stage = (usize, String, User);
     let mut last: Option<Stage> = None;
     for (line, keyword, args) in instructions(text) {
         let stage = last
@@ -354,7 +357,17 @@ pub fn dockerfile_findings(file: &str, text: &str) -> Vec<Finding> {
                     [_, as_, name, ..] if as_.eq_ignore_ascii_case("as") => (*name).to_owned(),
                     _ => format!("stage {count}"),
                 };
-                if !stages.contains(image) && floating(image) {
+                // A stage built on another one keeps its user; an image whose tag says so
+                // has one (those of distroless).
+                let before = stages.get(&image.to_ascii_lowercase());
+                let user = match before {
+                    Some(user) => user.clone(),
+                    None => (image.split('@').next())
+                        .and_then(|i| i.rsplit('/').next()?.split_once(':'))
+                        .filter(|(_, tag)| tag.split('-').any(|word| word == "nonroot"))
+                        .map(|_| (line, "nonroot".to_owned())),
+                };
+                if before.is_none() && floating(image) {
                     say(
                         "dockerfile-latest",
                         Severity::Medium,
@@ -365,12 +378,13 @@ pub fn dockerfile_findings(file: &str, text: &str) -> Vec<Finding> {
                         ),
                     );
                 }
-                stages.insert(name.clone());
-                last = Some((line, name, None));
+                stages.insert(name.to_ascii_lowercase(), user.clone());
+                last = Some((line, name, user));
             }
             "USER" => {
-                if let Some((_, _, user)) = last.as_mut() {
+                if let Some((_, name, user)) = last.as_mut() {
                     *user = Some((line, args.clone()));
+                    stages.insert(name.to_ascii_lowercase(), user.clone());
                 }
             }
             "ENV" | "ARG" => {
@@ -858,6 +872,16 @@ ENV PASSWORD_FILE=
 USER 10001:10001
 ";
         assert_eq!(dockerfile_findings("Dockerfile", good), []);
+        // The user of the stage it is built on, or of an image that says it has one.
+        let kept = "FROM debian:13 AS Base\nUSER app\nFROM base AS tools\nUSER root\n";
+        assert_eq!(
+            dockerfile_findings("Dockerfile", &format!("{kept}FROM base\n")),
+            []
+        );
+        let found = dockerfile_findings("Dockerfile", &format!("{kept}FROM tools\n"));
+        assert_eq!(rules(&found), [("dockerfile-root", Severity::High)]);
+        let distroless = "FROM gcr.io/distroless/cc-debian12:nonroot\n";
+        assert_eq!(dockerfile_findings("Dockerfile", distroless), []);
         // USER root at the end: root again.
         let back = "FROM alpine:3.22\nUSER app\nUSER root\n";
         let found = dockerfile_findings("Dockerfile", back);
