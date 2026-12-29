@@ -380,7 +380,10 @@ pub fn parse(text: &str) -> Result<Vec<Channel>, String> {
 
 /// The settings of a file, checked.
 pub fn settings(text: &str) -> Result<Settings, String> {
-    let file: File = serde_saphyr::from_str(text).map_err(|e| e.to_string())?;
+    // A number between quotes is that number.
+    let options = serde_saphyr::options! { coerce_quoted_scalars: true };
+    let file: File =
+        serde_saphyr::from_str_with_options(text, options).map_err(|e| e.to_string())?;
     let stuck_after = match &file.stuck_after {
         Some(text) => duration(text).map_err(|e| format!("stuck_after: {e}"))?,
         None => Settings::default().stuck_after,

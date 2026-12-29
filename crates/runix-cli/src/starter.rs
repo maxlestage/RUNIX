@@ -286,6 +286,8 @@ pub fn pinned(template: Template, dir: &Path) -> Option<String> {
         "dotnet" => &["dotnet-core", "dotnet"],
         "bun" => &["bun"],
         "deno" => &["deno"],
+        // Flutter brings its own.
+        "dart" if !steps::flutter(dir) => &["dart"],
         // Those of Java begin with who built it.
         _ => &[],
     };
@@ -967,6 +969,15 @@ mod tests {
         assert_eq!(pinned(Template::Dotnet, &dir).as_deref(), Some("10.0.400"));
         // What says the version of several languages is read for each.
         assert_eq!(pinned(Template::Deno, &dir).as_deref(), Some("2.9.10"));
+        let write = |file: &str, text: &str| std::fs::write(dir.join(file), text).unwrap();
+        write(".tool-versions", "dart 3.14.5\nflutter 3.50.1-stable\n");
+        write("pubspec.yaml", "name: demo\nenvironment:\n  sdk: ^3.10.0\n");
+        assert_eq!(pinned(Template::Dart, &dir).as_deref(), Some("3.14.5"));
+        write(
+            "pubspec.yaml",
+            "name: demo\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        );
+        assert_eq!(pinned(Template::Dart, &dir), None);
         assert_eq!(pinned(Template::Node, &dir), None);
         assert_eq!(pinned(Template::Go, &dir), None);
 

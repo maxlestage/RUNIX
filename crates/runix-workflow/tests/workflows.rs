@@ -705,7 +705,7 @@ fn toolchains_are_declared_by_language_and_follow_the_matrix() {
 "#,
     );
     for said in [
-        "toolchains: no `cobol`: RUNIX installs node, go, rust, python, java, rythme, dotnet, bun, deno",
+        "toolchains: no `cobol`: RUNIX installs node, go, rust, python, java, rythme, dotnet, bun, deno, dart",
         "toolchains: `node` wants a version",
         "toolchains: a container brings its own tools",
     ] {
@@ -1094,4 +1094,17 @@ fn a_job_says_when_it_runs_after_the_others() {
         .unwrap_err()
         .to_string();
     assert!(e.contains("`when` is that of a job"), "{e}");
+}
+
+/// Between quotes, as other tools write them, a number and a yes are what they are.
+#[test]
+fn numbers_and_booleans_between_quotes() {
+    let text = |two: &str, yes: &str| {
+        format!(
+            "version: 1\njobs:\n  a:\n    runner: linux-arm64\n    parallel: {two}\n    allow_failure: {yes}\n    steps:\n      - run: echo hi\n"
+        )
+    };
+    let read = |text: &str| format!("{:?}", runix_workflow::parse(text).unwrap());
+    assert_eq!(read(&text("\"2\"", "'true'")), read(&text("2", "true")));
+    assert!(runix_workflow::parse(&text("\"two\"", "true")).is_err());
 }

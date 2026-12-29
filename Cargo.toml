@@ -31,7 +31,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 paquets = { git = "https://github.com/maxlestage/Paquets", default-features = false, features = ["client"] }
-wasm-bindgen = "=0.2.130"
+wasm-bindgen = "=0.2.131"
 js-sys = "0.3"
 web-sys = { version = "0.3", features = [
   "AddEventListenerOptions",

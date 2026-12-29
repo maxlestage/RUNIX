@@ -83,7 +83,10 @@ fn capability_names(name: &str) -> Vec<&str> {
 /// A machine profile, as written in the specification (`machine: { name, type, os,
 /// architecture, resources, capabilities, labels }`).
 pub fn parse_profile(text: &str) -> Result<Profile, String> {
-    let file: File = serde_saphyr::from_str(text).map_err(|e| e.to_string())?;
+    // A number between quotes is that number.
+    let options = serde_saphyr::options! { coerce_quoted_scalars: true };
+    let file: File =
+        serde_saphyr::from_str_with_options(text, options).map_err(|e| e.to_string())?;
     let spec = file.machine;
     if let Some(kind) = &spec.kind
         && kind != "simulated"

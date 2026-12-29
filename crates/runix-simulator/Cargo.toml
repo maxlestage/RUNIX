@@ -13,5 +13,5 @@ runix-runner = { path = "../runix-runner" }
 runix-runner-agent = { path = "../runix-runner-agent" }
 runix-workflow = { path = "../runix-workflow" }
 serde = { version = "1", features = ["derive"] }
-serde-saphyr = "2"
+serde-saphyr = "3"
 sha2 = "0.11"

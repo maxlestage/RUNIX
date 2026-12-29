@@ -188,6 +188,22 @@ fn dotnet_bun_and_deno_are_installed_and_build_and_run() {
     let e = ensure(&home, "deno", "2.0.0").unwrap_err();
     assert!(e.contains("nothing to check it against"), "{e}");
 
+    // Dart, that compiles a program too.
+    let dart = ensure(&home, "dart", "3.14").unwrap();
+    assert!(dart.version.starts_with("3.14."), "{dart:?}");
+    std::fs::write(
+        work.join("hello.dart"),
+        "void main() => print('hello ${6 * 7}');\n",
+    )
+    .unwrap();
+    assert_eq!(
+        hello(&dart.bin, "dart", &["run", "hello.dart"]),
+        "hello 42\n"
+    );
+    hello(&dart.bin, "dart", &["compile", "exe", "hello.dart"]);
+    let e = ensure(&home, "dart", "3.99").unwrap_err();
+    assert!(e.contains("Dart has no release 3.99"), "{e}");
+
     // The SDK of .NET, with its DOTNET_ROOT; a program is built and run.
     let dotnet = ensure(&home, "dotnet", "10").unwrap();
     assert!(dotnet.version.starts_with("10.0."), "{dotnet:?}");

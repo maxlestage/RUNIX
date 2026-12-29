@@ -316,12 +316,16 @@ pub(super) fn swift(dir: &Path) -> Vec<String> {
     steps
 }
 
+/// Whether a project of Dart needs Flutter.
+pub(super) fn flutter(dir: &Path) -> bool {
+    let pubspec = read(dir, "pubspec.yaml").unwrap_or_default();
+    (pubspec.lines()).any(|line| line.trim().replace(' ', "") == "sdk:flutter")
+}
+
 /// A package of Dart, or an application of Flutter: the steps of its checks, then those of
 /// its tests.
 pub(super) fn dart(dir: &Path) -> (Vec<String>, Vec<String>) {
-    let pubspec = read(dir, "pubspec.yaml").unwrap_or_default();
-    let flutter = (pubspec.lines()).any(|line| line.trim().replace(' ', "") == "sdk:flutter");
-    let tool = if flutter { "flutter" } else { "dart" };
+    let tool = if flutter(dir) { "flutter" } else { "dart" };
     let frozen = locked(dir, "pubspec.lock", " --enforce-lockfile");
     let install = run(&format!("{tool} pub get{frozen}"));
     let test = if dir.join("test").is_dir() {

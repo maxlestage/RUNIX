@@ -172,7 +172,10 @@ pub struct Plugin {
 
 /// A manifest, `plugin.yml`, read and checked.
 pub fn manifest(text: &str) -> Result<Manifest, String> {
-    let manifest: Manifest = serde_saphyr::from_str(text).map_err(|e| e.to_string())?;
+    // A yes between quotes is a yes.
+    let options = serde_saphyr::options! { coerce_quoted_scalars: true };
+    let manifest: Manifest =
+        serde_saphyr::from_str_with_options(text, options).map_err(|e| e.to_string())?;
     check_name(&manifest.name)?;
     if manifest.run.trim().is_empty() {
         return Err("`run` is empty".into());
