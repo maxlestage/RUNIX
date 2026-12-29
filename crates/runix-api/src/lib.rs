@@ -1850,7 +1850,7 @@ fn routes(server: Server) -> Router {
         // The files of its artifacts, one by one: a site or a documentation has thousands.
         .route(
             "/api/v1/agents/jobs/{pipeline}/{job}/finish",
-            post(finish).layer(axum::extract::DefaultBodyLimit::max(128 << 20)),
+            post(finish).layer(axum::extract::DefaultBodyLimit::max(protocol::MOST_FINISH)),
         )
         .route(
             "/api/v1/agents/jobs/{pipeline}/{job}/folders",

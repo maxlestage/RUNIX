@@ -358,6 +358,68 @@ fn a_result_that_never_passes_stops_neither_the_others_nor_the_agent() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A result the server, or a proxy before it, finds too large: dropped, its job would be run
+/// again and again.
+#[test]
+fn a_result_too_large_goes_without_its_reports_then_without_its_artifacts() {
+    let dir = folder("large");
+    let jobs = Mutex::new(vec!["large", "tested"]);
+    let most = Arc::new(Mutex::new(Vec::new()));
+    let told = most.clone();
+    let server = serve(Arc::new(move |path: &str, body: &[u8]| {
+        if path == protocol::BLOBS_MISSING {
+            return (200, "[]".into());
+        }
+        if path == finished("large") || path == finished("tested") {
+            let finish: serde_json::Value = serde_json::from_slice(body).unwrap();
+            let count = |of: &serde_json::Value| of.as_array().unwrap().len();
+            let (tests, artifacts) = (
+                count(&finish["result"]["tests"]),
+                count(&finish["artifacts"]),
+            );
+            let status = finish["result"]["status"].clone();
+            told.lock().unwrap().push((tests, artifacts, status));
+            if tests + artifacts > 0 {
+                return (413, "<html>413 Request Entity Too Large</html>".into());
+            }
+        }
+        usual(path, &jobs)
+    }));
+    let play: Play = Arc::new(|assignment, dir, a, b, c, d, client| {
+        let mut result = play()(assignment, dir, a, b, c, d, client);
+        result.tests = vec![runix_tests::TestCase {
+            suite: "s".into(),
+            name: "t".into(),
+            outcome: runix_tests::Outcome::Passed,
+            duration: Duration::ZERO,
+            message: None,
+            file: None,
+        }];
+        result
+    });
+    let (ended, said) = work_with(&server, &dir, play, |_| most.lock().unwrap().len() == 5);
+    ended.unwrap();
+    let told = most.lock().unwrap().clone();
+    let passed = serde_json::to_value(Status::Passed).unwrap();
+    // `large` has an artifact: it fails without it; `tested` has none.
+    for (tests, artifacts, failed) in [(1, 1, false), (0, 1, false), (0, 0, true), (1, 0, false)] {
+        assert!(
+            (told.iter()).any(|t| (t.0, t.1) == (tests, artifacts) && (t.2 != passed) == failed),
+            "{tests} {artifacts}: {told:?} {said:?}"
+        );
+    }
+    let lines: String = (server.requests.lock().unwrap().iter())
+        .filter(|(_, path, _)| path.contains("/lines"))
+        .map(|(_, _, body)| String::from_utf8_lossy(body).into_owned())
+        .collect();
+    assert!(lines.contains("reports not kept (tests)"), "{lines}");
+    assert!(
+        lines.contains("artifacts not kept: the names of their 1 file(s)"),
+        "{lines}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_job_whose_files_never_pass_fails_and_says_so() {
     let dir = folder("cut");

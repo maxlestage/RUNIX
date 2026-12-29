@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use looking::Looking;
 use protocol::{Ask, Assignment, Finish, Heartbeat, Line, Register, Registered, Task};
-use protocol::{StoredArtifact, StoredFile};
+use protocol::{MOST_FINISH, StoredArtifact, StoredFile};
 use runix_executor::{Artifact, End, Event, JobResult, Single, Status, Stream};
 use runix_runner_agent::Profile;
 use serde::{Deserialize, Serialize};
@@ -365,9 +365,24 @@ impl Client {
         artifacts: Vec<protocol::StoredArtifact>,
         cache: Option<runix_cache::Entry>,
     ) -> Result<(), Error> {
+        let finish = Finish {
+            // Its artifacts are named once, as the server keeps them.
+            result: JobResult {
+                artifacts: Vec::new(),
+                ..result
+            },
+            attempt: Some(attempt),
+            artifacts,
+            cache,
+        };
+        // Not even sent: a server that stops reading may not be heard saying so.
+        let mut written = Written(0);
+        if serde_json::to_writer(&mut written, &finish).is_err() || written.0 > MOST_FINISH {
+            let why = format!("{} MB of reports and of names of files", written.0 >> 20);
+            return Err(Error::Refused(TOO_LARGE, why));
+        }
         // The server may read the files of its artifacts again before it answers.
-        let files: u64 = artifacts
-            .iter()
+        let files: u64 = (finish.artifacts.iter())
             .flat_map(|a| a.files.iter().map(|f| f.size))
             .sum();
         let request = self
@@ -376,20 +391,8 @@ impl Client {
             .config()
             .timeout_recv_response(Some(self.patience(files)))
             .build();
-        self.post_with::<_, serde_json::Value>(
-            request,
-            &Finish {
-                // Its artifacts are named once, as the server keeps them.
-                result: JobResult {
-                    artifacts: Vec::new(),
-                    ..result
-                },
-                attempt: Some(attempt),
-                artifacts,
-                cache,
-            },
-        )
-        .map(|_| ())
+        self.post_with::<_, serde_json::Value>(request, &finish)
+            .map(|_| ())
     }
 
     /// Of these SHA-256, the files the server does not have yet.
@@ -911,6 +914,56 @@ impl Ended {
         kept
     }
 
+    /// Without what its reports hold, for a server that takes less: what to say of it; none
+    /// when they hold nothing.
+    fn without_reports(&mut self, why: &str) -> Option<String> {
+        let r = &mut self.result;
+        let mut left = Vec::new();
+        if !r.tests.is_empty() {
+            left.push("tests".to_owned());
+            r.tests = Vec::new();
+        }
+        for (name, there) in [
+            ("coverage", r.coverage.take().is_some()),
+            ("findings", r.findings.take().is_some()),
+            ("mutants", r.mutants.take().is_some()),
+            ("measures", r.measures.take().is_some()),
+        ] {
+            left.extend(there.then(|| name.to_owned()));
+        }
+        (!left.is_empty()).then(|| {
+            format!(
+                "reports not kept ({}): larger than the server takes: {why}",
+                left.join(", ")
+            )
+        })
+    }
+
+    /// Without its artifacts, as a last resort: it fails for it, had it passed.
+    fn without_artifacts(&mut self, why: &str) -> Option<String> {
+        let files: usize = (self.stored.iter().flatten()).map(|a| a.files.len()).sum();
+        if files == 0 {
+            return None;
+        }
+        self.stored = Some(Vec::new());
+        let mut note = format!(
+            "artifacts not kept: the names of their {files} file(s) are larger than the server takes: {why}"
+        );
+        self.fails_for_it(&mut note);
+        Some(note)
+    }
+
+    /// A job that passed would be green without what it was to give.
+    fn fails_for_it(&mut self, note: &mut String) {
+        if self.result.status == Status::Passed {
+            note.push_str(" (the job fails for it)");
+            self.result.status = Status::Failed {
+                step: 0,
+                code: None,
+            };
+        }
+    }
+
     /// What it is called in the log of the agent.
     fn name(&self) -> String {
         format!(
@@ -1006,14 +1059,7 @@ fn deliver(client: &Client, job: &mut Ended, say: &dyn Fn(&str)) -> Result<(), E
                         false => String::new(),
                     };
                     let mut note = format!("artifacts not sent{tried}: {e}");
-                    // It would be green without what it was to give.
-                    if job.result.status == Status::Passed {
-                        note.push_str(" (the job fails for it)");
-                        job.result.status = Status::Failed {
-                            step: 0,
-                            code: None,
-                        };
-                    }
+                    job.fails_for_it(&mut note);
                     note
                 }
             };
@@ -1038,16 +1084,59 @@ fn deliver(client: &Client, job: &mut Ended, say: &dyn Fn(&str)) -> Result<(), E
     let recorded = (job.result.status == Status::Passed)
         .then(|| job.share.as_ref().and_then(Share::recorded))
         .flatten();
-    given_back(
+    let report = |job: &Ended| {
         client.report_cached(
             job.task,
             job.attempt,
             job.result.clone(),
             job.stored.clone().unwrap_or_default(),
-            recorded,
-        ),
-        say,
-    )
+            recorded.clone(),
+        )
+    };
+    let mut done = report(job);
+    // Larger than the server takes, or than a proxy before it does: dropped, it would be run
+    // again, for the same end. It goes without its reports, then without its artifacts.
+    for slim in [Ended::without_reports, Ended::without_artifacts] {
+        let Err(Error::Refused(TOO_LARGE, why)) = &done else {
+            break;
+        };
+        let Some(note) = slim(job, why) else {
+            continue;
+        };
+        if let Ok(mut lines) = job.lines.lock() {
+            lines.push(Line::now(Stream::Runix, note));
+        }
+        let (task, attempt) = (job.task, job.attempt);
+        let sent = flush(
+            client,
+            task,
+            attempt,
+            &job.lines,
+            &mut job.sent,
+            Duration::MAX,
+            say,
+        );
+        given_back(sent, say)?;
+        done = report(job);
+    }
+    given_back(done, say)
+}
+
+/// What a server, or a proxy before it, answers to what is larger than it reads.
+const TOO_LARGE: u16 = 413;
+
+/// The size of what is written, that goes nowhere.
+struct Written(usize);
+
+impl std::io::Write for Written {
+    fn write(&mut self, some: &[u8]) -> std::io::Result<usize> {
+        self.0 += some.len();
+        Ok(some.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// What is read of a body, counted as it goes.

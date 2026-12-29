@@ -333,6 +333,9 @@ pub struct Batch {
     pub from: Option<u64>,
 }
 
+/// The most a server reads of a [`Finish`], in bytes: half a million tests, or files.
+pub const MOST_FINISH: usize = 128 << 20;
+
 /// `POST`: the result of a job the agent ran. Body [`Finish`].
 pub fn finish(task: Task) -> String {
     format!("/api/v1/agents/jobs/{}/{}/finish", task.pipeline, task.job)

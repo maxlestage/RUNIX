@@ -75,8 +75,12 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   is set aside in the `queue`
   folder of an agent that keeps its identity, delivered at its next start, and the
   server gives the job back as an orphan. A result the server refuses as it is (4xx) is
-  dropped at once; the log of the agent says each of these. A result names up to some
-  hundred thousand files (128 MB of names).
+  dropped at once; the log of the agent says each of these. A result larger than the server
+  takes (128 MB: some half a million tests, or names of files), or than a proxy before it
+  does (413), goes without what its reports hold, then without its artifacts, and the job
+  fails for these if it had passed; its log says so (`reports not kept …`). A proxy that
+  takes small requests only (nginx: 1 MB unless `client_max_body_size` says more) is to be
+  told to take larger ones.
 - **An agent out of touch** (its network cut, its machine asleep) for longer than
   `--offline-after`: the server sees it by itself, whether or not anybody asks it for
   anything, and tells the channels that asked for it; it gives its jobs back, and those with `retry: { on:
