@@ -546,6 +546,20 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
         body.contains("\n**Coverage**, the jobs together: 100.0 % (5/5 lines)\n"),
         "{body}"
     );
+    let told = |id: u64| -> runix_tests::coverage::Told {
+        ureq::get(format!("{server}{}", protocol::coverage(id)))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap()
+    };
+    assert_eq!((told(fourth).covered, told(fourth).lines), (5, 5));
+    let alone = told(third);
+    assert_eq!((alone.percent, alone.files.len()), (80.0, 2));
+    assert_eq!(alone.files[0].path, "src/lib.rs");
+    assert_eq!(alone.files[0].missed, [(3, 3)]);
 
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();

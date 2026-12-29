@@ -217,7 +217,7 @@ fn the_first_version_of_the_api_keeps_its_routes_and_its_fields() {
         runix.wait(id, Duration::from_secs(60)).unwrap()
     };
     let done = submit(
-        "name: main\njobs:\n  build:\n    runner: linux\n    steps:\n      - run: echo program > app\n      - artifact: { upload: app, name: app }\n  test:\n    runner: linux\n    needs: [build]\n    steps:\n      - checkout\n      - tests: report.xml\n",
+        "name: main\njobs:\n  build:\n    runner: linux\n    steps:\n      - run: echo program > app\n      - artifact: { upload: app, name: app }\n  test:\n    runner: linux\n    needs: [build]\n    steps:\n      - checkout\n      - tests: report.xml\n      - run: printf 'SF:a.rs\\nDA:1,1\\nDA:2,0\\nend_of_record\\n' > lcov.info\n      - coverage: lcov.info\n",
     );
     assert_eq!(done.outcome, Some(Outcome::Passed), "{done:?}");
     let failed = submit(

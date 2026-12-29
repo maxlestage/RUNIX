@@ -1927,6 +1927,10 @@ fn routes(server: Server) -> Router {
         .route("/api/v1/pipelines/{pipeline}/jobs/{job}/log", get(log))
         .route("/api/v1/pipelines/{pipeline}/log", get(pipeline_log))
         .route(
+            "/api/v1/pipelines/{pipeline}/coverage",
+            get(pipeline_coverage),
+        )
+        .route(
             "/api/v1/pipelines/{pipeline}/jobs/{job}/history",
             get(job_history),
         )
@@ -5781,6 +5785,26 @@ async fn log(
         log_text(&log.lines(), 0, how),
     )
         .into_response()
+}
+
+/// `GET /api/v1/pipelines/{id}/coverage`: the lines its jobs ran, together, and those they
+/// did not. No file without a report.
+async fn pipeline_coverage(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> Response {
+    if let Err(refusal) = server.user(&headers) {
+        return refusal.into_response();
+    }
+    let all = {
+        let inner = server.inner.lock().await;
+        let Some(p) = inner.pipelines.iter().find(|p| p.id == id) else {
+            return refuse(StatusCode::NOT_FOUND, "no such pipeline").into_response();
+        };
+        runix_tests::coverage::Coverage::together(p.jobs.iter().filter_map(|j| j.coverage.as_ref()))
+    };
+    Json(all.map(|all| all.told()).unwrap_or_default()).into_response()
 }
 
 async fn pipeline_log(

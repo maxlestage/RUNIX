@@ -42,6 +42,7 @@
     "GET /api/v1/pipelines/{pipeline}": "token",
     "GET /api/v1/pipelines/{pipeline}/archive": "token",
     "GET /api/v1/pipelines/{pipeline}/compare": "token",
+    "GET /api/v1/pipelines/{pipeline}/coverage": "token",
     "GET /api/v1/pipelines/{pipeline}/jobs/{job}/artifacts/{name}/{path}": "token",
     "GET /api/v1/pipelines/{pipeline}/jobs/{job}/diagnosis": "token",
     "GET /api/v1/pipelines/{pipeline}/jobs/{job}/history": "token",
@@ -505,6 +506,15 @@
               }
             ],
             "attempts": "number",
+            "coverage?": {
+              "covered": "number",
+              "files": [
+                [
+                  "varies"
+                ]
+              ],
+              "lines": "number"
+            },
             "ended_at": "number",
             "id": "string",
             "queued_at": "number",
@@ -577,6 +587,15 @@
             }
           ],
           "attempts": "number",
+          "coverage?": {
+            "covered": "number",
+            "files": [
+              [
+                "varies"
+              ]
+            ],
+            "lines": "number"
+          },
           "ended_at": "number",
           "id": "string",
           "queued_at": "number",
@@ -640,6 +659,23 @@
       "original": "number",
       "pipeline": "number",
       "reproducible": "boolean"
+    },
+    "GET /api/v1/pipelines/{pipeline}/coverage": {
+      "covered": "number",
+      "files": [
+        {
+          "covered": "number",
+          "lines": "number",
+          "missed": [
+            [
+              "number"
+            ]
+          ],
+          "path": "string"
+        }
+      ],
+      "lines": "number",
+      "percent": "number"
     },
     "GET /api/v1/pipelines/{pipeline}/jobs/{job}/diagnosis": {
       "code": "number",
@@ -957,6 +993,15 @@
       }
     ],
     "GET /api/v1/tests": {
+      "coverage": {
+        "before": [
+          "number"
+        ],
+        "covered": "number",
+        "lines": "number",
+        "percent": "number",
+        "run": "number"
+      },
       "estimate": {
         "high": {
           "nanos": "number",

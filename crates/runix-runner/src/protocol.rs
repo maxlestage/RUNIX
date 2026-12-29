@@ -1974,6 +1974,11 @@ pub fn compare(id: u64) -> String {
     format!("{PIPELINES}/{id}/compare")
 }
 
+/// `GET`: the lines the jobs of a pipeline ran, together, file by file.
+pub fn coverage(id: u64) -> String {
+    format!("{PIPELINES}/{id}/coverage")
+}
+
 /// Whether a job of a replay did the same as in the original.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

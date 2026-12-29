@@ -77,10 +77,54 @@ fn long(short: &str) -> BTreeMap<u64, bool> {
     lines
 }
 
-/// The lines that did not run, the first ones: `3, 8–12, …`. Lines without code between two
-/// of them do not part them.
-fn ranges(ran: &str) -> String {
-    const SHOWN: usize = 12;
+/// The coverage as it is told: what did not run first.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Told {
+    /// The share of the lines that ran, in percent.
+    pub percent: f64,
+    pub covered: u64,
+    pub lines: u64,
+    /// The files, those with the most lines that did not run first.
+    pub files: Vec<File>,
+}
+
+/// A file of a [`Told`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct File {
+    pub path: String,
+    pub covered: u64,
+    pub lines: u64,
+    /// The lines that did not run, from one to another; empty when only their number is
+    /// known.
+    #[serde(default)]
+    pub missed: Vec<(u64, u64)>,
+}
+
+impl File {
+    /// `14 of 52 lines not run: 3, 8–12, …`, the first of them.
+    pub fn says(&self) -> String {
+        const SHOWN: usize = 12;
+        let mut which: Vec<String> = (self.missed.iter().take(SHOWN))
+            .map(|(from, to)| match from == to {
+                true => from.to_string(),
+                false => format!("{from}–{to}"),
+            })
+            .collect();
+        if self.missed.len() > SHOWN {
+            which.push("…".to_owned());
+        }
+        let which = match which.is_empty() {
+            true => String::new(),
+            false => format!(": {}", which.join(", ")),
+        };
+        let lines = if self.lines == 1 { "line" } else { "lines" };
+        let missed = self.lines.saturating_sub(self.covered);
+        format!("{missed} of {} {lines} not run{which}", self.lines)
+    }
+}
+
+/// The lines that did not run. Lines without code between two of them do not part them.
+fn ranges(ran: &str) -> Vec<(u64, u64)> {
     let mut ranges: Vec<(u64, u64)> = Vec::new();
     let mut open = false;
     for (line, ran) in long(ran) {
@@ -93,16 +137,7 @@ fn ranges(ran: &str) -> String {
             }
         }
     }
-    let mut told: Vec<String> = (ranges.iter().take(SHOWN))
-        .map(|(from, to)| match from == to {
-            true => from.to_string(),
-            false => format!("{from}–{to}"),
-        })
-        .collect();
-    if ranges.len() > SHOWN {
-        told.push("…".to_owned());
-    }
-    told.join(", ")
+    ranges
 }
 
 fn counted(lines: &BTreeMap<u64, bool>) -> (u64, u64) {
@@ -204,16 +239,23 @@ impl Coverage {
         all
     }
 
-    /// The files with lines that did not run, those with the most of them first: the path,
-    /// how many, of how many, and which when that is known (`3, 8–12`), the first ones.
-    pub fn missed(&self) -> Vec<(&str, u64, u64, String)> {
-        let mut files: Vec<&(String, u64, u64)> = self.files.iter().collect();
-        files.retain(|(_, covered, lines)| covered < lines);
-        files.sort_by_key(|(_, covered, lines)| std::cmp::Reverse(lines - covered));
-        let which = |path: &str| self.ran.get(path).map_or(String::new(), |ran| ranges(ran));
-        let told = files.into_iter();
-        told.map(|(path, covered, lines)| (path.as_str(), lines - covered, *lines, which(path)))
-            .collect()
+    /// What did not run, file by file.
+    pub fn told(&self) -> Told {
+        let mut files: Vec<File> = (self.files.iter())
+            .map(|(path, covered, lines)| File {
+                path: path.clone(),
+                covered: *covered,
+                lines: *lines,
+                missed: self.ran.get(path).map_or_else(Vec::new, |ran| ranges(ran)),
+            })
+            .collect();
+        files.sort_by_key(|f| std::cmp::Reverse(f.lines.saturating_sub(f.covered)));
+        Told {
+            percent: self.percent(),
+            covered: self.covered,
+            lines: self.lines,
+            files,
+        }
     }
 
     /// Without which lines ran when it is too long to be kept.
@@ -510,9 +552,16 @@ mod tests {
         assert_eq!((all.covered, all.lines), (3, 4));
         assert_eq!(all.ran["x"], "2c7ncu");
         assert_eq!(all.files, [("x".to_owned(), 3, 4)]);
-        assert_eq!(all.missed(), [("x", 1, 4, "11".to_owned())]);
-        assert_eq!(ranges("3cu5n2uc2u"), "4–11, 13–14");
-        assert_eq!(ranges(&"uc".repeat(13)).matches(',').count(), 12);
+        let told = all.told();
+        assert_eq!(told.files[0].missed, [(11, 11)]);
+        assert_eq!(told.files[0].says(), "1 of 4 lines not run: 11");
+        assert_eq!(ranges("3cu5n2uc2u"), [(4, 11), (13, 14)]);
+        let many = File {
+            lines: 30,
+            missed: vec![(1, 2); 13],
+            ..File::default()
+        };
+        assert!(many.says().ends_with("1–2, …"), "{}", many.says());
         assert_eq!(Coverage::together(std::iter::empty()), None);
         // Packages of Go without code: not all of it covered.
         let nothing = parse("mode: set\n").unwrap();

@@ -3480,6 +3480,18 @@ enum PipelineCommand {
         #[arg(long)]
         token: Option<String>,
     },
+    /// The lines the jobs of a pipeline of a RUNIX server ran (their `coverage:` steps),
+    /// together, a line once: the share, then the files that miss the most, and which lines.
+    Coverage {
+        pipeline: u64,
+        /// As JSON, every file.
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// The mutants of the code the tests of a pipeline of a RUNIX server did not notice (its
     /// `mutants:` steps): each with its place, what was changed and its job.
     Mutants {
@@ -6608,6 +6620,15 @@ fn main() -> ExitCode {
                     token,
                 },
         } => remote::measures(pipeline, json, &server, token, &paint),
+        Command::Pipeline {
+            command:
+                PipelineCommand::Coverage {
+                    pipeline,
+                    json,
+                    server,
+                    token,
+                },
+        } => remote::coverage(pipeline, json, &server, token, &paint),
         Command::Pipeline {
             command:
                 PipelineCommand::Mutants {

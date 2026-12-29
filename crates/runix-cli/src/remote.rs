@@ -3108,6 +3108,54 @@ pub fn mutants(
     ExitCode::SUCCESS
 }
 
+/// `runix pipeline coverage PIPELINE`.
+pub fn coverage(
+    pipeline: u64,
+    json: bool,
+    server: &str,
+    token: Option<String>,
+    paint: &Paint,
+) -> ExitCode {
+    const SHOWN: usize = 50;
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let body = match calls.get(&protocol::coverage(pipeline)) {
+        Ok(body) => body,
+        Err(e) => return done(Err(e), paint),
+    };
+    if json {
+        return done(print_json(body), paint);
+    }
+    let told: runix_tests::coverage::Told = match parse(body) {
+        Ok(told) => told,
+        Err(e) => return done(Err(e), paint),
+    };
+    if told.files.is_empty() {
+        println!(
+            "pipeline #{pipeline}: no coverage (a `coverage: REPORT` step reads the report of a tool)"
+        );
+        return ExitCode::SUCCESS;
+    }
+    println!(
+        "{:.1}% of the lines ({} of {}), the jobs of pipeline #{pipeline} together",
+        told.percent, told.covered, told.lines
+    );
+    let missed: Vec<_> = (told.files.iter())
+        .filter(|file| file.covered < file.lines)
+        .collect();
+    for file in missed.iter().take(SHOWN) {
+        println!("  {}  {}", paint.wrap("33", &file.path), file.says());
+    }
+    if missed.len() > SHOWN {
+        println!(
+            "  and {} more files (--json has them all)",
+            missed.len() - SHOWN
+        );
+    }
+    ExitCode::SUCCESS
+}
+
 /// `runix pipeline findings PIPELINE`.
 pub fn findings(
     pipeline: u64,

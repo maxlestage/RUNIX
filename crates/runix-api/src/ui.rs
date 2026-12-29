@@ -1266,17 +1266,14 @@ fn covered(body: &mut String, coverage: &runix_tests::coverage::Coverage) {
         coverage.covered,
         coverage.lines
     );
-    let missed = coverage.missed();
-    for (path, count, lines, which) in missed.iter().take(SHOWN) {
-        let which = match which.is_empty() {
-            true => String::new(),
-            false => format!(": {which}"),
-        };
+    let mut missed = coverage.told().files;
+    missed.retain(|f| f.covered < f.lines);
+    for file in missed.iter().take(SHOWN) {
         let _ = write!(
             body,
-            "<li><span class=\"name\">{}</span><p class=\"meta\">{count} of {} not run{which}</p></li>",
-            esc(path),
-            plural(usize::try_from(*lines).unwrap_or(usize::MAX), "line"),
+            "<li><span class=\"name\">{}</span><p class=\"meta\">{}</p></li>",
+            esc(&file.path),
+            file.says()
         );
     }
     body.push_str("</ul>");
