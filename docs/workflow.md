@@ -1082,8 +1082,10 @@ through it too.
   loopback, where the proxy listens. As with `none`, Seatbelt counts the addresses of
   the machine itself as its loopback: a server of the Mac stays reachable without the
   proxy; the other machines do not.
-- On Windows, a job on its machine has no proxy: `restricted` is no network at all,
-  in an AppContainer of its own as for `none`, and the log says so.
+- On Windows, the job is in an AppContainer of its own as for `none`, where the agent
+  opens the port of the proxy before its first step: what runs in it reaches that port,
+  and no other of the machine. The `curl.exe` of Windows checks whether a certificate was
+  revoked without going through a proxy: give it `--ssl-revoke-best-effort`.
 
 ### What a container may do
 

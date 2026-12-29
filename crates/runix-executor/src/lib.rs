@@ -1607,6 +1607,7 @@ fn sandbox_limits(
             .and_then(|d| runix_workflow::units::parse_size(d).ok()),
         workspace: Some(workdir.to_path_buf()),
         view: None,
+        launcher: None,
     }
 }
 

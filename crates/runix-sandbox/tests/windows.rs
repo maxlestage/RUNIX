@@ -10,7 +10,7 @@
 
 #![cfg(windows)]
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::os::windows::process::CommandExt as _;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -194,6 +194,44 @@ fn child() {
                 Err(e) => println!("RESULT profile refused ({e})"),
             }
         }
+        // Through its proxy: a host allowed, one that is not; then the first without it.
+        "proxied" => {
+            let proxy = std::env::var("HTTP_PROXY").unwrap();
+            let ask = |url: &str| -> String {
+                let address = proxy.strip_prefix("http://").unwrap().parse().unwrap();
+                let wait = Duration::from_secs(10);
+                let mut stream = match std::net::TcpStream::connect_timeout(&address, wait) {
+                    Ok(stream) => stream,
+                    Err(e) => return format!("no proxy ({e})"),
+                };
+                stream.set_read_timeout(Some(wait)).unwrap();
+                write!(
+                    stream,
+                    "GET {url} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                let mut answer = String::new();
+                let _ = stream.read_to_string(&mut answer);
+                answer.split(' ').nth(1).unwrap_or_default().to_owned()
+            };
+            println!("RESULT allowed {}", ask(&format!("http://{value}/")));
+            println!("RESULT other {}", ask("http://elsewhere.example/"));
+            let program = Command::new("curl.exe")
+                .args(["-s", "-m", "20", "--noproxy", "", "--proxy", &proxy])
+                .arg(format!("http://{value}/"))
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .unwrap();
+            println!(
+                "RESULT program {}",
+                String::from_utf8_lossy(&program.stdout)
+            );
+            let address = value.parse().unwrap();
+            match std::net::TcpStream::connect_timeout(&address, Duration::from_secs(5)) {
+                Ok(_) => println!("RESULT without connected"),
+                Err(e) => println!("RESULT without refused ({e})"),
+            }
+        }
         other => panic!("no {other}"),
     }
 }
@@ -363,6 +401,86 @@ fn without_network_a_command_reaches_nothing_and_writes_only_its_own_folders() {
     assert!(!own.exists(), "{own:?} left");
     let _ = std::fs::remove_dir_all(&workspace);
     let _ = std::fs::remove_dir_all(&free);
+}
+
+#[test]
+fn with_an_allow_list_a_command_reaches_its_hosts_through_its_proxy_only() {
+    // A server of this machine, that the agent lets its jobs reach.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.read(&mut [0u8; 1024]);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nfrom-machine",
+            );
+        }
+    });
+    let workspace = std::env::temp_dir().join(name("restricted"));
+    std::fs::create_dir_all(&workspace).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let mut sandbox = Sandbox::new(
+        &name("egress"),
+        &Limits {
+            no_network: true,
+            hosts: Some(runix_sandbox::egress::Hosts {
+                allow: vec!["127.0.0.1".into()],
+                deny: Vec::new(),
+                internal: vec!["127.0.0.1".into()],
+            }),
+            workspace: Some(workspace.clone()),
+            launcher: Some((
+                exe.clone(),
+                ["child", "--exact", "--nocapture", "--test-threads=1"]
+                    .map(String::from)
+                    .into(),
+            )),
+            ..Limits::default()
+        },
+    );
+    let report = sandbox.report();
+    assert!(
+        report[0].contains("network only through its proxy, to 127.0.0.1")
+            && report[0].ends_with("(an AppContainer of its own)")
+            && report.len() == 1,
+        "{report:?}"
+    );
+    sandbox.allow(&exe).unwrap();
+    // Nothing of what opened its port is left to the job.
+    let env = sandbox.env();
+    let temp = std::path::PathBuf::from(&env.iter().find(|(n, _)| n == "TEMP").unwrap().1);
+    assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0, "{temp:?}");
+    let (code, text) = run_in(
+        Some(&mut sandbox),
+        &workspace,
+        &format!("proxied:{address}"),
+    );
+    println!("{text}");
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(result(&text, "allowed"), ["allowed 200"], "{text}");
+    assert_eq!(result(&text, "other"), ["other 403"], "{text}");
+    assert_eq!(result(&text, "program"), ["program from-machine"], "{text}");
+    assert!(
+        result(&text, "without")[0].starts_with("without refused"),
+        "{text}"
+    );
+    let said = sandbox.kills();
+    assert!(
+        said.iter()
+            .any(|l| l.contains("elsewhere.example refused (not in its allow-list)")),
+        "{said:?}"
+    );
+    // Its port is closed with it.
+    let port = env
+        .iter()
+        .find(|(n, _)| n == "HTTP_PROXY")
+        .unwrap()
+        .1
+        .clone();
+    drop(sandbox);
+    let port = port.strip_prefix("http://").unwrap().parse().unwrap();
+    assert!(std::net::TcpStream::connect_timeout(&port, Duration::from_secs(2)).is_err());
+    let _ = std::fs::remove_dir_all(&workspace);
 }
 
 #[test]
