@@ -111,6 +111,10 @@ fn start(inner: &mut Inner, index: usize) -> Result<(), String> {
     let d = &mut inner.deployments[index];
     d.pipeline = Some(pipeline);
     d.state = DeploymentState::Running;
+    // It replaces what runs now, which may have changed while it waited for an approval.
+    if d.kind == Kind::Deploy {
+        d.from = env.active.clone();
+    }
     // A teardown says already why.
     if said.is_some() {
         d.reason = said;
@@ -515,6 +519,43 @@ fn e2e(p: &crate::Pipeline) -> Option<E2e> {
     })
 }
 
+/// Whether a deployment may have changed what its environment serves, as far as it went:
+/// one of its instances began to be deployed, or in blue/green the traffic to be switched.
+/// Not when its verification refused it.
+fn touched(inner: &Inner, d: &Deployment) -> bool {
+    let Some(id) = d.pipeline else {
+        return false;
+    };
+    let Some(p) = inner.pipelines.iter().find(|p| p.id == id) else {
+        return true;
+    };
+    let serves = |job: &str| match d.strategy {
+        runix_deploy::Strategy::BlueGreen => job == "switch",
+        _ => job != "verify",
+    };
+    (p.plan.jobs.iter().zip(&p.jobs))
+        .any(|(planned, job)| serves(&planned.id) && job.started.is_some())
+}
+
+/// The deployment that runs on an environment, when there is one: another beside it would
+/// cross it.
+fn running(inner: &Inner, name: &str) -> Result<(), Refusal> {
+    let one = inner.deployments.iter().find(|d| {
+        d.environment == name && d.pull_request.is_none() && d.state == DeploymentState::Running
+    });
+    let Some(d) = one else {
+        return Ok(());
+    };
+    let which = d.pipeline.map(|p| format!(" (#{}, pipeline #{p})", d.id));
+    Err(refuse(
+        StatusCode::CONFLICT,
+        format!(
+            "a deployment to {name} is already running{}",
+            which.unwrap_or_default()
+        ),
+    ))
+}
+
 /// A deployment that failed: its id, its version and the version before it.
 type Failed = (u64, String, Option<String>);
 
@@ -575,6 +616,12 @@ pub(crate) fn progress(inner: &mut Inner) {
                 f
             }
         });
+        // Its other colour still serves: nothing to come back from either.
+        let intact = !refused && d.kind == Kind::Deploy && !touched(inner, d);
+        let failure = match (&d.from, intact) {
+            (Some(from), true) => failure.map(|f| format!("{f}: {from} still serves")),
+            _ => failure,
+        };
         let (version, env_name, kind, id, slot) = (
             d.version.clone(),
             d.environment.clone(),
@@ -630,6 +677,7 @@ pub(crate) fn progress(inner: &mut Inner) {
             if let Some(e) = env_index
                 && kind == Kind::Deploy
                 && !refused
+                && !intact
                 && inner.environments[e].auto_rollback
                 && let Some(previous) = inner.deployments[index].from.clone()
             {
@@ -736,7 +784,15 @@ pub(crate) fn previews_for(inner: &mut Inner, id: u64) {
         return;
     };
     // One of its jobs built again alone is not the pull request.
-    if p.fork || p.alone() || crate::outcome(p) != Some(Outcome::Passed) {
+    if p.fork || p.over || p.alone() || crate::outcome(p) != Some(Outcome::Passed) {
+        return;
+    }
+    // Nor is a commit it is no longer at, when its pipeline ends after that of the next.
+    let same = |q: &&crate::Pipeline| {
+        q.pull_request == Some(number) && q.source.repository == p.source.repository && !q.alone()
+    };
+    let last = inner.pipelines.iter().filter(same).max_by_key(|q| q.id);
+    if last.is_some_and(|q| q.source.revision != p.source.revision) {
         return;
     }
     let (repository, commit, comments_url) = (
@@ -776,6 +832,18 @@ pub(crate) fn previews_for(inner: &mut Inner, id: u64) {
                     && d.repository.as_ref() == Some(&repository)
             })
             .map(|d| d.version.clone());
+        // One of a commit before that nobody approved yet would come back over it.
+        for d in inner.deployments.iter_mut().filter(|d| {
+            d.environment == env.name
+                && d.kind == Kind::Preview
+                && d.pull_request == Some(number)
+                && d.repository.as_ref() == Some(&repository)
+                && d.state == DeploymentState::WaitingApproval
+        }) {
+            d.state = DeploymentState::Cancelled;
+            d.reason = Some("a later commit has its own".into());
+            d.finished_at = Some(now());
+        }
         let index = record(inner, &env, &commit, Kind::Preview, None);
         let d = &mut inner.deployments[index];
         d.from = before;
@@ -796,8 +864,16 @@ pub(crate) fn previews_for(inner: &mut Inner, id: u64) {
 }
 
 /// A pull request closed: its previews are destroyed, and those that wait for an
-/// approval are cancelled. The teardowns started.
-pub(crate) fn close(inner: &mut Inner, number: u64, repository: &str) -> Vec<u64> {
+/// approval are cancelled. Its pipelines that still run, or run again, will make none. The
+/// teardowns started, and those pipelines.
+pub(crate) fn close(inner: &mut Inner, number: u64, repository: &str) -> (Vec<u64>, Vec<u64>) {
+    let mut still = Vec::new();
+    for p in inner.pipelines.iter_mut().filter(|p| !p.over) {
+        if p.pull_request == Some(number) && p.source.repository == repository {
+            p.over = true;
+            still.push(p.id);
+        }
+    }
     let ours = |d: &Deployment| {
         d.pull_request == Some(number) && d.repository.as_deref() == Some(repository)
     };
@@ -820,7 +896,7 @@ pub(crate) fn close(inner: &mut Inner, number: u64, repository: &str) -> Vec<u64
             started.push(d.id);
         }
     }
-    started
+    (started, still)
 }
 
 /// The previews there are now.
@@ -1097,16 +1173,7 @@ pub(crate) fn deploy(inner: &mut Inner, name: &str, version: &str) -> Result<Dep
             format!("{name} only takes published releases, and {version} is not"),
         ));
     }
-    if inner.deployments.iter().any(|d| {
-        d.environment == name
-            && d.pull_request.is_none()
-            && matches!(d.state, DeploymentState::Running)
-    }) {
-        return Err(refuse(
-            StatusCode::CONFLICT,
-            format!("a deployment to {name} is already running"),
-        ));
-    }
+    running(inner, name)?;
     if env.files.is_some()
         && let Err(why) = crate::received::files_of(release)
     {
@@ -1143,7 +1210,9 @@ pub(crate) async fn deploy_route(
     }
 }
 
-/// Back to the version before the active one: the latest that succeeded there.
+/// Back to the version before the active one: the latest that succeeded there. After a
+/// deployment that failed in its middle, back to the active one, which it began to replace;
+/// after a rollback that failed, the same one again.
 pub(crate) fn rollback(inner: &mut Inner, name: &str) -> Result<Deployment, Refusal> {
     let env = inner
         .environments
@@ -1151,18 +1220,30 @@ pub(crate) fn rollback(inner: &mut Inner, name: &str) -> Result<Deployment, Refu
         .find(|e| e.name == name)
         .cloned()
         .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no such environment"))?;
-    let previous = inner
-        .deployments
-        .iter()
-        .rev()
-        .filter(|d| {
+    running(inner, name)?;
+    let last = inner.deployments.iter().rev().find(|d| {
+        d.environment == name
+            && d.pull_request.is_none()
+            && matches!(
+                d.state,
+                DeploymentState::Succeeded | DeploymentState::Failed
+            )
+    });
+    let before = || {
+        let succeeded = inner.deployments.iter().rev().filter(|d| {
             d.environment == name
                 && d.pull_request.is_none()
                 && d.state == DeploymentState::Succeeded
-        })
-        .map(|d| d.version.clone())
-        .find(|v| Some(v) != env.active.as_ref())
-        .ok_or_else(|| refuse(StatusCode::CONFLICT, format!("no version before on {name}")))?;
+        });
+        let mut versions = succeeded.map(|d| d.version.clone());
+        versions.find(|v| Some(v) != env.active.as_ref())
+    };
+    let previous = match last.filter(|d| d.state == DeploymentState::Failed) {
+        Some(d) if d.kind == Kind::Rollback => Some(d.version.clone()),
+        Some(d) if touched(inner, d) => env.active.clone(),
+        _ => before(),
+    }
+    .ok_or_else(|| refuse(StatusCode::CONFLICT, format!("no version before on {name}")))?;
     let index = record(inner, &env, &previous, Kind::Rollback, None);
     start_or_fail(inner, index);
     let what = asked(&inner.deployments[index], "asked by hand");
@@ -1224,6 +1305,9 @@ pub(crate) fn decide(inner: &mut Inner, id: u64, approve: bool) -> Result<Deploy
                 StatusCode::CONFLICT,
                 format!("{env} is locked: no deployment"),
             ));
+        }
+        if inner.deployments[index].pull_request.is_none() {
+            running(inner, &env)?;
         }
         let d = &inner.deployments[index];
         if d.kind == Kind::Deploy

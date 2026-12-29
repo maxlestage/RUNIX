@@ -251,7 +251,7 @@ fn setup_with(name: &str, expires: Option<u64>, change: impl FnOnce(&mut Value))
             server: server.clone(),
             token: TOKEN.into(),
             name: format!("machine-{name}"),
-            capacity: 1,
+            capacity: 2,
             work: work.clone(),
             poll: Duration::from_millis(50),
             keep: false,
@@ -401,6 +401,73 @@ fn a_pull_request_gets_its_preview_until_it_is_closed() {
     // Closed again: nothing left to destroy.
     let answer = pull_request(&s.server, &s.forge, &s.repo, (1, "closed", false), &s.sha);
     assert_eq!(answer["teardowns"], json!([]), "{answer}");
+
+    s.stop.store(true, Ordering::Relaxed);
+    s.agent.join().unwrap().unwrap();
+}
+
+/// Closed while its preview is being deployed, or its tests still run: nothing of it is
+/// left behind.
+#[test]
+fn a_pull_request_closed_early_leaves_no_preview() {
+    let s = setup_with("early", None, |env| {
+        let deploy = env["deploy"].as_str().unwrap();
+        env["deploy"] = json!(format!("sleep 2; {deploy}"));
+    });
+    let journal = || {
+        let env = get_json(&s.server, &protocol::environment("preview"));
+        let journal = env["journal"].as_array().unwrap().iter();
+        journal
+            .map(|d| format!("{} {}", d["kind"], d["state"]).replace('"', ""))
+            .collect::<Vec<_>>()
+    };
+    pull_request(&s.server, &s.forge, &s.repo, (1, "opened", false), &s.sha);
+    wait_until("the preview begins", || journal() == ["preview running"]);
+    pull_request(&s.server, &s.forge, &s.repo, (1, "closed", false), &s.sha);
+    wait_until("both are over", || {
+        journal() == ["teardown succeeded", "preview succeeded"]
+    });
+    assert!(!s.out.join("pr-1").exists());
+
+    // Its tests end once it is closed.
+    let go = s.out.join("go");
+    let workflow = s.repo.join(".runix/pipeline.yml");
+    let text = std::fs::read_to_string(&workflow).unwrap();
+    let waits = format!("until test -e '{}'; do sleep 0.1; done", go.display());
+    std::fs::write(&workflow, text.replace("test -f app.txt", &waits)).unwrap();
+    git(&s.repo, &["commit", "--quiet", "-am", "slow tests"]);
+    let sha = git(&s.repo, &["rev-parse", "HEAD"]);
+    let answer = pull_request(&s.server, &s.forge, &s.repo, (3, "opened", false), &sha);
+    let tests = answer["pipeline"].as_u64().unwrap();
+    pull_request(&s.server, &s.forge, &s.repo, (3, "closed", false), &sha);
+    std::fs::write(&go, "").unwrap();
+    wait_until("its tests passed", || {
+        get_json(&s.server, &protocol::pipeline(tests))["outcome"] == "Passed"
+    });
+
+    // Nor does a commit tested after the next one take its place.
+    std::fs::remove_file(&go).unwrap();
+    let first = pull_request(&s.server, &s.forge, &s.repo, (4, "opened", false), &sha);
+    pull_request(
+        &s.server,
+        &s.forge,
+        &s.repo,
+        (4, "synchronize", false),
+        &s.sha,
+    );
+    let file = s.out.join("pr-4");
+    let deployed = || std::fs::read_to_string(&file).unwrap_or_default();
+    wait_until("the preview of the last", || {
+        deployed().ends_with("the app")
+    });
+    std::fs::write(&go, "").unwrap();
+    let first = first["pipeline"].as_u64().unwrap();
+    wait_until("the first ended", || {
+        get_json(&s.server, &protocol::pipeline(first))["outcome"] == "Passed"
+    });
+    wait_until("the last is told", || journal()[0] == "preview succeeded");
+    assert_eq!(journal().len(), 3, "{:?}", journal());
+    assert!(deployed().starts_with(&s.sha));
 
     s.stop.store(true, Ordering::Relaxed);
     s.agent.join().unwrap().unwrap();

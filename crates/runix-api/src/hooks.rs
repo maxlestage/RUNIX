@@ -839,8 +839,18 @@ pub(crate) struct Proposed {
 /// The previews of a closed pull request go: the teardowns started.
 pub(crate) async fn close(server: &Shared, number: u64, repository: &str) -> Vec<u64> {
     let mut inner = server.inner.lock().await;
-    let teardowns = crate::deploys::close(&mut inner, number, repository);
+    let (teardowns, still) = crate::deploys::close(&mut inner, number, repository);
     server.persist(&mut inner).await;
+    if let Some(db) = &server.db {
+        for p in inner.pipelines.iter().filter(|p| still.contains(&p.id)) {
+            if let Err(e) = db.set_pull_request(p.id, p.proposal_row().as_ref()).await {
+                tracing::warn!(
+                    "pipeline {}: its pull request is closed, not noted: {e}",
+                    p.id
+                );
+            }
+        }
+    }
     teardowns
 }
 

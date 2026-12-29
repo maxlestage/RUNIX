@@ -963,8 +963,10 @@ head commit, with its commands given `RUNIX_WITH_VERSION` (the commit),
 `RUNIX_WITH_ENVIRONMENT`, `RUNIX_WITH_PULL_REQUEST` and `RUNIX_WITH_URL`. The pull
 request is told its address in a comment (with `--forge-token`), replaced as it goes;
 the preview is destroyed when the pull request is closed, merged or not, or once
-`--preview-expires` has passed since it was deployed. A pull request from a fork is
-never deployed. `runix env previews` lists the previews there are, their addresses and
+`--preview-expires` has passed since it was deployed. The deployments of a pull request
+run one after the other, in the order of its commits: its preview is that of the last one,
+whichever is tested first, and one closed while it is tested or deployed leaves nothing
+behind. A pull request from a fork is never deployed. `runix env previews` lists the previews there are, their addresses and
 when they expire.
 
 `--preview-service NAME=IMAGE[,port=N][,env=KEY=VALUE]…[,ready=COMMAND]` (again for
@@ -1099,6 +1101,13 @@ goes to the environment only once it was deployed to staging with success; with
 hours in UTC), it starts only within those hours, checked when it is asked for and
 again when it is approved. A rollback is never held back by them. `runix env show`
 says them.
+
+An environment has one deployment at a time: another one, approved or asked for, and a
+rollback, are refused while it runs (cancel its pipeline to stop it). `runix env rollback`
+goes back to the version that succeeded there before the one it runs; after a deployment
+that failed in its middle, to the one it began to replace, so that every instance runs the
+same again. In blue/green, one that fails before the switch changed nothing: the version
+before still serves, and `--auto-rollback` has nothing to do.
 
 A deployment is a real pipeline at the commit of the release, cut by its strategy:
 `rolling`, `recreate`, `blue-green`, `canary` or `progressive`. A progressive

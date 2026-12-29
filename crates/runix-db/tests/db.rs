@@ -338,6 +338,11 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
         let kept = &db.pipelines().await.unwrap()[0].pipeline;
         assert_eq!((kept.untold_status, kept.untold_comment), (status, comment));
     }
+    // Its pull request, closed since.
+    let closed = serde_json::json!({ "base": "main", "over": true });
+    (db.set_pull_request(pipeline.id, Some(&closed)).await).unwrap();
+    let kept = &db.pipelines().await.unwrap()[0].pipeline;
+    assert_eq!(kept.proposal.as_ref(), Some(&closed));
 }
 
 /// The jobs of a pipeline are written together, more of them than one request takes: each

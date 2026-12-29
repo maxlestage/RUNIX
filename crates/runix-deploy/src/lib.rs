@@ -1561,7 +1561,12 @@ pub fn workflow(env: &Environment, version: &str, kind: Kind) -> String {
         },
         env.name
     );
-    let mut out = format!("pipeline:\n  name: {}\n  jobs:\n", quote(&name));
+    // One cancelled is over once its jobs have stopped: the next one does not cross it.
+    let mut out = format!(
+        "pipeline:\n  name: {}\n  concurrency: {{ group: {}, limit: 1 }}\n  jobs:\n",
+        quote(&name),
+        quote(&format!("deployments to {}", env.name))
+    );
     // Verified first, when it says how: every job that would start first waits for it.
     let verify = env
         .verify
@@ -1774,9 +1779,12 @@ pub fn preview_workflow(env: &Environment, number: u64, commit: &str, teardown: 
         ("url", url),
     ];
     let one = |action: &str, command: &str| step(env, action, command, &values);
+    // Those of a pull request one after the other, in their order: its last commit wins, and
+    // its preview is destroyed once it is there.
     let mut out = format!(
-        "pipeline:\n  name: {}\n  jobs:\n    {}:\n      runner: {}\n      steps:\n        - checkout\n",
+        "pipeline:\n  name: {}\n  concurrency: {{ group: {}, limit: 1 }}\n  jobs:\n    {}:\n      runner: {}\n      steps:\n        - checkout\n",
         quote(&name),
+        quote(&format!("preview {}-pr-{number}", env.name)),
         if teardown { "destroy" } else { "preview" },
         env.runner
     );

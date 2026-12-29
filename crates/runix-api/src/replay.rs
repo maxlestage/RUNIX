@@ -446,6 +446,7 @@ pub(crate) fn again(original: &Pipeline, asked: Rebuild) -> Pipeline {
         pull_request: original.pull_request,
         base: None,
         target: original.target.clone(),
+        over: original.over,
         changes: None,
         fork: original.fork,
         status_url: None,

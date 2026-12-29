@@ -1050,6 +1050,20 @@ impl Db {
             .collect()
     }
 
+    /// What is known of the pull request a pipeline tests ([`PipelineRow::proposal`]).
+    pub async fn set_pull_request(
+        &self,
+        pipeline: u64,
+        proposal: Option<&serde_json::Value>,
+    ) -> Result<(), Error> {
+        sqlx::query("UPDATE pipelines SET proposal = $2 WHERE id = $1")
+            .bind(int(pipeline))
+            .bind(proposal.map(Json))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// What the forge has not taken yet of the end of a pipeline: its status, its comment.
     pub async fn set_untold(
         &self,

@@ -1004,6 +1004,8 @@ struct Pipeline {
     base: Option<String>,
     /// The repository that pull request targets, when it comes from a fork.
     target: Option<String>,
+    /// That pull request was closed since: it gets no preview any more.
+    over: bool,
     /// What that pull request changes, for its comment.
     changes: Option<crate::changes::Changes>,
     /// That pull request comes from a fork: no secret for its jobs.
@@ -1036,6 +1038,8 @@ struct Proposal {
     base: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    over: bool,
     changes: Option<crate::changes::Changes>,
 }
 
@@ -1102,12 +1106,13 @@ impl Pipeline {
     }
 
     fn proposal_row(&self) -> Option<serde_json::Value> {
-        if self.base.is_none() && self.changes.is_none() && self.target.is_none() {
+        if self.base.is_none() && self.changes.is_none() && self.target.is_none() && !self.over {
             return None;
         }
         serde_json::to_value(Proposal {
             base: self.base.clone(),
             target: self.target.clone(),
+            over: self.over,
             changes: self.changes.clone(),
         })
         .ok()
@@ -1693,6 +1698,7 @@ async fn open_with(
                 pull_request: stored.pipeline.pull_request,
                 base: proposal.base,
                 target: proposal.target,
+                over: proposal.over,
                 changes: proposal.changes,
                 untold: forge::Untold::kept(
                     stored.pipeline.untold_status,
@@ -5155,6 +5161,7 @@ impl Inner {
                 .clone()
                 .filter(|_| origin.pull_request.is_some()),
             target: origin.target.clone(),
+            over: false,
             changes: origin.changes.clone(),
             fork: origin.fork,
             status_url: origin.status_url.clone(),

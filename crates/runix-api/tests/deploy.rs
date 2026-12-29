@@ -813,6 +813,81 @@ esac
         "deploy 1.0.0 edge 1 green eu\ncheck 1.0.0 edge 1 green eu\nswitch 1.0.0 edge  green eu\ndeploy 1.1.0 edge 1 blue eu\ncheck 1.1.0 edge 1 blue eu\nswitch 1.1.0 edge  blue eu"
     );
 
+    // One deployment at a time: another approved beside it, or a rollback asked for in its
+    // middle, is refused. What it replaces is what runs when it starts, not when it was asked.
+    let mut slow = Environment {
+        name: "slow".into(),
+        instances: 2,
+        deploy: format!("sleep 1; echo \"$RUNIX_WITH_VERSION\" > {s}/slow-$RUNIX_WITH_INSTANCE"),
+        check: Some(format!(
+            "case \"$RUNIX_WITH_VERSION\" in *bad*) test ! -e {s}/slow-strict;; esac"
+        )),
+        auto_rollback: false,
+        ..production.clone()
+    };
+    assert_eq!(api.put(&protocol::environment("slow"), &slow).0, 201);
+    let asked = |version: &str| api.deploy("slow", version).1.unwrap().deployment;
+    let approve = |id: u64| api.post(&format!("{}/approve", protocol::deployment(id)), &());
+    let rollback = || {
+        let to = format!("{}/rollback", protocol::environment("slow"));
+        api.post(&to, &())
+    };
+    let waiting = [asked("1.0.0"), asked("1.1.0"), asked("2.0.0-bad")].map(|d| d.id);
+    assert_eq!(approve(waiting[0]).0, 200);
+    for (code, body) in [approve(waiting[1]), rollback()] {
+        assert_eq!(code, 409, "{body}");
+        assert!(
+            body.contains(&format!("to slow is already running (#{}", waiting[0])),
+            "{body}"
+        );
+    }
+    let ended = |id: u64| {
+        let d = api.finished(id).deployment;
+        (d.state, d.version, d.from)
+    };
+    let (done, failed) = (DeploymentState::Succeeded, DeploymentState::Failed);
+    assert_eq!(ended(waiting[0]), (done, "1.0.0".into(), None));
+    assert_eq!(approve(waiting[1]).0, 200);
+    let from = Some("1.0.0".to_owned());
+    assert_eq!(ended(waiting[1]), (done, "1.1.0".into(), from));
+    std::fs::write(servers.join("slow-strict"), "").unwrap();
+    assert_eq!(approve(waiting[2]).0, 200);
+    let from = Some("1.1.0".to_owned());
+    assert_eq!(ended(waiting[2]), (failed, "2.0.0-bad".into(), from));
+    let both = || (read(&servers, "slow-1"), read(&servers, "slow-2"));
+    assert_eq!(both(), ("2.0.0-bad".into(), "1.1.0".into()));
+    // Torn between two versions: back to the one it began to replace, then further.
+    for version in ["1.1.0", "1.0.0"] {
+        let (code, body) = rollback();
+        assert_eq!(code, 200, "{body}");
+        let back: DeploymentView = serde_json::from_str(&body).unwrap();
+        assert_eq!(ended(back.deployment.id).0, done);
+        assert_eq!(both(), (version.into(), version.into()));
+    }
+
+    // Blue/green: what fails before the switch changed nothing, and nothing goes back.
+    slow = Environment {
+        name: "colours".into(),
+        strategy: Strategy::BlueGreen,
+        switch: Some(format!("echo \"$RUNIX_WITH_SLOT\" >> {s}/colours")),
+        approval: false,
+        auto_rollback: true,
+        ..slow
+    };
+    assert_eq!(api.put(&protocol::environment("colours"), &slow).0, 201);
+    let deployed = |version: &str| {
+        let d = api.deploy("colours", version).1.unwrap().deployment;
+        api.finished(d.id).deployment
+    };
+    assert_eq!(deployed("1.0.0").state, done);
+    let bad = deployed("2.0.0-bad");
+    assert_eq!(bad.state, failed);
+    let reason = bad.reason.unwrap();
+    assert!(reason.ends_with(": 1.0.0 still serves"), "{reason}");
+    let view: EnvironmentView = api.get(&protocol::environment("colours"));
+    assert_eq!(view.journal.len(), 2, "no rollback: {:?}", view.journal);
+    assert_eq!(read(&servers, "colours"), "green");
+
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();
 }
