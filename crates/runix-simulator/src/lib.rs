@@ -271,6 +271,7 @@ pub fn play(
                 coverage: None,
                 findings: None,
                 mutants: None,
+                measures: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
@@ -314,6 +315,7 @@ pub fn play(
                                 coverage: None,
                                 findings: None,
                                 mutants: None,
+                                measures: None,
                                 cache: None,
                                 usage: None,
                                 toolchains: Vec::new(),
@@ -332,6 +334,9 @@ pub fn play(
             }
             Action::Mutants { report, .. } => {
                 say(format!("$ mutants {report} (simulated: no report read)"));
+            }
+            Action::Measures { report, .. } => {
+                say(format!("$ measures {report} (simulated: no report read)"));
             }
             Action::Tests { report, .. } => {
                 say(format!("$ tests {report} (simulated: no report read)"));
@@ -373,6 +378,7 @@ pub fn play(
                 coverage: None,
                 findings: None,
                 mutants: None,
+                measures: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
@@ -396,6 +402,7 @@ pub fn play(
         coverage: None,
         findings: None,
         mutants: None,
+        measures: None,
         cache: None,
         usage: None,
         toolchains: Vec::new(),
@@ -495,6 +502,7 @@ mod tests {
             git: None,
             fork: false,
             cache: None,
+            usual: Vec::new(),
         }
     }
 

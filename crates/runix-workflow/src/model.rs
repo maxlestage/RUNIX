@@ -583,6 +583,10 @@ pub enum Step {
     /// step before it failed.
     #[serde(deserialize_with = "keyed")]
     Mutants(MutantsStep),
+    /// `measures: bench.json`: how long its benchmarks take, what its load test serves,
+    /// compared with what the branch usually gives; read even when a step before it failed.
+    #[serde(deserialize_with = "keyed")]
+    Measures(MeasuresStep),
     /// `plugin: greet@1.2`, with its inputs under `with:`.
     #[serde(deserialize_with = "keyed")]
     Plugin(PluginStep),
@@ -663,6 +667,16 @@ pub struct SarifStep {
     /// more.
     #[serde(default)]
     pub fail_on: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MeasuresStep {
+    /// A report file in the working directory.
+    pub measures: String,
+    /// The job fails when a measure is worse than usual by more than this, in percent.
+    #[serde(default)]
+    pub worse_by: Option<u16>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]

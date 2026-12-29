@@ -571,6 +571,7 @@ mod tests {
             coverage: None,
             findings: None,
             mutants: None,
+            measures: None,
             cache: None,
             runner: Some("macos".into()),
             queued_at: Some(times[0]),

@@ -1193,6 +1193,7 @@ on Windows.
 | `coverage: PATH` | A coverage report, LCOV (cargo-llvm-cov, grcov, Istanbul/Jest, c8) or Cobertura XML (coverage.py, cargo-llvm-cov, Istanbul), read even when a step before it failed: the lines that ran, file by file; several reports of a job add up |
 | `sarif: PATH` | What an analysis of the code found, in SARIF, the format most tools write (Semgrep, CodeQL, Bandit, Ruff, gosec, ESLint, Clippy through `clippy-sarif`…), read even when a step before it failed; `fail_on: high` (or `critical`, `medium`, `low`) fails the job on a finding that serious, or more (see [Analysis of the code](#analysis-of-the-code)) |
 | `mutants: PATH` | What the tests let through, from the report of a tool that changes the code to try them (cargo-mutants, Stryker, PIT), read even when a step before it failed; `at_least: 80` fails the job when fewer than 80 % of the mutants are noticed (see [Mutants](#mutants)) |
+| `measures: PATH` | What a benchmark or a load test measured, from the report of its tool (Criterion, `go test -bench`, hyperfine, pytest-benchmark, Google Benchmark, JMH, k6) or from a list of your own, read even when a step before it failed, and compared with what the branch usually gives; `worse_by: 10` fails the job when a measure is worse by more than 10 % (see [Measures](#measures)) |
 | `plugin: NAME` | A plugin (below), `NAME` or `NAME@1.2` for the versions it takes, with its inputs under `with:` |
 | `federate: { peer: NAME }` | A pipeline run by another RUNIX, a peer (below), at the same commit: the step waits for it and passes when it passes; with `artifacts: [NAME]`, its artifacts come into the workspace |
 
@@ -1328,10 +1329,59 @@ interface, in `GET /api/v1/pipelines/{id}` (`mutants`), in the comment of a pull
 runix pipeline mutants 42 --server http://127.0.0.1:7878
 ```
 
+### Measures
+
+How long a benchmark takes, how many requests a load test gets answered, how big a binary
+is: `measures:` reads the report of the tool that measured it, and compares each measure
+with what it usually is.
+
+```yaml
+jobs:
+  bench:
+    runner: linux
+    steps:
+      - checkout
+      - run: cargo bench -- --output-format bencher > bench.txt
+      - measures: bench.txt
+        worse_by: 10
+```
+
+| Tool | Its report |
+|---|---|
+| Criterion, `cargo bench` | what `cargo bench -- --output-format bencher` writes |
+| Go | what `go test -bench .` writes; with `-benchmem`, the memory and the allocations too |
+| hyperfine | `--export-json FILE` |
+| pytest-benchmark | `--benchmark-json FILE` |
+| Google Benchmark | `--benchmark_out=FILE --benchmark_out_format=json` |
+| JMH | `-rf json -rff FILE` |
+| k6 | `--summary-export FILE`: the median and the 95th percentile of the durations, the requests a second, the share that failed |
+| anything else | a list your script writes: `[{ "name": "binary", "value": 4096, "unit": "B" }]`, with `"better": "higher"` when more is better |
+
+What a measure usually is: its median over the last five runs of the same job on the
+branch that a pull request targets, or on its own branch otherwise. One odd run counts for
+nothing, and a change that is kept becomes what is usual after a few runs. The first run
+has nothing to be compared with, nor has `runix run` on your machine: `worse_by` then fails
+nothing. A measure that was 0 and is not any more (an allocation where there was none) is
+worse whatever the threshold.
+
+Two different machines do not give the same durations: keep these jobs to one kind of
+machine, that runs one job at a time (what an agent does unless told otherwise), with a tag
+of its own (`runix agent run --tags bench`, and `runner: { labels: [bench] }`). A benchmark
+run several times (`-count`, `--benchmark_repetitions`) is read as the median of
+its runs.
+
+The log of the job has the first 20 measures, the worst first. The job keeps 1,000: they
+are on its page in the web interface, in `GET /api/v1/pipelines/{id}` (`measures`), in the
+comment of a pull request (those that changed by 5 % or more), and with
+
+```sh
+runix pipeline measures 42 --server http://127.0.0.1:7878
+```
+
 ### After a failure
 
 A failed step stops its job: the steps after it do not run, except the reports of
-the tests, of the coverage, of the analysis and of the mutants (`tests:`, `coverage:`, `sarif:`, `mutants:`), and the `run` steps whose `when:` says so. `when: failure` runs only once
+the tests, of the coverage, of the analysis, of the mutants and of the measures (`tests:`, `coverage:`, `sarif:`, `mutants:`, `measures:`), and the `run` steps whose `when:` says so. `when: failure` runs only once
 a step failed (to print a log, keep what explains the failure), `when: always` whether
 they passed or not (to clean up, stop what was started). The job still fails at its
 first failure, with its exit code, whatever fails after it; a job out of time runs

@@ -174,6 +174,7 @@ fn requeue(pipeline: &mut Pipeline, job: usize, first: String, others: &str) {
         j.coverage = None;
         j.findings = None;
         j.mutants = None;
+        j.measures = None;
         j.usage = None;
         j.cache = None;
         j.tools = Default::default();

@@ -152,6 +152,7 @@ fn passed() -> runix_executor::JobResult {
         coverage: None,
         findings: None,
         mutants: None,
+        measures: None,
         cache: None,
         usage: None,
         toolchains: Vec::new(),

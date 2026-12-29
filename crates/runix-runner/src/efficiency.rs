@@ -220,6 +220,7 @@ mod tests {
             coverage: None,
             findings: None,
             mutants: None,
+            measures: None,
             runner: Some(runner.into()),
             queued_at: Some(times[0]),
             ready_at: Some(times[0]),

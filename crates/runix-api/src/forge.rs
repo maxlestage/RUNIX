@@ -952,6 +952,7 @@ pub(crate) fn comment_of(forge: &Forge, pipeline: &Pipeline, base: Option<&Pipel
     if let Some(mutants) = crate::compliance::mutants(pipeline) {
         unnoticed(&mut out, &mutants, pipeline.base.as_deref(), base);
     }
+    measured(&mut out, pipeline);
     // The scans of the server: credentials in the logs and the artifacts.
     let in_logs: Vec<&str> = pipeline
         .jobs
@@ -981,6 +982,54 @@ pub(crate) fn comment_of(forge: &Forge, pipeline: &Pipeline, base: Option<&Pipel
         let _ = writeln!(out, "credentials found {}: to revoke.", said.join(" and "));
     }
     out
+}
+
+/// What its jobs measured: the measures that are not what they usually are on the branch it
+/// is compared with, the worst first.
+fn measured(out: &mut String, pipeline: &Pipeline) {
+    use std::fmt::Write;
+    let (mut all, mut compared) = (0, 0);
+    for (_, measures) in crate::measured::of(pipeline) {
+        all += measures.list.len() as u64 + measures.left_out;
+        compared += measures.list.iter().filter(|m| m.before.is_some()).count();
+    }
+    if all == 0 {
+        return;
+    }
+    let s = if all == 1 { "" } else { "s" };
+    let _ = write!(out, "\n**Measures**: {all} measure{s}");
+    let branch = pipeline.base.as_deref().or(pipeline.branch.as_deref());
+    let Some(branch) = branch.filter(|_| compared > 0) else {
+        out.push_str(", nothing to compare them with yet.\n");
+        return;
+    };
+    let changed = crate::measured::changed(pipeline);
+    let than = runix_tests::measures::NOTABLE;
+    if changed.is_empty() {
+        let _ = writeln!(
+            out,
+            "; none changed by {than} % or more against what `{branch}` usually gives."
+        );
+        return;
+    }
+    let worse = changed.iter().filter(|(_, _, worse)| *worse > 0.0).count();
+    let _ = writeln!(
+        out,
+        "; {worse} worse and {} better, by {than} % or more, than what `{branch}` usually gives:\n",
+        changed.len() - worse
+    );
+    for (job, measure, worse) in changed.iter().take(10) {
+        let _ = writeln!(
+            out,
+            "- {} · `{}` ({job}): {}",
+            if *worse > 0.0 { "worse" } else { "better" },
+            measure.name.replace('`', "'"),
+            measure.compared()
+        );
+    }
+    if changed.len() > 10 {
+        let _ = writeln!(out, "- … and {} more", changed.len() - 10);
+    }
 }
 
 /// What the tests let through: the mutants none noticed that are not in the branch the

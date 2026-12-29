@@ -49,6 +49,7 @@ mod keys;
 mod lab;
 mod levels;
 mod maven;
+mod measured;
 mod missed;
 mod notify;
 mod npm;
@@ -694,6 +695,8 @@ struct Job {
     findings: Option<runix_tests::sarif::Findings>,
     /// What its tests let through.
     mutants: Option<runix_tests::mutants::Mutants>,
+    /// What it measured.
+    measures: Option<runix_tests::measures::Measures>,
     /// What its cache decided, when it keeps one.
     cache: Option<runix_cache::Note>,
     /// What its steps consumed on their machine, when it was measured.
@@ -779,6 +782,7 @@ impl Job {
             coverage: self.coverage.clone(),
             findings: self.findings.clone(),
             mutants: self.mutants.clone(),
+            measures: self.measures.clone(),
             cache: self.cache.clone(),
             usage: self.usage,
             toolchains: self.toolchains.clone(),
@@ -1628,6 +1632,7 @@ async fn open_with(
                     coverage: row.coverage,
                     findings: row.findings,
                     mutants: row.mutants,
+                    measures: row.measures,
                     cache: row.cache,
                     usage: row.usage,
                     toolchains: row.toolchains,
@@ -3888,6 +3893,7 @@ async fn hand_out(
             Some((s, a, n, o)) => (s, a, n, o),
             None => (&slots, &agents, &names, &[]),
         };
+        let mut usual = measured::usual(&inner.pipelines, p);
         let pipeline = &mut inner.pipelines[p];
         // Its ready jobs, those that failed the most in their last runs first.
         let keys: Vec<(usize, runix_scheduler::JobKey)> = (0..pipeline.jobs.len())
@@ -4124,6 +4130,7 @@ async fn hand_out(
                             .as_ref()
                             .and(server.vault.as_ref().ok())
                             .map(|vault| vault.folders_key(&pipeline.source.repository)),
+                        usual: usual.remove(&i).unwrap_or_default(),
                     };
                     let no_room_since = job.no_room_since.take();
                     let started = format!(
@@ -4631,6 +4638,7 @@ async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish)
             p.jobs[job].coverage = result.coverage;
             p.jobs[job].findings = result.findings;
             p.jobs[job].mutants = result.mutants;
+            p.jobs[job].measures = result.measures;
             p.jobs[job].cache = result.cache.clone();
             p.jobs[job].usage = result.usage;
             p.jobs[job].toolchains = result.toolchains.clone();
@@ -5173,6 +5181,7 @@ fn view(p: &Pipeline) -> PipelineView {
                 coverage: job.coverage.clone(),
                 findings: job.findings.clone(),
                 mutants: job.mutants.clone(),
+                measures: job.measures.clone(),
                 cache: job.cache.clone(),
                 usage: job.usage,
                 toolchains: job.toolchains.clone(),

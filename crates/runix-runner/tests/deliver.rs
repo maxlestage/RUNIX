@@ -153,6 +153,7 @@ fn usual(path: &str, jobs: &Mutex<Vec<&'static str>>) -> (u16, String) {
                 fork: false,
                 cache: None,
                 folders_key: None,
+                usual: Vec::new(),
             };
             (200, serde_json::to_string(&assignment).unwrap())
         }
@@ -185,6 +186,7 @@ fn play() -> Play {
             coverage: None,
             findings: None,
             mutants: None,
+            measures: None,
             cache: None,
             usage: None,
             toolchains: Vec::new(),

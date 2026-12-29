@@ -1,6 +1,6 @@
-//! `runix pipeline findings` and `runix pipeline mutants`, with the real server and a real
-//! agent: what an analysis found, and what the tests let through, is told as its tool wrote
-//! it.
+//! `runix pipeline findings`, `mutants` and `measures`, with the real server and a real
+//! agent: what an analysis found, what the tests let through and what a benchmark measured
+//! is told as its tool wrote it.
 #![cfg(unix)]
 
 use std::io::BufRead;
@@ -53,6 +53,29 @@ fn done(command: &mut Command) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+/// A server of its own, and its address.
+fn served(home: &Path, data: &Path) -> (Running, String) {
+    let mut server = Running(
+        runix(home)
+            .args(["server", "--listen", "127.0.0.1:0", "--data"])
+            .arg(data)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut first = String::new();
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|word| word.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    (server, address)
+}
+
 #[test]
 fn the_findings_of_a_pipeline_are_told() {
     let dir = std::env::temp_dir().join(format!("runix-cli-findings-{}", std::process::id()));
@@ -83,24 +106,7 @@ fn the_findings_of_a_pipeline_are_told() {
                 .current_dir(&app),
         );
     }
-    let mut server = Running(
-        runix(&home)
-            .args(["server", "--listen", "127.0.0.1:0", "--data"])
-            .arg(dir.0.join("data"))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let mut first = String::new();
-    std::io::BufReader::new(server.0.stdout.take().unwrap())
-        .read_line(&mut first)
-        .unwrap();
-    let address = first
-        .split_whitespace()
-        .find(|word| word.starts_with("http://"))
-        .unwrap_or_else(|| panic!("{first}"))
-        .to_owned();
+    let (_server, address) = served(&home, &dir.0.join("data"));
     done(
         runix(&home)
             .args(["pipeline", "submit", "--server", &address])
@@ -158,5 +164,108 @@ fn the_findings_of_a_pipeline_are_told() {
         text(&wrong).contains("--severity: critical, high, medium or low"),
         "{}",
         text(&wrong)
+    );
+}
+
+/// What a benchmark gives is compared with the median of the last runs of the branch, by the
+/// agent: its job fails when it is too much worse.
+#[test]
+fn a_benchmark_that_became_slower_fails_its_job() {
+    let dir = std::env::temp_dir().join(format!("runix-cli-measures-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let dir = Folder(dir);
+    let (home, app) = (dir.0.join("home"), dir.0.join("app"));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(app.join(".runix")).unwrap();
+    let os = std::env::consts::OS;
+    std::fs::write(
+        app.join(".runix/pipeline.yml"),
+        format!(
+            "name: measured\njobs:\n  bench:\n    runner: {os}\n    steps: [checkout, {{ measures: bench.txt, worse_by: 10 }}]\n"
+        ),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        done(
+            Command::new("git")
+                .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+                .args(args)
+                .current_dir(&app),
+        )
+    };
+    git(&["init", "-q", "-b", "main"]);
+    let (_server, address) = served(&home, &dir.0.join("data"));
+    let runs = std::cell::Cell::new(0);
+    // As `go test -bench . -benchmem` writes it.
+    let run = |sum: f64, allocations: u32| {
+        std::fs::write(
+            app.join("bench.txt"),
+            format!("pkg: shop\nBenchmarkSum-4   131846   {sum} ns/op   0 B/op   {allocations} allocs/op\nPASS\n"),
+        )
+        .unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one more"]);
+        done(
+            runix(&home)
+                .args(["pipeline", "submit", "--server", &address])
+                .current_dir(&app),
+        );
+        done(
+            runix(&home)
+                .args(["agent", "run", "--ephemeral", "--server", &address])
+                .arg("--work")
+                .arg(dir.0.join("agent")),
+        );
+        runs.set(runs.get() + 1);
+        let id = runs.get().to_string();
+        done(runix(&home).args(["pipeline", "logs", &id, "--server", &address]))
+    };
+    let measures = |pipeline: &str, more: &[&str]| {
+        done(
+            runix(&home)
+                .args(["pipeline", "measures", pipeline, "--server", &address])
+                .args(more),
+        )
+    };
+    let first = run(300.0, 0);
+    assert!(
+        first.contains("nothing to compare them with yet"),
+        "{first}"
+    );
+    assert_eq!(
+        measures("1", &[]),
+        "bench · go test · 3 measures\n  \
+         shop.BenchmarkSum  300 ns\n  \
+         shop.BenchmarkSum (B/op)  0 B/op\n  \
+         shop.BenchmarkSum (allocs/op)  0 allocs/op\n"
+    );
+    // One slower run is not what it usually gives: the median of the first two is 310.
+    let second = run(320.0, 0);
+    assert!(!second.contains("the job fails"), "{second}");
+    let third = run(342.0, 0);
+    assert!(
+        third.contains("measures: 1 worse than usual by more than 10 %: the job fails (worse_by)"),
+        "{third}"
+    );
+    assert!(
+        measures("3", &[]).contains("\n  shop.BenchmarkSum  342 ns, was 310 ns (+10.3 %)\n"),
+        "{}",
+        measures("3", &[])
+    );
+    // An allocation where there was none, and faster.
+    let fourth = run(200.0, 1);
+    assert!(fourth.contains("measures: 1 worse than usual"), "{fourth}");
+    let json: serde_json::Value = serde_json::from_str(&measures("4", &["--json"])).unwrap();
+    let list = json[0]["measures"]["list"].as_array().unwrap();
+    assert_eq!(
+        (&list[0]["value"], &list[0]["before"]),
+        (&200.0.into(), &320.0.into())
+    );
+    // Another branch has its own.
+    git(&["checkout", "-q", "-b", "other"]);
+    let other = run(900.0, 1);
+    assert!(
+        other.contains("nothing to compare them with yet"),
+        "{other}"
     );
 }

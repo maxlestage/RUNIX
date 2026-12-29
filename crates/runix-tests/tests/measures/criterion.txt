@@ -1,0 +1,5 @@
+test sum of 1000 ... bench:         300 ns/iter (+/- 10)
+
+test sizes/10 ... bench:           7 ns/iter (+/- 0)
+test sizes/100 ... bench:          42 ns/iter (+/- 0)
+

@@ -2932,6 +2932,61 @@ pub fn approve(
     queue_again(pipeline, job, server, token, paint, ("approve", "approved"))
 }
 
+/// `runix pipeline measures PIPELINE`.
+pub fn measures(
+    pipeline: u64,
+    json: bool,
+    server: &str,
+    token: Option<String>,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let view: protocol::PipelineView =
+        match calls.get(&protocol::pipeline(pipeline)).and_then(parse) {
+            Ok(view) => view,
+            Err(e) => return done(Err(e), paint),
+        };
+    let jobs: Vec<(String, runix_tests::measures::Measures)> = (view.jobs.into_iter())
+        .filter_map(|job| Some((job.id, job.measures?)))
+        .collect();
+    if json {
+        let all: Vec<_> = (jobs.iter())
+            .map(|(job, measures)| serde_json::json!({ "job": job, "measures": measures }))
+            .collect();
+        return done(print_json(serde_json::json!(all).to_string()), paint);
+    }
+    if jobs.is_empty() {
+        println!(
+            "pipeline #{pipeline}: nothing was measured (a `measures: REPORT` step reads the report of a benchmark or of a load test)"
+        );
+        return ExitCode::SUCCESS;
+    }
+    for (job, measures) in &jobs {
+        let tools: Vec<&str> = measures.tools.iter().map(String::as_str).collect();
+        println!("{job} · {} · {}", tools.join(", "), measures.summary());
+        let new = (measures.list.iter())
+            .filter(|m| m.before.is_none())
+            .map(|m| (m, 0.0));
+        for (measure, worse) in measures.worst().into_iter().chain(new) {
+            let told = measure.compared();
+            let told = if worse >= runix_tests::measures::NOTABLE {
+                paint.wrap("31", &told)
+            } else if worse <= -runix_tests::measures::NOTABLE {
+                paint.wrap("32", &told)
+            } else {
+                told
+            };
+            println!("  {}  {told}", measure.name);
+        }
+        if measures.left_out > 0 {
+            println!("  and {} more, not kept", measures.left_out);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 /// `runix pipeline mutants PIPELINE`.
 pub fn mutants(
     pipeline: u64,

@@ -629,6 +629,7 @@ mod tests {
             coverage: None,
             findings: None,
             mutants: None,
+            measures: None,
             runner: None,
             queued_at: None,
             ready_at: None,

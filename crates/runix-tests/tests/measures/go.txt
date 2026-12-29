@@ -1,0 +1,9 @@
+goos: linux
+goarch: amd64
+pkg: shop
+cpu: Intel(R) Xeon(R) Processor @ 2.10GHz
+BenchmarkSum-4     	  131846	       289.0 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSizes/small-4         	  898270	        45.03 ns/op	1421.39 MB/s	      64 B/op	       1 allocs/op
+BenchmarkSizes/large-4         	  802264	        87.17 ns/op	 734.24 MB/s	      64 B/op	       1 allocs/op
+PASS
+ok  	shop	0.179s

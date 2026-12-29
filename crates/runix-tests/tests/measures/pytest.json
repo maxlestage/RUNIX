@@ -1,0 +1,45 @@
+{
+ "machine_info": {},
+ "commit_info": {},
+ "benchmarks": [
+  {
+   "group": null,
+   "name": "test_sum",
+   "fullname": "test_shop.py::test_sum",
+   "params": null,
+   "param": null,
+   "extra_info": {},
+   "options": {
+    "disable_gc": false,
+    "timer": "perf_counter",
+    "min_rounds": 5,
+    "max_time": 1.0,
+    "min_time": 5e-06,
+    "precision": null,
+    "confidence": null,
+    "warmup": false
+   },
+   "stats": {
+    "min": 4.7539942897856237e-07,
+    "max": 0.00040724610007600857,
+    "mean": 6.155637985373373e-07,
+    "stddev": 1.038879643846107e-06,
+    "rounds": 157854,
+    "median": 5.85200177738443e-07,
+    "iqr": 1.709922798909251e-08,
+    "q1": 5.824003892485052e-07,
+    "q3": 5.994996172375977e-07,
+    "iqr_outliers": 19282,
+    "stddev_outliers": 1221,
+    "outliers": "1221;19282",
+    "ld15iqr": 5.590998625848443e-07,
+    "hd15iqr": 6.251000741031021e-07,
+    "ops": 1624526.9822171722,
+    "total": 0.09716920785431285,
+    "iterations": 10
+   }
+  }
+ ],
+ "datetime": "2026-12-29T00:23:59.368721+00:00",
+ "version": "5.3.1"
+}

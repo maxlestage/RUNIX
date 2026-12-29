@@ -1468,6 +1468,70 @@ fn the_mutants_no_test_noticed_are_read_and_may_fail_the_job() {
     assert!(!said.contains("refused: not this"), "{said}");
 }
 
+/// `measures:` reads what a job measured, after a failure too. A local run has nothing to
+/// compare it with: `worse_by` then fails nothing.
+#[test]
+fn what_a_job_measured_is_read() {
+    let dir = project("measures");
+    std::fs::write(
+        dir.join("own.json"),
+        r#"[{"name":"start of hush-hush","value":1.5,"unit":"ms"},{"name":"binary","value":4096,"unit":"B"}]"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("bad.json"), "{}").unwrap();
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let sink = said.clone();
+    let (report, _) = go(
+        &dir,
+        r#"jobs:
+  told: { runner: linux, secrets: [WORD], steps: [checkout, { measures: own.json, worse_by: 10 }] }
+  bench: { runner: linux, steps: [{ run: "echo 'test sum ... bench:   1,200 ns/iter (+/- 3)' > b.txt" }, { measures: b.txt }] }
+  failed: { runner: linux, steps: [checkout, { run: exit 3 }, { measures: own.json }] }
+  unread: { runner: linux, steps: [checkout, { measures: bad.json }] }
+"#,
+        |options| {
+            options.secrets = vec![(
+                "WORD".to_owned(),
+                runix_secrets::Value("hush-hush".to_owned()),
+            )];
+            options.on_event = Arc::new(move |event| {
+                if let Event::Line { job, text, .. } = event {
+                    sink.lock().unwrap().push(format!("{job}: {text}"));
+                }
+            });
+        },
+    );
+    let said = said.lock().unwrap().join("\n");
+    assert_eq!(status(&report, "told"), &Status::Passed, "{said}");
+    assert_eq!(status(&report, "bench"), &Status::Passed, "{said}");
+    for (job, code) in [("failed", Some(3)), ("unread", None)] {
+        assert_eq!(
+            status(&report, job),
+            &Status::Failed { step: 2, code },
+            "{said}"
+        );
+    }
+    let of = |id: &str| {
+        let job = report.jobs.iter().find(|j| j.id == id).unwrap();
+        job.measures.clone()
+    };
+    let told = of("told").unwrap();
+    assert_eq!(told.list[1].name, "start of ***");
+    assert_eq!(told.list[1].value, 1_500_000.0);
+    assert_eq!(of("failed").unwrap().list.len(), 2);
+    assert_eq!(of("unread"), None);
+    for line in [
+        "told: measures: 2 measures",
+        "told: binary: 4096 B",
+        "told: start of ***: 1.50 ms",
+        "told: measures: nothing to compare them with yet (worse_by)",
+        "bench: sum: 1.20 µs",
+        "unread: measures: not a report of cargo bench",
+    ] {
+        assert!(said.contains(line), "{line}: {said}");
+    }
+}
+
 /// Each step is a process of its own: what it writes in `$RUNIX_ENV` is given to those
 /// after it, of the same job, whether it passed or not.
 #[test]

@@ -128,6 +128,9 @@ pub struct JobResult {
     /// What its tests let through (`mutants:` steps).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mutants: Option<runix_tests::mutants::Mutants>,
+    /// What it measured (`measures:` steps), beside what each measure usually is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measures: Option<runix_tests::measures::Measures>,
     /// What its cache decided, when it keeps one: reused, or what invalidated it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<runix_cache::Note>,
@@ -447,6 +450,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
         },
         // Of each job, once those it needs are done.
         received: Vec::new(),
+        usual: Vec::new(),
         // Nobody types in a local run.
         input: None,
         internal: options.internal.clone(),
@@ -487,6 +491,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                         coverage: None,
                         findings: None,
                         mutants: None,
+                        measures: None,
                         cache: None,
                         usage: None,
                         toolchains: Vec::new(),
@@ -528,6 +533,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                         coverage: None,
                         findings: None,
                         mutants: None,
+                        measures: None,
                         cache: None,
                         usage: None,
                         toolchains: Vec::new(),
@@ -595,6 +601,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                 coverage: None,
                 findings: None,
                 mutants: None,
+                measures: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
@@ -815,6 +822,8 @@ pub struct Single {
     pub peers: Vec<federation::PeerAccess>,
     /// The artifacts of earlier jobs its steps download.
     pub received: Vec<Received>,
+    /// What its measures usually are, given by the server.
+    pub usual: Vec<runix_tests::measures::Measure>,
     /// What the person who debugs it types, line by line, for a job run to be debugged
     /// (`debug`): its shell reads it.
     pub input: Option<Arc<process::Input>>,
@@ -895,6 +904,7 @@ pub fn run_one(job: &PlannedJob, single: &Single) -> JobResult {
         source: single.source.clone(),
         peers: single.peers.clone(),
         received: single.received.clone(),
+        usual: single.usual.clone(),
         input: single.input.clone(),
         internal: single.internal.clone(),
         private: single.private.clone(),
@@ -928,6 +938,8 @@ struct RunContext {
     peers: Vec<federation::PeerAccess>,
     /// The artifacts of earlier jobs its job downloads.
     received: Vec<Received>,
+    /// What the measures of its job usually are; none in a local run.
+    usual: Vec<runix_tests::measures::Measure>,
     /// What the shell of a job run to be debugged reads.
     input: Option<Arc<process::Input>>,
     /// The addresses and networks inside its jobs may reach (`network: restricted`).
@@ -964,6 +976,41 @@ impl RunContext {
     }
 }
 
+/// Says what a `measures:` step read, the worst first, and whether the job fails for it:
+/// a measure is worse than usual by more than `worse_by` percent.
+fn measured(
+    measures: &runix_tests::measures::Measures,
+    worse_by: Option<u16>,
+    output: &Output,
+) -> bool {
+    let say = |text: String| output.line(Stream::Runix, &text);
+    say(format!("measures: {}", measures.summary()));
+    let worst = measures.worst();
+    let new = measures.list.iter().filter(|m| m.before.is_none());
+    for measure in (worst.iter().map(|(m, _)| *m).chain(new)).take(FINDINGS_SAID) {
+        say(format!("{}: {}", measure.name, measure.compared()));
+    }
+    let more = measures.list.len() - measures.list.len().min(FINDINGS_SAID);
+    if more > 0 {
+        say(format!("measures: and {more} more"));
+    }
+    let Some(percent) = worse_by else {
+        return false;
+    };
+    if worst.is_empty() {
+        say("measures: nothing to compare them with yet (worse_by)".to_owned());
+    }
+    let over = (worst.iter())
+        .filter(|(_, worse)| *worse > f64::from(percent))
+        .count();
+    if over > 0 {
+        say(format!(
+            "measures: {over} worse than usual by more than {percent} %: the job fails (worse_by)"
+        ));
+    }
+    over > 0
+}
+
 /// Writes to the log of a job and tells the caller, secrets masked.
 struct Output {
     job: String,
@@ -978,6 +1025,7 @@ struct Output {
     /// What its analyses found, in its last attempt.
     findings: Mutex<Option<runix_tests::sarif::Findings>>,
     mutants: Mutex<Option<runix_tests::mutants::Mutants>>,
+    measures: Mutex<Option<runix_tests::measures::Measures>>,
     /// Set when the job is cancelled.
     cancel: Arc<std::sync::atomic::AtomicBool>,
     /// What its steps consumed, once one was measured.
@@ -1068,6 +1116,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             coverage: Mutex::new(None),
             findings: Mutex::new(None),
             mutants: Mutex::new(None),
+            measures: Mutex::new(None),
             cancel: context.cancel.clone(),
             usage: Mutex::new(None),
             toolchains: Mutex::new(Vec::new()),
@@ -1094,6 +1143,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                 coverage: None,
                 findings: None,
                 mutants: None,
+                measures: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
@@ -1121,6 +1171,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                 coverage: None,
                 findings: None,
                 mutants: None,
+                measures: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
@@ -1167,6 +1218,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                             coverage: None,
                             findings: None,
                             mutants: None,
+                            measures: None,
                             cache: Some(runix_cache::Note::hit(run, saved)),
                             usage: None,
                             toolchains: Vec::new(),
@@ -1253,6 +1305,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
         coverage: output.coverage.lock().ok().and_then(|mut c| c.take()),
         findings: output.findings.lock().ok().and_then(|mut f| f.take()),
         mutants: output.mutants.lock().ok().and_then(|mut m| m.take()),
+        measures: output.measures.lock().ok().and_then(|mut m| m.take()),
         cache: note,
         usage: output.usage.lock().ok().and_then(|u| *u),
         toolchains: output
@@ -1667,6 +1720,9 @@ fn run_attempt(
     if let Ok(mut mutants) = output.mutants.lock() {
         *mutants = None;
     }
+    if let Ok(mut measures) = output.measures.lock() {
+        *measures = None;
+    }
     let unique = ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tag = leftovers::tag();
     let name = format!(
@@ -2028,6 +2084,7 @@ fn run_attempt(
                 | Action::Coverage { .. }
                 | Action::Sarif { .. }
                 | Action::Mutants { .. }
+                | Action::Measures { .. }
         );
         let when = match action {
             Action::Run { when, .. } | Action::Artifact { when, .. } => *when,
@@ -2552,6 +2609,43 @@ fn run_attempt(
                     }
                     Err(e) => {
                         output.line(Stream::Runix, &format!("mutants: {e}"));
+                        true
+                    }
+                };
+                if failed && result.is_none() {
+                    result = Some(Attempt::Failed { step, code: None });
+                }
+            }
+            Action::Measures { report, worse_by } => {
+                output.line(Stream::Runix, &format!("$ measures {report}"));
+                let read = safe_relative(report).and_then(|relative| {
+                    let text = match &container {
+                        Some(c) => {
+                            let base = workdir.join(".runix-reports");
+                            copied_out(c, report, &base, relative)?;
+                            inside::text(&base, relative, held)?
+                        }
+                        None => inside::text(&workdir, relative, held)?,
+                    };
+                    runix_tests::measures::parse(&text)
+                });
+                let failed = match read {
+                    Ok(mut measures) => {
+                        for measure in &mut measures.list {
+                            measure.name = runix_secrets::mask(&measure.name, &output.masks);
+                        }
+                        measures.against(&context.usual);
+                        let failed = measured(&measures, *worse_by, output);
+                        if let Ok(mut m) = output.measures.lock() {
+                            match m.as_mut() {
+                                Some(m) => m.merge(measures),
+                                None => *m = Some(measures),
+                            }
+                        }
+                        failed
+                    }
+                    Err(e) => {
+                        output.line(Stream::Runix, &format!("measures: {e}"));
                         true
                     }
                 };
@@ -3166,6 +3260,7 @@ mod tests {
             coverage: Mutex::default(),
             findings: Mutex::default(),
             mutants: Mutex::default(),
+            measures: Mutex::default(),
             cancel: Arc::default(),
             usage: Mutex::default(),
             toolchains: Mutex::default(),

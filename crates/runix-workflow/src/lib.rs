@@ -361,6 +361,7 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
             Step::Coverage(c) => texts.push(&c.coverage),
             Step::Sarif(s) => texts.push(&s.sarif),
             Step::Mutants(m) => texts.push(&m.mutants),
+            Step::Measures(m) => texts.push(&m.measures),
             Step::Federate(f) => {
                 texts.push(&f.federate.peer);
                 texts.extend(f.federate.workflow.as_deref());
@@ -383,7 +384,7 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
 
 /// How each step that is not an action is written: what to say of one that has a key too
 /// many, or lacks one.
-const WRITTEN: [(&str, &str); 8] = [
+const WRITTEN: [(&str, &str); 9] = [
     (
         "run",
         "`run: COMMAND`, with `name`, `with` and `when` when needed",
@@ -399,6 +400,10 @@ const WRITTEN: [(&str, &str); 8] = [
     ("coverage", "`coverage: REPORT`"),
     ("sarif", "`sarif: REPORT`, with `fail_on` when needed"),
     ("mutants", "`mutants: REPORT`, with `at_least` when needed"),
+    (
+        "measures",
+        "`measures: REPORT`, with `worse_by` when needed",
+    ),
     (
         "plugin",
         "`plugin: NAME@VERSION`, with `name` and `with` when needed",
@@ -879,6 +884,21 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                 Step::Mutants(m) if m.at_least.is_some_and(|percent| percent > 100) => {
                     say(format!(
                         "step {n}: `at_least` is a share of the mutants, from 0 to 100"
+                    ));
+                }
+                Step::Measures(m)
+                    if m.measures.trim().is_empty()
+                        || m.measures.starts_with('/')
+                        || m.measures.split('/').any(|p| p == "..") =>
+                {
+                    say(format!(
+                        "step {n}: `measures` is a path inside the working directory, not `{}`",
+                        m.measures
+                    ));
+                }
+                Step::Measures(m) if m.worse_by.is_some_and(|percent| percent > 1000) => {
+                    say(format!(
+                        "step {n}: `worse_by` is a change in percent, from 0 to 1000"
                     ));
                 }
                 // A plugin of a matrix is checked once filled in, when it runs.
@@ -1485,7 +1505,7 @@ mod gpus {
     }
 
     #[test]
-    fn the_report_and_the_share_of_mutants_are_checked() {
+    fn the_reports_of_mutants_and_measures_are_checked() {
         let problems = |step: &str| {
             let text = format!(
                 "jobs:\n  t:\n    runner: linux\n    steps:\n      - checkout\n      - {step}\n"
@@ -1493,6 +1513,7 @@ mod gpus {
             super::parse(&text).map_or_else(|e| e.to_string(), |_| String::new())
         };
         assert_eq!(problems("{ mutants: out/m.json, at_least: 100 }"), "");
+        assert_eq!(problems("{ measures: out/m.json, worse_by: 10 }"), "");
         for (step, why) in [
             ("{ mutants: /m.json }", "path inside the working directory"),
             (
@@ -1500,6 +1521,15 @@ mod gpus {
                 "path inside the working directory",
             ),
             ("{ mutants: m.json, at_least: 101 }", "from 0 to 100"),
+            (
+                "{ measures: a/../../m }",
+                "path inside the working directory",
+            ),
+            ("{ measures: m.json, worse_by: 1001 }", "from 0 to 1000"),
+            (
+                "{ measures: m.json, worse: 5 }",
+                "`measures: REPORT`, with `worse_by`",
+            ),
             (
                 "{ mutants: m.json, atleast: 80 }",
                 "`mutants: REPORT`, with `at_least`",

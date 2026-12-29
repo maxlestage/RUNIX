@@ -600,6 +600,10 @@ pub struct Assignment {
     /// once fetched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folders_key: Option<runix_secrets::Value>,
+    /// What the measures of the job usually are, on the branch it is compared with, when it
+    /// has a `measures:` step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usual: Vec<runix_tests::measures::Measure>,
 }
 
 /// A line of a log as structured data: what `GET` [`log`]`?format=jsonl` gives, one a
@@ -761,6 +765,10 @@ pub struct JobView {
     /// What its tests let through, from the reports of its `mutants:` steps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mutants: Option<runix_tests::mutants::Mutants>,
+    /// What it measured, from the reports of its `measures:` steps, beside what each measure
+    /// usually is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measures: Option<runix_tests::measures::Measures>,
     /// What its cache decided, when it keeps one: reused (from this machine or
     /// another), or what invalidated it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

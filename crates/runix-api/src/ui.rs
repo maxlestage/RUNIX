@@ -1213,6 +1213,46 @@ fn analysis(body: &mut String, found: &runix_tests::sarif::Findings) {
     body.push_str("</div>");
 }
 
+/// What a job measured, beside what each measure usually is: the worst first, then those
+/// nothing says that of.
+fn measured(body: &mut String, measures: &runix_tests::measures::Measures) {
+    use runix_tests::measures::NOTABLE;
+    const SHOWN: usize = 100;
+    let tools: Vec<&str> = measures.tools.iter().map(String::as_str).collect();
+    let _ = write!(
+        body,
+        "<h2>Measures</h2><div class=\"card\"><div class=\"row\"><span class=\"name\">{}</span></div><p class=\"meta\">{}</p><ul class=\"files\">",
+        esc(&tools.join(", ")),
+        esc(&measures.summary())
+    );
+    let new = (measures.list.iter())
+        .filter(|m| m.before.is_none())
+        .map(|m| (m, 0.0));
+    for (measure, worse) in measures.worst().into_iter().chain(new).take(SHOWN) {
+        let _ = write!(
+            body,
+            "<li><div class=\"row\"><span class=\"name\">{}</span>",
+            esc(&measure.name)
+        );
+        if worse >= NOTABLE {
+            badge(body, ("bad", "worse"));
+        } else if worse <= -NOTABLE {
+            badge(body, ("ok", "better"));
+        }
+        let _ = write!(
+            body,
+            "</div><p class=\"why\">{}</p></li>",
+            esc(&measure.compared())
+        );
+    }
+    body.push_str("</ul>");
+    let more = measures.list.len().saturating_sub(SHOWN) as u64 + measures.left_out;
+    if more > 0 {
+        let _ = write!(body, "<p class=\"meta\">And {more} more.</p>");
+    }
+    body.push_str("</div>");
+}
+
 /// What the tests of a job let through: the share of the mutants they noticed, then those
 /// they did not, each with its place.
 fn unnoticed(body: &mut String, mutants: &runix_tests::mutants::Mutants) {
@@ -2972,6 +3012,9 @@ pub(crate) async fn job(
     if let Some(mutants) = &job.mutants {
         unnoticed(&mut body, mutants);
     }
+    if let Some(measures) = &job.measures {
+        measured(&mut body, measures);
+    }
     // What its steps are given: its variables, then its secrets (their values kept back).
     if !planned.env.is_empty() || !planned.secrets.is_empty() {
         body.push_str("<h2>Environment</h2><div class=\"card\"><dl class=\"env\">");
@@ -4180,6 +4223,25 @@ mod tests {
             assert!(body.contains(told), "{told}: {body}");
         }
         assert!(!body.contains("<script") && !body.contains("<b>"), "{body}");
+    }
+
+    #[test]
+    fn what_a_job_measured_is_shown_the_worst_first_and_never_run() {
+        use runix_tests::measures;
+        let report = r#"[{"name":"<script>a","value":120},{"name":"b","value":300},{"name":"c","value":90},{"name":"new","value":1}]"#;
+        let mut found = measures::parse(report).unwrap();
+        let before = r#"[{"name":"<script>a","value":100},{"name":"b","value":100},{"name":"c","value":100}]"#;
+        found.against(&measures::parse(before).unwrap().list);
+        let mut body = String::new();
+        super::measured(&mut body, &found);
+        let at = |text: &str| body.find(text).unwrap_or_else(|| panic!("{text}: {body}"));
+        assert!(at(">b</span>") < at("&lt;script&gt;a</span>"), "{body}");
+        assert!(at("&lt;script&gt;a</span>") < at(">c</span>"), "{body}");
+        assert!(at(">c</span>") < at(">new</span>"), "{body}");
+        at("300, was 100 (+200.0 %)");
+        assert_eq!(body.matches(">worse<").count(), 2, "{body}");
+        assert_eq!(body.matches(">better<").count(), 1, "{body}");
+        assert!(!body.contains("<script"), "{body}");
     }
 
     #[test]

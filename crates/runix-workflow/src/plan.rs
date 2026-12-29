@@ -93,6 +93,13 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at_least: Option<u8>,
     },
+    /// The report of a benchmark or of a load test.
+    Measures {
+        report: String,
+        /// The job fails when a measure is worse than usual by more than this, in percent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worse_by: Option<u16>,
+    },
     /// A plugin (`greet`, `greet@1.2`), found in the project or on the machine, with
     /// its inputs.
     Plugin {
@@ -587,6 +594,10 @@ fn action(step: &Step, values: &IndexMap<String, String>) -> Option<Action> {
             report: fill(&m.mutants, values),
             at_least: m.at_least,
         },
+        Step::Measures(m) => Action::Measures {
+            report: fill(&m.measures, values),
+            worse_by: m.worse_by,
+        },
         Step::Plugin(p) => Action::Plugin {
             plugin: fill(&p.plugin, values),
             with: p
@@ -698,6 +709,7 @@ fn step_text(step: &Step, values: &IndexMap<String, String>) -> String {
         Step::Coverage(c) => format!("coverage {}", fill(&c.coverage, values)),
         Step::Sarif(s) => format!("sarif {}", fill(&s.sarif, values)),
         Step::Mutants(m) => format!("mutants {}", fill(&m.mutants, values)),
+        Step::Measures(m) => format!("measures {}", fill(&m.measures, values)),
         Step::Plugin(p) => format!("plugin {}", fill(&p.plugin, values)),
         Step::Federate(f) => format!(
             "federate {} to {}",

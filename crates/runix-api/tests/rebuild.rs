@@ -183,6 +183,7 @@ fn built(agent: &Client, given: &Assignment, text: &str, clean: bool) {
         coverage: None,
         findings: None,
         mutants: None,
+        measures: None,
         cache: None,
         usage: None,
         toolchains: Vec::new(),

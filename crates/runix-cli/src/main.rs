@@ -3425,6 +3425,18 @@ enum PipelineCommand {
         #[arg(long)]
         token: Option<String>,
     },
+    /// What a pipeline of a RUNIX server measured (its `measures:` steps): each benchmark,
+    /// each figure of a load test, beside what it usually is on the branch, the worst first.
+    Measures {
+        pipeline: u64,
+        /// As JSON, job by job.
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// The mutants of the code the tests of a pipeline of a RUNIX server did not notice (its
     /// `mutants:` steps): each with its place, what was changed and its job.
     Mutants {
@@ -6394,6 +6406,15 @@ fn main() -> ExitCode {
             token,
             &paint,
         ),
+        Command::Pipeline {
+            command:
+                PipelineCommand::Measures {
+                    pipeline,
+                    json,
+                    server,
+                    token,
+                },
+        } => remote::measures(pipeline, json, &server, token, &paint),
         Command::Pipeline {
             command:
                 PipelineCommand::Mutants {

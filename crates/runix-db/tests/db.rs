@@ -55,6 +55,7 @@ fn job(state: JobState) -> JobRow {
         coverage: None,
         findings: None,
         mutants: None,
+        measures: None,
         received: 0,
         queued_at: None,
         started_at: None,
@@ -199,6 +200,17 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
                 change: "replaced int return with 0 in unseen".into(),
                 unseen: true,
             }],
+        }),
+        measures: Some(runix_tests::measures::Measures {
+            tools: ["go test".to_owned()].into(),
+            list: vec![runix_tests::measures::Measure {
+                name: "shop.BenchmarkSum".into(),
+                unit: "ns".into(),
+                value: 289.05,
+                more_is_better: false,
+                before: Some(1e-7),
+            }],
+            left_out: 3,
         }),
         received: 2,
         // Milliseconds since 1970: they come back to the millisecond.

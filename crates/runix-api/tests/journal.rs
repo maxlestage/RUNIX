@@ -384,6 +384,7 @@ fn jobs_that_wait_are_not_written_again_while_others_run() {
                 coverage: None,
                 findings: None,
                 mutants: None,
+                measures: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
