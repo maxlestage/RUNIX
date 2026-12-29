@@ -21,6 +21,7 @@ pub mod leaks;
 pub mod licenses;
 pub mod lockfiles;
 mod named;
+pub mod others;
 pub mod outdated;
 mod published;
 pub mod scripts;
@@ -332,6 +333,10 @@ pub fn parse(name: &str, text: &str, sum: Option<&str>) -> Result<Vec<Component>
         "Package.resolved" => languages::swift_resolved(text),
         "pubspec.lock" => languages::pubspec_lock(text),
         "mix.lock" => languages::mix_lock(text),
+        "rythme.lock" => others::rythme_lock(text),
+        "Podfile.lock" => others::podfile_lock(text),
+        "conan.lock" => others::conan_lock(text),
+        "Chart.lock" => others::chart_lock(text),
         _ => Err(format!("{name}: not a lockfile that is read")),
     }
 }

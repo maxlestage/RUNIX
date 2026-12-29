@@ -142,7 +142,8 @@ plugin](workflow.md#sharing-a-plugin)).
 its root (`Cargo.lock`, `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`,
 `yarn.lock`, `bun.lock`, `deno.lock`, `uv.lock`, `poetry.lock`, `pdm.lock`, `pylock.toml`,
 `Pipfile.lock`, `go.mod`, `Gemfile.lock`, `gems.locked`, `composer.lock`,
-`packages.lock.json`, `gradle.lockfile`, `Package.resolved`, `pubspec.lock`, `mix.lock`),
+`packages.lock.json`, `gradle.lockfile`, `Package.resolved`, `pubspec.lock`, `mix.lock`,
+`rythme.lock`, `Podfile.lock`, `conan.lock`, `Chart.lock`),
 which it names, as it
 names on the error output those it does not hold (in sub-folders, or of tools it does not
 read): every third-party package, its exact version,
@@ -160,7 +161,7 @@ default, or `high`, `medium`, `low`, `never`). A package known to be malicious (
 id, of the OpenSSF) is said first and fails at every level but `never`; a vulnerability
 nobody rated fails at `low`; a crate said to be unmaintained is a notice, and fails at
 none. What it cannot answer about is never passed over: a lockfile it does not read
-(`Podfile.lock`, `conan.lock`, the binary `bun.lockb`…) is
+(`Cartfile.resolved`, `stack.yaml.lock`, the binary `bun.lockb`…) is
 named and fails too, unless `--allow-unread` is given, and the packages OSV does not cover
 (of a kind it does not know, or without a version) are counted and named. An npm package
 installed under another name is asked about by its own, and by the address it is
@@ -172,9 +173,11 @@ of JSR and the modules it takes from an address, of which a site that serves npm
 `esm.sh`, gives the package of npm; OSV does not cover the others), uv, Poetry (1 and 2), pdm 2, Pipenv, the standard
 one of Python (`pylock.toml`, `pylock.NAME.toml`), Go, Bundler, Composer (the packages of
 development included), NuGet (`packages.PROJECT.lock.json` too), Gradle, SwiftPM and Xcode,
-Dart and Mix: a `go.mod` of before Go 1.17, which names
+Dart, Mix, Rythme, CocoaPods, Conan 2 and Helm (OSV has no advisories for the packages
+of these last four, which are counted and named so): a `go.mod` of before Go 1.17, which names
 only a part of its modules, counts as one that is not read. The lockfile of Gradle holds
-no checksum: all its packages are counted as without one. A package locked at a commit or
+no checksum: all its packages are counted as without one, as are the charts of Helm and
+the pods of CocoaPods that are not at a commit. A package locked at a commit or
 on a branch, without a version, is counted among those OSV does not cover. A version of a format that is
 not known is an error that gives its number. RUNIX does not check that what is installed
 is what the lockfile says: their tools do, asked for what is locked (`cargo --locked`,

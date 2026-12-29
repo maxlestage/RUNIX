@@ -380,13 +380,13 @@ fn a_hostile_repository_only_costs_what_is_not_read() {
     write(&place, "api/package-lock.json", "{ not json");
     let huge = std::fs::File::create(place.app().join("yarn.lock")).unwrap();
     huge.set_len(200 << 20).unwrap();
-    write(&place, "a line\nbreak/Podfile.lock", "GEM\n");
+    write(&place, "a line\nbreak/Cartfile.resolved", "GEM\n");
     let started = Instant::now();
     let r = create(&place, "1.1.0", built(&place));
     assert_eq!(r["dependencies"]["read"], json!(["web/package-lock.json"]));
     let all = unread(&r);
     assert_eq!(all.len(), 3, "{all:?}");
-    assert_eq!(all[0], "a line?break/Podfile.lock");
+    assert_eq!(all[0], "a line?break/Cartfile.resolved");
     assert!(all[1].starts_with("api/package-lock.json ("), "{all:?}");
     assert_eq!(all[2], "yarn.lock (too large: 32 MB are read at most)");
     assert!(r["sbom"].is_null(), "{r}");

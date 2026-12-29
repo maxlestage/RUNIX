@@ -49,7 +49,11 @@ fn a_whole_project_is_read_and_what_is_not_is_named() {
         "web/admin/npm-shrinkwrap.json",
         &LODASH.replace("4.17.20", "4.17.19"),
     );
-    for unread in ["docs/bun.lockb", "api/conan.lock", "ios/Podfile.lock"] {
+    for unread in [
+        "docs/bun.lockb",
+        "api/stack.yaml.lock",
+        "ios/Cartfile.resolved",
+    ] {
         project.write(unread, "");
     }
     // Before Go 1.17, it names a part of the modules only.
@@ -75,10 +79,10 @@ fn a_whole_project_is_read_and_what_is_not_is_named() {
     assert_eq!(
         found.unread,
         [
-            "api/conan.lock",
+            "api/stack.yaml.lock",
             "docs/bun.lockb",
             "go.mod",
-            "ios/Podfile.lock",
+            "ios/Cartfile.resolved",
             "tools/requirements-dev.txt"
         ]
     );

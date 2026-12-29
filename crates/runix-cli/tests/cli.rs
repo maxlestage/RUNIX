@@ -8416,15 +8416,15 @@ fn a_project_read_in_part_is_not_a_clean_one() {
     )
     .unwrap();
     std::fs::create_dir_all(dir.join("api")).unwrap();
-    std::fs::write(dir.join("api/Podfile.lock"), "").unwrap();
+    std::fs::write(dir.join("api/Cartfile.resolved"), "").unwrap();
     let out = runix(&dir, &["vulns", "--osv", &osv]);
     assert!(!out.status.success());
     assert_eq!(
         text(&out.stdout),
-        "not read: api/Podfile.lock\n✗ 0 vulnerabilities in 1 packages (package-lock.json)\n"
+        "not read: api/Cartfile.resolved\n✗ 0 vulnerabilities in 1 packages (package-lock.json)\n"
     );
     assert!(
-        text(&out.stderr).contains("nothing is known of the packages of api/Podfile.lock"),
+        text(&out.stderr).contains("nothing is known of the packages of api/Cartfile.resolved"),
         "{}",
         text(&out.stderr)
     );
@@ -8433,14 +8433,14 @@ fn a_project_read_in_part_is_not_a_clean_one() {
         let args = [["vulns", "--osv", &osv].as_slice(), accepted].concat();
         let out = runix(&dir, &args);
         assert!(out.status.success(), "{}", text(&out.stderr));
-        assert!(text(&out.stdout).starts_with("not read: api/Podfile.lock\n✓"));
+        assert!(text(&out.stdout).starts_with("not read: api/Cartfile.resolved\n✓"));
     }
     // The SBOM of the project does not hold them, and says so beside it.
     let out = runix(&dir, &["sbom"]);
     assert!(out.status.success());
     assert!(serde_json::from_slice::<serde_json::Value>(&out.stdout).is_ok());
     assert!(
-        text(&out.stderr).contains("not in this SBOM: the packages of api/Podfile.lock"),
+        text(&out.stderr).contains("not in this SBOM: the packages of api/Cartfile.resolved"),
         "{}",
         text(&out.stderr)
     );
@@ -8449,7 +8449,7 @@ fn a_project_read_in_part_is_not_a_clean_one() {
     let out = runix(&dir, &["vulns", "--osv", &osv]);
     assert!(!out.status.success());
     assert!(
-        text(&out.stderr).contains("mix.lock), but api/Podfile.lock"),
+        text(&out.stderr).contains("Chart.lock), but api/Cartfile.resolved"),
         "{}",
         text(&out.stderr)
     );
@@ -8476,6 +8476,19 @@ fn the_packages_osv_does_not_cover_are_counted() {
         text(&out.stdout),
         "not covered by OSV: 2 packages (pkg:generic/openssl@1.0.1, zlib)\n\
          ✓ 0 vulnerabilities in 2 packages (bom.json: CycloneDX)\n"
+    );
+    // None of them: nothing is known, which is not the same as nothing wrong.
+    std::fs::write(
+        dir.join("conan.lock"),
+        r#"{ "version": "0.5", "requires": ["zlib/1.3.1#cac0f6daea04"] }"#,
+    )
+    .unwrap();
+    let out = runix(&dir, &["vulns", "--osv", &osv_of_chalk()]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout),
+        "not covered by OSV: 1 package (pkg:conan/zlib@1.3.1)\n\
+         – OSV knows no package of this kind: whether they have flaws is not known (conan.lock)\n"
     );
 }
 

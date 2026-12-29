@@ -203,7 +203,7 @@ enum Command {
     /// as serious as --fail-on: a step that blocks a release. A package known to be
     /// malicious fails at every level but never, and a vulnerability nobody rated at low.
     /// The lockfiles of its sub-folders are read too; one that RUNIX does not read
-    /// (Podfile.lock, conan.lock…) is named, and fails as well: nothing is known of its packages.
+    /// (Cartfile.resolved, the binary bun.lockb…) is named, and fails as well: nothing is known of its packages.
     /// With --image, those of the packages installed in a container image (Alpine, Debian,
     /// Ubuntu); with --sbom, those an SBOM lists.
     Vulns {
@@ -4542,6 +4542,8 @@ fn vulns(
             return ExitCode::FAILURE;
         }
     };
+    // None was asked about: that no flaw is known of them says nothing.
+    let nothing_asked = !components.is_empty() && uncovered.len() >= components.len();
     uncovered.extend(unidentified);
     let incomplete = threshold.is_some() && !allow_unread && !unread.is_empty();
     let now = std::time::SystemTime::now()
@@ -4647,21 +4649,32 @@ fn vulns(
             .filter(|f| !f.malicious && !f.informational && f.severity == Severity::Unknown)
             .count();
         let flaws = findings.len() - malicious;
-        println!(
-            "{mark} {}{flaws} vulnerabilit{}{} in {} packages ({origin})",
-            match malicious {
-                0 => String::new(),
-                1 => "1 malicious package, ".into(),
-                n => format!("{n} malicious packages, "),
-            },
-            if flaws == 1 { "y" } else { "ies" },
-            if unrated == 0 {
-                String::new()
-            } else {
-                format!(" ({unrated} not rated)")
-            },
-            components.len(),
-        );
+        if nothing_asked && findings.is_empty() {
+            println!(
+                "{} OSV knows no package of this kind: whether they have flaws is not known ({origin})",
+                if failing {
+                    mark
+                } else {
+                    paint.wrap("33", "–")
+                },
+            );
+        } else {
+            println!(
+                "{mark} {}{flaws} vulnerabilit{}{} in {} packages ({origin})",
+                match malicious {
+                    0 => String::new(),
+                    1 => "1 malicious package, ".into(),
+                    n => format!("{n} malicious packages, "),
+                },
+                if flaws == 1 { "y" } else { "ies" },
+                if unrated == 0 {
+                    String::new()
+                } else {
+                    format!(" ({unrated} not rated)")
+                },
+                components.len(),
+            );
+        }
     }
     if incomplete {
         eprintln!(

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::Component;
 
 /// Those that are read ([`crate::read`]), by their [`kind`].
-pub const READ: [&str; 23] = [
+pub const READ: [&str; 27] = [
     "Cargo.lock",
     "package-lock.json",
     "npm-shrinkwrap.json",
@@ -32,22 +32,21 @@ pub const READ: [&str; 23] = [
     "Package.resolved",
     "pubspec.lock",
     "mix.lock",
+    "rythme.lock",
+    "Podfile.lock",
+    "conan.lock",
+    "Chart.lock",
 ];
 
 /// Those other tools write, which nothing here reads.
-const UNREAD: [&str; 8] = [
+const UNREAD: [&str; 4] = [
     // JavaScript.
     "bun.lockb",
     // Apple.
-    "Podfile.lock",
     "Cartfile.resolved",
-    // Haskell, C and C++.
+    // Haskell.
     "cabal.project.freeze",
     "stack.yaml.lock",
-    "conan.lock",
-    // Helm, Rythme.
-    "Chart.lock",
-    "rythme.lock",
 ];
 
 /// The name of the lockfiles of a kind, for one that has its own: `pylock.dev.toml` is a
