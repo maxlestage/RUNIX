@@ -98,6 +98,21 @@ def counted(output: str) -> tuple[int, int]:
     return passed, failed
 
 
+def reasons(output: str, lines: int = 12) -> str:
+    """What failed, and what it said: the file with all of it stays on the machine of the CI."""
+    kept, after = [], 0
+    for line in output.splitlines():
+        if "FAILED" in line or "panicked at" in line or line.startswith("error"):
+            after = lines if "panicked at" in line else 0
+            kept.append(line)
+        elif after and line and not line.startswith(("note: run with", "test ", "failures:", "---- ")):
+            after -= 1
+            kept.append(f"    {line}")
+        else:
+            after = 0
+    return "\n".join(kept)
+
+
 def git(*args: str) -> list[str]:
     done = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True)
     if done.returncode:
@@ -284,7 +299,7 @@ def main() -> int:
                 if code:
                     wrong.append(name)
                     print(f"FAIL {name}: target/check/{name}.txt")
-                    print("\n".join(line for line in said.splitlines() if "FAILED" in line or "panicked" in line or line.startswith("error"))[:4000], flush=True)
+                    print(reasons(said)[:4000], flush=True)
         del env["TMPDIR"]
         sweep(temporary[0])
         kept.write_text(json.dumps(times, indent=1, sort_keys=True))
@@ -293,6 +308,8 @@ def main() -> int:
         print("     the longest: " + ", ".join(f"{name} {times[name]:.0f} s" for name in longest))
     if built and not options.tests:
         step("pipeline", ["cargo", "run", "-q", "-p", "runix-cli", "--", "validate", ".runix/pipeline.yml"])
+        # As the CI does: no critical flaw in what RUNIX is built with.
+        step("vulns", ["cargo", "run", "-q", "-p", "runix-cli", "--", "vulns", "--fail-on", "critical"])
 
     for what in missing:
         print(f"     not checked on this machine: {what}")

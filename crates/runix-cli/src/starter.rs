@@ -1,9 +1,10 @@
 //! The workflow `runix init` writes: for the kind of project its files say (a
 //! `Cargo.toml`, a `package.json`, a `go.mod`, a `pyproject.toml` or `requirements.txt`,
-//! a `pom.xml` or a `build.gradle`, a `rythme.toml`), with the commands of that language,
-//! and the version of the language the project pins (`rust-toolchain.toml`, `.nvmrc`,
-//! `go.mod`, `.python-version`, the release of a `pom.xml`) as its `toolchains:`. Nothing
-//! pinned: the tools of the machine.
+//! a `pom.xml` or a `build.gradle`, a solution or a project of .NET, a `deno.json`, a
+//! `rythme.toml`), with the commands of that language, and the version of the language
+//! the project pins (`rust-toolchain.toml`, `.nvmrc`, `go.mod`, `.python-version`, the
+//! release of a `pom.xml`, `global.json`, `packageManager` for Bun; else `.tool-versions`)
+//! as its `toolchains:`. Nothing pinned: the tools of the machine. What that tool downloads is kept (`cache:`).
 
 use std::path::Path;
 
@@ -15,6 +16,8 @@ pub enum Template {
     Go,
     Python,
     Java,
+    Dotnet,
+    Deno,
     Rythme,
     /// Any project: steps to fill in.
     Generic,
@@ -28,6 +31,8 @@ impl Template {
             Template::Go => "go",
             Template::Python => "python",
             Template::Java => "java",
+            Template::Dotnet => "dotnet",
+            Template::Deno => "deno",
             Template::Rythme => "rythme",
             Template::Generic => "generic",
         }
@@ -36,8 +41,8 @@ impl Template {
 
 /// The kinds of project the files of `dir` say, the first one first, with the file that
 /// says it.
-pub fn detect(dir: &Path) -> Vec<(Template, &'static str)> {
-    const SIGNS: [(Template, &[&str]); 6] = [
+pub fn detect(dir: &Path) -> Vec<(Template, String)> {
+    const SIGNS: [(Template, &[&str]); 8] = [
         (Template::Rust, &["Cargo.toml"]),
         (Template::Node, &["package.json"]),
         (Template::Go, &["go.mod"]),
@@ -49,17 +54,102 @@ pub fn detect(dir: &Path) -> Vec<(Template, &'static str)> {
             Template::Java,
             &["pom.xml", "build.gradle", "build.gradle.kts"],
         ),
+        // Its files are named after the project.
+        (Template::Dotnet, &["global.json"]),
+        (Template::Deno, &["deno.json", "deno.jsonc"]),
         (Template::Rythme, &["rythme.toml"]),
     ];
     SIGNS
         .iter()
         .filter_map(|(template, files)| {
-            files
-                .iter()
-                .find(|f| dir.join(f).is_file())
-                .map(|f| (*template, *f))
+            let named = (*template == Template::Dotnet)
+                .then(|| dotnet_files(dir).into_iter().next())
+                .flatten();
+            let known = files.iter().find(|f| dir.join(f).is_file());
+            named
+                .or_else(|| known.map(|f| (*f).to_owned()))
+                .map(|f| (*template, f))
         })
         .collect()
+}
+
+/// The solutions, then the projects of .NET in the folder `dir` itself: what `dotnet`
+/// looks for there.
+fn dotnet_files(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|d| {
+            d.flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    let of = |ends: &[&str]| -> Vec<String> {
+        let ending = |n: &&String| ends.iter().any(|e| n.ends_with(e));
+        names.iter().filter(ending).cloned().collect()
+    };
+    let mut found = of(&[".slnx", ".sln"]);
+    found.extend(of(&[".csproj", ".fsproj", ".vbproj"]));
+    found
+}
+
+/// The version of .NET its projects are for: the newest `net10.0` they name.
+fn framework(dir: &Path) -> Option<String> {
+    /// Enough of a repository to find its projects.
+    const FILES: usize = 2000;
+    let (mut folders, mut seen) = (vec![(dir.to_path_buf(), 0)], 0);
+    let mut newest: Option<(u32, u32)> = None;
+    while let Some((folder, depth)) = folders.pop() {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            seen += 1;
+            if seen > FILES {
+                break;
+            }
+            let (Ok(kind), Ok(name)) = (entry.file_type(), entry.file_name().into_string()) else {
+                continue;
+            };
+            if kind.is_dir() && depth < 3 && !name.starts_with('.') {
+                folders.push((entry.path(), depth + 1));
+            }
+            let says = [".csproj", ".fsproj", ".vbproj"]
+                .iter()
+                .any(|e| name.ends_with(e))
+                || name == "Directory.Build.props";
+            if !kind.is_file() || !says {
+                continue;
+            }
+            let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+            // `<TargetFramework>net10.0</…>`, `<TargetFrameworks>net8.0;net10.0-windows</…>`
+            for value in text.split("<TargetFramework").skip(1) {
+                let Some((_, value)) = value.split_once('>') else {
+                    continue;
+                };
+                let value = value.split('<').next().unwrap_or_default();
+                newest = newest.max(value.split(';').filter_map(|f| net(f.trim())).max());
+            }
+        }
+    }
+    newest.map(|(major, minor)| format!("{major}.{minor}"))
+}
+
+/// `net10.0` or `net10.0-windows`; not `netstandard2.0` nor `net48`.
+fn net(framework: &str) -> Option<(u32, u32)> {
+    let number = framework.strip_prefix("net")?.split('-').next()?;
+    let (major, minor) = number.split_once('.')?;
+    let major = major.parse().ok().filter(|m| *m >= 5)?;
+    Some((major, minor.parse().ok()?))
+}
+
+/// The version `.tool-versions` (asdf, mise) gives a language, by the names it has there.
+fn listed(dir: &Path, names: &[&str]) -> Option<String> {
+    let text = read(dir, ".tool-versions")?;
+    text.lines().find_map(|line| {
+        let mut words = line.split('#').next()?.split_whitespace();
+        let name = words.next()?;
+        let said = version(words.next()?)?;
+        let number = |v: &str| v.starts_with(|c: char| c.is_ascii_digit());
+        (names.contains(&name) && number(&said)).then_some(said)
+    })
 }
 
 fn read(dir: &Path, file: &str) -> Option<String> {
@@ -77,8 +167,33 @@ fn version(text: &str) -> Option<String> {
     ok.then(|| v.to_owned())
 }
 
+/// The language of the jobs of `template` in `dir`, as `toolchains:` names it.
+pub fn language(template: Template, dir: &Path) -> &'static str {
+    match template {
+        Template::Node if manager(dir) == "bun" => "bun",
+        _ => template.name(),
+    }
+}
+
 /// The version of its language the project pins, if it does.
 pub fn pinned(template: Template, dir: &Path) -> Option<String> {
+    let names: &[&str] = match language(template, dir) {
+        "node" => &["nodejs", "node"],
+        "go" => &["golang", "go"],
+        "rust" => &["rust"],
+        "python" => &["python"],
+        "dotnet" => &["dotnet-core", "dotnet"],
+        "bun" => &["bun"],
+        "deno" => &["deno"],
+        // Those of Java begin with who built it.
+        _ => &[],
+    };
+    said(template, dir).or_else(|| listed(dir, names))
+}
+
+/// The version the own files of a language pin.
+fn said(template: Template, dir: &Path) -> Option<String> {
+    let first = |f: &&str| read(dir, f).and_then(|t| version(t.lines().next()?));
     match template {
         Template::Rust => {
             if let Some(toml) = read(dir, "rust-toolchain.toml") {
@@ -89,11 +204,18 @@ pub fn pinned(template: Template, dir: &Path) -> Option<String> {
             }
             read(dir, "rust-toolchain").and_then(|t| version(t.lines().next()?))
         }
+        Template::Node if manager(dir) == "bun" => {
+            // `"packageManager": "bun@1.5.0"`, that may end with a checksum.
+            let package = || -> Option<String> {
+                let package: serde_json::Value =
+                    serde_json::from_str(&read(dir, "package.json")?).ok()?;
+                let manager = package["packageManager"].as_str()?.strip_prefix("bun@")?;
+                version(manager.split('+').next()?)
+            };
+            package().or_else(|| first(&".bun-version"))
+        }
         Template::Node => {
-            if let Some(v) = [".nvmrc", ".node-version"]
-                .iter()
-                .find_map(|f| read(dir, f).and_then(|t| version(t.lines().next()?)))
-            {
+            if let Some(v) = [".nvmrc", ".node-version"].iter().find_map(first) {
                 // `lts/*` is no version; `lts/iron` neither.
                 return Some(v);
             }
@@ -115,7 +237,16 @@ pub fn pinned(template: Template, dir: &Path) -> Option<String> {
             let parts: Vec<&str> = line.trim().split('.').collect();
             version(&parts[..parts.len().min(2)].join("."))
         }
-        Template::Python => read(dir, ".python-version").and_then(|t| version(t.lines().next()?)),
+        Template::Python => first(&".python-version"),
+        Template::Dotnet => {
+            let global = || -> Option<String> {
+                let global: serde_json::Value =
+                    serde_json::from_str(&read(dir, "global.json")?).ok()?;
+                version(global["sdk"]["version"].as_str()?)
+            };
+            global().or_else(|| framework(dir))
+        }
+        Template::Deno => [".deno-version", ".dvmrc"].iter().find_map(first),
         Template::Java => {
             let pom = read(dir, "pom.xml")?;
             [
@@ -221,6 +352,34 @@ fn toolchains(language: &str, version: Option<&str>) -> String {
     })
 }
 
+/// The package manager of a project of Node.js: that of its lockfile.
+fn manager(dir: &Path) -> &'static str {
+    let locks = [
+        ("pnpm", "pnpm-lock.yaml"),
+        ("yarn", "yarn.lock"),
+        ("bun", "bun.lock"),
+        ("bun", "bun.lockb"),
+    ];
+    let found = locks.iter().find(|(_, lock)| dir.join(lock).is_file());
+    found.map_or("npm", |(manager, _)| manager)
+}
+
+/// The tool whose downloads its jobs keep (`cache:`).
+fn cached(template: Template, dir: &Path) -> Option<&'static str> {
+    Some(match template {
+        Template::Rust => "cargo",
+        Template::Node => manager(dir),
+        Template::Go => "go",
+        Template::Python => "python",
+        Template::Java if dir.join("pom.xml").is_file() => "maven",
+        Template::Java => "gradle",
+        Template::Dotnet => "nuget",
+        Template::Deno => "deno",
+        Template::Rythme => "rythme",
+        Template::Generic => return None,
+    })
+}
+
 /// A step of a job.
 fn run(command: &str) -> String {
     format!("        - run: {command}\n")
@@ -231,15 +390,13 @@ pub fn workflow(template: Template, dir: &Path) -> String {
     let name = project_name(dir);
     let pin = pinned(template, dir);
     let pin = pin.as_deref();
+    let cache = cached(template, dir);
+    let tongue = language(template, dir);
     let exists = |f: &str| dir.join(f).is_file();
     let head = format!(
         "version: 1\nproject: {name}\npipeline:\n  name: main\n  trigger:\n    push:\n      branches: [main]\n    pull_request: true\n  concurrency:\n    group: main\n    limit: 4\n  jobs:\n"
     );
-    let job = |id: &str,
-               after: Option<&str>,
-               condition: Option<&str>,
-               language: &str,
-               steps: &[String]| {
+    let job = |id: &str, after: Option<&str>, condition: Option<&str>, steps: &[String]| {
         let mut out = format!("    {id}:\n      runner: linux\n");
         if let Some(after) = after {
             out += &format!("      depends_on: [{after}]\n");
@@ -247,7 +404,11 @@ pub fn workflow(template: Template, dir: &Path) -> String {
         if let Some(condition) = condition {
             out += &format!("      if: {condition}\n");
         }
-        out += &toolchains(language, pin);
+        out += &toolchains(tongue, pin);
+        // What it downloads is kept from one run to the next.
+        if let Some(cache) = cache {
+            out += &format!("      cache: {cache}\n");
+        }
         out += "      steps:\n        - checkout\n";
         for step in steps {
             out += step;
@@ -267,7 +428,6 @@ pub fn workflow(template: Template, dir: &Path) -> String {
                 "lint",
                 None,
                 None,
-                "rust",
                 &[
                     run("cargo fmt --all --check"),
                     run(&format!(
@@ -275,12 +435,11 @@ pub fn workflow(template: Template, dir: &Path) -> String {
                     )),
                 ],
             ),
-            job("tests", Some("lint"), None, "rust", &[run(&format!("cargo test{locked} --workspace"))]),
+            job("tests", Some("lint"), None, &[run(&format!("cargo test{locked} --workspace"))]),
             job(
                 "release",
                 Some("tests"),
                 main,
-                "rust",
                 &[
                     run(&format!("cargo build{locked} --release")),
                     "        - artifact:\n            upload: target/release\n            name: release-build\n".into(),
@@ -293,31 +452,30 @@ pub fn workflow(template: Template, dir: &Path) -> String {
                 .and_then(|t| serde_json::from_str(&t).ok())
                 .unwrap_or_default();
             let script = |s: &str| package["scripts"][s].is_string();
-            let (install, runner) = if exists("pnpm-lock.yaml") {
-                ("pnpm install --frozen-lockfile", "pnpm")
-            } else if exists("yarn.lock") {
-                ("yarn install --frozen-lockfile", "yarn")
-            } else if exists("package-lock.json") {
-                ("npm ci", "npm")
-            } else {
-                ("npm install", "npm")
+            let runner = manager(dir);
+            let install = match runner {
+                "npm" if exists("package-lock.json") => "npm ci".to_owned(),
+                "npm" => "npm install".to_owned(),
+                other => format!("{other} install --frozen-lockfile"),
             };
+            let install = install.as_str();
+            // `bun test` is its own test runner, not the script of the project.
+            let test = if runner == "bun" { "run test" } else { "test" };
             let mut steps = vec![run(install)];
             if script("lint") {
                 steps.push(run(&format!("{runner} run lint")));
             }
             steps.push(if script("test") {
-                run(&format!("{runner} test"))
+                run(&format!("{runner} {test}"))
             } else {
                 run("echo \"no test script in package.json yet\"")
             });
-            let mut out = job("tests", None, None, "node", &steps);
+            let mut out = job("tests", None, None, &steps);
             if script("build") {
                 out += &job(
                     "build",
                     Some("tests"),
                     main,
-                    "node",
                     &[run(install), run(&format!("{runner} run build"))],
                 );
             }
@@ -328,10 +486,9 @@ pub fn workflow(template: Template, dir: &Path) -> String {
                 "tests",
                 None,
                 None,
-                "go",
                 &[run("go vet ./..."), run("go test ./...")],
             ),
-            job("build", Some("tests"), main, "go", &[run("go build ./...")]),
+            job("build", Some("tests"), main, &[run("go build ./...")]),
         ]
         .concat(),
         Template::Python => {
@@ -353,7 +510,7 @@ pub fn workflow(template: Template, dir: &Path) -> String {
             } else {
                 run(".venv/bin/python -m unittest discover")
             });
-            job("tests", None, None, "python", &steps)
+            job("tests", None, None, &steps)
         }
         Template::Java => {
             let (test, build) = if exists("pom.xml") {
@@ -364,10 +521,65 @@ pub fn workflow(template: Template, dir: &Path) -> String {
                 (format!("{gradle} check"), format!("{gradle} assemble"))
             };
             [
-                job("tests", None, None, "java", &[run(&test)]),
-                job("build", Some("tests"), main, "java", &[run(&build)]),
+                job("tests", None, None, &[run(&test)]),
+                job("build", Some("tests"), main, &[run(&build)]),
             ]
             .concat()
+        }
+        Template::Dotnet => {
+            // Several there: `dotnet` asks which one, the solution of them all.
+            let files = dotnet_files(dir);
+            let plain = |c: char| c.is_ascii_alphanumeric() || " ._-()".contains(c);
+            let which = match files.first() {
+                Some(first) if files.len() > 1 && first.chars().all(plain) => {
+                    format!(" \"{first}\"")
+                }
+                _ => String::new(),
+            };
+            let of = |command: &str| run(&format!("dotnet {command}"));
+            [
+                job(
+                    "tests",
+                    None,
+                    None,
+                    &[
+                        of(&format!("build{which}")),
+                        of(&format!("test{which} --no-build")),
+                    ],
+                ),
+                job(
+                    "release",
+                    Some("tests"),
+                    main,
+                    &[of(&format!("build{which} --configuration Release"))],
+                ),
+            ]
+            .concat()
+        }
+        Template::Deno => {
+            let text = ["deno.json", "deno.jsonc"].iter().find_map(|f| read(dir, f));
+            let config: serde_json::Value = text
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default();
+            let task = |name: &str| !config["tasks"][name].is_null();
+            let install = run(if exists("deno.lock") {
+                "deno install --frozen"
+            } else {
+                "deno install"
+            });
+            let test = run(if task("test") {
+                "deno task test"
+            } else {
+                "deno test --permit-no-files"
+            });
+            let lint = [run("deno fmt --check"), run("deno lint")];
+            let mut out = job("lint", None, None, &lint);
+            out += &job("tests", Some("lint"), None, &[install.clone(), test]);
+            if task("build") {
+                let build = [install, run("deno task build")];
+                out += &job("build", Some("tests"), main, &build);
+            }
+            out
         }
         Template::Rythme => {
             let install = || run("rythme install");
@@ -375,7 +587,6 @@ pub fn workflow(template: Template, dir: &Path) -> String {
                 "lint",
                 None,
                 None,
-                "rythme",
                 &[run("rythme fmt --check"), install(), run("rythme check")],
             );
             let mut tests = vec![install(), run("rythme test")];
@@ -383,14 +594,13 @@ pub fn workflow(template: Template, dir: &Path) -> String {
             if promises(dir) {
                 tests.push(run("rythme verify"));
             }
-            out += &job("tests", Some("lint"), None, "rythme", &tests);
+            out += &job("tests", Some("lint"), None, &tests);
             // A package that is only used by others has no program.
             if exists("src/main.ry") {
                 out += &job(
                     "build",
                     Some("tests"),
                     main,
-                    "rythme",
                     &[install(), run("rythme build")],
                 );
             }
@@ -401,21 +611,18 @@ pub fn workflow(template: Template, dir: &Path) -> String {
                 "lint",
                 None,
                 None,
-                "",
                 &[run(&format!("echo \"the checks of {name}\""))],
             ),
             job(
                 "tests",
                 Some("lint"),
                 None,
-                "",
                 &[run(&format!("echo \"the tests of {name}\""))],
             ),
             job(
                 "release",
                 Some("tests"),
                 main,
-                "",
                 &[run(&format!("echo \"the build of {name}\""))],
             ),
         ]
@@ -449,6 +656,8 @@ mod tests {
             Template::Go,
             Template::Python,
             Template::Java,
+            Template::Dotnet,
+            Template::Deno,
             Template::Rythme,
             Template::Generic,
         ] {
@@ -457,6 +666,14 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{}: {e}\n{text}", template.name()));
             assert_eq!(parsed.project.as_deref(), Some("all-of-them"), "{text}");
             assert!(!text.contains("toolchains"), "{text}");
+            let kept = text.matches("      cache: ").count();
+            let jobs = parsed.jobs.len();
+            let wanted = if template == Template::Generic {
+                0
+            } else {
+                jobs
+            };
+            assert_eq!(kept, wanted, "{text}");
         }
     }
 
@@ -469,7 +686,7 @@ mod tests {
                 "module example.com/app\n\ngo 1.23.4\n\ntoolchain go1.23.5\n",
             )],
         );
-        assert_eq!(detect(&dir), [(Template::Go, "go.mod")]);
+        assert_eq!(detect(&dir), [(Template::Go, "go.mod".into())]);
         assert_eq!(pinned(Template::Go, &dir).as_deref(), Some("1.23"));
         let text = workflow(Template::Go, &dir);
         assert!(text.contains("toolchains:\n        go: \"1.23\""), "{text}");
@@ -497,6 +714,20 @@ mod tests {
         assert!(text.contains("- run: npm run build"), "{text}");
         assert!(!text.contains("run lint"), "{text}");
         assert_eq!(runix_workflow::parse(&text).unwrap().jobs.len(), 2);
+        assert!(text.contains("      cache: npm\n"), "{text}");
+        std::fs::write(dir.join("bun.lock"), "{}").unwrap();
+        let text = workflow(Template::Node, &dir);
+        assert!(
+            text.contains("- run: bun install --frozen-lockfile\n        - run: bun run test\n"),
+            "{text}"
+        );
+        assert!(text.contains("      cache: bun\n"), "{text}");
+        // The version of Node.js is not that of Bun.
+        assert!(!text.contains("toolchains"), "{text}");
+        let package = r#"{"packageManager":"bun@1.5.0+sha512.ab"}"#;
+        std::fs::write(dir.join("package.json"), package).unwrap();
+        let text = workflow(Template::Node, &dir);
+        assert!(text.contains("        bun: \"1.5.0\"\n"), "{text}");
 
         let dir = project(
             "both",
@@ -513,8 +744,8 @@ mod tests {
         assert_eq!(
             detect(&dir),
             [
-                (Template::Rust, "Cargo.toml"),
-                (Template::Python, "pyproject.toml")
+                (Template::Rust, "Cargo.toml".into()),
+                (Template::Python, "pyproject.toml".into())
             ]
         );
         assert_eq!(pinned(Template::Rust, &dir).as_deref(), Some("1.84"));
@@ -540,7 +771,7 @@ mod tests {
             "rythme",
             &[("rythme.toml", "name = \"x\"\nversion = \"4.0.0\"\n")],
         );
-        assert_eq!(detect(&dir), [(Template::Rythme, "rythme.toml")]);
+        assert_eq!(detect(&dir), [(Template::Rythme, "rythme.toml".into())]);
         // The version there is that of the project.
         assert_eq!(pinned(Template::Rythme, &dir), None);
         for (said, wanted) in [
@@ -581,6 +812,38 @@ mod tests {
             text.contains("- run: rythme test\n        - run: rythme verify\n"),
             "{text}"
         );
+
+        let dir = project(
+            "dotnet",
+            &[
+                (
+                    "App.csproj",
+                    "<Project><PropertyGroup><TargetFrameworks>netstandard2.0;net8.0;net10.0-windows</TargetFrameworks></PropertyGroup></Project>",
+                ),
+                (
+                    ".tool-versions",
+                    "# of the team\ndotnet-core 9.0.300\nnodejs lts\ndeno 2.9.10 # and more\n",
+                ),
+            ],
+        );
+        assert_eq!(detect(&dir), [(Template::Dotnet, "App.csproj".into())]);
+        assert_eq!(pinned(Template::Dotnet, &dir).as_deref(), Some("10.0"));
+        let text = workflow(Template::Dotnet, &dir);
+        assert!(text.contains("- run: dotnet test --no-build\n"), "{text}");
+        std::fs::write(dir.join("My App.sln"), "").unwrap();
+        let text = workflow(Template::Dotnet, &dir);
+        assert!(
+            text.contains("- run: dotnet test \"My App.sln\" --no-build\n"),
+            "{text}"
+        );
+        runix_workflow::parse(&text).unwrap();
+        let global = r#"{ "sdk": { "version": "10.0.400" } }"#;
+        std::fs::write(dir.join("global.json"), global).unwrap();
+        assert_eq!(pinned(Template::Dotnet, &dir).as_deref(), Some("10.0.400"));
+        // What says the version of several languages is read for each.
+        assert_eq!(pinned(Template::Deno, &dir).as_deref(), Some("2.9.10"));
+        assert_eq!(pinned(Template::Node, &dir), None);
+        assert_eq!(pinned(Template::Go, &dir), None);
 
         // What would break the YAML is no version.
         assert_eq!(version("22\"; rm -rf /"), None);

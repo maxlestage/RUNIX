@@ -35,9 +35,18 @@ pipeline:
         - run: cargo test --locked
         - run: |
             echo "matrix ${{ matrix.rust }}"
+    web:
+      runner: linux
+      parallel: 4           # four parts side by side, each on a machine
+      steps:
+        - checkout
+        - split: { files: "web/**/*.spec.ts", to: mine.txt }   # the share of this part
+        - run: npx vitest run --reporter=junit --outputFile=junit.xml $(cat mine.txt)
+        - tests: junit.xml
     package:
       runner: linux
       depends_on: [test]
+      outputs: [VERSION]    # out of $RUNIX_ENV, for the jobs that depend on it
       if: branch == "main" && event == "push"
       steps:
         - checkout
@@ -49,9 +58,16 @@ pipeline:
     deploy:
       runner: linux
       depends_on: [package]
+      if: outputs.VERSION != "none"   # what a job before gave, read once it ended
       manual: true          # waits for an approval
       secrets: [DEPLOY_KEY] # by name only: a value is never written in a workflow
       steps:
         - checkout
         - artifact: { download: app, to: bin }   # what a job it depends on kept: bin/app
-        - run: ./deploy.sh bin/app
+        - run: ./deploy.sh bin/app "$VERSION"      # given by package
+    clean:
+      runner: linux
+      depends_on: [deploy]
+      when: always          # or failure: after one before it failed; success otherwise
+      steps:
+        - run: echo "the jobs before ended with $RUNIX_BEFORE_STATUS"

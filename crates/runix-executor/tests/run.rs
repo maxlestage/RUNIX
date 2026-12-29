@@ -1468,6 +1468,98 @@ fn the_mutants_no_test_noticed_are_read_and_may_fail_the_job() {
     assert!(!said.contains("refused: not this"), "{said}");
 }
 
+/// `coverage:` reads the lines that ran, and fails the job when they are fewer than its
+/// `at_least`: exactly that many are enough.
+#[test]
+fn a_job_that_covers_too_few_lines_fails() {
+    let dir = project("coverage-least");
+    let half = "SF:src/a.rs\nDA:1,1\nDA:2,0\nend_of_record\n";
+    std::fs::write(dir.join("half.info"), half).unwrap();
+    std::fs::write(dir.join("empty.out"), "mode: set\n").unwrap();
+    let (report, _) = go(
+        &dir,
+        r#"jobs:
+  enough: { runner: linux, steps: [checkout, { coverage: half.info, at_least: 50 }] }
+  few: { runner: linux, steps: [checkout, { coverage: half.info, at_least: 51 }, { run: exit 9 }] }
+  nothing: { runner: linux, steps: [checkout, { coverage: empty.out, at_least: 100 }] }
+"#,
+        |_| {},
+    );
+    assert_eq!(status(&report, "enough"), &Status::Passed);
+    assert_eq!(status(&report, "nothing"), &Status::Passed);
+    let few = Status::Failed {
+        step: 2,
+        code: None,
+    };
+    assert_eq!(status(&report, "few"), &few);
+    let job = report.jobs.iter().find(|j| j.id == "few").unwrap();
+    assert_eq!(job.coverage.as_ref().unwrap().covered, 1);
+}
+
+/// `measures:` reads what a job measured, after a failure too. A local run has nothing to
+/// compare it with: `worse_by` then fails nothing.
+#[test]
+fn what_a_job_measured_is_read() {
+    let dir = project("measures");
+    std::fs::write(
+        dir.join("own.json"),
+        r#"[{"name":"start of hush-hush","value":1.5,"unit":"ms"},{"name":"binary","value":4096,"unit":"B"}]"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("bad.json"), "{}").unwrap();
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let sink = said.clone();
+    let (report, _) = go(
+        &dir,
+        r#"jobs:
+  told: { runner: linux, secrets: [WORD], steps: [checkout, { measures: own.json, worse_by: 10 }] }
+  bench: { runner: linux, steps: [{ run: "echo 'test sum ... bench:   1,200 ns/iter (+/- 3)' > b.txt" }, { measures: b.txt }] }
+  failed: { runner: linux, steps: [checkout, { run: exit 3 }, { measures: own.json }] }
+  unread: { runner: linux, steps: [checkout, { measures: bad.json }] }
+"#,
+        |options| {
+            options.secrets = vec![(
+                "WORD".to_owned(),
+                runix_secrets::Value("hush-hush".to_owned()),
+            )];
+            options.on_event = Arc::new(move |event| {
+                if let Event::Line { job, text, .. } = event {
+                    sink.lock().unwrap().push(format!("{job}: {text}"));
+                }
+            });
+        },
+    );
+    let said = said.lock().unwrap().join("\n");
+    assert_eq!(status(&report, "told"), &Status::Passed, "{said}");
+    assert_eq!(status(&report, "bench"), &Status::Passed, "{said}");
+    for (job, code) in [("failed", Some(3)), ("unread", None)] {
+        assert_eq!(
+            status(&report, job),
+            &Status::Failed { step: 2, code },
+            "{said}"
+        );
+    }
+    let of = |id: &str| {
+        let job = report.jobs.iter().find(|j| j.id == id).unwrap();
+        job.measures.clone()
+    };
+    let told = of("told").unwrap();
+    assert_eq!(told.list[1].name, "start of ***");
+    assert_eq!(told.list[1].value, 1_500_000.0);
+    assert_eq!(of("failed").unwrap().list.len(), 2);
+    assert_eq!(of("unread"), None);
+    for line in [
+        "told: measures: 2 measures",
+        "told: binary: 4096 B",
+        "told: start of ***: 1.50 ms",
+        "told: measures: nothing to compare them with yet (worse_by)",
+        "bench: sum: 1.20 µs",
+        "unread: measures: not a report of cargo bench",
+    ] {
+        assert!(said.contains(line), "{line}: {said}");
+    }
+}
+
 /// Each step is a process of its own: what it writes in `$RUNIX_ENV` is given to those
 /// after it, of the same job, whether it passed or not.
 #[test]
@@ -1694,5 +1786,469 @@ fn a_retry_and_the_cache_know_what_a_job_downloads() {
         said.unwrap_err(),
         "it works on the artifact app of job build: known once that job ran"
     );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What a job gives to those after it (`outputs:`): out of what its steps wrote, the last
+/// one too, all of it or it fails, never a secret; the same when its result is reused.
+#[test]
+fn a_job_gives_variables_to_the_jobs_after_it() {
+    let dir = project("outputs");
+    std::fs::write(dir.join("number"), "1\n").unwrap();
+    let os = std::env::consts::OS;
+    let workflow = format!(
+        r#"env: {{ VERSION: none }}
+jobs:
+  version:
+    runner: {os}
+    cache: {{ inputs: [number] }}
+    outputs: [VERSION, NOTES]
+    steps:
+      - checkout
+      - run: |
+          echo "VERSION=1.$(cat number)" >> "$RUNIX_ENV"
+          echo "MINE=1" >> "$RUNIX_ENV"
+      - run: printf 'NOTES<<END\nit is "new"\n$HOME\nEND\n' >> "$RUNIX_ENV"
+  build:
+    runner: {os}
+    depends_on: version
+    cache: {{ inputs: [none] }}
+    steps:
+      - run: echo "$VERSION [$MINE]"
+  ship:
+    runner: {os}
+    depends_on: build
+    steps:
+      - run: echo "$VERSION $NOTES"
+  apart:
+    runner: {os}
+    steps:
+      - run: echo "$VERSION"
+"#
+    );
+    let of = |lines: &[(String, String)], job: &str| -> Vec<String> {
+        let of = lines.iter().filter(|(j, _)| j == job);
+        of.map(|(_, l)| l.clone()).collect()
+    };
+    let (first, lines) = go(&dir, &workflow, |_| {});
+    assert_eq!(first.outcome, Outcome::Passed, "{lines:#?}");
+    assert_eq!(of(&lines, "build"), ["1.1 []"]);
+    assert_eq!(of(&lines, "ship"), ["1.1 it is \"new\"", "$HOME"]);
+    assert_eq!(of(&lines, "apart"), ["none"]);
+    let log = notes(&first, "version");
+    assert!(
+        log.contains("for the jobs after this one: VERSION, NOTES"),
+        "{log}"
+    );
+    let log = notes(&first, "ship");
+    assert!(log.contains("given: VERSION, from version"), "{log}");
+
+    // Reused, it gives what it gave; what is given is a part of what the next one reads.
+    let (second, lines) = go(&dir, &workflow, |_| {});
+    assert_eq!(status(&second, "version"), &Status::Reused(first.run));
+    assert_eq!(status(&second, "build"), &Status::Reused(first.run));
+    assert_eq!(of(&lines, "ship"), ["1.1 it is \"new\"", "$HOME"]);
+    std::fs::write(dir.join("number"), "2\n").unwrap();
+    let (_, lines) = go(&dir, &workflow, |_| {});
+    assert_eq!(of(&lines, "build"), ["1.2 []"]);
+    assert_eq!(of(&lines, "ship"), ["1.2 it is \"new\"", "$HOME"]);
+
+    // Nothing is given that is not there, nor a secret.
+    let with_token = |o: &mut Options| {
+        o.secrets = vec![("TOKEN".into(), runix_secrets::Value("hunter2secret".into()))];
+    };
+    for (line, why) in [
+        ("true", "outputs: no step wrote KEY in $RUNIX_ENV"),
+        (
+            "echo \"KEY=a-$TOKEN\" >> \"$RUNIX_ENV\"",
+            "`KEY` holds a secret, and the job gives it to others",
+        ),
+        (
+            "echo \"KEY=$(head -c 65530 /dev/zero | tr '\\0' x)\" >> \"$RUNIX_ENV\" && echo \"MORE=xxxx\" >> \"$RUNIX_ENV\"",
+            "it holds more than 64 KB",
+        ),
+    ] {
+        let line = serde_json::to_string(line).unwrap();
+        let text = format!(
+            "jobs:\n  a:\n    runner: {os}\n    outputs: [KEY]\n    secrets: [TOKEN]\n    steps: [run: {line}]\n  b:\n    runner: {os}\n    depends_on: a\n    steps: [run: echo went on]\n"
+        );
+        let (report, lines) = go(&dir, &text, with_token);
+        assert_eq!(
+            status(&report, "a"),
+            &Status::Failed {
+                step: 1,
+                code: None
+            }
+        );
+        let log = notes(&report, "a");
+        assert!(log.contains(why), "{log}");
+        assert!(!log.contains("hunter2secret"), "{log}");
+        assert!(of(&lines, "b").is_empty(), "{lines:#?}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `if: outputs.NAME`: whether a job runs is what a job before it found out.
+#[test]
+fn a_job_runs_or_not_as_an_earlier_one_says() {
+    let dir = project("decided");
+    let os = std::env::consts::OS;
+    let run = |found: &str| {
+        let text = format!(
+            r#"jobs:
+  look:
+    runner: {os}
+    outputs: [CHANGED]
+    steps: [run: 'echo "CHANGED={found}" >> "$RUNIX_ENV"']
+  build:
+    runner: {os}
+    depends_on: look
+    if: outputs.CHANGED == "yes"
+    steps: [run: echo built]
+  ship:
+    runner: {os}
+    depends_on: build
+    steps: [run: echo shipped]
+  nothing:
+    runner: {os}
+    depends_on: look
+    if: "!(outputs.CHANGED == 'yes')"
+    steps: [run: echo nothing to do]
+  dev:
+    runner: {os}
+    depends_on: look
+    if: outputs.CHANGED && branch == "dev"
+    steps: [run: echo unreached]
+"#
+        );
+        let (report, lines) = go(&dir, &text, |_| {});
+        assert_eq!(report.outcome, Outcome::Passed, "{lines:#?}");
+        let left = Status::Skipped("if outputs.CHANGED && branch == \"dev\"".into());
+        assert_eq!(status(&report, "dev"), &left);
+        let mut lines: Vec<String> = lines.into_iter().map(|(_, l)| l).collect();
+        lines.sort();
+        (report, lines)
+    };
+    let (_, lines) = run("yes");
+    assert_eq!(lines, ["built", "shipped"]);
+    let (report, lines) = run("no");
+    assert_eq!(lines, ["nothing to do"]);
+    let left = |why: &str| Status::Skipped(why.into());
+    assert_eq!(
+        status(&report, "build"),
+        &left("if outputs.CHANGED == \"yes\"")
+    );
+    assert_eq!(status(&report, "ship"), &left("build did not run"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What a simulated job would give is not known: no job is left out for it.
+#[test]
+fn a_condition_on_what_a_simulated_job_gives_leaves_nothing_out() {
+    let dir = project("undecided");
+    let text = r#"jobs:
+  look:
+    machine: { os: macos, execution: simulated }
+    outputs: [CHANGED]
+    steps: [run: echo unreached]
+  build:
+    runner: linux
+    depends_on: look
+    if: outputs.CHANGED == "yes"
+    steps: [run: echo unreached]
+"#;
+    let (report, lines) = go(&dir, text, |o| o.os = "linux".into());
+    assert_eq!(*status(&report, "look"), Status::Simulated);
+    assert_eq!(*status(&report, "build"), Status::Simulated, "{lines:#?}");
+    assert_eq!(report.outcome, Outcome::Hybrid);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `when:` of a job: after a failure, or however those before it ended; run again with
+/// them, never in place of them.
+#[test]
+fn a_job_cleans_up_after_the_others_however_they_ended() {
+    let dir = project("after");
+    let os = std::env::consts::OS;
+    let text = format!(
+        r#"jobs:
+  build:
+    runner: {os}
+    outputs: [PLACE]
+    steps:
+      - run: echo "PLACE=here" >> "$RUNIX_ENV"
+      - run: test -e {fixed}
+  test:
+    runner: {os}
+    depends_on: build
+    steps: [run: echo tested]
+  explain:
+    runner: {os}
+    depends_on: test
+    when: failure
+    steps: [run: 'echo "explained: $RUNIX_BEFORE_STATUS"']
+  clean:
+    runner: {os}
+    depends_on: test
+    when: always
+    steps: [run: 'echo "cleaned: $RUNIX_BEFORE_STATUS"']
+  last:
+    runner: {os}
+    depends_on: clean
+    steps: [run: echo last]
+"#,
+        fixed = dir.join("fixed").display()
+    );
+    let (first, lines) = go(&dir, &text, |_| {});
+    let said = |lines: Vec<(_, String)>| {
+        let mut lines: Vec<String> = lines.into_iter().map(|(_, l)| l).collect();
+        lines.sort();
+        lines
+    };
+    assert_eq!(first.outcome, Outcome::Failed);
+    assert_eq!(
+        said(lines),
+        ["cleaned: failure", "explained: failure", "last"]
+    );
+    let left = Status::Skipped("build did not pass".into());
+    assert_eq!(status(&first, "test"), &left);
+
+    std::fs::write(dir.join("fixed"), "").unwrap();
+    let (second, lines) = go(&dir, &text, |o| o.retry = Some(first.clone()));
+    assert_eq!(second.outcome, Outcome::Passed, "{lines:#?}");
+    assert_eq!(said(lines), ["cleaned: success", "last", "tested"]);
+    let left = Status::Skipped("no job before it failed".into());
+    assert_eq!(status(&second, "explain"), &left);
+
+    // Nothing ran again before them: they stand.
+    let (third, lines) = go(&dir, &text, |o| o.retry = Some(second.clone()));
+    assert_eq!(said(lines), [""; 0]);
+    assert!(matches!(status(&third, "clean"), Status::Reused(_)));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What a job that failed kept to say why, given to the one that runs after the failure.
+#[test]
+fn what_a_failed_job_kept_reaches_the_job_after_the_failure() {
+    let dir = project("after-files");
+    let os = std::env::consts::OS;
+    let run = |name: &str| {
+        let text = format!(
+            r#"jobs:
+  test:
+    runner: {os}
+    steps:
+      - run: echo why > why.txt && echo app > app
+      - artifact: {{ upload: app, name: app }}
+      - run: exit 3
+      - artifact: {{ upload: why.txt, name: why, when: failure }}
+  explain:
+    runner: {os}
+    depends_on: test
+    when: failure
+    steps:
+      - artifact: {{ download: {name}, to: got }}
+      - run: ls got && cat got/*
+"#
+        );
+        let (report, lines) = go(&dir, &text, |_| {});
+        assert_eq!(report.outcome, Outcome::Failed);
+        (report, lines)
+    };
+    let (report, lines) = run("why");
+    assert_eq!(status(&report, "explain"), &Status::Passed, "{lines:#?}");
+    assert!(lines.iter().any(|(_, l)| l == "why.txt"), "{lines:#?}");
+    // It keeps none of the others.
+    let (report, _) = run("app");
+    assert!(
+        matches!(status(&report, "explain"), Status::Failed { step: 1, .. }),
+        "{:?}",
+        status(&report, "explain")
+    );
+    let log = std::fs::read_to_string(report.jobs[1].log.as_ref().unwrap()).unwrap();
+    assert!(log.contains("kept no artifact `app`"), "{log}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `parallel:` and `split:`: the parts of a job share its tests out by how long they took,
+/// and as they did when a part runs again.
+#[test]
+fn the_parts_of_a_job_share_its_tests_out() {
+    let dir = project("shared");
+    let os = std::env::consts::OS;
+    std::fs::create_dir_all(dir.join("t/deep")).unwrap();
+    // Each says how long it takes.
+    for (name, seconds) in [("a", 9), ("b", 3), ("c", 3), ("deep/d", 2), ("e", 1)] {
+        std::fs::write(dir.join(format!("t/{name}.sh")), format!("{seconds}\n")).unwrap();
+    }
+    std::fs::write(dir.join("t/notes.txt"), "not a test\n").unwrap();
+    let text = format!(
+        r#"jobs:
+  test:
+    runner: {os}
+    parallel: 2
+    steps:
+      - checkout
+      - split: {{ files: "t/**/*.sh", to: lists/mine.txt }}
+      - run: |
+          {{
+            echo '<testsuite name="all">'
+            while read -r file; do
+              # Its name says nothing of its file, that is told whole.
+              echo "<testcase classname=\"works $file\" name=\"works\" time=\"$(cat "$file")\" file=\"$PWD/$file\"/>"
+            done < lists/mine.txt
+            echo '</testsuite>'
+          }} > junit.xml
+      - tests: junit.xml
+      - run: echo "part $RUNIX_SHARD of $RUNIX_SHARDS:" $(cat lists/mine.txt)
+      - run: test ! -e {broken} || test "$RUNIX_SHARD" = 1
+"#,
+        broken = dir.join("broken").display()
+    );
+    let shares = |lines: &[(_, String)]| {
+        let mut shares: Vec<String> = (lines.iter())
+            .filter(|(_, l)| l.starts_with("part "))
+            .map(|(_, l)| l.clone())
+            .collect();
+        shares.sort();
+        shares
+    };
+    let log = |report: &Report, part: usize| {
+        std::fs::read_to_string(report.jobs[part - 1].log.as_ref().unwrap()).unwrap()
+    };
+    // Nothing known: as many each, whatever they take.
+    let (first, lines) = go(&dir, &text, |_| {});
+    assert_eq!(first.outcome, Outcome::Passed, "{lines:#?}");
+    assert_eq!(first.jobs[0].id, "test (1/2)");
+    assert_eq!(
+        shares(&lines),
+        [
+            "part 1 of 2: t/a.sh t/c.sh t/e.sh",
+            "part 2 of 2: t/b.sh t/deep/d.sh"
+        ]
+    );
+    let said = log(&first, 1);
+    assert!(said.contains("split t/**/*.sh to lists/mine.txt"), "{said}");
+    assert!(said.contains("split: 3 files for part 1 of 2, as many as the others"));
+
+    // Then by how long they take, the new one as long as the median.
+    std::fs::write(dir.join("broken"), "").unwrap();
+    std::fs::write(dir.join("t/new.sh"), "50\n").unwrap();
+    let (second, lines) = go(&dir, &text, |_| {});
+    assert_eq!(second.outcome, Outcome::Failed);
+    let known = [
+        "part 1 of 2: t/a.sh t/deep/d.sh",
+        "part 2 of 2: t/new.sh t/b.sh t/c.sh t/e.sh",
+    ];
+    assert_eq!(shares(&lines), known);
+    let said = log(&second, 1);
+    assert!(
+        said.contains("split: 2 files for part 1 of 2, 11.0 s of 21.0 s as they usually take"),
+        "{said}"
+    );
+
+    // The part that failed runs again, with what it had; and once more.
+    let (third, lines) = go(&dir, &text, |o| o.retry = Some(second.clone()));
+    assert_eq!(shares(&lines), known[1..]);
+    assert!(matches!(status(&third, "test (1/2)"), Status::Reused(_)));
+    std::fs::remove_file(dir.join("broken")).unwrap();
+    let (fourth, lines) = go(&dir, &text, |o| o.retry = Some(third.clone()));
+    assert_eq!(shares(&lines), known[1..]);
+    assert_eq!(fourth.outcome, Outcome::Passed);
+
+    // A new run knows how long the new one takes.
+    let (_, lines) = go(&dir, &text, |_| {});
+    assert_eq!(
+        shares(&lines),
+        [
+            "part 1 of 2: t/new.sh",
+            "part 2 of 2: t/a.sh t/b.sh t/c.sh t/deep/d.sh t/e.sh"
+        ]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Those that failed lately come first, also in a job of one part.
+#[test]
+fn the_tests_that_failed_lately_come_first() {
+    let dir = project("failed-first");
+    let os = std::env::consts::OS;
+    let run = |failing: &str| {
+        let text = format!(
+            r#"jobs:
+  test:
+    runner: {os}
+    steps:
+      - run: printf 'a\nb\nc\nd\n' > all
+      - split: {{ names: all, to: mine }}
+      - run: |
+          {{
+            echo '<testsuite name="all">'
+            while read -r test; do
+              echo "<testcase classname=\"s\" name=\"$test\" time=\"1\">"
+              if [ "$test" = "{failing}" ]; then echo '<failure message="no"/>'; fi
+              echo '</testcase>'
+            done < mine
+            echo '</testsuite>'
+          }} > junit.xml
+      - tests: junit.xml
+      - run: echo "order:" $(cat mine)
+"#
+        );
+        let (report, lines) = go(&dir, &text, |_| {});
+        let line = lines.into_iter().find(|(_, l)| l.starts_with("order: "));
+        let log = std::fs::read_to_string(report.jobs[0].log.as_ref().unwrap()).unwrap();
+        (line.unwrap().1, log)
+    };
+    assert_eq!(run("c").0, "order: a b c d");
+    let (order, log) = run("d");
+    assert_eq!(order, "order: c a b d");
+    assert!(
+        log.contains("split: 4 lines, 4.0 s as they usually take; first, c: failed lately, or new"),
+        "{log}"
+    );
+    assert_eq!(run("").0, "order: d c a b");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn what_cannot_be_shared_out_fails_the_job() {
+    let dir = project("not-shared");
+    let os = std::env::consts::OS;
+    let run = |steps: &str| {
+        let text = format!("jobs:\n  t:\n    runner: {os}\n    parallel: 3\n    steps: {steps}\n");
+        let (report, _) = go(&dir, &text, |_| {});
+        assert_eq!(report.outcome, Outcome::Failed);
+        std::fs::read_to_string(report.jobs[2].log.as_ref().unwrap()).unwrap()
+    };
+    for (steps, why) in [
+        (
+            "[{ split: { files: '*', to: mine } }]",
+            "split: no file of the project is here: `checkout` goes before it",
+        ),
+        (
+            "[checkout, { split: { files: ['*.spec', './*.test'], to: mine } }]",
+            "split: no file of the project matches *.spec, ./*.test",
+        ),
+        (
+            "[{ run: 'printf \"a\\n\\nb\\na\\n\" > all' }, { split: { names: all, to: mine } }]",
+            "split: 2 items for 3 parts: some would have nothing to do",
+        ),
+        (
+            "[{ run: 'echo > all' }, { split: { names: all, to: mine } }]",
+            "split: `all` lists nothing",
+        ),
+    ] {
+        let log = run(steps);
+        assert!(log.contains(why), "{log}");
+    }
+    // Names, in the order of the list.
+    let text = format!(
+        "jobs:\n  t:\n    runner: {os}\n    parallel: 2\n    steps:\n      - run: printf 'z\\ny\\nx\\nw\\n' > all\n      - split: {{ names: all, to: mine }}\n      - run: echo $(cat mine)\n"
+    );
+    let (_, lines) = go(&dir, &text, |_| {});
+    let mut said: Vec<String> = lines.into_iter().map(|(_, l)| l).collect();
+    said.sort();
+    assert_eq!(said, ["y w", "z x"]);
     let _ = std::fs::remove_dir_all(dir);
 }

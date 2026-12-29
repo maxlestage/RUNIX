@@ -292,8 +292,18 @@ jobs:
           if-no-files-found: ignore
 
   windows-agent:
-    name: Windows agent
-    runs-on: windows-latest
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.machine }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows agent
+            machine: windows-latest
+          - name: Windows ARM64
+            machine: windows-11-arm
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -302,15 +312,24 @@ jobs:
         run: cargo test -p runix-runner-agent -- --nocapture
       - name: runix agent status
         run: cargo run -p runix-cli -- agent status
+      # Each of these runs whatever the one before says: all that fails is read at once.
       - name: The sandbox of a job on Windows (a Job Object, an AppContainer without network)
+        if: ${{ !cancelled() }}
         run: cargo test -p runix-sandbox --test windows -- --nocapture
       - name: A job without network in an AppContainer of its own, run by the binary
+        if: ${{ !cancelled() }}
         run: cargo test -p runix-cli --test windows -- --nocapture
       - name: A machine becomes an agent in one command, its service, then that of a server
+        if: ${{ !cancelled() }}
         run: cargo test -p runix-cli --test windows_service -- --nocapture
       - name: The steps of a job in PowerShell and cmd, stopped with what they started
+        if: ${{ !cancelled() }}
         run: cargo test -p runix-executor --test shells -- --nocapture
+      - name: The toolchains of every language, installed on a Windows and run
+        if: ${{ !cancelled() }}
+        run: cargo test -p runix-toolchains -- --nocapture
       - name: A server hands real jobs to the agent of a Windows machine
+        if: ${{ !cancelled() }}
         run: cargo test -p runix-api --test windows -- --nocapture
 
   kubernetes:

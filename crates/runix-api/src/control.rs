@@ -131,27 +131,43 @@ pub(crate) async fn cancel_one(
     .await
 }
 
-/// Queues job `job` again, as new, and the jobs left out because of it (skipped for
-/// what they need, not by their own condition), and those left out because of them.
-fn requeue(pipeline: &mut Pipeline, job: usize, first: String, others: &str) {
+/// The jobs that go with job `job` when it is queued again: those left out because of it
+/// (skipped for what they need, not by their own condition), and those left out because of
+/// them; those that ran because of how it ended (`when: failure`, `when: always`), and those
+/// after them.
+fn goes_with(pipeline: &Pipeline, job: usize) -> Vec<bool> {
     let mut again = vec![false; pipeline.jobs.len()];
     again[job] = true;
+    // Those that ran, and run again.
+    let mut ran = vec![false; pipeline.jobs.len()];
     let mut changed = true;
     while changed {
         changed = false;
         for i in 0..pipeline.jobs.len() {
-            if again[i]
-                || pipeline.plan.jobs[i].skip.is_some()
-                || !matches!(pipeline.jobs[i].state, JobState::Done(Status::Skipped(_)))
-            {
+            let planned = &pipeline.plan.jobs[i];
+            if again[i] || planned.skip.is_some() {
                 continue;
             }
-            if pipeline.plan.jobs[i].needs.iter().any(|&n| again[n]) {
+            let left = matches!(pipeline.jobs[i].state, JobState::Done(Status::Skipped(_)));
+            let turned = if planned.when.is_success() {
+                let mut needs = planned.needs.iter();
+                needs.any(|&n| again[n] && (left || ran[n]))
+            } else {
+                pipeline.plan.before(i).iter().any(|&n| again[n])
+            };
+            if turned {
                 again[i] = true;
+                ran[i] = !left;
                 changed = true;
             }
         }
     }
+    again
+}
+
+/// Queues job `job` again, as new, and those that go with it ([`goes_with`]).
+fn requeue(pipeline: &mut Pipeline, job: usize, first: String, others: &str) {
+    let again = goes_with(pipeline, job);
     // It ends again later: its times, its status at the forge and its trace then.
     pipeline.traced = false;
     pipeline.untold.forget();
@@ -174,6 +190,8 @@ fn requeue(pipeline: &mut Pipeline, job: usize, first: String, others: &str) {
         j.coverage = None;
         j.findings = None;
         j.mutants = None;
+        j.outputs.clear();
+        j.measures = None;
         j.usage = None;
         j.cache = None;
         j.tools = Default::default();
@@ -214,6 +232,18 @@ fn retry_job(pipeline: &mut Pipeline, job: usize, approves: bool) -> Result<(), 
                 "job {} is {}: only a job that ended without passing runs again",
                 planned.id,
                 crate::observe::state_name(&pipeline.jobs[job].state).replace('_', " ")
+            ),
+        ));
+    }
+    let with = goes_with(pipeline, job);
+    if let Some(running) = (0..with.len())
+        .find(|&i| i != job && with[i] && pipeline.jobs[i].state == JobState::Running)
+    {
+        return Err(refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "job {} runs because of how {} ended, and runs again with it: wait for its end, or cancel it",
+                pipeline.plan.jobs[running].id, planned.id
             ),
         ));
     }
@@ -263,7 +293,12 @@ pub(crate) async fn retried(
     job: usize,
 ) -> Result<runix_runner::protocol::PipelineView, Refusal> {
     let approves = who.role.can(runix_auth::Permission::Approve);
-    decided(server, id, |pipeline| retry_job(pipeline, job, approves)).await
+    decided(server, id, |pipeline| {
+        retry_job(pipeline, job, approves)?;
+        crate::notify::ends_again(server, id);
+        Ok(())
+    })
+    .await
 }
 
 /// Approves a manual job waiting for an approval: it, and the jobs left out because it
@@ -312,7 +347,12 @@ pub(crate) async fn approved(
     id: u64,
     job: usize,
 ) -> Result<runix_runner::protocol::PipelineView, Refusal> {
-    decided(server, id, |pipeline| approve_job(pipeline, job)).await
+    decided(server, id, |pipeline| {
+        approve_job(pipeline, job)?;
+        crate::notify::ends_again(server, id);
+        Ok(())
+    })
+    .await
 }
 
 /// What somebody decides of a pipeline, its approvals kept, and the pipeline then.
@@ -438,7 +478,7 @@ pub(crate) async fn resume(
 mod tests {
     use std::sync::Arc;
 
-    use runix_workflow::{Context, Skip};
+    use runix_workflow::{Context, Skip, When};
 
     use super::*;
     use crate::{Inner, ready};
@@ -496,8 +536,14 @@ mod tests {
             Status::Unavailable("no machine".into()),
             Status::WaitingApproval,
         ] {
-            for (allowed, left) in [(false, false), (true, false), (false, true)] {
-                kinds.push((ending.clone(), allowed, left));
+            for (allowed, left, when) in [
+                (false, false, When::Success),
+                (true, false, When::Success),
+                (false, true, When::Success),
+                (false, false, When::Failure),
+                (false, false, When::Always),
+            ] {
+                kinds.push((ending.clone(), allowed, left, when));
             }
         }
         let template = three_jobs();
@@ -519,6 +565,7 @@ mod tests {
                     job.manual = kind.0 == Status::WaitingApproval;
                     job.allow_failure = kind.1;
                     job.skip = kind.2.then(|| Skip::Condition("tag".into()));
+                    job.when = kind.3;
                 }
                 let fresh = first.clone();
                 go(&mut first, &endings);

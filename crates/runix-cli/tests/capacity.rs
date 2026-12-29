@@ -348,6 +348,8 @@ fn a_loaded_machine_that_holds_the_cache_comes_after_an_idle_one() {
         coverage: None,
         findings: None,
         mutants: None,
+        outputs: Default::default(),
+        measures: None,
         cache: None,
         usage: None,
         toolchains: Vec::new(),

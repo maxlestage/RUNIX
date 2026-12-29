@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use runix_toolchains::lock::{Lock, Locked, PLATFORMS};
-use runix_toolchains::{How, ensure, ensure_locked, locked, precise};
+use runix_toolchains::{How, ensure, ensure_locked, here, locked, precise};
 
 fn temp(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("runix-lock-{name}-{}", std::process::id()));
@@ -43,6 +43,9 @@ fn what_is_locked_is_what_is_installed_elsewhere() {
         ("rust", nightly.as_str(), "rustc", "--version"),
         ("python", "3.13", "python3", "--version"),
         ("java", "21", "java", "--version"),
+        ("dotnet", "10", "dotnet", "--version"),
+        ("bun", "1", "bun", "--version"),
+        ("deno", "2", "deno", "--version"),
     ];
     let lock = Lock::new(
         asked
@@ -54,19 +57,35 @@ fn what_is_locked_is_what_is_installed_elsewhere() {
     // Nothing was installed to know it, and the file says it all.
     assert!(!home.exists());
     let lock = Lock::parse(&lock.text()).unwrap();
-    for (language, wanted, program, arg) in asked {
+    let each = &|(language, wanted, program, arg): (&str, &str, &str, &str)| {
         let one = lock.toolchain(language, wanted).unwrap();
         for platform in PLATFORMS {
-            assert!(one.sha256.contains_key(platform), "{one:?}");
+            // Temurin builds its Java for a Windows on ARM after the others, or not.
+            assert!(
+                one.sum(platform).is_some() || (language, platform) == ("java", "windows-arm64"),
+                "{one:?}"
+            );
+        }
+        if one.sum(here().unwrap().name).is_none() {
+            let e = ensure_locked(&home, one).unwrap_err();
+            assert!(e.contains("is not locked for windows-arm64"), "{e}");
+            return;
         }
         assert_eq!(one.build.is_some(), language == "python", "{one:?}");
         let got = ensure_locked(&home, one).unwrap();
         assert!(matches!(got.how, How::Installed { .. }), "{got:?}");
         assert_eq!(got.version, one.version);
         assert_eq!(got.build, one.build);
-        assert!(one.sha256.values().any(|s| Some(s) == got.sha256.as_ref()));
+        // .NET publishes the SHA-512 of its archives, the others their SHA-256.
+        if language == "dotnet" {
+            assert!(one.sha256.is_empty() && got.sha256.is_some(), "{one:?}");
+        } else {
+            assert!(one.sha256.values().any(|s| Some(s) == got.sha256.as_ref()));
+        }
         let out = std::process::Command::new(got.bin.join(program))
             .arg(arg)
+            .envs(got.env.clone())
+            .env("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1")
             .output()
             .unwrap();
         let says = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -86,7 +105,13 @@ fn what_is_locked_is_what_is_installed_elsewhere() {
         if language == "rust" {
             let _ = std::fs::remove_dir_all(home.join("locked/rust"));
         }
-    }
+    };
+    // At the same time, as the jobs of a machine do.
+    std::thread::scope(|scope| {
+        for one in asked {
+            scope.spawn(move || each(one));
+        }
+    });
 
     // Asked by its precise version, as a replay does on another machine: the same build.
     for language in ["python", "java"] {
@@ -95,6 +120,9 @@ fn what_is_locked_is_what_is_installed_elsewhere() {
             .iter()
             .find(|t| t.language == language)
             .unwrap();
+        if one.sum(here().unwrap().name).is_none() {
+            continue;
+        }
         let other = temp("other");
         let got = ensure(
             &other,
@@ -131,6 +159,15 @@ fn what_is_locked_is_what_is_installed_elsewhere() {
         sha256: Default::default(),
         ..node.clone()
     };
+    // Nor with another SHA-512.
+    let wrong = Locked {
+        sha512: (node.sha256.keys())
+            .map(|p| (p.clone(), "0".repeat(128)))
+            .collect(),
+        ..none.clone()
+    };
+    let e = ensure_locked(&home, &wrong).unwrap_err();
+    assert!(e.contains("its SHA-512 is"), "{e}");
     let e = ensure_locked(&home, &none).unwrap_err();
     assert!(e.contains("run `runix lock --update node`"), "{e}");
     let _ = std::fs::remove_dir_all(&home);

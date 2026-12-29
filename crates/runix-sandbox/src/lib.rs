@@ -43,8 +43,8 @@
 //!   soon as it starts (and what it starts after): memory beyond its limit is refused,
 //!   a process beyond its limit is not created, its CPUs are a hard cap, and what it
 //!   leaves running is stopped, even if the agent dies. Without network
-//!   (`network: none`, and `restricted`, which has no proxy there), an AppContainer of
-//!   its own without any capability: each command is started in it by a launcher
+//!   (`network: none`, and `restricted`, whose proxy listens on a port opened in it and
+//!   held by the agent), an AppContainer of its own without any capability: each command is started in it by a launcher
 //!   ([`launched`]: the program of the agent, run again), that joins the Job Object
 //!   first; the AppContainer reaches no network, nor the loopback of the machine, and of
 //!   the files only those Windows gives to every application (the system, the programs)
@@ -134,6 +134,9 @@ pub struct Limits {
     /// Kept apart from the files and the processes of its machine: what it does not
     /// see, and what it still does ([`view`]).
     pub view: Option<View>,
+    /// What starts its commands, as [`Sandbox::set_launcher`] says, known from the start:
+    /// on Windows, it opens the way out of `hosts` too.
+    pub launcher: Option<(PathBuf, Vec<String>)>,
 }
 
 /// How the limits are enforced here.
@@ -146,6 +149,27 @@ pub enum Groups {
     /// A Job Object of Windows.
     #[cfg(windows)]
     Job(Arc<imp::JobObject>),
+}
+
+/// A command of a job that has no sandbox, and what it starts, in a Job Object that only
+/// counts what they consume: it limits nothing, and stops nothing when it is dropped.
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct Meter(Groups);
+
+#[cfg(windows)]
+impl Meter {
+    /// That of the process `pid`, just started.
+    pub fn of(pid: u32) -> Option<Meter> {
+        let groups = imp::meter().ok()?;
+        imp::join(&groups, pid);
+        Some(Meter(groups))
+    }
+
+    /// What they consumed until now, as [`Sandbox::consumed`] says it.
+    pub fn consumed(&self) -> Option<(u64, u64)> {
+        imp::consumed(&self.0)
+    }
 }
 
 /// The sandbox of one attempt of a job.
@@ -223,6 +247,11 @@ pub enum Isolation {
 /// AppContainer ([`launched`]): the AppContainer, the Job Object and the command line.
 pub const LAUNCH: &str = "RUNIX_SANDBOX_LAUNCH";
 
+/// What tells the program of the agent, run again in an AppContainer, to open there the
+/// port of the proxy of a job, that the agent takes from it ([`launched`]).
+#[cfg(windows)]
+const LISTEN: &str = "RUNIX_SANDBOX_LISTEN";
+
 /// A program and all it starts (Windows): they stop when this is dropped, or with the
 /// process that holds it.
 #[cfg(windows)]
@@ -259,6 +288,10 @@ pub mod administrators {
 /// program of the agent calls it first thing.
 pub fn launched() -> Option<i32> {
     LAUNCHER.store(true, Ordering::Relaxed);
+    #[cfg(windows)]
+    if std::env::var_os(LAUNCH).is_none() && std::env::var_os(LISTEN).is_some() {
+        return Some(imp::listen());
+    }
     let spec = std::env::var(LAUNCH).ok()?;
     #[cfg(windows)]
     {
@@ -336,7 +369,7 @@ impl Sandbox {
             syscalls: false,
             #[cfg(windows)]
             container: None,
-            launcher: None,
+            launcher: limits.launcher.clone(),
             name: name.to_owned(),
             apart: None,
         };
@@ -396,6 +429,7 @@ impl Sandbox {
             }
         }
         let hosts = limits.hosts.as_ref().filter(|_| limits.no_network);
+        #[cfg(not(windows))]
         if let Some(hosts) = hosts {
             match imp::egress() {
                 Ok((isolation, namespace, listener)) => {
@@ -424,13 +458,30 @@ impl Sandbox {
             }
         }
         #[cfg(windows)]
-        if limits.no_network && sandbox.egress.is_none() {
+        if limits.no_network {
             match imp::Container::new(name, limits.workspace.as_deref()) {
                 Ok(container) => {
                     sandbox.network = Some(Isolation::AppContainer);
-                    sandbox.enforced.push(
-                        "no network (an AppContainer of its own, without any capability)".into(),
-                    );
+                    let proxy = hosts.map(|hosts| {
+                        let listener = container.listener(sandbox.launcher.as_ref())?;
+                        egress::Proxy::serve(listener, hosts.clone())
+                            .map_err(|e| format!("no proxy ({e})"))
+                    });
+                    if let Some(Err(why)) = &proxy {
+                        sandbox
+                            .missing
+                            .push(format!("its allow-list: {why}: no network"));
+                    }
+                    sandbox.egress = proxy.and_then(Result::ok);
+                    sandbox.enforced.push(match &sandbox.egress {
+                        Some(proxy) => format!(
+                            "network only through its proxy, to {} (an AppContainer of its own)",
+                            proxy.hosts().describe()
+                        ),
+                        None => {
+                            "no network (an AppContainer of its own, without any capability)".into()
+                        }
+                    });
                     sandbox.container = Some(container);
                 }
                 Err(why) => sandbox.missing.push(format!("no network: {why}")),
@@ -504,6 +555,16 @@ impl Sandbox {
     /// How its limits are held, if they are.
     pub fn groups(&self) -> Option<&Groups> {
         self.groups.as_ref()
+    }
+
+    /// What all that ran in it consumed, where only it can say (its Job Object, on
+    /// Windows): the CPU time, user and system, in milliseconds, and the most memory one
+    /// of its processes held, in bytes.
+    pub fn consumed(&self) -> Option<(u64, u64)> {
+        #[cfg(windows)]
+        return self.groups.as_ref().and_then(imp::consumed);
+        #[cfg(not(windows))]
+        None
     }
 
     /// How its network is cut, if it is.
@@ -809,15 +870,16 @@ impl Sandbox {
     /// What the commands of the job are given in their environment: the address of its
     /// proxy, when it has one (`network: restricted`).
     pub fn env(&self) -> Vec<(String, String)> {
+        let proxy = self.egress.as_ref().map(egress::Proxy::env);
         #[cfg(windows)]
         if let Some(container) = &self.container {
             let temp = container.temp().display().to_string();
-            return vec![("TEMP".into(), temp.clone()), ("TMP".into(), temp)];
+            return [("TEMP".into(), temp.clone()), ("TMP".into(), temp)]
+                .into_iter()
+                .chain(proxy.unwrap_or_default())
+                .collect();
         }
-        self.egress
-            .as_ref()
-            .map(egress::Proxy::env)
-            .unwrap_or_default()
+        proxy.unwrap_or_default()
     }
 
     /// Stops every process still in its group, or else in the process groups of its
@@ -1220,6 +1282,9 @@ fn stop_process_groups(groups: &[i32]) -> usize {
         let mut alive: Vec<i32> = left.iter().map(|m| m.group).collect();
         alive.sort_unstable();
         alive.dedup();
+        // Paused first: a group is not killed at once everywhere (macOS goes from one
+        // process to the next), and a shell whose commands are killed before it would go on.
+        signal_groups(&alive, Signal::Pause);
         for group in alive {
             // SAFETY: kill only sends a signal, here to a process group the job led.
             unsafe {
@@ -1263,9 +1328,9 @@ pub fn capabilities() -> String {
         Ok(Isolation::Seatbelt) => {
             text.push_str("; no network: a Seatbelt profile; only some hosts: a proxy");
         }
-        Ok(Isolation::AppContainer) => text.push_str(
-            "; no network: an AppContainer; only some hosts: not enforced (no network at all)",
-        ),
+        Ok(Isolation::AppContainer) => {
+            text.push_str("; no network: an AppContainer; only some hosts: a proxy");
+        }
         Err(why) => {
             let _ = write!(text, "; no network: not enforced ({why})");
         }
@@ -1831,34 +1896,39 @@ mod imp {
 /// each refusal reaches the agent through a completion port, and the log says it.
 #[cfg(windows)]
 mod imp {
+    use std::net::TcpListener;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
-
-    use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GENERIC_ALL, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation,
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, GENERIC_ALL, HANDLE,
+        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE,
-        SDDL_REVISION_1, SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID,
-        TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+        EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, GetSecurityInfo,
+        NO_MULTIPLE_TRUSTEE, SDDL_REVISION_1, SE_FILE_OBJECT, SE_KERNEL_OBJECT, SetEntriesInAclW,
+        SetNamedSecurityInfoW, SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP,
+        TRUSTEE_W,
     };
     use windows_sys::Win32::Security::Isolation::{
         CreateAppContainerProfile, DeleteAppContainerProfile,
         DeriveAppContainerSidFromAppContainerName, GetAppContainerFolderPath,
     };
     use windows_sys::Win32::Security::{
-        ACL, DACL_SECURITY_INFORMATION, FreeSid, IsWellKnownSid, NO_INHERITANCE,
-        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-        SECURITY_CAPABILITIES, SUB_CONTAINERS_AND_OBJECTS_INHERIT, WinBuiltinAdministratorsSid,
+        ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION, FreeSid, IsWellKnownSid,
+        NO_INHERITANCE, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SECURITY_MAX_SID_SIZE,
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT, WinBuiltinAdministratorsSid, WinBuiltinAnyPackageSid,
         WinLocalSystemSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateDirectoryW, DDD_EXACT_MATCH_ON_REMOVE, DDD_NO_BROADCAST_SYSTEM,
-        DDD_REMOVE_DEFINITION, DefineDosDeviceW, QueryDosDeviceW,
+        CreateDirectoryW, CreateFileW, DDD_EXACT_MATCH_ON_REMOVE, DDD_NO_BROADCAST_SYSTEM,
+        DDD_REMOVE_DEFINITION, DefineDosDeviceW, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, QueryDosDeviceW, READ_CONTROL, WRITE_DAC,
     };
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::System::Console::{
@@ -1882,8 +1952,9 @@ mod imp {
         CreateMutexW, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
         GetCurrentProcess, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
         LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-        PROCESS_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE, ReleaseMutex,
-        STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
+        PROCESS_DUP_HANDLE, PROCESS_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+        ReleaseMutex, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+        WaitForSingleObject,
     };
 
     /// The right to put a process in a Job Object.
@@ -1985,19 +2056,27 @@ mod imp {
             }
         }
 
-        /// How many of its processes are running.
-        fn active(&self) -> u32 {
-            let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        /// What Windows says of it: the structure of `class`.
+        fn get<T: Default>(&self, class: i32) -> Option<T> {
+            let mut info = T::default();
             let ok = unsafe {
                 QueryInformationJobObject(
                     self.job,
-                    JobObjectBasicAccountingInformation,
+                    class,
                     (&raw mut info).cast(),
-                    size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                    size_of::<T>() as u32,
                     std::ptr::null_mut(),
                 )
             };
-            if ok == 0 { 0 } else { info.ActiveProcesses }
+            (ok != 0).then_some(info)
+        }
+
+        /// How many of its processes are running.
+        fn active(&self) -> u32 {
+            self.get(JobObjectBasicAccountingInformation)
+                .map_or(0, |info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION| {
+                    info.ActiveProcesses
+                })
         }
 
         /// Counts what Windows posted since the last time: refusals of memory and of
@@ -2033,8 +2112,24 @@ mod imp {
         }
     }
 
+    pub(super) fn consumed(groups: &Groups) -> Option<(u64, u64)> {
+        let job = job(groups)?;
+        let times: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION =
+            job.get(JobObjectBasicAccountingInformation)?;
+        let held: JOBOBJECT_EXTENDED_LIMIT_INFORMATION =
+            job.get(JobObjectExtendedLimitInformation)?;
+        // By 100 nanoseconds; those that ended are counted too.
+        let time = u64::try_from(times.TotalUserTime + times.TotalKernelTime).unwrap_or(0);
+        (times.TotalProcesses > 0).then_some((time / 10_000, held.PeakProcessMemoryUsed as u64))
+    }
+
     pub(super) fn probe_groups() -> Result<&'static str, String> {
         JobObject::new(None).map(|_| "a Job Object")
+    }
+
+    /// A Job Object without a name nor a limit.
+    pub(super) fn meter() -> Result<Groups, String> {
+        JobObject::new(None).map(|job| Groups::Job(Arc::new(job)))
     }
 
     pub(super) fn groups(
@@ -2085,11 +2180,6 @@ mod imp {
             .map(|_| Isolation::AppContainer)
     }
 
-    pub(super) fn egress()
-    -> Result<(Isolation, Option<std::fs::File>, std::net::TcpListener), String> {
-        Err("no proxy of its own on Windows".into())
-    }
-
     /// The name of the Job Object of a sandbox, in the namespace of the session.
     fn job_name(name: &str) -> String {
         format!("Local\\{name}")
@@ -2138,6 +2228,9 @@ mod imp {
         /// Its profile (made again if one of this name is left), its temporary folder,
         /// and `workspace` given to it.
         pub(super) fn new(name: &str, workspace: Option<&Path>) -> Result<Container, String> {
+            // Where it is not an administrator, `NUL` stays closed to the job.
+            static NUL: std::sync::Once = std::sync::Once::new();
+            NUL.call_once(|| drop(open_nul()));
             let wide_name = wide(name);
             let mut sid: PSID = std::ptr::null_mut();
             let mut made = unsafe {
@@ -2216,6 +2309,98 @@ mod imp {
 
         pub(super) fn temp(&self) -> &Path {
             &self.temp
+        }
+
+        /// A port open on its loopback, that only what runs in it reaches, held by this
+        /// process. This program, a copy of it in its temporary folder, is run in it to
+        /// open that port (Windows lets an AppContainer reach the ports opened in it, and
+        /// no other), then its handle is taken and the program ends, before any command of
+        /// the job.
+        pub(super) fn listener(
+            &self,
+            launcher: Option<&(PathBuf, Vec<String>)>,
+        ) -> Result<TcpListener, String> {
+            let (program, args) = match launcher {
+                Some((program, args)) => (program.clone(), args.clone()),
+                None if super::LAUNCHER.load(Ordering::Relaxed) => (
+                    std::env::current_exe().map_err(|e| format!("its launcher: {e}"))?,
+                    Vec::new(),
+                ),
+                None => return Err("no launcher to open the port of its proxy".into()),
+            };
+            let copy = self.temp.join("runix-listen.exe");
+            std::fs::copy(&program, &copy).map_err(|e| format!("its launcher: {e}"))?;
+            let taken = self.take_listener(&program, &args, &copy);
+            // Its image may be held for an instant after its end.
+            for _ in 0..50 {
+                if std::fs::remove_file(&copy).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            taken
+        }
+
+        fn take_listener(
+            &self,
+            program: &Path,
+            args: &[String],
+            copy: &Path,
+        ) -> Result<TcpListener, String> {
+            use std::io::{BufRead as _, BufReader, Read as _};
+            use std::os::windows::process::CommandExt as _;
+            use std::process::{Command, Stdio};
+            let line: Vec<String> = std::iter::once(copy.display().to_string())
+                .chain(args.iter().cloned())
+                .map(|a| quote(&a))
+                .collect();
+            let mut child = Command::new(program)
+                .args(args)
+                .env(
+                    super::LAUNCH,
+                    format!("{}\u{1f}\u{1f}{}", self.name, line.join(" ")),
+                )
+                .env(super::LISTEN, "1")
+                .env_remove("RUNIX_WORKSPACE")
+                .current_dir(&self.temp)
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("its launcher: {e}"))?;
+            // Stopped with what it started, however this ends.
+            let held = together(&child);
+            let (say, said) = std::sync::mpsc::channel();
+            if let Some(out) = child.stdout.take() {
+                std::thread::spawn(move || {
+                    for line in BufReader::new(out).lines().map_while(Result::ok) {
+                        if let Some((_, open)) = line.split_once(OPEN) {
+                            let _ = say.send(open.to_owned());
+                        }
+                    }
+                });
+            }
+            // Nothing said once its output is closed: it ended without a port.
+            let taken = said
+                .recv_timeout(Duration::from_secs(30))
+                .map_err(|_| "no port opened in its AppContainer".to_owned())
+                .and_then(|open| take(&open));
+            // It ends when its input does.
+            drop(child.stdin.take());
+            if taken.is_err() {
+                let _ = child.kill();
+                drop(held);
+            }
+            let mut why = String::new();
+            if let Some(mut errors) = child.stderr.take() {
+                let _ = errors.read_to_string(&mut why);
+            }
+            let _ = child.wait();
+            taken.map_err(|e| match why.trim().lines().last() {
+                Some(why) => format!("{e} ({why})"),
+                None => e,
+            })
         }
 
         /// Gives it `path`: a folder to read and write with all it holds (and will
@@ -2304,6 +2489,93 @@ mod imp {
                 DeleteAppContainerProfile(wide(&self.name).as_ptr());
                 FreeSid(self.sid);
             }
+        }
+    }
+
+    /// Lets the AppContainers of this machine read and write `NUL`, until it restarts:
+    /// Windows Server 2025 closes it to them, and most tools open it for the programs they start
+    /// (git, cargo, npm: "Access is denied"). What is written there goes nowhere. Only an
+    /// administrator may.
+    fn open_nul() -> std::io::Result<()> {
+        let ok = |code: u32| match code {
+            0 => Ok(()),
+            code => Err(std::io::Error::from_raw_os_error(code as i32)),
+        };
+        // All of them: what is given to one would be left there after it.
+        let mut every = [0u32; SECURITY_MAX_SID_SIZE as usize / 4];
+        let mut size = SECURITY_MAX_SID_SIZE;
+        unsafe {
+            if CreateWellKnownSid(
+                WinBuiltinAnyPackageSid,
+                std::ptr::null_mut(),
+                every.as_mut_ptr().cast(),
+                &mut size,
+            ) == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            let nul = CreateFileW(
+                wide(r"\\.\NUL").as_ptr(),
+                READ_CONTROL | WRITE_DAC,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            );
+            if nul == INVALID_HANDLE_VALUE {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut old: *mut ACL = std::ptr::null_mut();
+            let mut new: *mut ACL = std::ptr::null_mut();
+            let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            let access = EXPLICIT_ACCESS_W {
+                grfAccessPermissions: FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                grfAccessMode: GRANT_ACCESS,
+                grfInheritance: NO_INHERITANCE,
+                Trustee: TRUSTEE_W {
+                    pMultipleTrustee: std::ptr::null_mut(),
+                    MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                    TrusteeForm: TRUSTEE_IS_SID,
+                    TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
+                    ptstrName: every.as_mut_ptr().cast(),
+                },
+            };
+            let done = ok(GetSecurityInfo(
+                nul,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut old,
+                std::ptr::null_mut(),
+                &mut descriptor,
+            ))
+            .and_then(|()| {
+                // No list at all: open to everything already, and one made here would
+                // close it to everything else.
+                if old.is_null() {
+                    return Ok(());
+                }
+                ok(SetEntriesInAclW(1, &access, old, &mut new))?;
+                ok(SetSecurityInfo(
+                    nul,
+                    SE_KERNEL_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    new,
+                    std::ptr::null(),
+                ))
+            });
+            if !new.is_null() {
+                LocalFree(new.cast());
+            }
+            if !descriptor.is_null() {
+                LocalFree(descriptor);
+            }
+            CloseHandle(nul);
+            done
         }
     }
 
@@ -2459,6 +2731,76 @@ mod imp {
         quoted.extend(std::iter::repeat_n('\\', backslashes * 2));
         quoted.push('"');
         quoted
+    }
+
+    /// What a port open in an AppContainer is told with: the process, its handle, the port.
+    const OPEN: &str = "RUNIX-SANDBOX-OPEN ";
+
+    /// Without a console of its own.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    /// In an AppContainer: opens a port on the loopback, says it, and holds it until its
+    /// input is closed, when the agent has taken it.
+    pub(super) fn listen() -> i32 {
+        use std::io::{Read as _, Write as _};
+        use std::os::windows::io::AsRawSocket as _;
+        let listener = match TcpListener::bind(("127.0.0.1", 0)) {
+            Ok(listener) => listener,
+            Err(e) => {
+                eprintln!("runix: sandbox: no port in the AppContainer: {e}");
+                return 126;
+            }
+        };
+        let port = listener.local_addr().map_or(0, |a| a.port());
+        println!(
+            "{OPEN}{} {} {port}",
+            std::process::id(),
+            listener.as_raw_socket()
+        );
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stdin().read_to_end(&mut Vec::new());
+        0
+    }
+
+    /// Takes the port another process says it opened ([`OPEN`]).
+    fn take(open: &str) -> Result<TcpListener, String> {
+        use std::os::windows::io::{FromRawSocket as _, RawSocket};
+        let last = || std::io::Error::last_os_error();
+        let mut words = open.split_whitespace();
+        let mut next = || words.next().and_then(|w| w.parse::<u64>().ok());
+        let (Some(pid), Some(handle), Some(port)) = (next(), next(), next()) else {
+            return Err(format!("a port it cannot read ({open})"));
+        };
+        // Windows Sockets started in this process, which the standard library does at its
+        // first socket.
+        let _ = TcpListener::bind(("127.0.0.1", 0));
+        let listener = unsafe {
+            let process = OpenProcess(PROCESS_DUP_HANDLE, 0, pid as u32);
+            if process.is_null() {
+                return Err(format!("the port of its proxy: {}", last()));
+            }
+            let mut mine: HANDLE = std::ptr::null_mut();
+            let taken = DuplicateHandle(
+                process,
+                handle as usize as HANDLE,
+                GetCurrentProcess(),
+                &mut mine,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            );
+            let error = last();
+            CloseHandle(process);
+            if taken == 0 {
+                return Err(format!("the port of its proxy: {error}"));
+            }
+            TcpListener::from_raw_socket(mine as usize as RawSocket)
+        };
+        match listener.local_addr() {
+            Ok(a) if u64::from(a.port()) == port => Ok(listener),
+            Ok(a) => Err(format!("the port of its proxy: {a} instead of {port}")),
+            Err(e) => Err(format!("the port of its proxy: {e}")),
+        }
     }
 
     /// The launcher: joins the Job Object of the sandbox, then starts the command in its

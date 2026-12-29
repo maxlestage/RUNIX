@@ -4,7 +4,7 @@
 //! an alert raised or over.
 //! Each event once; what was already there when the server started is not told again.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use runix_deploy::DeploymentState;
 use runix_executor::{Outcome, Status};
@@ -474,6 +474,9 @@ pub(crate) struct Known {
     keys: HashSet<String>,
     pipelines: HashSet<u64>,
     deployments: HashSet<u64>,
+    /// What a server that stopped had told, by key, with which event: told by the time the
+    /// database had it, and perhaps not what it tells of. The same is not told again.
+    before: HashMap<String, String>,
 }
 
 impl Known {
@@ -501,6 +504,9 @@ pub(crate) fn seed(inner: &Inner, settings: &runix_notifications::Settings) -> K
 pub(crate) struct Notice {
     /// Its number, from 1: each one noticed after the one before.
     pub(crate) seq: u64,
+    /// What tells it from the others ([`events`]); empty once it may be told again.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) key: String,
     /// When, in milliseconds since 1970.
     pub(crate) at: u64,
     /// The repository of its pipeline; none for what belongs to every project (a
@@ -613,6 +619,10 @@ pub(crate) fn notify(server: &Server, inner: &Inner) {
     for (key, _) in &new {
         told.insert(key);
     }
+    let new: Vec<(String, Notification)> = new
+        .into_iter()
+        .filter(|(key, n)| told.before.remove(key).is_none_or(|event| event != n.event))
+        .collect();
     drop(told);
     if !new.is_empty()
         && let Ok(mut notices) = server.notices.lock()
@@ -644,6 +654,7 @@ pub(crate) fn notify(server: &Server, inner: &Inner) {
             let seq = notices.back().map_or(1, |n| n.seq + 1);
             notices.push_back(Notice {
                 seq,
+                key,
                 at,
                 repository: pipeline.map(|p| p.source.repository.clone()),
                 path,
@@ -656,6 +667,28 @@ pub(crate) fn notify(server: &Server, inner: &Inner) {
     }
     if !server.notifier.is_empty() {
         digests(server, inner);
+    }
+}
+
+/// A pipeline that had ended runs again (a job by hand, one approved): how it ends then is
+/// told as well.
+pub(crate) fn ends_again(server: &Server, pipeline: u64) {
+    let key = format!("pipeline:{pipeline}");
+    if let Ok(mut told) = server.notified.lock() {
+        told.keys.remove(&key);
+        told.pipelines.remove(&pipeline);
+        told.before.remove(&key);
+    }
+    let mut changed = false;
+    if let Ok(mut notices) = server.notices.lock() {
+        for n in notices.iter_mut().filter(|n| n.key == key) {
+            n.key.clear();
+            changed = true;
+        }
+    }
+    // Written again, though none was noticed since.
+    if changed && let Ok(mut kept) = server.kept_notes.lock() {
+        kept.noticed = 0;
     }
 }
 
@@ -865,6 +898,13 @@ pub(crate) fn resume(
     if let Ok(mut notices) = server.notices.lock() {
         *notices = read(states.remove(NOTICED));
         kept.noticed = notices.back().map_or(0, |n| n.seq);
+        if let Ok(mut told) = server.notified.lock() {
+            let keyed = notices.iter().filter(|n| !n.key.is_empty());
+            told.before = keyed
+                .filter(|n| !told.keys.contains(&n.key))
+                .map(|n| (n.key.clone(), n.notification.event.to_owned()))
+                .collect();
+        }
     }
     server.notifier.resume(read(states.remove(WAITING)));
 }

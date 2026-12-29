@@ -78,7 +78,7 @@ const COREPACK: Downloads = Downloads {
     kept: &[],
 };
 
-const TOOLS: [Tool; 9] = [
+const TOOLS: [Tool; 15] = [
     Tool {
         name: "cargo",
         locks: &["**/Cargo.lock"],
@@ -171,6 +171,10 @@ const TOOLS: [Tool; 9] = [
             "**/requirements/*.txt",
             "**/uv.lock",
             "**/poetry.lock",
+            "**/pdm.lock",
+            "**/pylock.toml",
+            "**/pylock.*.toml",
+            "**/Pipfile.lock",
         ],
         pinned: false,
         downloads: &[
@@ -198,6 +202,18 @@ const TOOLS: [Tool; 9] = [
                 folder: "python/poetry",
                 // Not the environments it makes there.
                 kept: &["cache", "artifacts"],
+            },
+            Downloads {
+                variables: &["PDM_CACHE_DIR"],
+                option: None,
+                folder: "python/pdm",
+                kept: &[],
+            },
+            Downloads {
+                variables: &["PIPENV_CACHE_DIR"],
+                option: None,
+                folder: "python/pipenv",
+                kept: &[],
             },
         ],
         output: None,
@@ -304,6 +320,112 @@ const TOOLS: [Tool; 9] = [
             files: &["credentials.toml"],
             install: None,
         }),
+        asked: None,
+    },
+    Tool {
+        name: "go",
+        // What a module needs, when it has no sum (it needs none of others).
+        locks: &["**/go.sum", "**/go.work.sum", "**/go.mod"],
+        pinned: false,
+        downloads: &[
+            Downloads {
+                variables: &["GOMODCACHE"],
+                option: None,
+                folder: "go/mod",
+                // What it downloaded, not what it unpacked from it, which nobody may write.
+                kept: &["cache"],
+            },
+            // What it built, by its content.
+            Downloads {
+                variables: &["GOCACHE"],
+                option: None,
+                folder: "go/build",
+                kept: &[],
+            },
+        ],
+        output: None,
+        config: None,
+        asked: None,
+    },
+    Tool {
+        name: "bundler",
+        locks: &["**/Gemfile.lock", "**/gems.locked"],
+        pinned: true,
+        // The gems as they are installed, those that are compiled too, by version of Ruby.
+        downloads: &[Downloads {
+            variables: &["BUNDLE_PATH"],
+            option: None,
+            folder: "bundler",
+            kept: &[],
+        }],
+        output: None,
+        config: None,
+        asked: None,
+    },
+    Tool {
+        name: "composer",
+        locks: &["**/composer.lock"],
+        pinned: true,
+        downloads: &[Downloads {
+            variables: &["COMPOSER_CACHE_DIR"],
+            option: None,
+            folder: "composer",
+            // Not what its registry said, which its lockfile does without.
+            kept: &["files", "vcs"],
+        }],
+        output: None,
+        config: None,
+        asked: None,
+    },
+    Tool {
+        name: "nuget",
+        locks: &[
+            "**/packages.lock.json",
+            "**/packages.*.lock.json",
+            "**/*.csproj",
+            "**/*.fsproj",
+            "**/*.vbproj",
+            "**/Directory.Packages.props",
+            "**/global.json",
+        ],
+        pinned: false,
+        downloads: &[Downloads {
+            variables: &["NUGET_PACKAGES"],
+            option: None,
+            folder: "nuget",
+            kept: &[],
+        }],
+        output: None,
+        config: None,
+        asked: None,
+    },
+    Tool {
+        name: "bun",
+        locks: &["**/bun.lock", "**/bun.lockb"],
+        pinned: true,
+        downloads: &[Downloads {
+            variables: &["BUN_INSTALL_CACHE_DIR"],
+            option: None,
+            folder: "bun",
+            kept: &[],
+        }],
+        output: None,
+        config: None,
+        asked: None,
+    },
+    Tool {
+        name: "deno",
+        locks: &["**/deno.lock"],
+        pinned: true,
+        downloads: &[Downloads {
+            variables: &["DENO_DIR"],
+            option: None,
+            folder: "deno",
+            // Not what it computed of the project (`gen`, its databases).
+            kept: &["npm", "remote", "deps"],
+        }],
+        output: None,
+        config: None,
         asked: None,
     },
 ];

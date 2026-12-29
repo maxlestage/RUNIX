@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from chaos import said
-from check import behind, counted, crowded, given_by_rustup, order, packages, sweep, touched
+from check import behind, counted, crowded, given_by_rustup, order, packages, reasons, sweep, touched
 from lab import tiny_jobs
 
 
@@ -53,6 +53,13 @@ class Tools(unittest.TestCase):
     def test_the_tests_are_counted(self) -> None:
         line = "test result: {}. {} passed; {} failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.1s"
         self.assertEqual(counted("\n".join(["running 3 tests", line.format("ok", 3, 0), line.format("FAILED", 1, 2)])), (4, 2))
+
+    def test_what_failed_says_why(self) -> None:
+        said = "running 1 test\ntest a ... FAILED\nthread 'a' (7) panicked at a.rs:1:2:\nit must run, but Docker:\nno such host\nnote: run with `RUST_BACKTRACE=1`\nfailures:\n    a\ntest result: FAILED. 0 passed; 1 failed"
+        self.assertEqual(
+            reasons(said).splitlines(),
+            ["test a ... FAILED", "thread 'a' (7) panicked at a.rs:1:2:", "    it must run, but Docker:", "    no such host", "test result: FAILED. 0 passed; 1 failed"],
+        )
 
     def test_a_full_disk_is_said_before_the_tests(self) -> None:
         for free, told in ((2.1e9, True), (30e9, False)):

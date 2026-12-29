@@ -1,0 +1,61 @@
+{
+ "context": {
+  "date": "2026-12-29T00:23:59+00:00",
+  "host_name": "vm",
+  "executable": "gb.py",
+  "num_cpus": 4,
+  "mhz_per_cpu": 2100,
+  "cpu_scaling_enabled": false,
+  "aslr_enabled": true,
+  "caches": [
+   {
+    "type": "Data",
+    "level": 1,
+    "size": 49152,
+    "num_sharing": 1
+   },
+   {
+    "type": "Instruction",
+    "level": 1,
+    "size": 32768,
+    "num_sharing": 1
+   },
+   {
+    "type": "Unified",
+    "level": 2,
+    "size": 2097152,
+    "num_sharing": 1
+   },
+   {
+    "type": "Unified",
+    "level": 3,
+    "size": 272629760,
+    "num_sharing": 4
+   }
+  ],
+  "load_avg": [
+   5.38818,
+   3.40771,
+   5.46631
+  ],
+  "library_version": "1.9.5",
+  "library_build_type": "release",
+  "json_schema_version": 1
+ },
+ "benchmarks": [
+  {
+   "name": "sum_of_100",
+   "family_index": 0,
+   "per_family_instance_index": 0,
+   "run_name": "sum_of_100",
+   "run_type": "iteration",
+   "repetitions": 1,
+   "repetition_index": 0,
+   "threads": 1,
+   "iterations": 45732,
+   "real_time": 646.6684280538312,
+   "cpu_time": 643.5765328435232,
+   "time_unit": "ns"
+  }
+ ]
+}

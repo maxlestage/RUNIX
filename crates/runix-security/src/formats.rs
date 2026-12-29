@@ -12,7 +12,7 @@ use crate::{Component, integrity, npm_address, purl_npm};
 
 /// The documents of a YAML file. A lockfile of a large project is beyond the limits set
 /// for a configuration; what it takes stays bounded by its size, as it has no alias.
-fn yaml(file: &str, text: &str) -> Result<Vec<Value>, String> {
+pub(crate) fn yaml(file: &str, text: &str) -> Result<Vec<Value>, String> {
     let options = serde_saphyr::options! {
         budget: serde_saphyr::budget! {
             max_events: 50_000_000,
@@ -29,7 +29,7 @@ fn yaml(file: &str, text: &str) -> Result<Vec<Value>, String> {
 }
 
 /// `name@rest`: a name has an `@` only to start its scope.
-fn split(key: &str) -> Option<(&str, &str)> {
+pub(crate) fn split(key: &str) -> Option<(&str, &str)> {
     let at = key.get(1..)?.find('@')? + 1;
     Some((&key[..at], &key[at + 1..]))
 }
@@ -40,7 +40,7 @@ fn is_version(text: &str) -> bool {
 }
 
 /// The text of a scalar: a version such as `22.10` is written as a number.
-fn text(value: &Value) -> Option<String> {
+pub(crate) fn text(value: &Value) -> Option<String> {
     match value {
         Value::String(s) => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
@@ -48,7 +48,7 @@ fn text(value: &Value) -> Option<String> {
     }
 }
 
-fn sorted(mut packages: Vec<Component>) -> Vec<Component> {
+pub(crate) fn sorted(mut packages: Vec<Component>) -> Vec<Component> {
     for package in &mut packages {
         package.depends_on.sort();
         package.depends_on.dedup();
@@ -456,17 +456,20 @@ pub(crate) fn python_name(name: &str) -> String {
     out
 }
 
-fn purl_python(name: &str, version: &str) -> String {
+pub(crate) fn purl_python(name: &str, version: &str) -> String {
     format!("pkg:pypi/{}@{}", python_name(name), encoded(version))
 }
 
 /// A version in a package URL: only the `+` of a local version needs it.
-fn encoded(version: &str) -> String {
+pub(crate) fn encoded(version: &str) -> String {
     version.replace('+', "%2B")
 }
 
 /// The packages of a Python lockfile: its `[[package]]` tables.
-fn python_packages(file: &str, text: &str) -> Result<(toml::Table, Vec<toml::Table>), String> {
+pub(crate) fn python_packages(
+    file: &str,
+    text: &str,
+) -> Result<(toml::Table, Vec<toml::Table>), String> {
     let lock: toml::Table = toml::from_str(text).map_err(|e| format!("{file}: {}", e.message()))?;
     let packages = match lock.get("package") {
         None => Vec::new(),
@@ -478,13 +481,13 @@ fn python_packages(file: &str, text: &str) -> Result<(toml::Table, Vec<toml::Tab
     Ok((lock, packages))
 }
 
-fn field<'a>(table: &'a toml::Table, key: &str) -> Option<&'a str> {
+pub(crate) fn field<'a>(table: &'a toml::Table, key: &str) -> Option<&'a str> {
     table.get(key)?.as_str()
 }
 
 /// Whether nothing says what the files of a Python package are: one without a checksum,
 /// or none listed, and no commit.
-fn unpinned(files: &[&toml::Value], source: Option<&str>) -> bool {
+pub(crate) fn unpinned(files: &[&toml::Value], source: Option<&str>) -> bool {
     let whole = files
         .iter()
         .all(|f| f.get("hash").is_some_and(toml::Value::is_str));
@@ -492,7 +495,7 @@ fn unpinned(files: &[&toml::Value], source: Option<&str>) -> bool {
 }
 
 /// The SHA-256 of a package that is a single file: each file of a package has its own.
-fn only_hash(files: &[&toml::Value]) -> Option<(&'static str, String)> {
+pub(crate) fn only_hash(files: &[&toml::Value]) -> Option<(&'static str, String)> {
     let [file] = files else { return None };
     let hash = field(file.as_table()?, "hash")?;
     Some(("SHA-256", hash.strip_prefix("sha256:")?.to_owned()))

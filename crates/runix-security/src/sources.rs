@@ -1,4 +1,4 @@
-//! Where the licences of the packages of npm, Python and Go are found: first in what their
+//! Where the licences of the packages that are not crates are found: first in what their
 //! tools installed on this machine (`node_modules`, the virtual environment, the module
 //! cache of Go), then in their registry. A package that is not from its public registry, or
 //! that Go is told is private, is never asked of it: its very name may be a secret, and the
@@ -236,6 +236,15 @@ fn is_private(module: &str, patterns: &str) -> bool {
         })
 }
 
+/// Whether a module is not to be asked of others: Go is told so, or it is of no site.
+pub(crate) fn is_private_module(module: &str) -> bool {
+    ["GOPRIVATE", "GONOPROXY"]
+        .iter()
+        .filter_map(|key| go_env(key))
+        .any(|patterns| is_private(module, &patterns))
+        || !module.split('/').next().is_some_and(|s| s.contains('.'))
+}
+
 /// `*` for any characters, `?` for one. One of a range (`[a-z]`), which nobody writes, is
 /// taken as any: a module is then private rather than told.
 fn fits(pattern: &[u8], text: &[u8]) -> bool {
@@ -252,7 +261,7 @@ fn fits(pattern: &[u8], text: &[u8]) -> bool {
 }
 
 /// A part of the path of an address.
-fn part(text: &str) -> String {
+pub(crate) fn part(text: &str) -> String {
     text.bytes()
         .map(|b| match b {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'@' => {
@@ -324,30 +333,41 @@ pub(crate) fn asked(agent: &ureq::Agent, sites: &Sites, c: &Component) -> Result
             }
         }
         "golang" => {
-            let private = ["GOPRIVATE", "GONOPROXY"]
-                .iter()
-                .filter_map(|key| go_env(key))
-                .any(|patterns| is_private(&c.name, &patterns));
-            // A public module is of a site.
-            if private || !c.name.split('/').next().is_some_and(|s| s.contains('.')) {
+            if is_private_module(&c.name) {
                 return Ok(Err("a private module, not asked of deps.dev".to_owned()));
             }
-            let url = format!(
-                "{}/v3/systems/go/packages/{}/versions/{}",
-                at(&sites.deps_dev),
-                part(&c.name),
-                part(&c.version)
-            );
-            match get(agent, &url)? {
-                None => Err("not on deps.dev".to_owned()),
-                Some(module) => of_deps_dev(&module),
-            }
+            on_deps_dev(agent, sites, "go", c)?
         }
+        "gem" if c.from_elsewhere().is_some() => Err("not from rubygems.org".to_owned()),
+        "gem" => on_deps_dev(agent, sites, "rubygems", c)?,
+        // Their lockfiles do not say which repository they come from.
+        "maven" => on_deps_dev(agent, sites, "maven", c)?,
+        "nuget" => on_deps_dev(agent, sites, "nuget", c)?,
         other => Err(format!("licences of {other} packages are not read")),
     })
 }
 
-/// The licences deps.dev found in the files of a module, which all apply.
+/// What deps.dev says of a package of one of its systems.
+fn on_deps_dev(
+    agent: &ureq::Agent,
+    sites: &Sites,
+    system: &str,
+    c: &Component,
+) -> Result<Found, String> {
+    let url = format!(
+        "{}/v3/systems/{system}/packages/{}/versions/{}",
+        sites.deps_dev.trim_end_matches('/'),
+        part(&c.name),
+        part(&c.version)
+    );
+    Ok(match get(agent, &url)? {
+        None => Err("not on deps.dev".to_owned()),
+        Some(package) => of_deps_dev(&package),
+    })
+}
+
+/// The licences deps.dev found in the files of a module, or that a package names, which all
+/// apply: nothing says that one may be chosen.
 fn of_deps_dev(module: &Value) -> Found {
     let ids: Vec<&str> = module["licenses"]
         .as_array()

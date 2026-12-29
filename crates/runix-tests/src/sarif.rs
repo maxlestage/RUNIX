@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// How serious a finding is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -290,11 +290,7 @@ fn path_of(uri: &str, roots: &[&str]) -> Option<String> {
         }
     }
     let path = String::from_utf8_lossy(&bytes).into_owned();
-    let inside = roots.iter().find_map(|root| {
-        let after = path.strip_prefix(root.trim_end_matches('/'))?;
-        after.strip_prefix('/')
-    });
-    let path = inside.unwrap_or(&path);
+    let path = crate::within(&path, roots).unwrap_or(path);
     text(&Value::from(path.trim_start_matches("./")))
 }
 
@@ -379,10 +375,107 @@ pub fn parse(report: &str, roots: &[&str]) -> Result<Findings, String> {
     Ok(found)
 }
 
+/// The address of a file of the project in a report, as [`path_of`] reads it.
+fn uri(path: &str) -> String {
+    if path.starts_with("http://") || path.starts_with("https://") {
+        return path.to_owned();
+    }
+    let mut uri = String::with_capacity(path.len());
+    for byte in path.replace('\\', "/").bytes() {
+        match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'-' | b'.' | b'_' | b'~' => {
+                uri.push(byte.into());
+            }
+            _ => uri.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    uri
+}
+
+/// The report, in SARIF 2.1.0, of what `tool` found: as [`parse`] reads it, and the other
+/// tools that take this format (the code scanning of GitHub, editors).
+pub fn write(tool: &str, version: &str, findings: &[Finding]) -> Value {
+    let rules: BTreeSet<&str> = findings.iter().map(|f| f.rule.as_str()).collect();
+    let result = |f: &Finding| {
+        let (level, score) = match f.severity {
+            Severity::Critical => ("error", "9.5"),
+            Severity::High => ("error", "8.0"),
+            Severity::Medium => ("warning", "5.5"),
+            Severity::Low => ("note", "2.0"),
+        };
+        let mut result = json!({
+            "ruleId": f.rule,
+            "ruleIndex": rules.iter().position(|r| *r == f.rule),
+            "level": level,
+            "message": { "text": f.message },
+            "properties": { "security-severity": score },
+        });
+        if let Some(path) = &f.path {
+            let mut place = json!({ "artifactLocation": { "uri": uri(path) } });
+            if let Some(line) = f.line {
+                place["region"] = json!({ "startLine": line.max(1) });
+            }
+            result["locations"] = json!([{ "physicalLocation": place }]);
+        }
+        result
+    };
+    // GitHub takes the score of a rule, not that of a result: that of its worst.
+    let rule = |id: &&str| {
+        let of = findings.iter().filter(|f| f.rule == *id);
+        let score = match of.map(|f| f.severity).max() {
+            Some(Severity::Critical) => "9.5",
+            Some(Severity::High) => "8.0",
+            Some(Severity::Medium) => "5.5",
+            _ => "2.0",
+        };
+        json!({ "id": id, "properties": { "security-severity": score, "tags": ["security"] } })
+    };
+    json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": { "driver": {
+                "name": tool,
+                "version": version,
+                "informationUri": "https://github.com/maxlestage/RUNIX",
+                "rules": rules.iter().map(rule).collect::<Vec<_>>(),
+            } },
+            "invocations": [{ "executionSuccessful": true }],
+            "results": findings.iter().map(result).collect::<Vec<_>>(),
+        }],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+
+    #[test]
+    fn what_is_written_is_read_again() {
+        let one = |severity, rule: &str, path: Option<&str>, line| Finding {
+            severity,
+            tool: "runix iac".into(),
+            rule: rule.into(),
+            message: "a \"thing\" {0} that is wrong".into(),
+            path: path.map(str::to_owned),
+            line,
+        };
+        let all = [
+            one(Severity::Critical, "a", Some("infra/main.tf"), Some(3)),
+            one(Severity::High, "b", Some("été/a b%20#1.tf"), Some(1)),
+            one(Severity::Medium, "a", Some("infra/main.tf"), None),
+            one(Severity::Low, "c", None, None),
+        ];
+        let report = write("runix iac", "1", &all).to_string();
+        let read = parse(&report, &["/work/été"]).unwrap();
+        assert_eq!(read.list, all);
+        assert_eq!(
+            read.summary(),
+            "4 findings: 1 critical, 1 high, 1 medium, 1 low"
+        );
+        let none = parse(&write("runix iac", "1", &[]).to_string(), &[]).unwrap();
+        assert_eq!((none.total(), none.tools.len()), (0, 1));
+    }
 
     fn report(results: Value) -> String {
         json!({

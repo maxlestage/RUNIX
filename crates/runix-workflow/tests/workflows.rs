@@ -705,7 +705,7 @@ fn toolchains_are_declared_by_language_and_follow_the_matrix() {
 "#,
     );
     for said in [
-        "toolchains: no `cobol`: RUNIX installs node, go, rust, python, java, rythme",
+        "toolchains: no `cobol`: RUNIX installs node, go, rust, python, java, rythme, dotnet, bun, deno",
         "toolchains: `node` wants a version",
         "toolchains: a container brings its own tools",
     ] {
@@ -1058,4 +1058,40 @@ fn what_is_written_in_another_shape_is_told_with_the_right_one() {
         assert!(found.contains(told), "{written}: {found}");
         assert!(!found.contains("untagged"), "{written}: {found}");
     }
+}
+
+#[test]
+fn a_job_says_when_it_runs_after_the_others() {
+    let of = |job: &str| {
+        let text = format!(
+            "jobs:\n  a: {{ runner: linux, if: tag, steps: [run: x] }}\n  b: {{ runner: linux, {job}, steps: [run: x] }}\n"
+        );
+        parse(&text)
+    };
+    for (job, why) in [
+        (
+            "depends_on: a, when: never",
+            "when: `never` is not success, failure, always",
+        ),
+        ("when: failure", "when: failure: it depends on no job"),
+        ("when: always", "when: always: it depends on no job"),
+    ] {
+        let e = of(job).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+    }
+    // One that the condition of another leaves out goes with it, unless it runs anyway.
+    let left = |job: &str| {
+        plan(&of(job).unwrap(), &Context::default()).jobs[1]
+            .skip
+            .clone()
+    };
+    let gone = Some(Skip::Dependency("a".into()));
+    assert_eq!(left("depends_on: a"), gone);
+    assert_eq!(left("depends_on: a, when: success"), gone);
+    assert_eq!(left("depends_on: a, when: failure"), None);
+    assert_eq!(left("depends_on: a, when: always"), None);
+    let e = parse("defaults: { when: always }\njobs:\n  a: { runner: linux, steps: [run: x] }\n")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("`when` is that of a job"), "{e}");
 }

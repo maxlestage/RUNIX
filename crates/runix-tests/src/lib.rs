@@ -26,11 +26,42 @@
 //!   at their usual durations, how long each would take, and which tests go in which.
 
 pub mod coverage;
+pub mod go;
+pub mod measures;
 pub mod mutants;
 pub mod rythme;
 pub mod sarif;
+pub mod trx;
 
-use std::collections::{BTreeMap, BTreeSet};
+/// `path`, as a report wrote it, from the first of the `roots` it is in: the folder of the
+/// project on the machine of the job, by each of the names it may have (a temporary folder
+/// is a link on a Mac, and has a short name on Windows). None when it is in none of them.
+pub fn within(path: &str, roots: &[&str]) -> Option<String> {
+    let plain = |path: &str| {
+        let path = path.replace('\\', "/");
+        let path = path.strip_prefix("//?/").unwrap_or(&path);
+        // That of a `file:///C:/…`.
+        match path.as_bytes() {
+            [b'/', drive, b':', b'/', ..] if drive.is_ascii_alphabetic() => path[1..].to_owned(),
+            _ => path.to_owned(),
+        }
+    };
+    let path = plain(path);
+    roots.iter().find_map(|root| {
+        let root = plain(root);
+        let root = root.trim_end_matches('/');
+        let before = path.get(..root.len())?;
+        // Windows does not mind the case of its names.
+        let same = match root.as_bytes().get(1) {
+            Some(b':') => before.eq_ignore_ascii_case(root),
+            _ => before == root,
+        };
+        let inside = path[root.len()..].strip_prefix('/').filter(|_| same)?;
+        Some(inside.to_owned())
+    })
+}
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
 use quick_xml::Reader;
@@ -57,6 +88,9 @@ pub struct TestCase {
     /// its report says so.
     #[serde(default)]
     pub message: Option<String>,
+    /// The file it is in, when its report says so and its suite is not that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
 }
 
 impl TestCase {
@@ -88,10 +122,28 @@ fn seconds(text: Option<String>) -> Duration {
         .unwrap_or_default()
 }
 
-/// The tests of a report, JUnit XML or the JSON of `rythme test` or `rythme verify`.
+/// Whether a JSON file is a report of tests: that of Rythme, or of `go test -json`.
+pub fn is_report(text: &str) -> bool {
+    go::is(text) || rythme::is(text)
+}
+
+/// The tests of a report: JUnit XML, the TRX of `dotnet test`, the JSON of `go test -json`,
+/// of `rythme test` or of `rythme verify`.
 pub fn parse(text: &str) -> Result<Vec<TestCase>, String> {
-    if text.trim_start().starts_with('{') {
-        rythme::parse(text)
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    // The name of its root is in its first lines, after what XML has before it.
+    let head = || {
+        text.lines()
+            .take(10)
+            .any(|l| l.trim_start().starts_with("<TestRun"))
+    };
+    if text.starts_with('{') {
+        match go::is(text) {
+            true => go::parse(text),
+            false => rythme::parse(text),
+        }
+    } else if head() {
+        trx::parse(text)
     } else {
         parse_junit(text)
     }
@@ -101,7 +153,8 @@ pub fn parse(text: &str) -> Result<Vec<TestCase>, String> {
 pub fn parse_junit(xml: &str) -> Result<Vec<TestCase>, String> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
-    let mut suites: Vec<String> = Vec::new();
+    // Those it is in, by their name and their file.
+    let mut suites: Vec<(String, Option<String>)> = Vec::new();
     let mut cases = Vec::new();
     let mut current: Option<TestCase> = None;
     let mut text_of_failure = false;
@@ -113,8 +166,10 @@ pub fn parse_junit(xml: &str) -> Result<Vec<TestCase>, String> {
             )
         })?;
         match event {
-            Event::Start(tag) | Event::Empty(tag) if matches!(tag.name().as_ref(), "testsuite") => {
-                suites.push(attribute(&tag, "name").unwrap_or_default());
+            // One without a test, `<testsuite/>`, is none of those that follow.
+            Event::Start(tag) if tag.name().as_ref() == "testsuite" => {
+                let file = ["file", "filepath"].iter().find_map(|k| attribute(&tag, k));
+                suites.push((attribute(&tag, "name").unwrap_or_default(), file));
             }
             Event::Start(tag) if tag.name().as_ref() == "testcase" => {
                 current = Some(case(&tag, &suites));
@@ -136,6 +191,7 @@ pub fn parse_junit(xml: &str) -> Result<Vec<TestCase>, String> {
                     && c.outcome != Outcome::Failed
                 {
                     c.outcome = Outcome::Skipped;
+                    c.message = attribute(&tag, "message").filter(|m| !m.is_empty());
                 }
             }
             Event::Text(text) if text_of_failure => {
@@ -164,14 +220,19 @@ pub fn parse_junit(xml: &str) -> Result<Vec<TestCase>, String> {
     Ok(cases)
 }
 
-fn case(tag: &BytesStart, suites: &[String]) -> TestCase {
+fn case(tag: &BytesStart, suites: &[(String, Option<String>)]) -> TestCase {
     let class = attribute(tag, "classname").unwrap_or_default();
+    let suite = if class.is_empty() {
+        suites.last().map(|s| s.0.clone()).unwrap_or_default()
+    } else {
+        class
+    };
+    let of_suite = || suites.iter().rev().find_map(|s| s.1.clone());
+    let file = attribute(tag, "file").or_else(of_suite);
+    let file = file.map(|f| f.replace('\\', "/").trim_start_matches("./").to_owned());
     TestCase {
-        suite: if class.is_empty() {
-            suites.last().cloned().unwrap_or_default()
-        } else {
-            class
-        },
+        file: file.filter(|f| !f.is_empty() && *f != suite),
+        suite,
         name: attribute(tag, "name").unwrap_or_default(),
         outcome: Outcome::Passed,
         duration: seconds(attribute(tag, "time")),
@@ -431,7 +492,7 @@ pub fn coverage_trend(runs: &[(u32, coverage::Coverage)]) -> Option<CoverageTren
         coverage::Coverage {
             covered,
             lines,
-            files: Vec::new(),
+            ..Default::default()
         }
         .percent()
     };
@@ -798,6 +859,56 @@ pub fn parallelism(runs: &[Run]) -> Option<Parallelism> {
     })
 }
 
+/// How many of the last runs of a job say which tests it has, and how long they take.
+const TIMED: (usize, usize) = (5, 20);
+
+/// How long the tests of a job usually take, in milliseconds, by the tests of its runs (the
+/// latest first): their median, of each that the last runs had. By suite, all its tests
+/// together; and by name, alone and after its suite. Then how much each of these failed
+/// lately: 1000 in the latest run, 500 in the one before, 333 in the one before that…
+pub fn times<'a>(runs: impl Iterator<Item = &'a [TestCase]>) -> [BTreeMap<String, u64>; 3] {
+    let mut failed: BTreeMap<String, u64> = BTreeMap::new();
+    // By suite, name and file.
+    let mut all: HashMap<(&str, &str, &str), Vec<Duration>> = HashMap::new();
+    for (at, cases) in runs.filter(|r| !r.is_empty()).take(TIMED.1).enumerate() {
+        let fails = cases.iter().filter(|c| c.outcome == Outcome::Failed);
+        let names = fails.flat_map(|c| {
+            let file = c.file.clone().unwrap_or_default();
+            [c.suite.clone(), c.name.clone(), c.key(), file]
+        });
+        for name in names.filter(|n| !n.is_empty()).collect::<BTreeSet<_>>() {
+            *failed.entry(name).or_default() += 1000 / (at as u64 + 1);
+        }
+        for case in cases.iter().filter(|c| c.outcome != Outcome::Skipped) {
+            let file = case.file.as_deref().unwrap_or_default();
+            let key = (case.suite.as_str(), case.name.as_str(), file);
+            if at < TIMED.0 {
+                all.entry(key).or_default().push(case.duration);
+            } else if let Some(known) = all.get_mut(&key) {
+                known.push(case.duration);
+            }
+        }
+    }
+    let (mut suites, mut tests) = (BTreeMap::new(), BTreeMap::new());
+    for ((suite, name, file), durations) in all {
+        let time = median(durations).unwrap_or_default().as_millis();
+        let time = u64::try_from(time).unwrap_or(u64::MAX);
+        let add = |to: &mut BTreeMap<String, u64>, name: String| {
+            let sum = to.entry(name).or_default();
+            *sum = sum.saturating_add(time);
+        };
+        add(&mut tests, name.to_owned());
+        if !file.is_empty() {
+            add(&mut suites, file.to_owned());
+        }
+        if !suite.is_empty() {
+            add(&mut suites, suite.to_owned());
+            add(&mut tests, format!("{suite}::{name}"));
+        }
+    }
+    [suites, tests, failed]
+}
+
 /// What the memory of the tests says, over some runs (the latest first).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Report {
@@ -862,6 +973,66 @@ pub fn analyze(runs: &[Run], slow: usize) -> Report {
 mod tests {
     use super::*;
 
+    /// As jest (with `JEST_JUNIT_ADD_FILE_ATTRIBUTE`), RSpec, vitest and others write them.
+    #[test]
+    fn a_path_is_told_from_the_project_by_any_of_its_names() {
+        let mac = ["/var/folders/x/T/job", "/private/var/folders/x/T/job/"];
+        for path in [
+            "/var/folders/x/T/job/src/a.rs",
+            "/private/var/folders/x/T/job/src/a.rs",
+        ] {
+            assert_eq!(within(path, &mac).unwrap(), "src/a.rs");
+        }
+        let windows = [
+            r"C:\Users\RUNNER~1\Temp\job",
+            r"\\?\C:\Users\runner\Temp\job",
+        ];
+        for path in [
+            r"C:\Users\runner\Temp\job\src\a.rs",
+            r"c:\Users\RUNNER~1\Temp\job\src/a.rs",
+            "/C:/Users/runner/Temp/job/src/a.rs",
+        ] {
+            assert_eq!(within(path, &windows).unwrap(), "src/a.rs", "{path}");
+        }
+        for path in ["src/a.rs", "/var/folders/x/T/jobs/a.rs", "/var", "/é"] {
+            assert_eq!(within(path, &mac), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn the_file_of_a_test_is_kept_when_its_report_says_it() {
+        let report = r#"<testsuites>
+          <testsuite name="nothing" file="empty.js"/>
+          <testcase name="alone"/>
+          <testsuite name="cart">
+            <testcase classname="cart adds" name="cart adds" time="0.2" file="tests/cart.test.js"/>
+            <testcase classname="spec.cart" name="total" time="0.3" file="./spec/cart_spec.rb"><failure/></testcase>
+          </testsuite>
+          <testsuite name="CartTest" file="/work/tests/CartTest.php">
+            <testsuite name="CartTest::adds"><testcase name="one" classname="CartTest" time="0.5"/></testsuite>
+          </testsuite>
+          <testsuite name="tests/shop.test.js"><testcase classname="tests/shop.test.js" name="sells" file="tests\shop.test.js"/></testsuite>
+        </testsuites>"#;
+        let cases = parse(report).unwrap();
+        let files: Vec<Option<&str>> = cases.iter().map(|c| c.file.as_deref()).collect();
+        assert_eq!(
+            files,
+            [
+                None,
+                Some("tests/cart.test.js"),
+                Some("spec/cart_spec.rb"),
+                Some("/work/tests/CartTest.php"),
+                None
+            ]
+        );
+        assert_eq!(cases[0].suite, "");
+        let [suites, tests, failed] = times([cases.as_slice()].into_iter());
+        assert_eq!(suites["tests/cart.test.js"], 200);
+        assert_eq!(suites["spec/cart_spec.rb"], 300);
+        assert_eq!(tests["CartTest::one"], 500);
+        assert_eq!(failed["spec/cart_spec.rb"], 1000);
+    }
+
     /// As cargo-nextest writes it.
     const NEXTEST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <testsuites name="nextest-run" tests="4" failures="1" errors="0" uuid="x" timestamp="2026-12-01T10:00:00Z" time="1.5">
@@ -918,6 +1089,7 @@ more</error></testcase></testsuite></testsuites>"#;
 
     fn case(name: &str, outcome: Outcome, ms: u64) -> TestCase {
         TestCase {
+            file: None,
             suite: "s".into(),
             name: name.into(),
             outcome,
@@ -1210,6 +1382,7 @@ more</error></testcase></testsuite></testsuites>"#;
                     .iter()
                     .map(|(p, covered, lines)| ((*p).to_owned(), *covered, *lines))
                     .collect(),
+                ..Default::default()
             });
             c
         };

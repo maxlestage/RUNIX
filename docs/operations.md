@@ -730,7 +730,8 @@ allow is said in the log.
 Between the compatible machines that have room, those under strain come last: a load over
 one minute of at least twice their CPUs, or less memory available than the job asks for,
 as their agent measured them with its last heartbeat (a measure older than
-`--offline-after` says nothing; there is no load on Windows). It only orders them: when all
+`--offline-after` says nothing; Windows keeps no load: its agent makes one as the others
+do, of the CPUs that work and the programs that wait for one). It only orders them: when all
 are under strain, or none says, the rest decides alone, and an idle machine is never
 refused a job for it. A machine that already runs a job is refused one that asks for more
 memory than it has available (`linux-01: 2 GB of memory available now, the job asks for
@@ -969,7 +970,9 @@ Its options are given so: `& ([scriptblock]::Create((irm https://…/install.ps1
 A server has the program it runs itself. For machines of another system or processor, put
 theirs in the folder `programs` of its data (`--data`), named as the system and the
 processor are: `runix-linux-aarch64`, `runix-macos-aarch64`, `runix-macos-x86_64`,
-`runix-windows-x86_64.exe`. The script says which there are when it has none for the machine. No token is asked for these
+`runix-windows-x86_64.exe`, `runix-windows-aarch64.exe`. The script says which there are
+when it has none for the machine; a Windows on ARM takes that of x86-64 when there is no
+other, and its jobs are then given the toolchains of x86-64. No token is asked for these
 addresses: a machine that joins has none, and what is given is the program, nothing the
 server holds.
 
@@ -1311,7 +1314,7 @@ runix status --server http://127.0.0.1:7878
   `process_virtual_memory_bytes`, `process_start_time_seconds`, and on Linux
   `process_open_fds`, `process_threads`) and its machine (`runix_system_cpus`,
   `runix_system_memory_bytes` total and available, `runix_system_load` over 1, 5 and
-  15 minutes outside Windows, `runix_data_disk_bytes`: the disk of `--data`, its size
+  15 minutes, `runix_data_disk_bytes`: the disk of `--data`, its size
   and what can still be written); what the machine of each agent uses, measured by the
   agent on its machine and sent with each heartbeat (`runix_agent_memory_bytes`,
   `runix_agent_disk_bytes` of the disk it works on, `runix_agent_load`).
@@ -1479,7 +1482,8 @@ that wait for an approval. Each kind
 gets its format (Slack and Discord messages, a Teams Adaptive Card for a Workflows
 webhook, a Matrix message, an email over SMTP or SMTPS, a JSON document for a webhook),
 with a link to the pipeline (`--public-url`), each event once, in the order they
-happened, whatever the other channels do. What a channel does not take because it cannot
+happened, whatever the other channels do. A pipeline whose job is run again by hand, or
+approved, after it ended tells how it ends then too. What a channel does not take because it cannot
 be reached or is down (408, 429, a 5xx, a passing refusal of the mail server) is sent
 again, after a second, then two, a minute at the most (or what its `Retry-After` says),
 for an hour; what it refuses otherwise is lost, and written in the log of the server.
@@ -1750,7 +1754,8 @@ runix server --min-tests 25 --min-coverage 80
 The thresholds of the tests: with `--min-tests N`, the jobs of its pipeline reported at
 least N passing tests (`tests:` steps; skipped and failed ones do not count); with
 `--min-coverage PERCENT`, they covered that share of their lines, all their reports
-together (`coverage:` steps), and a pipeline without a coverage report is refused. The
+together (`coverage:` steps; a line counts once, and is covered when a job covered it), and
+a pipeline without a coverage report is refused. The
 refusal says how many tests passed, or how many lines were covered (`pipeline #12
 covered 70.0% of its lines (7 of 10), below the 80% required`).
 
@@ -2111,8 +2116,9 @@ Every published release is served at addresses that do not move:
 instead of a version is the newest published. A
 release made from a pipeline of a Git tag (a tag pushed, through the webhook) carries the
 tag, and it is signed with it. Files are attached to a draft only (`release`
-permission), never replaced; a published release never changes, an unpublished one is
-no longer served. The files are kept with the artifacts, as long as their release.
+permission), never replaced; one that is a program is said so with `X-Executable: true`,
+and a deployment given the files of its release may run it. A published release never
+changes, an unpublished one is no longer served. The files are kept with the artifacts, as long as their release.
 
 ```sh
 curl --fail -H "Authorization: Bearer $RUNIX_TOKEN" --upload-file NOTES.pdf \

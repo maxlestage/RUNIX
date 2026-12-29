@@ -44,6 +44,9 @@ pub struct Entry {
     /// them over again.
     #[serde(default)]
     pub artifacts: serde_json::Value,
+    /// What it gave to the jobs that depend on it: a hit gives it again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub outputs: BTreeMap<String, String>,
 }
 
 /// What the cache decides for a job.
@@ -448,6 +451,7 @@ pub fn entry(
         duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
         at: now(),
         artifacts: serde_json::Value::Null,
+        outputs: BTreeMap::new(),
     }
 }
 

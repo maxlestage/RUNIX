@@ -248,21 +248,23 @@ fn too_many_processes_without_a_group_are_stopped_and_said() {
     let out = sh(&sandbox, "sleep 0.3 & sleep 0.3 & wait; echo fine");
     assert_eq!(text(&out.stdout).trim(), "fine", "{out:?}");
     assert_eq!(sandbox.too_many_processes(), None);
-    // Twelve at once, for 10 seconds: stopped.
-    let started = std::time::Instant::now();
-    let out = sh(
-        &sandbox,
-        "for i in 1 2 3 4 5 6 7 8 9 10 11 12; do sleep 10 & done; wait; echo all",
-    );
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(8),
-        "{out:?}"
-    );
-    assert_ne!(text(&out.stdout).trim(), "all", "{out:?}");
-    assert_eq!(
-        sandbox.kills(),
-        ["sandbox: stopped for too many processes (the job may run 8 at once)"]
-    );
+    // Twelve at once, for 10 seconds: stopped, the shell with them, before it goes on.
+    for round in 1..=5 {
+        let started = std::time::Instant::now();
+        let out = sh(
+            &sandbox,
+            "for i in 1 2 3 4 5 6 7 8 9 10 11 12; do sleep 10 & done; wait; echo all",
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(8),
+            "round {round}: {out:?}"
+        );
+        assert_ne!(text(&out.stdout).trim(), "all", "round {round}: {out:?}");
+        assert_eq!(
+            sandbox.kills(),
+            ["sandbox: stopped for too many processes (the job may run 8 at once)"]
+        );
+    }
     assert_eq!(sandbox.kills(), Vec::<String>::new());
 }
 

@@ -54,11 +54,13 @@ pub(crate) async fn start(
     let Some(original) = inner.pipelines.iter().find(|p| p.id == id) else {
         return refuse(StatusCode::NOT_FOUND, "no such pipeline").into_response();
     };
-    let Some(planned) = original.plan.jobs.get(job) else {
+    if job >= original.plan.jobs.len() {
         return refuse(StatusCode::NOT_FOUND, "no such job").into_response();
-    };
-    let mut planned = planned.clone();
+    }
+    let mut planned = crate::given_to(&original.plan, job, &original.jobs);
     planned.debug = true;
+    // Whoever types there gives nothing: no job is after it.
+    planned.outputs.clear();
     crate::received::apart(&mut planned, id);
     planned.timeout = Some(seconds);
     planned.needs.clear();
@@ -67,6 +69,8 @@ pub(crate) async fn start(
     planned.retry = None;
     planned.cache = None;
     planned.skip = None;
+    planned.condition = None;
+    planned.when = Default::default();
     planned.allow_failure = false;
     let mut plan = runix_workflow::Plan::clone(&original.plan);
     plan.jobs = vec![planned];

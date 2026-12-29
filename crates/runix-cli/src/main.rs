@@ -203,7 +203,7 @@ enum Command {
     /// as serious as --fail-on: a step that blocks a release. A package known to be
     /// malicious fails at every level but never, and a vulnerability nobody rated at low.
     /// The lockfiles of its sub-folders are read too; one that RUNIX does not read
-    /// (Gemfile.lock, bun.lock…) is named, and fails as well: nothing is known of its packages.
+    /// (Podfile.lock, conan.lock…) is named, and fails as well: nothing is known of its packages.
     /// With --image, those of the packages installed in a container image (Alpine, Debian,
     /// Ubuntu); with --sbom, those an SBOM lists.
     Vulns {
@@ -278,9 +278,10 @@ enum Command {
         json: bool,
     },
     /// The packages of the project (its lockfiles) at risk, as their registries tell
-    /// (the sparse index of crates.io, the npm registry): high, a version yanked from
+    /// (the sparse index of crates.io, the npm registry, Packagist, pub.dev, hex.pm, and
+    /// deps.dev for Python, Go, Ruby, Maven and NuGet): high, a version yanked from
     /// crates.io or a package (or version) its registry no longer has; medium, a version
-    /// marked deprecated; low, an npm package that runs a script when installed. The exit
+    /// marked deprecated, retired or abandoned; low, an npm package that runs a script when installed. The exit
     /// code is 1 when one is at --fail-on or above.
     Risky {
         /// The project.
@@ -289,18 +290,15 @@ enum Command {
         /// high, medium, low, or never.
         #[arg(long, default_value = "high")]
         fail_on: String,
-        /// The sparse index of crates.io (or RUNIX_CRATES_INDEX).
-        #[arg(long)]
-        crates_index: Option<String>,
-        /// The npm registry (or RUNIX_NPM_REGISTRY).
-        #[arg(long)]
-        npm_registry: Option<String>,
+        #[command(flatten)]
+        sites: RegistrySites,
         /// Every package at risk, as JSON.
         #[arg(long)]
         json: bool,
     },
     /// The packages of the project (its lockfiles) behind their latest version, as
-    /// their registries publish it (the sparse index of crates.io, the npm registry):
+    /// their registries publish it (the sparse index of crates.io, the npm registry,
+    /// Packagist, pub.dev, hex.pm, and deps.dev for Python, Go, Ruby, Maven and NuGet):
     /// how far behind (major, minor, patch) and whether the update is breaking (out of
     /// a caret requirement). With --fail-on any or breaking, the exit code is then 1.
     Outdated {
@@ -310,12 +308,8 @@ enum Command {
         /// any, breaking, or never.
         #[arg(long, default_value = "never")]
         fail_on: String,
-        /// The sparse index of crates.io (or RUNIX_CRATES_INDEX).
-        #[arg(long)]
-        crates_index: Option<String>,
-        /// The npm registry (or RUNIX_NPM_REGISTRY).
-        #[arg(long)]
-        npm_registry: Option<String>,
+        #[command(flatten)]
+        sites: RegistrySites,
         /// Every package, as JSON.
         #[arg(long)]
         json: bool,
@@ -360,6 +354,10 @@ enum Command {
         /// Rules not reported, separated by commas.
         #[arg(long, value_delimiter = ',')]
         ignore: Vec<String>,
+        /// Also written to this file in SARIF, for a `sarif:` step (or another tool): the
+        /// server keeps them, and shows them.
+        #[arg(long, value_name = "FILE")]
+        sarif: Option<PathBuf>,
         /// As JSON.
         #[arg(long)]
         json: bool,
@@ -375,6 +373,10 @@ enum Command {
         /// Also every commit, on every branch.
         #[arg(long)]
         history: bool,
+        /// Also written to this file in SARIF, for a `sarif:` step (or another tool): the
+        /// server keeps them, and shows them.
+        #[arg(long, value_name = "FILE")]
+        sarif: Option<PathBuf>,
         /// As JSON.
         #[arg(long)]
         json: bool,
@@ -382,7 +384,9 @@ enum Command {
     /// The infrastructure as code of the project: its Dockerfiles, Kubernetes manifests
     /// and Compose files, checked for privileged containers, the Docker socket, the
     /// namespaces of the host, root, added capabilities, secrets written in them,
-    /// scripts piped from the network and `latest` images. A file ignores a rule with a
+    /// scripts piped from the network and `latest` images; and its Terraform or OpenTofu
+    /// files, for ports, storage and databases open to everyone, every right given, data
+    /// in clear, secrets, and modules of no version. A file ignores a rule with a
     /// comment `runix:allow RULE`. Exit code 1 when one is at least as serious as
     /// --fail-on.
     Iac {
@@ -392,6 +396,10 @@ enum Command {
         /// critical, high, medium, low, or never.
         #[arg(long, default_value = "high")]
         fail_on: String,
+        /// Also written to this file in SARIF, for a `sarif:` step (or another tool): the
+        /// server keeps them, and shows them.
+        #[arg(long, value_name = "FILE")]
+        sarif: Option<PathBuf>,
         /// As JSON.
         #[arg(long)]
         json: bool,
@@ -409,6 +417,10 @@ enum Command {
         /// critical, high, medium, low, or never.
         #[arg(long, default_value = "high")]
         fail_on: String,
+        /// Also written to this file in SARIF, for a `sarif:` step (or another tool): the
+        /// server keeps them, and shows them.
+        #[arg(long, value_name = "FILE")]
+        sarif: Option<PathBuf>,
         /// As JSON.
         #[arg(long)]
         json: bool,
@@ -719,6 +731,31 @@ enum Command {
         /// those that failed lately and the new ones, the most likely to fail first.
         #[arg(long)]
         first: bool,
+    },
+    /// How what the jobs measured (`measures:` steps: benchmarks, load tests) changed over
+    /// the runs of each branch, the worst change first: a job that is a little slower each
+    /// time is never much slower than its last runs.
+    Measures {
+        /// Of these projects only (`acme/app`, `acme/*`).
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        job: Option<String>,
+        /// Only those whose name has this in it.
+        #[arg(long)]
+        name: Option<String>,
+        /// Over how many of the last runs of each job.
+        #[arg(long, default_value_t = 50)]
+        runs: usize,
+        /// As the server gives them, each with its runs.
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
     },
     /// Releases: a version made from a pipeline that is done, with its notes, the
     /// checksums of its files and its provenance; draft, published, unpublished.
@@ -3425,6 +3462,30 @@ enum PipelineCommand {
         #[arg(long)]
         token: Option<String>,
     },
+    /// What a pipeline of a RUNIX server measured (its `measures:` steps): each benchmark,
+    /// each figure of a load test, beside what it usually is on the branch, the worst first.
+    Measures {
+        pipeline: u64,
+        /// As JSON, job by job.
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// The lines the jobs of a pipeline of a RUNIX server ran (their `coverage:` steps),
+    /// together, a line once: the share, then the files that miss the most, and which lines.
+    Coverage {
+        pipeline: u64,
+        /// As JSON, every file.
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// The mutants of the code the tests of a pipeline of a RUNIX server did not notice (its
     /// `mutants:` steps): each with its place, what was changed and its job.
     Mutants {
@@ -3648,8 +3709,57 @@ fn give(
     })
 }
 
+/// A finding of a scanner of RUNIX as a report tells it (line 0: none).
+fn reported(
+    tool: &str,
+    severity: runix_security::vulns::Severity,
+    rule: &str,
+    message: String,
+    path: &str,
+    line: usize,
+) -> runix_tests::sarif::Finding {
+    use runix_security::vulns::Severity as Of;
+    use runix_tests::sarif::Severity;
+    runix_tests::sarif::Finding {
+        severity: match severity {
+            Of::Critical => Severity::Critical,
+            Of::High => Severity::High,
+            Of::Medium => Severity::Medium,
+            Of::Low | Of::Unknown => Severity::Low,
+        },
+        tool: tool.to_owned(),
+        rule: rule.to_owned(),
+        message,
+        path: Some(path.to_owned()),
+        line: u64::try_from(line).ok().filter(|line| *line > 0),
+    }
+}
+
+/// Writes what a scanner found in SARIF (`--sarif FILE`), its folder made if need be.
+fn write_sarif(
+    file: Option<&Path>,
+    tool: &str,
+    found: Vec<runix_tests::sarif::Finding>,
+) -> Result<(), String> {
+    let Some(file) = file else {
+        return Ok(());
+    };
+    let failed = |e: std::io::Error| format!("{}: {e}", file.display());
+    if let Some(folder) = file.parent().filter(|f| !f.as_os_str().is_empty()) {
+        std::fs::create_dir_all(folder).map_err(failed)?;
+    }
+    let report = runix_tests::sarif::write(tool, env!("CARGO_PKG_VERSION"), &found);
+    std::fs::write(file, format!("{report:#}\n")).map_err(failed)
+}
+
 /// `runix leaks`.
-fn leaks(project: &Path, history: bool, json: bool, paint: &Paint) -> ExitCode {
+fn leaks(
+    project: &Path,
+    history: bool,
+    sarif: Option<&Path>,
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
     let mut found = runix_security::leaks::in_tree(project);
     if history {
         match runix_security::leaks::in_history(project) {
@@ -3659,6 +3769,23 @@ fn leaks(project: &Path, history: bool, json: bool, paint: &Paint) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+    }
+    let told = found.iter().map(|l| {
+        let commit = l.commit.as_deref().map(|c| &c[..c.len().min(12)]);
+        let of = commit.map_or(String::new(), |c| format!(", in the commit {c}"));
+        let message = format!("a secret: {}{of}", l.excerpt);
+        reported(
+            "runix leaks",
+            runix_security::vulns::Severity::High,
+            l.rule,
+            message,
+            &l.file,
+            l.line,
+        )
+    });
+    if let Err(e) = write_sarif(sarif, "runix leaks", told.collect()) {
+        eprintln!("{} {e}", paint.err("✗"));
+        return ExitCode::FAILURE;
     }
     if json {
         let list: Vec<serde_json::Value> = found
@@ -3703,7 +3830,7 @@ fn leaks(project: &Path, history: bool, json: bool, paint: &Paint) -> ExitCode {
 }
 
 /// `runix iac`.
-fn iac(project: &Path, fail_on: &str, json: bool, paint: &Paint) -> ExitCode {
+fn iac(project: &Path, fail_on: &str, sarif: Option<&Path>, json: bool, paint: &Paint) -> ExitCode {
     let Some(threshold) = threshold_of(fail_on, paint) else {
         return ExitCode::FAILURE;
     };
@@ -3714,19 +3841,35 @@ fn iac(project: &Path, fail_on: &str, json: bool, paint: &Paint) -> ExitCode {
     let scan = runix_security::iac::scan(project);
     let plural = |n: usize| if n == 1 { "" } else { "s" };
     let looked = format!(
-        "{} Dockerfile{}, {} Kubernetes object{}, {} Compose file{}",
+        "{} Dockerfile{}, {} Kubernetes object{}, {} Compose file{}, {} Terraform file{}",
         scan.dockerfiles,
         plural(scan.dockerfiles),
         scan.manifests,
         plural(scan.manifests),
         scan.compose,
         plural(scan.compose),
+        scan.terraform,
+        plural(scan.terraform),
     );
+    let told = scan.findings.iter().map(|f| {
+        let message = format!("{} ({})", f.message, f.place);
+        reported("runix iac", f.severity, f.rule, message, &f.file, f.line)
+    });
+    if let Err(e) = write_sarif(sarif, "runix iac", told.collect()) {
+        eprintln!("{} {e}", paint.err("✗"));
+        return ExitCode::FAILURE;
+    }
     findings(&scan.findings, threshold, &looked, json, paint)
 }
 
 /// `runix scripts`.
-fn scripts(project: &Path, fail_on: &str, json: bool, paint: &Paint) -> ExitCode {
+fn scripts(
+    project: &Path,
+    fail_on: &str,
+    sarif: Option<&Path>,
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
     let Some(threshold) = threshold_of(fail_on, paint) else {
         return ExitCode::FAILURE;
     };
@@ -3743,6 +3886,21 @@ fn scripts(project: &Path, fail_on: &str, json: bool, paint: &Paint) -> ExitCode
         scan.steps,
         plural(scan.steps),
     );
+    let told = scan.findings.iter().map(|f| {
+        let message = format!("{} ({})", f.message, f.place);
+        reported(
+            "runix scripts",
+            f.severity,
+            f.rule,
+            message,
+            &f.file,
+            f.line,
+        )
+    });
+    if let Err(e) = write_sarif(sarif, "runix scripts", told.collect()) {
+        eprintln!("{} {e}", paint.err("✗"));
+        return ExitCode::FAILURE;
+    }
     findings(&scan.findings, threshold, &looked, json, paint)
 }
 
@@ -3851,6 +4009,7 @@ fn dast(
     max_pages: usize,
     fail_on: &str,
     ignore: &[String],
+    sarif: Option<&Path>,
     json: bool,
     paint: &Paint,
 ) -> ExitCode {
@@ -3884,6 +4043,20 @@ fn dast(
         .iter()
         .filter(|f| !ignore.iter().any(|i| i == f.rule))
         .collect();
+    let told = findings.iter().map(|f| {
+        reported(
+            "runix dast",
+            f.severity,
+            f.rule,
+            f.detail.clone(),
+            &f.url,
+            0,
+        )
+    });
+    if let Err(e) = write_sarif(sarif, "runix dast", told.collect()) {
+        eprintln!("{} {e}", paint.err("✗"));
+        return ExitCode::FAILURE;
+    }
     let failing = threshold.is_some_and(|t| findings.iter().any(|f| f.severity >= t));
     if json {
         let list: Vec<serde_json::Value> = findings
@@ -3942,22 +4115,47 @@ fn dast(
     }
 }
 
+/// Where what is published of a package is asked.
+#[derive(clap::Args, Debug)]
+struct RegistrySites {
+    /// The sparse index of crates.io (or RUNIX_CRATES_INDEX).
+    #[arg(long)]
+    crates_index: Option<String>,
+    /// The npm registry (or RUNIX_NPM_REGISTRY).
+    #[arg(long)]
+    npm_registry: Option<String>,
+    /// deps.dev (or RUNIX_DEPS_DEV_URL), for Python, Go, Ruby, Maven and NuGet.
+    #[arg(long)]
+    deps_dev: Option<String>,
+    /// The registry of Composer (or RUNIX_PACKAGIST_URL).
+    #[arg(long)]
+    packagist: Option<String>,
+    /// The registry of Dart (or RUNIX_PUB_URL).
+    #[arg(long)]
+    pub_dev: Option<String>,
+    /// The registry of Elixir (or RUNIX_HEX_URL).
+    #[arg(long)]
+    hex: Option<String>,
+}
+
 /// The packages of the lockfiles of `project`, looked up in their registries.
 fn looked_up(
     project: &Path,
-    crates_index: Option<String>,
-    npm_registry: Option<String>,
+    sites: RegistrySites,
 ) -> Result<Vec<runix_security::outdated::Package>, String> {
     use runix_security::outdated::Registries;
     let inventory = runix_security::inventory(project)?;
-    let defaults = Registries::default();
+    let own = Registries::default();
+    let of = |given: Option<String>, key: &str, own: String| {
+        given.or_else(|| std::env::var(key).ok()).unwrap_or(own)
+    };
     let registries = Registries {
-        crates_index: crates_index
-            .or_else(|| std::env::var("RUNIX_CRATES_INDEX").ok())
-            .unwrap_or(defaults.crates_index),
-        npm: npm_registry
-            .or_else(|| std::env::var("RUNIX_NPM_REGISTRY").ok())
-            .unwrap_or(defaults.npm),
+        crates_index: of(sites.crates_index, "RUNIX_CRATES_INDEX", own.crates_index),
+        npm: of(sites.npm_registry, "RUNIX_NPM_REGISTRY", own.npm),
+        deps_dev: of(sites.deps_dev, "RUNIX_DEPS_DEV_URL", own.deps_dev),
+        packagist: of(sites.packagist, "RUNIX_PACKAGIST_URL", own.packagist),
+        pub_dev: of(sites.pub_dev, "RUNIX_PUB_URL", own.pub_dev),
+        hex: of(sites.hex, "RUNIX_HEX_URL", own.hex),
     };
     runix_security::outdated::outdated(&inventory.components, &registries)
 }
@@ -3966,8 +4164,7 @@ fn looked_up(
 fn risky(
     project: &Path,
     fail_on: &str,
-    crates_index: Option<String>,
-    npm_registry: Option<String>,
+    sites: RegistrySites,
     json: bool,
     paint: &Paint,
 ) -> ExitCode {
@@ -3984,7 +4181,7 @@ fn risky(
         );
         return ExitCode::FAILURE;
     }
-    let packages = match looked_up(project, crates_index, npm_registry) {
+    let packages = match looked_up(project, sites) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
@@ -4069,8 +4266,7 @@ fn risky(
 fn outdated(
     project: &Path,
     fail_on: &str,
-    crates_index: Option<String>,
-    npm_registry: Option<String>,
+    sites: RegistrySites,
     json: bool,
     paint: &Paint,
 ) -> ExitCode {
@@ -4081,7 +4277,7 @@ fn outdated(
         );
         return ExitCode::FAILURE;
     }
-    let packages = match looked_up(project, crates_index, npm_registry) {
+    let packages = match looked_up(project, sites) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
@@ -4688,8 +4884,9 @@ fn init(force: bool, template: Option<starter::Template>, paint: &Paint) -> Exit
         .iter()
         .find(|(t, _)| *t == template)
         .map_or_else(String::new, |(_, file)| format!(" ({file})"));
-    let pinned = starter::pinned(template, &here)
-        .map_or_else(String::new, |v| format!(" · {} {v}", template.name()));
+    let pinned = starter::pinned(template, &here).map_or_else(String::new, |v| {
+        format!(" · {} {v}", starter::language(template, &here))
+    });
     println!(
         "{} created {DEFAULT_FILE} · {}{why}{pinned}",
         paint.ok("✓"),
@@ -4870,6 +5067,12 @@ fn print_plan(plan: &Plan, here: Option<&runix_runner_agent::Profile>, paint: &P
             );
             if job.manual {
                 line.push_str(" · manual approval");
+            }
+            if !job.when.is_success() {
+                line.push_str(&paint.dim(&format!("  when: {}", job.when)));
+            }
+            if let Some(condition) = &job.condition {
+                line.push_str(&paint.dim(&format!("  decided then: if {condition}")));
             }
             if let Some(machine) = here
                 && job.skip.is_none()
@@ -6095,22 +6298,29 @@ fn main() -> ExitCode {
             max_pages,
             fail_on,
             ignore,
+            sarif,
             json,
-        } => dast(&url, max_pages, &fail_on, &ignore, json, &paint),
+        } => dast(
+            &url,
+            max_pages,
+            &fail_on,
+            &ignore,
+            sarif.as_deref(),
+            json,
+            &paint,
+        ),
         Command::Risky {
             project,
             fail_on,
-            crates_index,
-            npm_registry,
+            sites,
             json,
-        } => risky(&project, &fail_on, crates_index, npm_registry, json, &paint),
+        } => risky(&project, &fail_on, sites, json, &paint),
         Command::Outdated {
             project,
             fail_on,
-            crates_index,
-            npm_registry,
+            sites,
             json,
-        } => outdated(&project, &fail_on, crates_index, npm_registry, json, &paint),
+        } => outdated(&project, &fail_on, sites, json, &paint),
         Command::Licenses {
             project,
             deny,
@@ -6121,18 +6331,21 @@ fn main() -> ExitCode {
         Command::Leaks {
             project,
             history,
+            sarif,
             json,
-        } => leaks(&project, history, json, &paint),
+        } => leaks(&project, history, sarif.as_deref(), json, &paint),
         Command::Iac {
             project,
             fail_on,
+            sarif,
             json,
-        } => iac(&project, &fail_on, json, &paint),
+        } => iac(&project, &fail_on, sarif.as_deref(), json, &paint),
         Command::Scripts {
             project,
             fail_on,
+            sarif,
             json,
-        } => scripts(&project, &fail_on, json, &paint),
+        } => scripts(&project, &fail_on, sarif.as_deref(), json, &paint),
         Command::Doctor {
             server,
             token,
@@ -6354,6 +6567,26 @@ fn main() -> ExitCode {
             Ok(report) => print_tests(&report, first, &paint),
             Err(code) => code,
         },
+        Command::Measures {
+            project,
+            branch,
+            job,
+            name,
+            runs,
+            json,
+            server,
+            token,
+        } => {
+            let runs = runs.to_string();
+            let asked = [
+                ("project", project.as_deref()),
+                ("branch", branch.as_deref()),
+                ("job", job.as_deref()),
+                ("name", name.as_deref()),
+                ("runs", Some(runs.as_str())),
+            ];
+            remote::trends(&server, token, &asked, json, &paint)
+        }
         Command::Tests { runs, first, .. } => tests_report(runs, first, &paint),
         Command::Simulator { command } => remote::simulator(command, &paint),
         Command::Pipeline {
@@ -6394,6 +6627,24 @@ fn main() -> ExitCode {
             token,
             &paint,
         ),
+        Command::Pipeline {
+            command:
+                PipelineCommand::Measures {
+                    pipeline,
+                    json,
+                    server,
+                    token,
+                },
+        } => remote::measures(pipeline, json, &server, token, &paint),
+        Command::Pipeline {
+            command:
+                PipelineCommand::Coverage {
+                    pipeline,
+                    json,
+                    server,
+                    token,
+                },
+        } => remote::coverage(pipeline, json, &server, token, &paint),
         Command::Pipeline {
             command:
                 PipelineCommand::Mutants {

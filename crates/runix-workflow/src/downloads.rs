@@ -18,7 +18,7 @@ fn kept(job: &PlannedJob) -> impl Iterator<Item = &str> {
 }
 
 /// The jobs `job` waits for, and those they wait for, in the order of the plan.
-fn before(jobs: &[PlannedJob], job: usize) -> Vec<usize> {
+pub(crate) fn before(jobs: &[PlannedJob], job: usize) -> Vec<usize> {
     let mut seen = vec![false; jobs.len()];
     let mut next = jobs[job].needs.clone();
     while let Some(n) = next.pop() {
@@ -29,7 +29,7 @@ fn before(jobs: &[PlannedJob], job: usize) -> Vec<usize> {
     (0..jobs.len()).filter(|&n| seen[n]).collect()
 }
 
-fn list<'a>(ids: impl Iterator<Item = &'a str>) -> String {
+pub(crate) fn list<'a>(ids: impl Iterator<Item = &'a str>) -> String {
     let ids: Vec<String> = ids.map(|id| format!("`{id}`")).collect();
     ids.join(", ")
 }

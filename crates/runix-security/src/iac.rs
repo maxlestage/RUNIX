@@ -2,16 +2,18 @@
 //! files of a project, checked for the settings that open a machine or a cluster to
 //! whoever runs in a container (privileged containers, the Docker socket, the namespaces
 //! of the host, root, added capabilities), for secrets written in them, scripts piped
-//! from the network, and images that change under the same name (`latest`).
+//! from the network, and images that change under the same name (`latest`). Those of
+//! Terraform and OpenTofu are in [`crate::terraform`].
 //!
 //! A file ignores a rule with a comment that names it: `# runix:allow dockerfile-root`.
 
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use regex::Regex;
 use serde_json::Value;
 
+use crate::terraform;
 use crate::vulns::Severity;
 
 /// A setting found wrong.
@@ -34,12 +36,16 @@ pub struct Scan {
     pub dockerfiles: usize,
     pub manifests: usize,
     pub compose: usize,
+    /// The files of Terraform or OpenTofu.
+    pub terraform: usize,
 }
 
-/// The files of a project that are Dockerfiles, Kubernetes manifests or Compose files,
-/// and what is wrong in them, the most serious first.
+/// The files of a project that are Dockerfiles, Kubernetes manifests, Compose files or
+/// Terraform, and what is wrong in them, the most serious first.
 pub fn scan(root: &Path) -> Scan {
     let mut out = Scan::default();
+    // The files of each module, together: one declares the variables of the others.
+    let mut modules: BTreeMap<PathBuf, Vec<(String, String)>> = BTreeMap::new();
     for relative in crate::leaks::files(root) {
         let path = root.join(&relative);
         let name = relative
@@ -48,7 +54,17 @@ pub fn scan(root: &Path) -> Scan {
             .unwrap_or_default();
         let dockerfile = is_dockerfile(&name);
         let yaml = name.ends_with(".yml") || name.ends_with(".yaml");
-        if !dockerfile && !yaml {
+        let terraform = terraform::is_terraform(&name);
+        // The modules and the providers it downloaded are not of the project.
+        let brought = |c: std::path::Component<'_>| c.as_os_str() == ".terraform";
+        if relative.components().any(brought) {
+            continue;
+        }
+        if terraform::is_state(&name) {
+            let file = relative.display().to_string();
+            out.findings.push(terraform::state_finding(&file));
+        }
+        if !dockerfile && !yaml && !terraform {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(&path) else {
@@ -58,11 +74,23 @@ pub fn scan(root: &Path) -> Scan {
         if dockerfile {
             out.dockerfiles += 1;
             out.findings.extend(dockerfile_findings(&file, &text));
+        } else if terraform {
+            let folder = relative.parent().unwrap_or(Path::new("")).to_owned();
+            modules.entry(folder).or_default().push((name, text));
         } else {
             let (findings, manifests, compose) = yaml_findings(&file, &text);
             out.manifests += manifests;
             out.compose += usize::from(compose);
             out.findings.extend(findings);
+        }
+    }
+    for (folder, files) in &modules {
+        out.terraform += files.len();
+        let scope = terraform::Scope::of(files.iter().map(|(n, t)| (n.as_str(), t.as_str())));
+        for (name, text) in files {
+            let file = folder.join(name).display().to_string();
+            let found = terraform::findings_in(&file, text, &scope);
+            out.findings.extend(found);
         }
     }
     out.findings.sort_by(|a, b| {
@@ -93,7 +121,7 @@ pub(crate) fn allowed(text: &str) -> Vec<String> {
 }
 
 /// A name that holds a secret: a password, a token, a key.
-fn secret_name(name: &str) -> bool {
+pub(crate) fn secret_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     [
         "PASSWORD",

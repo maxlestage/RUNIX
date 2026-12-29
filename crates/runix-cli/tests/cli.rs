@@ -132,7 +132,7 @@ fn the_plan_says_what_is_kept_for_the_tools_of_a_job() {
     assert!(!out.status.success());
     assert!(
         text(&out.stderr).contains(
-            "job `build`: cache: no tool `bazel`: those known are cargo, npm, pnpm, yarn, python, maven, gradle, swift, rythme"
+            "job `build`: cache: no tool `bazel`: those known are cargo, npm, pnpm, yarn, python, maven, gradle, swift, rythme, go, bundler, composer, nuget, bun"
         ),
         "{out:?}"
     );
@@ -1316,6 +1316,40 @@ fn the_infrastructure_as_code_is_checked_and_can_stop_a_pipeline() {
         !runix(&dir, &["iac", "--fail-on", "nothing"])
             .status
             .success()
+    );
+
+    // Terraform: a database on the Internet, and a state left there; not what it brought.
+    std::fs::create_dir_all(dir.join("infra/.terraform/modules/x")).unwrap();
+    let database = "resource \"aws_db_instance\" \"main\" {\n  storage_encrypted   = true\n  publicly_accessible = true\n}\n";
+    std::fs::write(dir.join("infra/main.tf"), database).unwrap();
+    std::fs::write(dir.join("infra/.terraform/modules/x/main.tf"), database).unwrap();
+    std::fs::write(dir.join("infra/terraform.tfstate"), "{}").unwrap();
+    let stdout = text(&runix(&dir, &["iac"]).stdout);
+    assert!(
+        stdout.contains("high infra/main.tf:3 terraform-public-database (aws_db_instance.main)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("high infra/terraform.tfstate:1 terraform-state"));
+    assert!(stdout.contains("✗ 4 findings in 1 Dockerfile"), "{stdout}");
+    assert!(stdout.contains("1 Terraform file\n"), "{stdout}");
+
+    // The same in a report, that a `sarif:` step reads: the job keeps them, and fails.
+    let exe = env!("CARGO_BIN_EXE_runix").replace('\\', "/");
+    let os = std::env::consts::OS;
+    std::fs::write(
+        dir.join("scan.yml"),
+        format!(
+            "jobs:\n  scan:\n    runner: {os}\n    steps:\n      - checkout\n      - run: '{exe} iac --sarif found/iac.sarif --fail-on never'\n      - run: '{exe} scripts --sarif found/scripts.sarif'\n      - sarif: found/scripts.sarif\n        fail_on: low\n      - sarif: found/iac.sarif\n        fail_on: critical\n      - sarif: found/iac.sarif\n        fail_on: high\n"
+        ),
+    )
+    .unwrap();
+    let out = runix(&dir, &["pipeline", "run", "scan.yml"]);
+    let said = text(&out.stdout) + &text(&out.stderr);
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("scan failed at step 6"), "{said}");
+    assert!(
+        said.contains("terraform-public-database") && said.contains("infra/main.tf:3"),
+        "{said}"
     );
 
     // A privileged pod, read from its manifest.
@@ -7000,6 +7034,42 @@ fn init_writes_the_workflow_of_the_language_of_the_project_and_it_runs() {
 /// With the last Rythme published, installed as a toolchain in the folder of the test.
 #[cfg(unix)]
 #[test]
+fn init_writes_the_workflow_of_a_deno_project_and_it_runs() {
+    let dir = folder("init-deno");
+    let write = |file: &str, text: &str| std::fs::write(dir.join(file), text).unwrap();
+    write("deno.json", "{ \"name\": \"@acme/sum\" }\n");
+    // As asdf and mise read it.
+    write(".tool-versions", "deno 2.9.10\n");
+    write(
+        "sum.ts",
+        "export const sum = (a: number, b: number) => a + b;\n",
+    );
+    let test = "import { sum } from \"./sum.ts\";\n\nDeno.test(\"adds\", () => {\n  if (sum(2, 3) !== 5) throw new Error(\"2 + 3\");\n});\n";
+    write("sum_test.ts", test);
+    let out = runix(&dir, &["init"]);
+    assert_eq!(
+        text(&out.stdout),
+        "✓ created .runix/pipeline.yml · deno (deno.json) · deno 2.9.10\n",
+        "{}",
+        text(&out.stderr)
+    );
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(["pipeline", "run", "--branch", "main"])
+            .current_dir(&dir)
+            .env("RUNIX_TOOLCHAINS", dir.join(".runix/cache/toolchains"))
+            .output()
+            .unwrap()
+    };
+    let out = run();
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{stdout}{}", text(&out.stderr));
+    write("sum_test.ts", &test.replace("!== 5", "!== 6"));
+    let out = run();
+    assert!(!out.status.success(), "{}", text(&out.stdout));
+}
+
+#[test]
 fn init_writes_the_workflow_of_a_rythme_project_and_it_runs() {
     let dir = folder("init-rythme");
     let write = |file: &str, text: &str| {
@@ -7796,6 +7866,72 @@ fn registry(files: Vec<(&'static str, String)>) -> String {
     address
 }
 
+/// Those whose versions are not all semantic, each asked of its registry; one that is not
+/// from there is not asked about.
+#[test]
+fn the_packages_of_the_other_languages_are_looked_up_too() {
+    let dir = folder("outdated-languages");
+    std::fs::write(
+        dir.join("Gemfile.lock"),
+        "GEM\n  remote: https://gems.example.com/\n  specs:\n    secret (1.0)\n\nGEM\n  remote: https://rubygems.org/\n  specs:\n    rack (2.2.3)\n\nDEPENDENCIES\n  rack\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("composer.lock"),
+        r#"{"packages":[{"name":"a/mailer","version":"v6.3.0","notification-url":"https://packagist.org/downloads/"},
+            {"name":"a/gone","version":"1.0.0","notification-url":"https://packagist.org/downloads/"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("mix.lock"),
+        "%{\n  \"cowboy\": {:hex, :cowboy, \"2.2.0\", \"aa\", [:make], [], \"hexpm\", \"bb\"},\n}\n",
+    )
+    .unwrap();
+    let server = registry(vec![
+        (
+            "/v3/systems/rubygems/packages/rack",
+            r#"{"versions":[{"versionKey":{"version":"2.2.3"}},{"versionKey":{"version":"2.2.3.1"},"isDefault":true}]}"#.to_owned(),
+        ),
+        (
+            "/p2/a/mailer.json",
+            r#"{"packages":{"a/mailer":[{"version":"v6.3.0","abandoned":"b/mailer"}]}}"#.to_owned(),
+        ),
+        (
+            "/api/packages/cowboy",
+            r#"{"latest_stable_version":"3.0.0","releases":[{"version":"3.0.0"},{"version":"2.2.0"}],
+                "retirements":{"2.2.0":{"reason":"security","message":""}}}"#.to_owned(),
+        ),
+    ]);
+    let run = |command: &str| {
+        let sites = ["--deps-dev", "--packagist", "--pub-dev", "--hex"];
+        let mut args = vec![command, "."];
+        args.extend(sites.iter().flat_map(|site| [*site, &server]));
+        let out = runix(&dir, &args);
+        (out.status.success(), text(&out.stdout).to_owned())
+    };
+    let (ok, said) = run("outdated");
+    assert!(ok, "{said}");
+    assert_eq!(
+        said,
+        "! cowboy 2.2.0 → 3.0.0 · major, breaking\n\
+         · rack 2.2.3 → 2.2.3.1 · patch\n\
+         ? a/gone 1.0.0 · not found in its registry\n\
+         ? secret 1.0 · not from rubygems.org\n\
+         ! 2 of 5 packages behind their latest version, 1 of them breaking\n"
+    );
+    let (ok, said) = run("risky");
+    assert!(!ok, "{said}");
+    for line in [
+        "✗ high · a/gone 1.0.0 · no longer in its registry\n",
+        "! medium · a/mailer v6.3.0 · deprecated: abandoned, b/mailer is suggested\n",
+        "! medium · cowboy 2.2.0 · deprecated: retired: security\n",
+        "? secret 1.0 · not from rubygems.org\n",
+        "✗ 3 of 5 packages at risk: 1 high, 2 medium, 0 low\n",
+    ] {
+        assert!(said.contains(line), "{line}: {said}");
+    }
+}
+
 #[test]
 fn outdated_packages_and_how_far_behind_they_are() {
     let dir = folder("outdated");
@@ -8280,15 +8416,15 @@ fn a_project_read_in_part_is_not_a_clean_one() {
     )
     .unwrap();
     std::fs::create_dir_all(dir.join("api")).unwrap();
-    std::fs::write(dir.join("api/pdm.lock"), "").unwrap();
+    std::fs::write(dir.join("api/Podfile.lock"), "").unwrap();
     let out = runix(&dir, &["vulns", "--osv", &osv]);
     assert!(!out.status.success());
     assert_eq!(
         text(&out.stdout),
-        "not read: api/pdm.lock\n✗ 0 vulnerabilities in 1 packages (package-lock.json)\n"
+        "not read: api/Podfile.lock\n✗ 0 vulnerabilities in 1 packages (package-lock.json)\n"
     );
     assert!(
-        text(&out.stderr).contains("nothing is known of the packages of api/pdm.lock"),
+        text(&out.stderr).contains("nothing is known of the packages of api/Podfile.lock"),
         "{}",
         text(&out.stderr)
     );
@@ -8297,14 +8433,14 @@ fn a_project_read_in_part_is_not_a_clean_one() {
         let args = [["vulns", "--osv", &osv].as_slice(), accepted].concat();
         let out = runix(&dir, &args);
         assert!(out.status.success(), "{}", text(&out.stderr));
-        assert!(text(&out.stdout).starts_with("not read: api/pdm.lock\n✓"));
+        assert!(text(&out.stdout).starts_with("not read: api/Podfile.lock\n✓"));
     }
     // The SBOM of the project does not hold them, and says so beside it.
     let out = runix(&dir, &["sbom"]);
     assert!(out.status.success());
     assert!(serde_json::from_slice::<serde_json::Value>(&out.stdout).is_ok());
     assert!(
-        text(&out.stderr).contains("not in this SBOM: the packages of api/pdm.lock"),
+        text(&out.stderr).contains("not in this SBOM: the packages of api/Podfile.lock"),
         "{}",
         text(&out.stderr)
     );
@@ -8313,7 +8449,7 @@ fn a_project_read_in_part_is_not_a_clean_one() {
     let out = runix(&dir, &["vulns", "--osv", &osv]);
     assert!(!out.status.success());
     assert!(
-        text(&out.stderr).contains("no lockfile it reads (Cargo.lock, package-lock.json, npm-shrinkwrap.json, pnpm-lock.yaml, yarn.lock, uv.lock, poetry.lock, go.mod), but api/pdm.lock"),
+        text(&out.stderr).contains("mix.lock), but api/Podfile.lock"),
         "{}",
         text(&out.stderr)
     );
@@ -8421,4 +8557,53 @@ fn a_release_is_verified_for_the_version_asked_and_while_it_is_published() {
             text(&out.stderr)
         );
     }
+}
+
+/// A temporary folder reached by a link, as that of a Mac is: a tool that writes its paths
+/// whole writes the real ones, and they are still told from the project.
+#[test]
+#[cfg(unix)]
+fn a_report_is_read_from_the_project_behind_a_link() {
+    let dir = folder("link");
+    for made in ["project", "real"] {
+        std::fs::create_dir(dir.join(made)).unwrap();
+    }
+    std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+    let project = dir.join("project");
+    let (os, seen) = (std::env::consts::OS, "$(pwd -P)/src/a.rs");
+    std::fs::write(
+        project.join("w.yml"),
+        format!(
+            r#"jobs:
+  a:
+    runner: {os}
+    steps:
+      - run: |
+          printf 'SF:%s\nDA:1,1\nend_of_record\n' "{seen}" > lcov.info
+          printf '{{"version":"2.1.0","runs":[{{"tool":{{"driver":{{"name":"d"}}}},"results":[{{"ruleId":"r","message":{{"text":"m"}},"locations":[{{"physicalLocation":{{"artifactLocation":{{"uri":"file://%s"}}}}}}]}}]}}]}}' "{seen}" > a.sarif
+          printf '<testsuite><testcase name="t" file="%s"/></testsuite>' "{seen}" > junit.xml
+      - coverage: lcov.info
+      - sarif: a.sarif
+      - tests: junit.xml
+"#
+        ),
+    )
+    .unwrap();
+    let out = bin()
+        .args(["pipeline", "run", "w.yml"])
+        .current_dir(&project)
+        .env("TMPDIR", dir.join("link"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stdout));
+    let run = std::fs::read_to_string(project.join(".runix/runs/1/run.json")).unwrap();
+    let run: serde_json::Value = serde_json::from_str(&run).unwrap();
+    let job = &run["jobs"][0];
+    let told = [
+        &job["coverage"]["files"][0][0],
+        &job["findings"]["list"][0]["path"],
+        &job["tests"][0]["file"],
+    ];
+    assert_eq!(told, ["src/a.rs"; 3], "{job}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

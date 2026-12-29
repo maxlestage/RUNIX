@@ -63,7 +63,7 @@ fn run(bin: &Path, program: &str, args: &[&str], env: &[(String, String)], dir: 
         .output()
         .unwrap_or_else(|e| panic!("{}: {e}", bin.join(program).display()));
     assert!(out.status.success(), "{program} {args:?}: {out:?}");
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n")
 }
 
 #[test]
@@ -90,8 +90,9 @@ fn rust_python_and_java_are_installed_and_build_and_run() {
             .starts_with(&format!("rustc {}", rust.version))
     );
     assert!(run(&rust.bin, "cargo", &["--version"], &[], &work).starts_with("cargo 1.84."));
-    run(&rust.bin, "rustc", &["hello.rs", "-o", "hello"], &[], &work);
-    assert_eq!(run(&work, "hello", &[], &[], &work), "hello from rust\n");
+    let hello = format!("hello{}", std::env::consts::EXE_SUFFIX);
+    run(&rust.bin, "rustc", &["hello.rs", "-o", &hello], &[], &work);
+    assert_eq!(run(&work, &hello, &[], &[], &work), "hello from rust\n");
     assert_eq!(ensure(&home, "rust", &rust.version).unwrap().how, How::Kept);
 
     // CPython 3.13: the latest 3.13.x of python-build-standalone.
@@ -109,6 +110,13 @@ fn rust_python_and_java_are_installed_and_build_and_run() {
         python.version
     );
     assert_eq!(ensure(&home, "python", "3.13").unwrap().how, How::Kept);
+    // Its `pip`: on Windows, in a folder of its own, where it puts what it installs.
+    let pip = match &python.scripts {
+        Some(scripts) => run(scripts, "pip.cmd", &["--version"], &[], &work),
+        None => run(&python.bin, "pip3", &["--version"], &[], &work),
+    };
+    assert!(pip.contains("(python 3.13)"), "{pip}");
+    assert_eq!(python.scripts.is_some(), cfg!(windows));
 
     // Java 21 of Eclipse Temurin, with its JAVA_HOME; a source file runs.
     let java = ensure(&home, "java", "21").unwrap();
@@ -127,10 +135,94 @@ fn rust_python_and_java_are_installed_and_build_and_run() {
     );
     assert_eq!(ensure(&home, "java", "21").unwrap().how, How::Kept);
 
+    // The last Rythme, from the site of its releases.
+    let rythme = ensure(&home, "rythme", "latest").unwrap();
+    assert_eq!(
+        run(&rythme.bin, "rythme", &["--version"], &[], &work).trim(),
+        format!("rythme {}", rythme.version)
+    );
+
     let e = ensure(&home, "java", "21.0.x").unwrap_err();
     assert!(
         e.contains("a feature version (21), a whole one (21.0.5+11), lts or latest"),
         "{e}"
     );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn dotnet_bun_and_deno_are_installed_and_build_and_run() {
+    let home = std::env::temp_dir().join(format!("runix-toolchains-net-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join("app")).unwrap();
+    let mut env = vec![("HOME".to_owned(), work.display().to_string())];
+
+    // Bun: the latest 1.x of its releases, and `bunx`, itself under another name.
+    let bun = ensure(&home, "bun", "1").unwrap();
+    assert!(bun.version.starts_with("1."), "{bun:?}");
+    assert!(
+        matches!(&bun.how, How::Installed { url, .. } if url.starts_with("https://github.com/oven-sh/bun/releases/download/bun-v1.")),
+        "{bun:?}"
+    );
+    std::fs::write(
+        work.join("hello.ts"),
+        "const n: number = 6 * 7; console.log(`hello ${n}`);\n",
+    )
+    .unwrap();
+    for program in ["bun", "bunx"] {
+        let version = run(&bun.bin, program, &["--version"], &env, &work);
+        assert_eq!(version.trim(), bun.version, "{program}");
+    }
+    let hello = |bin: &Path, program: &str, args: &[&str]| run(bin, program, args, &env, &work);
+    assert_eq!(hello(&bun.bin, "bun", &["hello.ts"]), "hello 42\n");
+    assert_eq!(ensure(&home, "bun", "1").unwrap().how, How::Kept);
+
+    // Deno: a whole version, then one too old to be checked.
+    let deno = ensure(&home, "deno", "2.9.10").unwrap();
+    assert!(
+        hello(&deno.bin, "deno", &["--version"]).starts_with("deno 2.9.10 "),
+        "{deno:?}"
+    );
+    assert_eq!(hello(&deno.bin, "deno", &["run", "hello.ts"]), "hello 42\n");
+    let e = ensure(&home, "deno", "2.0.0").unwrap_err();
+    assert!(e.contains("nothing to check it against"), "{e}");
+
+    // The SDK of .NET, with its DOTNET_ROOT; a program is built and run.
+    let dotnet = ensure(&home, "dotnet", "10").unwrap();
+    assert!(dotnet.version.starts_with("10.0."), "{dotnet:?}");
+    assert!(
+        matches!(&dotnet.how, How::Installed { url, .. } if url.starts_with("https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.")),
+        "{dotnet:?}"
+    );
+    assert_eq!(
+        dotnet.env,
+        [("DOTNET_ROOT".into(), dotnet.bin.display().to_string())]
+    );
+    for (file, text) in [
+        (
+            "app.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>\n",
+        ),
+        ("app.cs", "System.Console.WriteLine(\"hello from .NET\");\n"),
+    ] {
+        std::fs::write(work.join("app").join(file), text).unwrap();
+    }
+    env.extend(dotnet.env.clone());
+    for (name, value) in [
+        ("DOTNET_CLI_TELEMETRY_OPTOUT", "1"),
+        ("DOTNET_NOLOGO", "1"),
+        // A machine without the ICU libraries runs it too.
+        ("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1"),
+    ] {
+        env.push((name.into(), value.into()));
+    }
+    let version = run(&dotnet.bin, "dotnet", &["--version"], &env, &work);
+    assert_eq!(version.trim(), dotnet.version);
+    let said = run(&dotnet.bin, "dotnet", &["run"], &env, &work.join("app"));
+    assert!(said.contains("hello from .NET"), "{said}");
+    assert_eq!(ensure(&home, "dotnet", "10.0").unwrap().how, How::Kept);
+    let e = ensure(&home, "dotnet", "10.1").unwrap_err();
+    assert!(e.contains(".NET has no SDK 10.1"), "{e}");
     let _ = std::fs::remove_dir_all(&home);
 }

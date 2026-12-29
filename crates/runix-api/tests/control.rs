@@ -317,7 +317,7 @@ fn a_manual_job_approved_afterwards_runs_and_so_does_what_waited_for_it() {
     );
     assert_eq!(
         v.jobs[3].state,
-        JobState::Done(Status::Skipped("smoke did not pass".into()))
+        JobState::Done(Status::Skipped("smoke did not run".into()))
     );
 
     // Only a job that waits for an approval is approved.
@@ -550,4 +550,68 @@ fn the_lines_of_a_job_are_dated_by_the_machine_that_runs_it() {
     };
     let gap = millis(two).saturating_sub(millis(one));
     assert!((250..5000).contains(&gap), "{gap} ms\n{dated}");
+}
+
+/// `when:` of a job: what cleans up runs once the others ended, however they did, and again
+/// with them; not both at once.
+#[test]
+fn what_runs_after_a_failure_runs_again_with_the_job_that_failed() {
+    let mut lab = Lab::start("after");
+    lab.agent();
+    let os = std::env::consts::OS;
+    let (fixed, hold) = (lab.work.join("fixed"), lab.work.join("hold"));
+    std::fs::create_dir_all(&lab.work).unwrap();
+    std::fs::write(&hold, "").unwrap();
+    let id = lab.submit(&format!(
+        r#"  build:
+    runner: {os}
+    steps: [run: test -e {fixed}]
+  test:
+    runner: {os}
+    depends_on: build
+    steps: [run: echo tested]
+  clean:
+    runner: {os}
+    depends_on: test
+    when: always
+    steps: [run: 'echo "cleaned after $RUNIX_BEFORE_STATUS"; while test -e {hold}; do sleep 0.1; done']
+  explain:
+    runner: {os}
+    depends_on: clean
+    when: failure
+    steps: [run: echo explained]
+"#,
+        fixed = fixed.display(),
+        hold = hold.display(),
+    ));
+    lab.wait("it cleans up", || {
+        lab.view(id).jobs[2].state == JobState::Running
+    });
+    assert_eq!(lab.view(id).outcome, None);
+    let retry = format!("{}/jobs/0/retry", protocol::pipeline(id));
+    let (code, body) = lab.post(&retry);
+    assert_eq!(code, 409, "{body}");
+    assert!(
+        body.contains("job clean runs because of how build ended"),
+        "{body}"
+    );
+    std::fs::remove_file(&hold).unwrap();
+    lab.wait("the pipeline fails", || {
+        lab.view(id).outcome == Some(Outcome::Failed)
+    });
+    assert!(lab.log(id, 2).contains("cleaned after failure"));
+    let v = lab.view(id);
+    assert_eq!(v.jobs[3].state, JobState::Done(Status::Passed));
+
+    std::fs::write(&fixed, "").unwrap();
+    let (code, body) = lab.post(&retry);
+    assert_eq!(code, 200, "{body}");
+    lab.wait("the pipeline passes", || {
+        lab.view(id).outcome == Some(Outcome::Passed)
+    });
+    let v = lab.view(id);
+    let left = Status::Skipped("no job before it failed".into());
+    assert_eq!(v.jobs[3].state, JobState::Done(left));
+    let log = lab.log(id, 2);
+    assert!(log.contains("cleaned after success"), "{log}");
 }

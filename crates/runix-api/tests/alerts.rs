@@ -204,6 +204,8 @@ fn passed(agent: &Client, given: &Assignment) {
         coverage: None,
         findings: None,
         mutants: None,
+        outputs: Default::default(),
+        measures: None,
         cache: None,
         usage: None,
         toolchains: Vec::new(),

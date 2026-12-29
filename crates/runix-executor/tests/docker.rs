@@ -356,8 +356,9 @@ fn the_variables_of_a_job_reach_its_container() {
     let (report, lines) = go(
         &dir,
         &format!(
-            "env:\n  GREETING: hello\njobs:\n  vars:\n    runner: linux\n    container: {IMAGE}\n    env:\n      PLACE: 'a container'\n    steps:\n      - run: echo \"$GREETING from $PLACE\"\n      - run: |\n          mkdir bin && printf '#!/bin/sh\\necho \"ours, $PLACE\"\\n' > bin/ours && chmod +x bin/ours\n          echo \"PATH=$PWD/bin:$PATH\" >> \"$RUNIX_ENV\"\n          printf 'PLACE<<END\\nthe same\\ncontainer\\nEND\\n' >> \"$RUNIX_ENV\"\n      - run: ours && test ! -e \"$RUNIX_ENV\"\n"
-        ),
+            "env:\n  GREETING: hello\njobs:\n  vars:\n    runner: linux\n    container: {IMAGE}\n    env:\n      PLACE: 'a container'\n    steps:\n      - run: echo \"$GREETING from $PLACE\"\n      - run: |\n          mkdir bin && printf '#!/bin/sh\\necho \"ours, $PLACE\"\\n' > bin/ours && chmod +x bin/ours\n          echo \"PATH=$PWD/bin:$PATH\" >> \"$RUNIX_ENV\"\n          printf 'PLACE<<END\\nthe same\\ncontainer\\nEND\\n' >> \"$RUNIX_ENV\"\n      - run: ours && test ! -e \"$RUNIX_ENV\"\n      - run: printf 'BUILT<<END\\n%s\\nEND\\n' \"$PLACE\" >> \"$RUNIX_ENV\"\n  after:\n    runner: linux\n    container: {IMAGE}\n    depends_on: vars\n    steps:\n      - run: echo \"given $BUILT\"\n"
+        )
+        .replace("    env:\n      PLACE: 'a c", "    outputs: [BUILT]\n    env:\n      PLACE: 'a c"),
     );
     assert_eq!(report.outcome, Outcome::Passed, "{lines:#?}");
     assert!(
@@ -370,9 +371,38 @@ fn the_variables_of_a_job_reach_its_container() {
             && lines.join("\n").contains("ours, the same\ncontainer"),
         "{lines:#?}"
     );
-    // What runs in a container is not measured from the machine (its `docker exec`).
-    assert_eq!(report.jobs[0].usage, None);
+    assert!(
+        lines.join("\n").contains("given the same\ncontainer"),
+        "{lines:#?}"
+    );
     assert_eq!(leftover_containers("vars"), "");
+}
+
+/// What the kernel says to the container of a job of what ran in it.
+#[test]
+fn what_a_container_consumed_is_measured() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = project("consumed");
+    let (report, lines) = go(
+        &dir,
+        &format!(
+            "jobs:\n  heavy:\n    runner: linux\n    container: {IMAGE}\n    steps:\n      - run: awk 'BEGIN {{ for (i = 0; i < 5000000; i++) x += i; print \"summed\" }}'\n      - run: awk 'BEGIN {{ s = \"x\"; while (length(s) < 40000000) s = s s; print length(s) }}'\n      - run: head -c 3000000 /dev/zero > big.bin\n      - run: exit 3\n"
+        ),
+    );
+    // Of a job that failed too.
+    assert_ne!(report.outcome, Outcome::Passed, "{lines:#?}");
+    let usage = report.jobs[0].usage.expect("measured");
+    assert!(usage.cpu_ms >= 100, "{usage:?}");
+    assert!(
+        (40_000_000..2_000_000_000).contains(&usage.memory),
+        "{usage:?}"
+    );
+    assert!(
+        (usage.disk).is_some_and(|d| (3_000_000..4_000_000).contains(&d)),
+        "{usage:?}"
+    );
 }
 
 /// The `docker` command runs on the machine, as the agent: a variable of a workflow it
@@ -634,6 +664,7 @@ fn an_image_that_never_comes_ends_with_the_job() {
         source: None,
         peers: Vec::new(),
         received: Vec::new(),
+        usual: Vec::new(),
         input: None,
         internal: Vec::new(),
         private: None,
@@ -690,6 +721,7 @@ fn go_apart(name: &str, apart: docker::Apart, workflow: &str) -> (Status, Vec<St
         source: None,
         peers: Vec::new(),
         received: Vec::new(),
+        usual: Vec::new(),
         input: None,
         internal: Vec::new(),
         private: None,
@@ -909,4 +941,42 @@ fn what_a_container_built_is_downloaded_in_another() {
     // Nothing of what RUNIX copies through is left there.
     assert_eq!(count(".runix-in"), 0, "{lines:#?}");
     assert_eq!(count("runix: 2 files of job build, 27 bytes, in dist/"), 1);
+}
+
+/// The parts of a job in containers: the files of the project, and what a step lists there.
+#[test]
+fn the_parts_of_a_job_in_containers_share_its_tests_out() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = project("parts");
+    for name in ["one", "two", "three"] {
+        std::fs::write(dir.join(format!("{name}.spec")), "").unwrap();
+    }
+    let (report, lines) = go(
+        &dir,
+        &format!(
+            r#"jobs:
+  test:
+    runner: linux
+    container: {IMAGE}
+    parallel: 2
+    steps:
+      - checkout
+      - split: {{ files: "*.spec", to: lists/files }}
+      - run: echo "files:" $(cat lists/files)
+      - run: ls *.spec > all
+      - split: {{ names: all, to: mine }}
+      - run: echo "names:" $(cat mine) && echo more >> mine
+"#
+        ),
+    );
+    assert_eq!(report.outcome, Outcome::Passed, "{lines:#?}");
+    for of in ["files", "names"] {
+        for share in ["one.spec two.spec", "three.spec"] {
+            let line = format!("{of}: {share}");
+            assert!(lines.contains(&line), "{line}: {lines:#?}");
+        }
+    }
+    assert!(leftover_containers("test").is_empty());
 }

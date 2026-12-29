@@ -49,6 +49,7 @@ mod keys;
 mod lab;
 mod levels;
 mod maven;
+mod measured;
 mod missed;
 mod notify;
 mod npm;
@@ -694,6 +695,10 @@ struct Job {
     findings: Option<runix_tests::sarif::Findings>,
     /// What its tests let through.
     mutants: Option<runix_tests::mutants::Mutants>,
+    /// What it gave to the jobs that depend on it.
+    outputs: std::collections::BTreeMap<String, String>,
+    /// What it measured.
+    measures: Option<runix_tests::measures::Measures>,
     /// What its cache decided, when it keeps one.
     cache: Option<runix_cache::Note>,
     /// What its steps consumed on their machine, when it was measured.
@@ -779,6 +784,8 @@ impl Job {
             coverage: self.coverage.clone(),
             findings: self.findings.clone(),
             mutants: self.mutants.clone(),
+            outputs: self.outputs.clone(),
+            measures: self.measures.clone(),
             cache: self.cache.clone(),
             usage: self.usage,
             toolchains: self.toolchains.clone(),
@@ -1628,6 +1635,8 @@ async fn open_with(
                     coverage: row.coverage,
                     findings: row.findings,
                     mutants: row.mutants,
+                    outputs: row.outputs,
+                    measures: row.measures,
                     cache: row.cache,
                     usage: row.usage,
                     toolchains: row.toolchains,
@@ -1918,6 +1927,10 @@ fn routes(server: Server) -> Router {
         .route("/api/v1/pipelines/{pipeline}/jobs/{job}/log", get(log))
         .route("/api/v1/pipelines/{pipeline}/log", get(pipeline_log))
         .route(
+            "/api/v1/pipelines/{pipeline}/coverage",
+            get(pipeline_coverage),
+        )
+        .route(
             "/api/v1/pipelines/{pipeline}/jobs/{job}/history",
             get(job_history),
         )
@@ -1980,6 +1993,7 @@ fn routes(server: Server) -> Router {
         )
         .route("/api/v1/hooks/git", post(hooks::git))
         .route(protocol::TESTS, get(tests::api))
+        .route(protocol::MEASURES, get(measured::list))
         .route(protocol::ENVIRONMENTS, get(deploys::list))
         .route(
             "/api/v1/environments/{name}",
@@ -2049,6 +2063,7 @@ fn routes(server: Server) -> Router {
         .route("/pipelines/{pipeline}", get(ui::pipeline))
         .route("/pipelines/{pipeline}/replay", post(ui::replay))
         .route("/tests", get(ui::tests))
+        .route("/measures", get(measured::page))
         .route("/start", get(startpage::form).post(startpage::start))
         .route("/write", get(writepage::form).post(writepage::write))
         .route("/analytics", get(ui::analytics))
@@ -2608,14 +2623,22 @@ impl Server {
             }
         }
         // Before what they tell of: what the database has of an event is never news again.
-        for (name, value, part) in notify::unsaved(self) {
+        // At once: one on its way is always known as told.
+        let notes = notify::unsaved(self);
+        if !notes.is_empty() {
             if self.retired() || failed.as_ref().is_some_and(runix_db::away) {
                 return failed;
             }
-            match db.save_state(name, &value).await {
+            let states: Vec<_> = notes
+                .iter()
+                .map(|(name, value, _)| (*name, value))
+                .collect();
+            match db.save_states(&states).await {
                 Ok(()) => {
                     if let Ok(mut kept) = self.kept_notes.lock() {
-                        kept.has(part);
+                        for (_, _, part) in notes {
+                            kept.has(part);
+                        }
                     }
                 }
                 Err(e) => failed = Some(e),
@@ -3384,9 +3407,12 @@ fn settle(pipeline: &mut Pipeline) {
 
 /// What becomes of job `i`, from how the jobs it needs ended.
 fn fate(pipeline: &Pipeline, i: usize) -> Fate {
-    runix_executor::rule::fate(&pipeline.plan, i, |n| match &pipeline.jobs[n].state {
+    let ended = |n: usize| match &pipeline.jobs[n].state {
         JobState::Done(status) => Some(status),
         JobState::Queued | JobState::Running => None,
+    };
+    runix_executor::rule::fate(&pipeline.plan, i, ended, |n| {
+        Some(&pipeline.jobs[n].outputs)
     })
 }
 
@@ -3888,6 +3914,7 @@ async fn hand_out(
             Some((s, a, n, o)) => (s, a, n, o),
             None => (&slots, &agents, &names, &[]),
         };
+        let mut usual = measured::usual(&inner.pipelines, p);
         let pipeline = &mut inner.pipelines[p];
         // Its ready jobs, those that failed the most in their last runs first.
         let keys: Vec<(usize, runix_scheduler::JobKey)> = (0..pipeline.jobs.len())
@@ -4023,6 +4050,7 @@ async fn hand_out(
                     let moved = runix_scheduler::moved(&need, slots, &known, names, 0);
                     let agent = &mut inner.agents[me];
                     let variables = pipeline.variables();
+                    let given_it = given_to(&pipeline.plan, i, &pipeline.jobs);
                     let job = &mut pipeline.jobs[i];
                     job.state = JobState::Running;
                     job.agent = Some(agent.name.clone());
@@ -4112,7 +4140,7 @@ async fn hand_out(
                         pipeline: pipeline.plan.name.clone(),
                         variables,
                         source: pipeline.source.clone(),
-                        job: lab::faulted(&faults, planned.clone()),
+                        job: lab::faulted(&faults, given_it),
                         attempt: job.attempts,
                         secrets: given,
                         peers,
@@ -4124,6 +4152,7 @@ async fn hand_out(
                             .as_ref()
                             .and(server.vault.as_ref().ok())
                             .map(|vault| vault.folders_key(&pipeline.source.repository)),
+                        usual: usual.remove(&i).unwrap_or_default(),
                     };
                     let no_room_since = job.no_room_since.take();
                     let started = format!(
@@ -4442,6 +4471,58 @@ async fn finish(
     })
 }
 
+/// Job `i` of `plan`, with what the jobs it depends on gave it.
+fn given_to(plan: &Plan, i: usize, jobs: &Jobs) -> runix_workflow::PlannedJob {
+    let mut planned = plan.jobs[i].clone();
+    if let Some(times) = plan.times.get(&planned.job) {
+        planned.times = times.clone();
+    }
+    runix_workflow::outputs::give(&mut planned, &plan.jobs, i, |n| {
+        jobs.get(n).map(|j| &j.outputs)
+    });
+    runix_executor::rule::tell(&mut planned, plan, i, |n| match &jobs.get(n)?.state {
+        JobState::Done(status) => Some(status),
+        JobState::Queued | JobState::Running => None,
+    });
+    planned
+}
+
+/// What a job gives to those that depend on it, out of what its agent says: one that passed
+/// without all of it fails, those after it would work without what they are told they have.
+fn gave(
+    planned: &runix_workflow::PlannedJob,
+    job: &mut Job,
+    status: Status,
+    mut said: std::collections::BTreeMap<String, String>,
+) -> (Status, std::collections::BTreeMap<String, String>) {
+    const MOST: usize = 64 * 1024;
+    said.retain(|name, value| {
+        planned.outputs.contains(name) && runix_secrets::mask(value, &job.masks) == *value
+    });
+    if said.iter().map(|(n, v)| n.len() + v.len()).sum::<usize>() > MOST {
+        said.clear();
+    }
+    let missing: Vec<&str> = (planned.outputs.iter())
+        .filter(|name| !said.contains_key(*name))
+        .map(String::as_str)
+        .collect();
+    if missing.is_empty() || !matches!(status, Status::Passed | Status::Reused(_)) {
+        return (status, said);
+    }
+    job.log.push(Line::now(
+        Stream::Runix,
+        format!(
+            "outputs: its agent gave no {} (one of an earlier version gives none): the job fails",
+            missing.join(", ")
+        ),
+    ));
+    let failed = Status::Failed {
+        step: planned.actions.len(),
+        code: None,
+    };
+    (failed, said)
+}
+
 async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish) -> Response {
     let Task { pipeline, job } = task;
     let Finish {
@@ -4547,6 +4628,7 @@ async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish)
             }
             None => (status, artifacts),
         };
+        let (status, outputs) = gave(&p.plan.jobs[job], &mut p.jobs[job], status, result.outputs);
         // A job that failed or ran out of time keeps what tells why: only the
         // artifacts its plan keeps after a failure (`when: failure` or `always`),
         // whatever the agent sends.
@@ -4631,6 +4713,8 @@ async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish)
             p.jobs[job].coverage = result.coverage;
             p.jobs[job].findings = result.findings;
             p.jobs[job].mutants = result.mutants;
+            p.jobs[job].outputs = outputs;
+            p.jobs[job].measures = result.measures;
             p.jobs[job].cache = result.cache.clone();
             p.jobs[job].usage = result.usage;
             p.jobs[job].toolchains = result.toolchains.clone();
@@ -4999,6 +5083,10 @@ impl Inner {
             untold: Default::default(),
             asked: origin.asked.clone(),
         };
+        let times = tests::times(&self.pipelines, &pipeline);
+        if !times.is_empty() {
+            Arc::make_mut(&mut pipeline.plan).times = times;
+        }
         for planned in &mut Arc::make_mut(&mut pipeline.plan).jobs {
             if let Some(folders) = &mut planned.folders {
                 // A fork's code reads the folders its jobs keep, never writes them.
@@ -5170,9 +5258,11 @@ fn view(p: &Pipeline) -> PipelineView {
                 artifacts: job.artifacts.clone(),
                 tools: job.tools.to_vec(),
                 tests: job.tests.clone(),
-                coverage: job.coverage.clone(),
+                coverage: job.coverage.as_ref().map(|c| c.counts()),
                 findings: job.findings.clone(),
                 mutants: job.mutants.clone(),
+                outputs: job.outputs.clone(),
+                measures: job.measures.clone(),
                 cache: job.cache.clone(),
                 usage: job.usage,
                 toolchains: job.toolchains.clone(),
@@ -5695,6 +5785,26 @@ async fn log(
         log_text(&log.lines(), 0, how),
     )
         .into_response()
+}
+
+/// `GET /api/v1/pipelines/{id}/coverage`: the lines its jobs ran, together, and those they
+/// did not. No file without a report.
+async fn pipeline_coverage(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> Response {
+    if let Err(refusal) = server.user(&headers) {
+        return refusal.into_response();
+    }
+    let all = {
+        let inner = server.inner.lock().await;
+        let Some(p) = inner.pipelines.iter().find(|p| p.id == id) else {
+            return refuse(StatusCode::NOT_FOUND, "no such pipeline").into_response();
+        };
+        runix_tests::coverage::Coverage::together(p.jobs.iter().filter_map(|j| j.coverage.as_ref()))
+    };
+    Json(all.map(|all| all.told()).unwrap_or_default()).into_response()
 }
 
 async fn pipeline_log(

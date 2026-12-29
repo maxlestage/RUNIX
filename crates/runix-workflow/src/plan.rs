@@ -2,6 +2,8 @@
 //! a job only starts once the jobs it depends on are done. Jobs of a stage may run in
 //! parallel.
 
+use std::collections::BTreeMap;
+
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
@@ -68,16 +70,21 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         release: Option<String>,
     },
-    /// A test report to read (JUnit XML, or the JSON of `rythme test` or
-    /// `rythme verify`): a file, or a folder of them.
+    /// A test report to read (JUnit XML, `go test -json`, TRX, or the JSON of `rythme test`
+    /// or `rythme verify`): a file, or a folder of them.
     Tests {
         report: String,
         /// The artifact the reports are kept in too (whether the job passes or not).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         artifact: Option<String>,
     },
-    /// A coverage report to read (LCOV or Cobertura XML).
-    Coverage { report: String },
+    /// A coverage report to read (LCOV, Cobertura, Clover, JaCoCo, or the profile of Go).
+    Coverage {
+        report: String,
+        /// The job fails when less of the lines, in percent, ran.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_least: Option<u8>,
+    },
     /// A report of an analysis of the code to read (SARIF).
     Sarif {
         report: String,
@@ -92,6 +99,23 @@ pub enum Action {
         /// The job fails when fewer of the mutants, in percent, are noticed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at_least: Option<u8>,
+    },
+    /// The report of a benchmark or of a load test.
+    Measures {
+        report: String,
+        /// The job fails when a measure is worse than usual by more than this, in percent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worse_by: Option<u16>,
+    },
+    /// What of a list is for this part of its job ([`crate::shards`]).
+    Split {
+        /// Patterns of files of the project.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<String>,
+        /// Or the file that lists them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        names: Option<String>,
+        to: String,
     },
     /// A plugin (`greet`, `greet@1.2`), found in the project or on the machine, with
     /// its inputs.
@@ -114,7 +138,7 @@ pub enum Action {
     },
 }
 
-/// When a `run` step runs, after the steps before it.
+/// When a `run` step runs, after the steps before it; or a job, after those it depends on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum When {
@@ -240,6 +264,12 @@ pub struct PlannedJob {
     pub retry: Option<RetryPolicy>,
     pub resources: Option<Resources>,
     pub skip: Option<Skip>,
+    /// When it runs, after the jobs it depends on.
+    #[serde(default, skip_serializing_if = "When::is_success")]
+    pub when: When,
+    /// Its condition, when what the jobs before it give decides it: read once they ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
     /// Its result may be reused when its steps and inputs are unchanged.
     #[serde(default)]
     pub cache: Option<CacheRule>,
@@ -258,6 +288,19 @@ pub struct PlannedJob {
     /// The variables given to its steps, the matrix values filled in.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub env: IndexMap<String, String>,
+    /// The variables it gives to the jobs that depend on it ([`crate::outputs`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<String>,
+    /// Those of `env` that jobs it depends on gave it, and which, once it is to run: said at
+    /// the start of its log.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub given: Vec<String>,
+    /// Which part of a `parallel:` job it is, from 1, and of how many.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard: Option<(u32, u32)>,
+    /// How long its tests usually take, for its `split:` steps, once it is to run.
+    #[serde(default, skip_serializing_if = "crate::shards::Times::is_empty")]
+    pub times: crate::shards::Times,
     /// The toolchains its steps use, by language, their versions as asked (`22`).
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub toolchains: IndexMap<String, String>,
@@ -339,8 +382,23 @@ pub struct Plan {
     #[serde(default, skip_serializing_if = "Context::is_empty")]
     pub context: Context,
     pub jobs: Vec<PlannedJob>,
+    /// How long the tests of its jobs that share them out usually took when it was started,
+    /// by job: the same for all the parts of one, whenever each runs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub times: BTreeMap<String, crate::shards::Times>,
     /// Indexes of the jobs of each stage.
     pub stages: Vec<Vec<usize>>,
+}
+
+impl PlannedJob {
+    /// Its `split:` steps, and whether one shares out names, not files.
+    pub fn splits(&self) -> Option<bool> {
+        let split = |action: &Action| match action {
+            Action::Split { names, .. } => Some(names.is_some()),
+            _ => None,
+        };
+        self.actions.iter().filter_map(split).max()
+    }
 }
 
 /// A step as it is told, from 1, by what its workflow calls it.
@@ -367,6 +425,27 @@ impl PlannedJob {
 }
 
 impl Plan {
+    /// The condition that leaves out job `job`, once those before it ended and gave what
+    /// `of` says.
+    pub fn left_out<'a>(
+        &'a self,
+        job: usize,
+        of: impl Fn(usize) -> Option<&'a BTreeMap<String, String>>,
+    ) -> Option<&'a str> {
+        let text = self.jobs[job].condition.as_deref()?;
+        let given = crate::outputs::given(&self.jobs, job, of);
+        let given = given.into_iter().map(|(_, name, value)| (name, value));
+        let holds = condition::parse(text).is_ok_and(|condition| {
+            condition.eval_with(&self.context, &self.parameters, &given.collect())
+        });
+        (!holds).then_some(text)
+    }
+
+    /// The jobs `job` waits for, and those they wait for, in the order of the plan.
+    pub fn before(&self, job: usize) -> Vec<usize> {
+        crate::downloads::before(&self.jobs, job)
+    }
+
     /// The jobs, each after those it needs: what one decides is known by the next.
     pub fn in_order(&self) -> Vec<usize> {
         let order: Vec<usize> = self.stages.iter().flatten().copied().collect();
@@ -442,7 +521,7 @@ fn product(axes: &IndexMap<String, Vec<Scalar>>) -> Vec<IndexMap<String, String>
 }
 
 /// `text` with every `${{ matrix.NAME }}` replaced by its value.
-fn fill(text: &str, values: &IndexMap<String, String>) -> String {
+pub(crate) fn fill(text: &str, values: &IndexMap<String, String>) -> String {
     replace(text, "matrix.", values)
 }
 
@@ -578,6 +657,7 @@ fn action(step: &Step, values: &IndexMap<String, String>) -> Option<Action> {
         },
         Step::Coverage(c) => Action::Coverage {
             report: fill(&c.coverage, values),
+            at_least: c.at_least,
         },
         Step::Sarif(s) => Action::Sarif {
             report: fill(&s.sarif, values),
@@ -586,6 +666,15 @@ fn action(step: &Step, values: &IndexMap<String, String>) -> Option<Action> {
         Step::Mutants(m) => Action::Mutants {
             report: fill(&m.mutants, values),
             at_least: m.at_least,
+        },
+        Step::Measures(m) => Action::Measures {
+            report: fill(&m.measures, values),
+            worse_by: m.worse_by,
+        },
+        Step::Split(s) => Action::Split {
+            files: s.split.files.iter().map(|f| fill(f, values)).collect(),
+            names: s.split.names.as_deref().map(|n| fill(n, values)),
+            to: fill(&s.split.to, values),
         },
         Step::Plugin(p) => Action::Plugin {
             plugin: fill(&p.plugin, values),
@@ -698,6 +787,14 @@ fn step_text(step: &Step, values: &IndexMap<String, String>) -> String {
         Step::Coverage(c) => format!("coverage {}", fill(&c.coverage, values)),
         Step::Sarif(s) => format!("sarif {}", fill(&s.sarif, values)),
         Step::Mutants(m) => format!("mutants {}", fill(&m.mutants, values)),
+        Step::Measures(m) => format!("measures {}", fill(&m.measures, values)),
+        Step::Split(s) => {
+            let of = match &s.split.names {
+                Some(names) => names.clone(),
+                None => s.split.files.join(" "),
+            };
+            fill(&format!("split {of} to {}", s.split.to), values)
+        }
         Step::Plugin(p) => format!("plugin {}", fill(&p.plugin, values)),
         Step::Federate(f) => format!(
             "federate {} to {}",
@@ -739,10 +836,18 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                 format!("{name} ({})", list.join(", "))
             };
             let (target, execution) = target(job, &values);
-            let skip = job.condition.as_ref().and_then(|text| {
+            let holds = job.condition.as_ref().and_then(|text| {
                 let condition = condition::parse(text).ok()?;
-                (!condition.eval(context, &parameters)).then(|| Skip::Condition(text.clone()))
+                Some((text, condition.eval(context, &parameters)))
             });
+            let (skip, undecided) = match holds {
+                Some((text, Some(false))) => (Some(Skip::Condition(text.clone())), None),
+                Some((text, None)) => (None, Some(text.clone())),
+                _ => (None, None),
+            };
+            let shard = crate::shards::part(job, &values);
+            let parts = shard.map(|(part, parts)| [("RUNIX_SHARD", part), ("RUNIX_SHARDS", parts)]);
+            let parts = parts.into_iter().flatten();
             mine.push(jobs.len());
             jobs.push(PlannedJob {
                 debug: false,
@@ -780,11 +885,16 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                 }),
                 resources: job.resources.clone(),
                 secrets: job.secrets.clone(),
+                outputs: job.outputs.iter().map(|o| fill(o, &values)).collect(),
+                given: Vec::new(),
                 env: job
                     .env
                     .iter()
                     .map(|(k, v)| (k.clone(), fill(&v.to_string(), &values)))
+                    .chain(parts.map(|(k, v)| (k.to_owned(), v.to_string())))
                     .collect(),
+                shard,
+                times: Default::default(),
                 toolchains: job
                     .toolchains
                     .iter()
@@ -817,7 +927,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                     Some(crate::model::Cache::On(true)) => Some(CacheRule { inputs: Vec::new() }),
                     Some(crate::model::Cache::Spec(spec)) => match &spec.inputs {
                         Some(inputs) => Some(CacheRule {
-                            inputs: inputs.clone(),
+                            inputs: inputs.iter().map(|i| fill(i, &values)).collect(),
                         }),
                         None if spec.directories.is_empty() && spec.tools.is_empty() => {
                             Some(CacheRule { inputs: Vec::new() })
@@ -832,8 +942,13 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                     .as_ref()
                     .filter(|_| job.reproducible != Some(true))
                     .and_then(|cache| {
-                        let (directories, key) = match cache {
-                            crate::model::Cache::Spec(s) => (s.directories.clone(), s.key.clone()),
+                        let (directories, key): (Vec<String>, Vec<String>) = match cache {
+                            crate::model::Cache::Spec(s) => {
+                                let each = |paths: &[String]| {
+                                    paths.iter().map(|p| fill(p, &values)).collect()
+                                };
+                                (each(&s.directories), each(&s.key))
+                            }
                             _ => Default::default(),
                         };
                         let tools = cache.tools();
@@ -855,6 +970,8 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                 manual: job.manual == Some(true),
                 reproducible: job.reproducible == Some(true),
                 skip,
+                when: (job.when.as_deref().and_then(When::named)).unwrap_or_default(),
+                condition: undecided,
             });
         }
         instances.push(mine);
@@ -899,7 +1016,8 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
             .map(|n| Skip::Dependency(jobs[n].id.clone()));
         for &i in &instances[job] {
             jobs[i].stage = stage;
-            if jobs[i].skip.is_none() {
+            // After a failure, or always: what becomes of those before says it then.
+            if jobs[i].skip.is_none() && jobs[i].when.is_success() {
                 jobs[i].skip = blocked.clone();
             }
         }
@@ -916,6 +1034,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
         stages[job.stage].push(i);
     }
     crate::downloads::resolve(&mut jobs, &stages);
+    crate::outputs::resolve(&mut jobs, &stages);
     Plan {
         context: context.clone(),
         name: workflow.name.clone(),
@@ -930,6 +1049,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
         fast_finish: workflow.fast_finish,
         parameters,
         jobs,
+        times: BTreeMap::new(),
         stages,
     }
 }
@@ -1111,6 +1231,17 @@ mod tests {
             (folders.directories, folders.key),
             (vec!["out".into()], vec!["v".into()])
         );
+        // Each job of a matrix has those of its values.
+        let of = "[{ run: make }]\n    matrix: { of: [api, web/app] }\n    cache:\n      inputs: ['${{ matrix.of }}/**']\n      directories: ['${{ matrix.of }}/out']\n      key: ['${{ matrix.of }}/lock']";
+        let source = format!("jobs:\n  a:\n    runner: linux\n    steps: {of}\n");
+        let both = plan(&crate::parse(&source).unwrap(), &Context::default()).jobs;
+        for (job, of) in both.iter().zip(["api", "web/app"]) {
+            let folders = job.folders.as_ref().unwrap();
+            assert_eq!(job.cache.as_ref().unwrap().inputs, [format!("{of}/**")]);
+            assert_eq!(folders.directories, [format!("{of}/out")]);
+            assert_eq!(folders.key, [format!("{of}/lock")]);
+        }
+        assert_eq!(both.len(), 2);
         // The key of a tool may have more files, without any folder.
         assert!(planned("{ tools: [cargo], key: [rust-toolchain.toml] }").is_ok());
         // A plan made before there were tools.
@@ -1126,7 +1257,7 @@ mod tests {
             let error = planned(cache).unwrap_err().to_string();
             assert!(
                 error.contains(
-                    "job `a`: cache: no tool `bazel`: those known are cargo, npm, pnpm, yarn, python, maven, gradle, swift, rythme"
+                    "job `a`: cache: no tool `bazel`: those known are cargo, npm, pnpm, yarn, python, maven, gradle, swift, rythme, go, bundler, composer, nuget, bun"
                 ),
                 "{error}"
             );

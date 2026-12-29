@@ -98,7 +98,7 @@ a.card:hover{border-color:#27353e}
 .empty{padding:18px;border:1px dashed var(--line);border-radius:14px;color:var(--muted)}
 .log{margin:14px 0 0;padding:14px;border:1px solid var(--line);border-radius:14px;background:#030506;font:13px/1.55 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
 .nav{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:6px 14px}.nav a,.nav button{white-space:nowrap}.nav a{color:var(--muted);text-decoration:none;font-size:.95rem}
-form.filters{display:grid;gap:10px;margin:8px 0 0}@media (min-width:720px){form.filters{grid-template-columns:repeat(3,1fr) auto;align-items:end}}
+form.filters{display:grid;gap:10px;margin:8px 0 0}@media (min-width:720px){form.filters{grid-template-columns:repeat(3,1fr) auto;align-items:end}form.filters.four{grid-template-columns:repeat(4,1fr) auto}}
 .actions{margin-top:24px;display:grid;gap:8px;justify-items:start}
 .files{margin:10px 0 0;padding:0;list-style:none;display:grid;gap:6px}.files a{color:var(--teal)}
 .env{margin:0;display:grid;grid-template-columns:minmax(0,1fr);gap:2px 14px;font-family:var(--mono);font-size:.85rem}.env dt{color:var(--teal);overflow-wrap:anywhere}.env dd{margin:0 0 8px;overflow-wrap:anywhere;white-space:pre-wrap}
@@ -116,7 +116,7 @@ button.quiet{padding:6px 12px;background:transparent;color:var(--muted);border:1
 .a-b{font-weight:700}.a-d{opacity:.7}.a-i{font-style:italic}.a-u{text-decoration:underline}.f0{color:#5c6a72}.f1{color:#ff5468}.f2{color:#00e08a}.f3{color:#ffc24b}.f4{color:#5aa9ff}.f5{color:#d07cff}.f6{color:#19e3d2}.f7{color:#cfd8dc}.f8{color:#7a8c96}.f9{color:#ff8a98}.f10{color:#5dffb8}.f11{color:#ffd98a}.f12{color:#93c5ff}.f13{color:#e2a8ff}.f14{color:#7ff3e8}.f15{color:#fff}.g0{background:#1a252c}.g1{background:#5a1420}.g2{background:#0b4a30}.g3{background:#5c4a00}.g4{background:#123a66}.g5{background:#4a1f66}.g6{background:#0b4a46}.g7{background:#55626a}
 form.logs{display:grid;gap:10px;margin:8px 0 0}@media (min-width:720px){form.logs{grid-template-columns:1fr 11rem 12rem auto;align-items:end}}.log .lv-error{box-shadow:inset 3px 0 var(--red)}.log .lv-warning{box-shadow:inset 3px 0 var(--amber)}.log .lv-debug{opacity:.7}.log .kv{margin-left:12px;color:var(--muted);overflow-wrap:anywhere}.log .kv .k{color:var(--violet)}.log .ts+wbr+.kv{margin-left:0}.levels{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 0}.levels a{padding:2px 10px;border-radius:999px;font-size:.85rem;text-decoration:none}.levels .lv-error{color:var(--red);border:1px solid var(--red)}.levels .lv-warning{color:var(--amber);border:1px solid var(--amber)}select{width:100%;padding:12px 14px;border:1px solid #27353e;border-radius:12px;background:var(--panel);color:var(--fg);font:inherit}.pages{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:10px;color:var(--dim);font-size:.85rem}.pages a{color:var(--teal)}
 .stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:16px 0 0;padding:0;list-style:none}.stats li{min-width:0;padding:12px 14px;border:1px solid var(--line);border-radius:14px;background:var(--panel)}.stats b{display:block;font-size:1.35rem;line-height:1.2}.stats span{color:var(--dim);font-size:.8rem}
-.chart{margin:10px 0 0;padding:10px 12px 8px;border:1px solid var(--line);border-radius:14px;background:#030506}.chart svg{display:block;width:100%;height:140px;margin:4px 0}.chart .axis{display:flex;justify-content:space-between;gap:12px;color:var(--dim);font-size:.8rem}.chart .hit{fill:transparent}.chart g:hover .hit{fill:#15202a}.chart .ok{fill:var(--green)}.chart .bad{fill:var(--red)}.chart .other{fill:var(--dim)}.chart .one{fill:var(--blue)}.chart .reused{fill:var(--teal)}.chart .machine{fill:var(--violet)}.chart .download{fill:var(--blue)}.chart .build{fill:var(--violet)}.chart .test{fill:var(--teal)}.chart .cpu{fill:var(--orange)}.chart .used{fill:var(--green)}.chart .wait{fill:var(--amber)}.chart .memory{fill:var(--blue)}.chart .release{fill:var(--orange)}.chart .rollback{fill:var(--amber)}.chart line{stroke:var(--line);stroke-width:1;vector-effect:non-scaling-stroke}.chart .base{stroke:#3a4a55}.legend{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin:8px 0 0;color:var(--muted);font-size:.85rem}.legend span{display:inline-flex;align-items:center;gap:6px;margin-right:10px;white-space:nowrap}.legend .key{display:inline-block;width:10px;height:10px;border-radius:2px}.key.ok{background:var(--green)}.key.bad{background:var(--red)}.key.other{background:var(--dim)}.key.rollback{background:var(--amber)}.key.download{background:var(--blue)}.key.build{background:var(--violet)}.key.test{background:var(--teal)}.levels .pill{padding:2px 10px;border-radius:999px;font-size:.85rem;text-decoration:none;color:var(--muted);border:1px solid var(--line)}.levels b.pill{color:var(--fg);border-color:var(--teal);font-weight:500}.scroll{overflow-x:auto;margin-top:12px}.chart figcaption{color:var(--muted);font-size:.85rem;margin-bottom:6px}.figs{border-collapse:collapse;width:100%;font-size:.85rem}.figs th,.figs td{padding:6px 10px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}.figs th:first-child,.figs td:first-child{text-align:left}.figs th{color:var(--dim);font-weight:500}
+.chart{margin:10px 0 0;padding:10px 12px 8px;border:1px solid var(--line);border-radius:14px;background:#030506}.chart svg{display:block;width:100%;height:140px;margin:4px 0}.chart .axis{display:flex;justify-content:space-between;gap:12px;color:var(--dim);font-size:.8rem}.chart .hit{fill:transparent}.chart g:hover .hit{fill:#15202a}.chart .ok{fill:var(--green)}.chart .bad{fill:var(--red)}.chart .other{fill:var(--dim)}.chart .one{fill:var(--blue)}.chart .reused{fill:var(--teal)}.chart .machine{fill:var(--violet)}.chart .download{fill:var(--blue)}.chart .build{fill:var(--violet)}.chart .test{fill:var(--teal)}.chart .cpu{fill:var(--orange)}.chart .used{fill:var(--green)}.chart .wait{fill:var(--amber)}.chart .memory{fill:var(--blue)}.chart .release{fill:var(--orange)}.chart .rollback{fill:var(--amber)}.chart .line{fill:none;stroke:var(--blue);stroke-width:2;stroke-linejoin:round;vector-effect:non-scaling-stroke;pointer-events:none}.chart line{stroke:var(--line);stroke-width:1;vector-effect:non-scaling-stroke}.chart .base{stroke:#3a4a55}.legend{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin:8px 0 0;color:var(--muted);font-size:.85rem}.legend span{display:inline-flex;align-items:center;gap:6px;margin-right:10px;white-space:nowrap}.legend .key{display:inline-block;width:10px;height:10px;border-radius:2px}.key.ok{background:var(--green)}.key.bad{background:var(--red)}.key.other{background:var(--dim)}.key.rollback{background:var(--amber)}.key.download{background:var(--blue)}.key.build{background:var(--violet)}.key.test{background:var(--teal)}.levels .pill{padding:2px 10px;border-radius:999px;font-size:.85rem;text-decoration:none;color:var(--muted);border:1px solid var(--line)}.levels b.pill{color:var(--fg);border-color:var(--teal);font-weight:500}.scroll{overflow-x:auto;margin-top:12px}.chart figcaption{color:var(--muted);font-size:.85rem;margin-bottom:6px}.figs{border-collapse:collapse;width:100%;font-size:.85rem}.figs th,.figs td{padding:6px 10px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}.figs th:first-child,.figs td:first-child{text-align:left}.figs th{color:var(--dim);font-weight:500}
 @media (min-width:720px){.stats{grid-template-columns:repeat(4,minmax(0,1fr))}}
 @media (min-width:720px){main{padding:32px 24px 64px}h1{font-size:1.8rem}.list.two{grid-template-columns:1fr 1fr}}
 @media (prefers-reduced-motion:no-preference){.dag .run rect{animation:pulse 1.2s infinite}.run::before{content:"";display:inline-block;width:6px;height:6px;margin-right:6px;border-radius:50%;background:currentColor;vertical-align:middle;animation:pulse 1.2s infinite}@keyframes pulse{50%{opacity:.25}}}
@@ -1213,6 +1213,80 @@ fn analysis(body: &mut String, found: &runix_tests::sarif::Findings) {
     body.push_str("</div>");
 }
 
+/// What a job measured, beside what each measure usually is: the worst first, then those
+/// nothing says that of.
+fn measured(body: &mut String, measures: &runix_tests::measures::Measures) {
+    use runix_tests::measures::NOTABLE;
+    const SHOWN: usize = 100;
+    let tools: Vec<&str> = measures.tools.iter().map(String::as_str).collect();
+    let _ = write!(
+        body,
+        "<h2><a href=\"/measures\">Measures</a></h2><div class=\"card\"><div class=\"row\"><span class=\"name\">{}</span></div><p class=\"meta\">{}</p><ul class=\"files\">",
+        esc(&tools.join(", ")),
+        esc(&measures.summary())
+    );
+    let new = (measures.list.iter())
+        .filter(|m| m.before.is_none())
+        .map(|m| (m, 0.0));
+    for (measure, worse) in measures.worst().into_iter().chain(new).take(SHOWN) {
+        let _ = write!(
+            body,
+            "<li><div class=\"row\"><span class=\"name\">{}</span>",
+            esc(&measure.name)
+        );
+        if worse >= NOTABLE {
+            badge(body, ("bad", "worse"));
+        } else if worse <= -NOTABLE {
+            badge(body, ("ok", "better"));
+        }
+        let _ = write!(
+            body,
+            "</div><p class=\"why\">{}</p></li>",
+            esc(&measure.compared())
+        );
+    }
+    body.push_str("</ul>");
+    let more = measures.list.len().saturating_sub(SHOWN) as u64 + measures.left_out;
+    if more > 0 {
+        let _ = write!(body, "<p class=\"meta\">And {more} more.</p>");
+    }
+    body.push_str("</div>");
+}
+
+/// The lines its tests ran, then the files where they missed the most, and which.
+fn covered(body: &mut String, coverage: &runix_tests::coverage::Coverage) {
+    const SHOWN: usize = 20;
+    if coverage.lines == 0 {
+        return;
+    }
+    let _ = write!(
+        body,
+        "<h2>Coverage</h2><div class=\"card\"><div class=\"row\"><span class=\"name\">{:.1}% of the lines ({} of {})</span></div><ul class=\"files\">",
+        coverage.percent(),
+        coverage.covered,
+        coverage.lines
+    );
+    let mut missed = coverage.told().files;
+    missed.retain(|f| f.covered < f.lines);
+    for file in missed.iter().take(SHOWN) {
+        let _ = write!(
+            body,
+            "<li><span class=\"name\">{}</span><p class=\"meta\">{}</p></li>",
+            esc(&file.path),
+            file.says()
+        );
+    }
+    body.push_str("</ul>");
+    if missed.len() > SHOWN {
+        let _ = write!(
+            body,
+            "<p class=\"meta\">and {} more</p>",
+            plural(missed.len() - SHOWN, "file")
+        );
+    }
+    body.push_str("</div>");
+}
+
 /// What the tests of a job let through: the share of the mutants they noticed, then those
 /// they did not, each with its place.
 fn unnoticed(body: &mut String, mutants: &runix_tests::mutants::Mutants) {
@@ -1267,7 +1341,7 @@ pub(crate) async fn tests(
     let report = crate::tests::report(&server, &filter, 8).await;
     let value = |v: &Option<String>| esc(v.as_deref().unwrap_or(""));
     let mut body = format!(
-        "<h1>Tests</h1><p class=\"sub\">The memory of the tests of the pipelines: flaky tests passed and failed on the same commit.</p><form class=\"filters\" method=\"get\" action=\"/tests\"><label>Branch<input name=\"branch\" value=\"{}\"></label><label>Runner<input name=\"runner\" value=\"{}\"></label><label>Platform<input name=\"platform\" value=\"{}\"></label><button>Filter</button></form>",
+        "<h1>Tests</h1><p class=\"sub\">The memory of the tests of the pipelines: flaky tests passed and failed on the same commit. <a href=\"/measures\">What the jobs measured</a></p><form class=\"filters\" method=\"get\" action=\"/tests\"><label>Branch<input name=\"branch\" value=\"{}\"></label><label>Runner<input name=\"runner\" value=\"{}\"></label><label>Platform<input name=\"platform\" value=\"{}\"></label><button>Filter</button></form>",
         value(&filter.branch),
         value(&filter.runner),
         value(&filter.platform)
@@ -1435,9 +1509,17 @@ pub(crate) async fn tests(
             .join(" · ");
         let _ = write!(
             body,
-            "</div><p class=\"meta\">At their usual durations, the longest shard by number of shards: {} · the longest test takes {}.</p>",
+            "</div><p class=\"meta\">At their usual durations, the longest shard by number of shards: {} · the longest test takes {}.{}</p>",
             esc(&options),
-            tenths(p.longest)
+            tenths(p.longest),
+            if p.shards > 1 {
+                format!(
+                    " <code>parallel: {}</code> on their job, and a <code>split:</code> step, share them out.",
+                    p.shards
+                )
+            } else {
+                String::new()
+            }
         );
         if p.shards > 1 {
             body.push_str("<ul class=\"files\">");
@@ -1949,7 +2031,7 @@ pub(crate) async fn pipeline(
     inner.sweep(server.config.offline_after);
     inner.explain();
     server.persist_quietly(&mut inner).await;
-    let Some((v, plan, signed, rebuilt, left)) =
+    let Some((v, plan, signed, rebuilt, left, coverage)) =
         inner.pipelines.iter().find(|p| p.id == id).map(|p| {
             (
                 view(p),
@@ -1957,6 +2039,9 @@ pub(crate) async fn pipeline(
                 crate::provenance::signed(p),
                 crate::rebuild::of(&inner, p),
                 crate::advice::left(&inner, p),
+                runix_tests::coverage::Coverage::together(
+                    p.jobs.iter().filter_map(|j| j.coverage.as_ref()),
+                ),
             )
         })
     else {
@@ -2033,7 +2118,12 @@ pub(crate) async fn pipeline(
             })
             .unwrap_or_default();
         if !needs.is_empty() {
-            meta.push(format!("after {}", esc(&needs.join(", "))));
+            let when = match plan.jobs.get(index).map(|p| p.when) {
+                Some(runix_workflow::When::Failure) => ", once one before it failed",
+                Some(runix_workflow::When::Always) => ", however they end",
+                _ => "",
+            };
+            meta.push(format!("after {}{when}", esc(&needs.join(", "))));
         }
         if let (Some(start), end) = (job.started_at, job.ended_at) {
             meta.push(took(Duration::from_millis(
@@ -2071,6 +2161,10 @@ pub(crate) async fn pipeline(
         body.push_str("</a></li>");
     }
     body.push_str("</ul>");
+    // What its jobs covered, together.
+    if let Some(coverage) = &coverage {
+        covered(&mut body, coverage);
+    }
     // The logs of its jobs together, as they were written.
     if v.jobs.iter().any(|j| j.started_at.is_some()) {
         let _ = write!(
@@ -2966,13 +3060,20 @@ pub(crate) async fn job(
         }
         body.push_str("</ul></div>");
     }
+    if let Some(coverage) = &job.coverage {
+        covered(&mut body, coverage);
+    }
     if let Some(found) = &job.findings {
         analysis(&mut body, found);
     }
     if let Some(mutants) = &job.mutants {
         unnoticed(&mut body, mutants);
     }
+    if let Some(measures) = &job.measures {
+        measured(&mut body, measures);
+    }
     // What its steps are given: its variables, then its secrets (their values kept back).
+    let planned = &crate::given_to(&p.plan, index, &p.jobs);
     if !planned.env.is_empty() || !planned.secrets.is_empty() {
         body.push_str("<h2>Environment</h2><div class=\"card\"><dl class=\"env\">");
         for (name, value) in &planned.env {
@@ -2984,6 +3085,13 @@ pub(crate) async fn job(
                 "<dt>{}</dt><dd class=\"meta\">secret, masked in the log</dd>",
                 esc(name)
             );
+        }
+        body.push_str("</dl></div>");
+    }
+    if !job.outputs.is_empty() {
+        body.push_str("<h2>Given to the jobs after it</h2><div class=\"card\"><dl class=\"env\">");
+        for (name, value) in &job.outputs {
+            let _ = write!(body, "<dt>{}</dt><dd>{}</dd>", esc(name), esc(value));
         }
         body.push_str("</dl></div>");
     }
@@ -4163,6 +4271,20 @@ mod tests {
     }
 
     #[test]
+    fn the_lines_no_test_ran_are_shown_the_most_first() {
+        let report = "SF:a.rs\nDA:1,1\nDA:2,0\nend_of_record\nSF:<b>.rs\nDA:1,0\nDA:2,0\nDA:5,3\nDA:9,0\nend_of_record\nSF:all.rs\nDA:1,1\nend_of_record\n";
+        let coverage = runix_tests::coverage::parse(report).unwrap();
+        let mut body = String::new();
+        super::covered(&mut body, &coverage);
+        let at = |text: &str| body.find(text).unwrap_or_else(|| panic!("{text}: {body}"));
+        at("42.9% of the lines (3 of 7)");
+        at("3 of 4 lines not run: 1–2, 9<");
+        at("1 of 2 lines not run: 2<");
+        assert!(at("&lt;b&gt;.rs") < at("a.rs</span>"), "{body}");
+        assert!(!body.contains("<b>") && !body.contains("all.rs"), "{body}");
+    }
+
+    #[test]
     fn the_mutants_no_test_noticed_are_shown_and_never_run() {
         let text = r#"{"outcomes":[
             {"scenario":{"Mutant":{"name":"a.rs:3:5: replace <b> with <script>","file":"a.rs","span":{"start":{"line":3}}}},"summary":"MissedMutant"},
@@ -4180,6 +4302,25 @@ mod tests {
             assert!(body.contains(told), "{told}: {body}");
         }
         assert!(!body.contains("<script") && !body.contains("<b>"), "{body}");
+    }
+
+    #[test]
+    fn what_a_job_measured_is_shown_the_worst_first_and_never_run() {
+        use runix_tests::measures;
+        let report = r#"[{"name":"<script>a","value":120},{"name":"b","value":300},{"name":"c","value":90},{"name":"new","value":1}]"#;
+        let mut found = measures::parse(report, &[]).unwrap();
+        let before = r#"[{"name":"<script>a","value":100},{"name":"b","value":100},{"name":"c","value":100}]"#;
+        found.against(&measures::parse(before, &[]).unwrap().list);
+        let mut body = String::new();
+        super::measured(&mut body, &found);
+        let at = |text: &str| body.find(text).unwrap_or_else(|| panic!("{text}: {body}"));
+        assert!(at(">b</span>") < at("&lt;script&gt;a</span>"), "{body}");
+        assert!(at("&lt;script&gt;a</span>") < at(">c</span>"), "{body}");
+        assert!(at(">c</span>") < at(">new</span>"), "{body}");
+        at("300, was 100 (+200.0 %)");
+        assert_eq!(body.matches(">worse<").count(), 2, "{body}");
+        assert_eq!(body.matches(">better<").count(), 1, "{body}");
+        assert!(!body.contains("<script"), "{body}");
     }
 
     #[test]

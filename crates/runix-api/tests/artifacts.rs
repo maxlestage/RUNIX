@@ -662,6 +662,8 @@ fn about_to_end(server: &str, files: Vec<(String, String)>) -> (u64, impl FnOnce
         coverage: None,
         findings: None,
         mutants: None,
+        outputs: Default::default(),
+        measures: None,
         cache: None,
         usage: None,
         toolchains: Vec::new(),

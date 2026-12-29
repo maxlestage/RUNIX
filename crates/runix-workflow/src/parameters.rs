@@ -328,6 +328,7 @@ fn texts(job: &mut Job) -> Vec<&mut String> {
         texts.push(container.image_mut());
     }
     texts.extend(of(&mut job.env));
+    texts.extend(job.outputs.iter_mut());
     texts.extend(of(&mut job.toolchains));
     for service in job.services.values_mut() {
         texts.push(&mut service.image);
@@ -338,6 +339,11 @@ fn texts(job: &mut Job) -> Vec<&mut String> {
         texts.push(&mut machine.os);
         texts.extend(machine.pool.as_mut());
         texts.extend(machine.architecture.as_mut());
+    }
+    if let Some(crate::model::Cache::Spec(cache)) = &mut job.cache {
+        texts.extend(cache.inputs.iter_mut().flatten());
+        texts.extend(cache.directories.iter_mut());
+        texts.extend(cache.key.iter_mut());
     }
     for step in &mut job.steps {
         match step {
@@ -363,6 +369,12 @@ fn texts(job: &mut Job) -> Vec<&mut String> {
             Step::Coverage(c) => texts.push(&mut c.coverage),
             Step::Sarif(s) => texts.push(&mut s.sarif),
             Step::Mutants(m) => texts.push(&mut m.mutants),
+            Step::Measures(m) => texts.push(&mut m.measures),
+            Step::Split(s) => {
+                texts.extend(&mut s.split.files);
+                texts.extend(&mut s.split.names);
+                texts.push(&mut s.split.to);
+            }
             Step::Federate(f) => {
                 texts.push(&mut f.federate.peer);
                 texts.extend(f.federate.workflow.as_mut());

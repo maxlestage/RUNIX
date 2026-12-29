@@ -5,6 +5,7 @@
 //! notarization tool. It never opens a keychain on its own: signing is reported as not
 //! checked until a project configures it explicitly.
 
+mod load;
 pub mod system;
 pub mod tools;
 

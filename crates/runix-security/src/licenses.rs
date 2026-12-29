@@ -487,6 +487,11 @@ pub fn licenses(
             }
         }
     }
+    if let Ok(text) = std::fs::read_to_string(project.join("composer.lock")) {
+        for (purl, license) in crate::languages::composer_licenses(&text) {
+            npm.insert(purl, (license, "composer.lock".to_owned()));
+        }
+    }
     let home = cargo_home();
     let installed = Installed::of(project);
     // What this machine says: none when it does not know the package, and why it does not

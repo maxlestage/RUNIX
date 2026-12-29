@@ -388,7 +388,7 @@ async fn policies(server: &crate::Server, version: &str) -> Result<Option<Vec<Fi
         let mut unsigned: Vec<String> = Vec::new();
         // The tests its pipeline passed, and the lines it covered, all its jobs together.
         let mut passed: u64 = 0;
-        let mut coverage: Option<(u64, u64)> = None;
+        let mut coverage = None;
         // What the analyses of its code found.
         let mut findings = None;
         if let Some(p) = inner
@@ -403,11 +403,9 @@ async fn policies(server: &crate::Server, version: &str) -> Result<Option<Vec<Fi
                     .iter()
                     .filter(|t| t.outcome == runix_tests::Outcome::Passed)
                     .count() as u64;
-                if let Some(c) = &job.coverage {
-                    let (covered, lines) = coverage.unwrap_or((0, 0));
-                    coverage = Some((covered + c.covered, lines + c.lines));
-                }
             }
+            let reports = p.jobs.iter().filter_map(|j| j.coverage.as_ref());
+            coverage = runix_tests::coverage::Coverage::together(reports);
             let mut seen = std::collections::BTreeSet::new();
             for asset in &r.assets {
                 if !seen.insert((asset.job, asset.artifact.clone())) {
@@ -473,7 +471,7 @@ async fn policies(server: &crate::Server, version: &str) -> Result<Option<Vec<Fi
         ));
     }
     if let Some(least) = policy.min_coverage {
-        let Some((covered, lines)) = coverage else {
+        let Some(all) = coverage else {
             return Err(refuse(
                 StatusCode::CONFLICT,
                 format!(
@@ -481,12 +479,7 @@ async fn policies(server: &crate::Server, version: &str) -> Result<Option<Vec<Fi
                 ),
             ));
         };
-        let percent = runix_tests::coverage::Coverage {
-            covered,
-            lines,
-            files: Vec::new(),
-        }
-        .percent();
+        let (percent, covered, lines) = (all.percent(), all.covered, all.lines);
         if percent < f64::from(least) {
             return Err(refuse(
                 StatusCode::CONFLICT,

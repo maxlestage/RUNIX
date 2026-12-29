@@ -10,6 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use runix_executor::Outcome;
 
 use crate::Pipeline;
+use runix_tests::coverage::Coverage;
+use runix_workflow::PlannedJob;
 
 /// How to reach the forge, and the pipelines.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -899,6 +901,19 @@ pub(crate) fn comment_of(forge: &Forge, pipeline: &Pipeline, base: Option<&Pipel
                 .map(|c| (planned.id.clone(), c)),
         );
     }
+    // Of several jobs, the parts of one perhaps: none of them says what they cover.
+    let reports = || pipeline.jobs.iter().filter_map(|j| j.coverage.as_ref());
+    if reports().count() > 1
+        && let Some(all) = Coverage::together(reports())
+    {
+        let _ = writeln!(
+            out,
+            "\n**Coverage**, the jobs together: {:.1} % ({}/{} lines)",
+            all.percent(),
+            all.covered,
+            all.lines
+        );
+    }
     if !failed_tests.is_empty() {
         out.push_str("\n**Failed tests**\n\n");
         for (job, case) in failed_tests.iter().take(10) {
@@ -952,6 +967,7 @@ pub(crate) fn comment_of(forge: &Forge, pipeline: &Pipeline, base: Option<&Pipel
     if let Some(mutants) = crate::compliance::mutants(pipeline) {
         unnoticed(&mut out, &mutants, pipeline.base.as_deref(), base);
     }
+    measured(&mut out, pipeline);
     // The scans of the server: credentials in the logs and the artifacts.
     let in_logs: Vec<&str> = pipeline
         .jobs
@@ -981,6 +997,54 @@ pub(crate) fn comment_of(forge: &Forge, pipeline: &Pipeline, base: Option<&Pipel
         let _ = writeln!(out, "credentials found {}: to revoke.", said.join(" and "));
     }
     out
+}
+
+/// What its jobs measured: the measures that are not what they usually are on the branch it
+/// is compared with, the worst first.
+fn measured(out: &mut String, pipeline: &Pipeline) {
+    use std::fmt::Write;
+    let (mut all, mut compared) = (0, 0);
+    for (_, measures) in crate::measured::of(pipeline) {
+        all += measures.list.len() as u64 + measures.left_out;
+        compared += measures.list.iter().filter(|m| m.before.is_some()).count();
+    }
+    if all == 0 {
+        return;
+    }
+    let s = if all == 1 { "" } else { "s" };
+    let _ = write!(out, "\n**Measures**: {all} measure{s}");
+    let branch = pipeline.base.as_deref().or(pipeline.branch.as_deref());
+    let Some(branch) = branch.filter(|_| compared > 0) else {
+        out.push_str(", nothing to compare them with yet.\n");
+        return;
+    };
+    let changed = crate::measured::changed(pipeline);
+    let than = runix_tests::measures::NOTABLE;
+    if changed.is_empty() {
+        let _ = writeln!(
+            out,
+            "; none changed by {than} % or more against what `{branch}` usually gives."
+        );
+        return;
+    }
+    let worse = changed.iter().filter(|(_, _, worse)| *worse > 0.0).count();
+    let _ = writeln!(
+        out,
+        "; {worse} worse and {} better, by {than} % or more, than what `{branch}` usually gives:\n",
+        changed.len() - worse
+    );
+    for (job, measure, worse) in changed.iter().take(10) {
+        let _ = writeln!(
+            out,
+            "- {} · `{}` ({job}): {}",
+            if *worse > 0.0 { "worse" } else { "better" },
+            measure.name.replace('`', "'"),
+            measure.compared()
+        );
+    }
+    if changed.len() > 10 {
+        let _ = writeln!(out, "- … and {} more", changed.len() - 10);
+    }
 }
 
 /// What the tests let through: the mutants none noticed that are not in the branch the
@@ -1196,15 +1260,25 @@ fn compare(
             crate::ui::took(here.abs_diff(there))
         );
     }
-    for (j, planned) in pipeline.jobs.iter().zip(&pipeline.plan.jobs) {
-        if let (Some(c), Some(b)) = (
-            j.coverage.as_ref(),
-            job(base, &planned.id).and_then(|b| b.coverage.as_ref()),
-        ) {
+    // The parts of a job (`parallel:`) are not the same ones from run to run: together.
+    let covered = |of: &Pipeline, planned: &PlannedJob| {
+        let jobs = of.jobs.iter().zip(&of.plan.jobs);
+        let same = jobs.filter(|(_, p)| match planned.shard {
+            Some(_) => p.job == planned.job && p.shard.is_some(),
+            None => p.id == planned.id,
+        });
+        Coverage::together(same.filter_map(|(j, _)| j.coverage.as_ref()))
+    };
+    let mut told = std::collections::BTreeSet::new();
+    for planned in &pipeline.plan.jobs {
+        let name = planned.shard.map_or(&planned.id, |_| &planned.job);
+        if !told.insert(name) {
+            continue;
+        }
+        if let (Some(c), Some(b)) = (covered(pipeline, planned), covered(base, planned)) {
             let _ = writeln!(
                 out,
-                "- coverage of {}: {:.1} % against {:.1} % ({:+.1})",
-                planned.id,
+                "- coverage of {name}: {:.1} % against {:.1} % ({:+.1})",
                 c.percent(),
                 b.percent(),
                 c.percent() - b.percent()

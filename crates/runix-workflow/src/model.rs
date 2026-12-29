@@ -209,6 +209,23 @@ fn one_or_more<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<String>,
     })
 }
 
+/// `files: "tests/**"`, or `files: ["unit/**", "web/**"]`.
+fn patterns<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(
+        untagged,
+        expecting = "split: `files` takes a pattern of files (\"tests/**/*.spec.ts\"), or a list of them"
+    )]
+    enum Patterns {
+        One(String),
+        More(Vec<String>),
+    }
+    Ok(match Patterns::deserialize(from)? {
+        Patterns::One(pattern) => vec![pattern],
+        Patterns::More(patterns) => patterns,
+    })
+}
+
 /// A job, as it is written.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -227,18 +244,26 @@ pub struct Job {
     /// Runs the steps in a new container of this image (Linux), destroyed afterwards.
     #[serde(default)]
     pub container: Option<Container>,
-    /// The jobs that must succeed first. `needs:` is accepted too.
-    #[serde(default, alias = "needs")]
+    /// The jobs that must succeed first: a list, or the name of one. `needs:` is
+    /// accepted too.
+    #[serde(default, alias = "needs", deserialize_with = "names")]
     pub depends_on: Vec<String>,
     /// A condition, e.g. `branch == "main"`.
     #[serde(default, rename = "if")]
     pub condition: Option<String>,
+    /// When it runs, after the jobs it depends on: `success` (each let it through, as when
+    /// it is not said), `failure` (one before it failed), `always` (however they ended).
+    #[serde(default)]
+    pub when: Option<String>,
     /// Waits for an approval before it runs.
     #[serde(default)]
     pub manual: Option<bool>,
     /// One job per combination of the values of the axes.
     #[serde(default)]
     pub matrix: Option<Matrix>,
+    /// Its parts, that run side by side: an axis `shard` of its matrix, `1/4`, `2/4`…
+    #[serde(default)]
+    pub parallel: Option<u32>,
     /// Its failure does not fail the pipeline, nor stop the jobs that depend on it:
     /// it is shown, as allowed to fail.
     #[serde(default)]
@@ -266,6 +291,10 @@ pub struct Job {
     /// `${{ matrix.NAME }}` is filled in.
     #[serde(default)]
     pub env: IndexMap<String, Scalar>,
+    /// The variables it gives to the jobs that depend on it, near or far, out of those its
+    /// steps write in `$RUNIX_ENV`; `${{ matrix.NAME }}` is filled in.
+    #[serde(default)]
+    pub outputs: Vec<String>,
     /// The toolchains its steps use, by language (`node: 22`, `go: "1.23"`): installed
     /// on its machine from their official site, kept there, first in its `PATH`.
     #[serde(default)]
@@ -308,8 +337,9 @@ pub struct Service {
 
 /// The tools whose downloads a job can keep by their name alone (`cache: cargo`): the
 /// executor knows which folders, which variables and which lockfiles are theirs.
-pub const CACHED_TOOLS: [&str; 9] = [
-    "cargo", "npm", "pnpm", "yarn", "python", "maven", "gradle", "swift", "rythme",
+pub const CACHED_TOOLS: [&str; 15] = [
+    "cargo", "npm", "pnpm", "yarn", "python", "maven", "gradle", "swift", "rythme", "go",
+    "bundler", "composer", "nuget", "bun", "deno",
 ];
 
 /// `cache: true`, or `cache: { inputs: ['src/**', Cargo.lock] }`: the files the job
@@ -366,6 +396,27 @@ pub struct CacheSpec {
     /// its `tools` are found without being named.
     #[serde(default)]
     pub key: Vec<String>,
+}
+
+/// Names in a list, or one alone (`needs: build`).
+fn names<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<String>, D::Error> {
+    struct Names;
+    impl<'de> serde::de::Visitor<'de> for Names {
+        type Value = Vec<String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("the name of a job, or a list of them ([lint, test])")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, name: &str) -> Result<Self::Value, E> {
+            Ok(vec![name.to_owned()])
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, list: A) -> Result<Self::Value, A::Error> {
+            Deserialize::deserialize(serde::de::value::SeqAccessDeserializer::new(list))
+        }
+    }
+    from.deserialize_any(Names)
 }
 
 /// What is written with its keys, and only so: read otherwise, a list would give its values
@@ -567,12 +618,13 @@ pub enum Step {
     /// the workspace.
     #[serde(deserialize_with = "keyed")]
     Download(DownloadStep),
-    /// `tests: target/nextest/ci/junit.xml`: a test report (JUnit XML, or the JSON of
-    /// `rythme test` or `rythme verify`), read even when a step before it failed.
+    /// `tests: target/nextest/ci/junit.xml`: a test report (JUnit XML, that of
+    /// `go test -json`, of `dotnet test --logger trx`, of `rythme test` or `rythme verify`),
+    /// read even when a step before it failed.
     #[serde(deserialize_with = "keyed")]
     Tests(TestsStep),
-    /// `coverage: lcov.info`: a coverage report (LCOV or Cobertura XML), read even when
-    /// a step before it failed.
+    /// `coverage: lcov.info`: a coverage report (LCOV, Cobertura, Clover, JaCoCo, or the
+    /// profile of Go), read even when a step before it failed.
     #[serde(deserialize_with = "keyed")]
     Coverage(CoverageStep),
     /// `sarif: report.sarif`: what an analysis of the code found, read even when a step
@@ -583,6 +635,14 @@ pub enum Step {
     /// step before it failed.
     #[serde(deserialize_with = "keyed")]
     Mutants(MutantsStep),
+    /// `measures: bench.json`: how long its benchmarks take, what its load test serves,
+    /// compared with what the branch usually gives; read even when a step before it failed.
+    #[serde(deserialize_with = "keyed")]
+    Measures(MeasuresStep),
+    /// `split: { files: "tests/**/*.spec.ts", to: mine.txt }`: the share of this part of a
+    /// `parallel:` job.
+    #[serde(deserialize_with = "keyed")]
+    Split(SplitStep),
     /// `plugin: greet@1.2`, with its inputs under `with:`.
     #[serde(deserialize_with = "keyed")]
     Plugin(PluginStep),
@@ -652,6 +712,9 @@ pub struct PluginStep {
 pub struct CoverageStep {
     /// A report file in the working directory.
     pub coverage: String,
+    /// The job fails when less than this share of the lines, in percent, ran.
+    #[serde(default)]
+    pub at_least: Option<u8>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -663,6 +726,35 @@ pub struct SarifStep {
     /// more.
     #[serde(default)]
     pub fail_on: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MeasuresStep {
+    /// A report file in the working directory.
+    pub measures: String,
+    /// The job fails when a measure is worse than usual by more than this, in percent.
+    #[serde(default)]
+    pub worse_by: Option<u16>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SplitStep {
+    pub split: Split,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Split {
+    /// Patterns of files of the project, those its `checkout` brought.
+    #[serde(default, deserialize_with = "patterns")]
+    pub files: Vec<String>,
+    /// A file of the workspace that lists what to share, one by line.
+    #[serde(default)]
+    pub names: Option<String>,
+    /// The file that is given the share of this part, one by line.
+    pub to: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -872,7 +964,9 @@ pub const MATRIX_WORDS: [&str; 3] = ["exclude", "include", "allow_failures"];
 pub const SHELLS: [&str; 5] = ["sh", "bash", "pwsh", "powershell", "cmd"];
 
 /// The languages whose toolchain a job may declare (`toolchains:`).
-pub const TOOLCHAINS: [&str; 6] = ["node", "go", "rust", "python", "java", "rythme"];
+pub const TOOLCHAINS: [&str; 9] = [
+    "node", "go", "rust", "python", "java", "rythme", "dotnet", "bun", "deno",
+];
 
 impl<'de> Deserialize<'de> for Matrix {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

@@ -213,7 +213,7 @@ struct World {
     sha: String,
 }
 
-fn world(name: &str) -> Option<World> {
+fn world(name: &str, command: &str) -> Option<World> {
     let postgres = match runix_db::scratch::Postgres::start() {
         Ok(p) => p,
         Err(e) => {
@@ -233,7 +233,7 @@ fn world(name: &str) -> Option<World> {
     std::fs::write(
         app.join(".runix/pipeline.yml"),
         format!(
-            "pipeline:\n  name: app\n  trigger:\n    pull_request: true\n  jobs:\n    build:\n      runner: {os}\n      steps:\n        - run: echo built\n"
+            "pipeline:\n  name: app\n  trigger:\n    pull_request: true\n  jobs:\n    build:\n      runner: {os}\n      steps:\n        - run: {command}\n"
         ),
     )
     .unwrap();
@@ -336,7 +336,7 @@ impl World {
 
 #[test]
 fn who_is_down_when_the_server_is_killed_is_told_later_and_once() {
-    let Some(world) = world("end") else {
+    let Some(world) = world("end", "echo built") else {
         return;
     };
     let (forge, postgres, server) = (&world.forge, &world.postgres, &world.server);
@@ -422,7 +422,7 @@ fn who_is_down_when_the_server_is_killed_is_told_later_and_once() {
 
 #[test]
 fn a_preview_made_while_the_forge_is_down_is_told_by_the_server_started_again() {
-    let Some(world) = world("preview") else {
+    let Some(world) = world("preview", "echo built") else {
         return;
     };
     let forge = &world.forge;
@@ -479,4 +479,105 @@ fn a_preview_made_while_the_forge_is_down_is_told_by_the_server_started_again() 
     let ours: Vec<&String> = comments.iter().filter(|c| c.contains(&said)).collect();
     assert_eq!(ours.len(), 1, "{comments:?}");
     assert!(ours[0].starts_with("<!-- runix:preview:preview -->"));
+}
+
+/// The channel is told as soon as the pipeline ends; the server is killed before its
+/// database has that end, which its agent tells again to the next one.
+#[test]
+fn what_was_told_before_the_end_was_kept_is_not_told_again() {
+    let Some(world) = world("between", "echo built") else {
+        return;
+    };
+    let (forge, postgres) = (&world.forge, &world.postgres);
+    std::fs::write(
+        world.dir().join("notify.yml"),
+        format!(
+            "channels:\n  - kind: webhook\n    url: {}/channel\n    events: [passed, failed]\n",
+            world.address
+        ),
+    )
+    .unwrap();
+    let first = world.serve();
+    world.opened();
+    // The database takes for ever to write a job that passed.
+    postgres
+        .psql(
+            "CREATE FUNCTION hang() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(600); RETURN NEW; END $$; CREATE TRIGGER hang BEFORE UPDATE ON jobs FOR EACH ROW WHEN (NEW.state::text ILIKE '%passed%') EXECUTE FUNCTION hang()",
+        )
+        .unwrap();
+    let _agent = world.agent();
+    let told = || {
+        let told = forge.told.lock().unwrap();
+        told.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>()
+    };
+    until("the channel was never told", || {
+        (!told().is_empty()).then_some(())
+    });
+    drop(first);
+    postgres
+        .psql(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND backend_type = 'client backend'; DROP TRIGGER hang ON jobs",
+        )
+        .unwrap();
+    let passed = || {
+        let states = postgres.psql("SELECT state::text FROM jobs").unwrap();
+        states.to_lowercase().contains("passed")
+    };
+    assert!(!passed(), "the end was kept");
+
+    let _second = world.serve();
+    until("the end was never kept", || passed().then_some(()));
+    std::thread::sleep(Duration::from_secs(2));
+    let ids: std::collections::HashSet<String> = (forge.told.lock().unwrap().iter())
+        .map(|(id, _)| id.clone())
+        .collect();
+    // The same one may come twice, with the same number: it was taken just before.
+    assert_eq!(ids.len(), 1, "{:?}", forge.told.lock().unwrap());
+}
+
+/// A job that failed, run again by hand and that fails again: its pipeline ends twice, and
+/// the channel is told of both, though the server started again in between.
+#[test]
+fn a_pipeline_run_again_by_hand_tells_how_it_ends_then() {
+    let Some(world) = world("again", "exit 1") else {
+        return;
+    };
+    std::fs::write(
+        world.dir().join("notify.yml"),
+        format!(
+            "channels:\n  - kind: webhook\n    url: {}/channel\n    events: [passed, failed]\n",
+            world.address
+        ),
+    )
+    .unwrap();
+    let ids = || {
+        let told = world.forge.told.lock().unwrap();
+        let ids: std::collections::BTreeSet<String> =
+            told.iter().map(|(id, _)| id.clone()).collect();
+        ids.len()
+    };
+    let run_again = || {
+        ureq::post(format!("{}/api/v1/pipelines/1/jobs/0/retry", world.server))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_empty()
+            .is_ok()
+            .then_some(())
+    };
+    let first = world.serve();
+    world.opened();
+    let _agent = world.agent();
+    until("the end was never told", || (ids() == 1).then_some(()));
+    until("the job never ran again", run_again);
+    until("the second end was never told", || {
+        (ids() == 2).then_some(())
+    });
+    drop(first);
+
+    let _second = world.serve();
+    until("the job never ran a third time", run_again);
+    until("the third end was never told", || {
+        (ids() == 3).then_some(())
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(ids(), 3, "{:?}", world.forge.told.lock().unwrap());
 }

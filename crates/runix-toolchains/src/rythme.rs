@@ -145,9 +145,9 @@ fn unlisted(releases: &str, dir: &Path, listed: &[String]) -> Option<(String, Ho
     let release = {
         let _haste = Haste::when(true);
         let release = published(releases, LATEST, here().ok()?).ok()??;
-        if with_sum(dir, &release.sha256).is_none() {
+        if with_sum(dir, &release.sum).is_none() {
             let last = published(releases, &format!("v{}", listed.last()?), here().ok()?);
-            if last.is_ok_and(|last| last.is_some_and(|last| last.sha256 == release.sha256)) {
+            if last.is_ok_and(|last| last.is_some_and(|last| last.sum == release.sum)) {
                 return None;
             }
         }
@@ -171,10 +171,10 @@ fn named(releases: &str, dir: &Path, version: &str) -> Result<(String, How), Str
 /// The last version published: kept already when a version kept is this very program.
 fn latest(releases: &str, dir: &Path, mut release: Release) -> Result<(String, How), String> {
     for _ in 1..TRIES {
-        if let Some(version) = with_sum(dir, &release.sha256) {
+        if let Some(version) = with_sum(dir, &release.sum) {
             return Ok((version, How::Kept));
         }
-        let sha256 = release.sha256.clone();
+        let sha256 = release.sum.clone();
         let error = match fetch(dir, release) {
             Ok(got) => return Ok(got),
             Err(e) => e,
@@ -182,7 +182,7 @@ fn latest(releases: &str, dir: &Path, mut release: Release) -> Result<(String, H
         // Another version may have been published between its sum and its program: the new
         // one is then read whole. The same sum again: the error stands.
         match published(releases, LATEST, here()?) {
-            Ok(Some(now)) if now.sha256 != sha256 => release = now,
+            Ok(Some(now)) if now.sum != sha256 => release = now,
             _ => return Err(error),
         }
     }
@@ -231,6 +231,12 @@ fn text(url: &str) -> Result<Option<String>, String> {
     })
 }
 
+/// The file of Rythme for a platform.
+fn file(platform: Platform) -> String {
+    let (os, arch) = platform.names("rythme");
+    format!("rythme-{os}-{arch}.{}", platform.packed())
+}
+
 /// What the folder `tag` of `releases` publishes for a platform; none when there is no
 /// such folder.
 pub(crate) fn published(
@@ -238,33 +244,45 @@ pub(crate) fn published(
     tag: &str,
     platform: Platform,
 ) -> Result<Option<Release>, String> {
-    let (os, arch) = platform.names("rythme");
-    let file = format!("rythme-{os}-{arch}.tar.gz");
-    let url = format!("{releases}/{tag}/SHA256SUMS");
-    let Some(sums) = text(&url)? else {
+    let Some(sums) = text(&format!("{releases}/{tag}/SHA256SUMS"))? else {
         return Ok(None);
     };
-    let sha256 = sums
-        .lines()
-        .find_map(|l| {
-            let (sum, name) = l.split_once(char::is_whitespace)?;
-            // `*` before a name: `sha256sum` read it as binary.
-            (name.trim().trim_start_matches('*') == file).then(|| sum.to_ascii_lowercase())
-        })
-        .ok_or_else(|| format!("{url} names no {file}"))?;
-    Ok(Some(Release {
+    in_sums(&sums, releases, tag, platform)
+        .map(Some)
+        .ok_or_else(|| format!("{releases}/{tag}/SHA256SUMS names no {}", file(platform)))
+}
+
+/// The same for a lock, that holds the platforms there are.
+pub(crate) fn offered(
+    releases: &str,
+    tag: &str,
+    platform: Platform,
+) -> Result<Option<Release>, String> {
+    let sums = text(&format!("{releases}/{tag}/SHA256SUMS"))?.unwrap_or_default();
+    Ok(in_sums(&sums, releases, tag, platform))
+}
+
+/// The program of a platform in the `SHA256SUMS` of a folder.
+fn in_sums(sums: &str, releases: &str, tag: &str, platform: Platform) -> Option<Release> {
+    let file = file(platform);
+    let sha256 = sums.lines().find_map(|l| {
+        let (sum, name) = l.split_once(char::is_whitespace)?;
+        // `*` before a name: `sha256sum` read it as binary.
+        (name.trim().trim_start_matches('*') == file).then(|| sum.to_ascii_lowercase())
+    })?;
+    Some(Release {
         version: tag.trim_start_matches('v').to_owned(),
         url: format!("{releases}/{tag}/{file}"),
-        sha256,
+        sum: sha256,
         holds: Holds::Program,
         build: None,
-    }))
+    })
 }
 
 /// The version to keep a program of Rythme under: the one it says, which must be the one
 /// asked for; for `latest`, the folder of that version must not publish another program.
 pub(crate) fn version_of(bin: &Path, release: &Release) -> Result<String, String> {
-    let says = ask(&bin.join("rythme"))?;
+    let says = ask(&bin.join(program()))?;
     let version = says
         .strip_prefix("rythme ")
         .filter(|v| exact(v))
@@ -289,11 +307,11 @@ pub(crate) fn version_of(bin: &Path, release: &Release) -> Result<String, String
         .nth(2)
         .ok_or_else(|| format!("{}: not the address of a release", release.url))?;
     if let Some(same) = published(releases, &format!("v{version}"), here()?)?
-        && same.sha256 != release.sha256
+        && same.sum != release.sum
     {
         return Err(format!(
             "{} says it is Rythme {version}, and {} is another program (SHA-256 {} and {}): not installed",
-            release.url, same.url, release.sha256, same.sha256
+            release.url, same.url, release.sum, same.sum
         ));
     }
     Ok(version.to_owned())
@@ -303,10 +321,13 @@ pub(crate) fn version_of(bin: &Path, release: &Release) -> Result<String, String
 /// where its token may be.
 fn ask(program: &Path) -> Result<String, String> {
     let mut tries = 0;
+    // Windows finds its own libraries by it.
+    let system = std::env::var_os("SystemRoot").filter(|_| cfg!(windows));
     let out = loop {
         let ran = Command::new(program)
             .arg("--version")
             .env_clear()
+            .envs(system.iter().map(|root| ("SystemRoot", root)))
             .stdin(Stdio::null())
             .output();
         match ran {
@@ -329,12 +350,24 @@ fn ask(program: &Path) -> Result<String, String> {
     Ok(says.lines().next().unwrap_or_default().trim().to_owned())
 }
 
+/// The program of Rythme, as this system names it.
+fn program() -> String {
+    format!("rythme{}", std::env::consts::EXE_SUFFIX)
+}
+
 /// A version kept, published again since as another program: the new one takes its place
-/// at once, without a moment when a running job would not find it.
+/// at once, without a moment when a running job would not find it. On Windows, where a
+/// program that runs cannot be replaced, the old one is put aside first.
 pub(crate) fn again(partial: &Path, target: &Path) -> Result<(), String> {
-    for file in ["bin/rythme", MARK] {
-        std::fs::rename(partial.join(file), target.join(file))
-            .map_err(|e| format!("{}: {e}", target.join(file).display()))?;
+    for file in [format!("bin/{}", program()), MARK.to_owned()] {
+        let (new, old) = (partial.join(&file), target.join(&file));
+        if cfg!(windows) && file != MARK {
+            let aside = old.with_extension(format!("before-{}", std::process::id()));
+            let _ = std::fs::rename(&old, &aside);
+            // Still running: it stays there.
+            let _ = std::fs::remove_file(&aside);
+        }
+        std::fs::rename(new, &old).map_err(|e| format!("{}: {e}", old.display()))?;
     }
     Ok(())
 }

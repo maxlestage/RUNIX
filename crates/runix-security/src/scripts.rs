@@ -219,6 +219,9 @@ fn is_script(name: &str, text: &str) -> bool {
 /// How many `run:` of a job a step is looked for among, when those before it were not
 /// found where they are written (in a string with escapes, say).
 const FARTHEST: usize = 1000;
+/// And how many are looked at for all the steps of a file: beyond, a step is only looked for
+/// in the next one.
+const LOOKED: usize = 500_000;
 
 /// The `run:` steps of a workflow: (job, step, line of the `run:`, script).
 pub fn steps(text: &str) -> Vec<(String, usize, usize, String)> {
@@ -241,6 +244,7 @@ pub fn steps(text: &str) -> Vec<(String, usize, usize, String)> {
     let mut runs: BTreeSet<usize> = (0..lines.len())
         .filter(|&l| lines[l].contains("run:"))
         .collect();
+    let mut left = LOOKED;
     let mut out = Vec::new();
     // At the top, or in `pipeline:`.
     let Some(jobs) = workflow["jobs"]
@@ -264,9 +268,10 @@ pub fn steps(text: &str) -> Vec<(String, usize, usize, String)> {
             let head = script.lines().next().unwrap_or_default().trim();
             let at = runs
                 .range(start..)
-                .take(FARTHEST)
+                .take(FARTHEST.min(left).max(1))
                 .copied()
                 .find(|&l| {
+                    left = left.saturating_sub(1);
                     lines[l].contains(head) || lines.get(l + 1).is_some_and(|n| n.contains(head))
                 })
                 .unwrap_or(start);

@@ -2932,6 +2932,128 @@ pub fn approve(
     queue_again(pipeline, job, server, token, paint, ("approve", "approved"))
 }
 
+/// A character a run, the higher the greater, from the lowest of them to the highest.
+fn drawn(values: &[f64]) -> String {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let low = values.iter().copied().fold(f64::MAX, f64::min);
+    let high = values.iter().copied().fold(f64::MIN, f64::max);
+    // A change of nothing does not look like one.
+    let room = (high - low).max(high.abs() * 0.1);
+    (values.iter())
+        .map(|v| match (v - low) / room {
+            share if share.is_finite() => BARS[((share * 7.0).round() as usize).min(7)],
+            _ => BARS[0],
+        })
+        .collect()
+}
+
+/// `runix measures`.
+pub fn trends(
+    server: &str,
+    token: Option<String>,
+    asked: &[(&str, Option<&str>)],
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
+    use runix_tests::measures::{NOTABLE, Trend};
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let query: Vec<String> = (asked.iter())
+        .filter_map(|(name, value)| Some(format!("{name}={}", protocol::encode((*value)?))))
+        .collect();
+    let answer = calls.get(&format!("{}?{}", protocol::MEASURES, query.join("&")));
+    if json {
+        return done(answer.and_then(print_json), paint);
+    }
+    let result = answer.and_then(parse::<Vec<Trend>>).map(|all| {
+        if all.is_empty() {
+            println!(
+                "nothing measured (a `measures: REPORT` step reads the report of a benchmark or of a load test)"
+            );
+        }
+        for t in &all {
+            let told = match t.drift() {
+                d if d >= NOTABLE => paint.wrap("31", &t.told()),
+                d if d <= -NOTABLE => paint.wrap("32", &t.told()),
+                _ => t.told(),
+            };
+            println!("{}  {told}", paint.wrap("1", &t.name));
+            let last = &t.points[t.points.len().saturating_sub(40)..];
+            let values: Vec<f64> = last.iter().map(|p| p.value).collect();
+            println!(
+                "    {} {}",
+                drawn(&values),
+                paint.dim(&format!(
+                    "{} run{} · {} · {} · {} · {}",
+                    t.points.len(),
+                    if t.points.len() == 1 { "" } else { "s" },
+                    t.project,
+                    t.workflow,
+                    t.branch,
+                    t.job
+                ))
+            );
+        }
+    });
+    done(result, paint)
+}
+
+/// `runix pipeline measures PIPELINE`.
+pub fn measures(
+    pipeline: u64,
+    json: bool,
+    server: &str,
+    token: Option<String>,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let view: protocol::PipelineView =
+        match calls.get(&protocol::pipeline(pipeline)).and_then(parse) {
+            Ok(view) => view,
+            Err(e) => return done(Err(e), paint),
+        };
+    let jobs: Vec<(String, runix_tests::measures::Measures)> = (view.jobs.into_iter())
+        .filter_map(|job| Some((job.id, job.measures?)))
+        .collect();
+    if json {
+        let all: Vec<_> = (jobs.iter())
+            .map(|(job, measures)| serde_json::json!({ "job": job, "measures": measures }))
+            .collect();
+        return done(print_json(serde_json::json!(all).to_string()), paint);
+    }
+    if jobs.is_empty() {
+        println!(
+            "pipeline #{pipeline}: nothing was measured (a `measures: REPORT` step reads the report of a benchmark or of a load test)"
+        );
+        return ExitCode::SUCCESS;
+    }
+    for (job, measures) in &jobs {
+        let tools: Vec<&str> = measures.tools.iter().map(String::as_str).collect();
+        println!("{job} · {} · {}", tools.join(", "), measures.summary());
+        let new = (measures.list.iter())
+            .filter(|m| m.before.is_none())
+            .map(|m| (m, 0.0));
+        for (measure, worse) in measures.worst().into_iter().chain(new) {
+            let told = measure.compared();
+            let told = if worse >= runix_tests::measures::NOTABLE {
+                paint.wrap("31", &told)
+            } else if worse <= -runix_tests::measures::NOTABLE {
+                paint.wrap("32", &told)
+            } else {
+                told
+            };
+            println!("  {}  {told}", measure.name);
+        }
+        if measures.left_out > 0 {
+            println!("  and {} more, not kept", measures.left_out);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 /// `runix pipeline mutants PIPELINE`.
 pub fn mutants(
     pipeline: u64,
@@ -2982,6 +3104,54 @@ pub fn mutants(
         if left > 0 {
             println!("  and {left} more, not kept");
         }
+    }
+    ExitCode::SUCCESS
+}
+
+/// `runix pipeline coverage PIPELINE`.
+pub fn coverage(
+    pipeline: u64,
+    json: bool,
+    server: &str,
+    token: Option<String>,
+    paint: &Paint,
+) -> ExitCode {
+    const SHOWN: usize = 50;
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let body = match calls.get(&protocol::coverage(pipeline)) {
+        Ok(body) => body,
+        Err(e) => return done(Err(e), paint),
+    };
+    if json {
+        return done(print_json(body), paint);
+    }
+    let told: runix_tests::coverage::Told = match parse(body) {
+        Ok(told) => told,
+        Err(e) => return done(Err(e), paint),
+    };
+    if told.files.is_empty() {
+        println!(
+            "pipeline #{pipeline}: no coverage (a `coverage: REPORT` step reads the report of a tool)"
+        );
+        return ExitCode::SUCCESS;
+    }
+    println!(
+        "{:.1}% of the lines ({} of {}), the jobs of pipeline #{pipeline} together",
+        told.percent, told.covered, told.lines
+    );
+    let missed: Vec<_> = (told.files.iter())
+        .filter(|file| file.covered < file.lines)
+        .collect();
+    for file in missed.iter().take(SHOWN) {
+        println!("  {}  {}", paint.wrap("33", &file.path), file.says());
+    }
+    if missed.len() > SHOWN {
+        println!(
+            "  and {} more files (--json has them all)",
+            missed.len() - SHOWN
+        );
     }
     ExitCode::SUCCESS
 }

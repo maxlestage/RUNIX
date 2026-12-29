@@ -88,6 +88,10 @@ pub struct SimulatedJob {
 /// `GET`: what the server remembers of the tests (`?branch=&runner=&platform=&runs=`),
 /// a `runix_tests::Report`.
 pub const TESTS: &str = "/api/v1/tests";
+/// `GET`: how what the jobs measured changed over the runs of each branch
+/// (`?project=&branch=&job=&name=&runs=`), a list of [`runix_tests::measures::Trend`], the
+/// worst change first.
+pub const MEASURES: &str = "/api/v1/measures";
 /// `GET`: the agents and their state, a list of [`AgentView`].
 pub const AGENTS: &str = "/api/v1/agents";
 
@@ -514,7 +518,7 @@ pub struct MachineLoad {
     pub memory_total: u64,
     /// Bytes of memory new work can still have.
     pub memory_available: u64,
-    /// Load averages over 1, 5 and 15 minutes; none on Windows.
+    /// Load averages over 1, 5 and 15 minutes; none before the agent knows them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load: Option<[f64; 3]>,
     /// The disk the agent works on: its size, and what can still be written.
@@ -600,6 +604,10 @@ pub struct Assignment {
     /// once fetched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folders_key: Option<runix_secrets::Value>,
+    /// What the measures of the job usually are, on the branch it is compared with, when it
+    /// has a `measures:` step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usual: Vec<runix_tests::measures::Measure>,
 }
 
 /// A line of a log as structured data: what `GET` [`log`]`?format=jsonl` gives, one a
@@ -761,6 +769,13 @@ pub struct JobView {
     /// What its tests let through, from the reports of its `mutants:` steps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mutants: Option<runix_tests::mutants::Mutants>,
+    /// What it gave to the jobs that depend on it (`outputs:`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub outputs: BTreeMap<String, String>,
+    /// What it measured, from the reports of its `measures:` steps, beside what each measure
+    /// usually is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measures: Option<runix_tests::measures::Measures>,
     /// What its cache decided, when it keeps one: reused (from this machine or
     /// another), or what invalidated it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1957,6 +1972,11 @@ pub fn replay(id: u64) -> String {
 /// `GET`: how a replay compares with the pipeline it replays, a [`Comparison`].
 pub fn compare(id: u64) -> String {
     format!("{PIPELINES}/{id}/compare")
+}
+
+/// `GET`: the lines the jobs of a pipeline ran, together, file by file.
+pub fn coverage(id: u64) -> String {
+    format!("{PIPELINES}/{id}/coverage")
 }
 
 /// Whether a job of a replay did the same as in the original.

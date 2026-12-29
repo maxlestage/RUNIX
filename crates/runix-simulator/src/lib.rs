@@ -271,6 +271,8 @@ pub fn play(
                 coverage: None,
                 findings: None,
                 mutants: None,
+                outputs: Default::default(),
+                measures: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
@@ -314,6 +316,8 @@ pub fn play(
                                 coverage: None,
                                 findings: None,
                                 mutants: None,
+                                outputs: Default::default(),
+                                measures: None,
                                 cache: None,
                                 usage: None,
                                 toolchains: Vec::new(),
@@ -324,7 +328,7 @@ pub fn play(
                     }
                 }
             }
-            Action::Coverage { report } => {
+            Action::Coverage { report, .. } => {
                 say(format!("$ coverage {report} (simulated: no report read)"));
             }
             Action::Sarif { report, .. } => {
@@ -332,6 +336,12 @@ pub fn play(
             }
             Action::Mutants { report, .. } => {
                 say(format!("$ mutants {report} (simulated: no report read)"));
+            }
+            Action::Split { to, .. } => {
+                say(format!("$ split to {to} (simulated: nothing shared out)"));
+            }
+            Action::Measures { report, .. } => {
+                say(format!("$ measures {report} (simulated: no report read)"));
             }
             Action::Tests { report, .. } => {
                 say(format!("$ tests {report} (simulated: no report read)"));
@@ -373,6 +383,8 @@ pub fn play(
                 coverage: None,
                 findings: None,
                 mutants: None,
+                outputs: Default::default(),
+                measures: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
@@ -396,6 +408,8 @@ pub fn play(
         coverage: None,
         findings: None,
         mutants: None,
+        outputs: Default::default(),
+        measures: None,
         cache: None,
         usage: None,
         toolchains: Vec::new(),
@@ -495,6 +509,7 @@ mod tests {
             git: None,
             fork: false,
             cache: None,
+            usual: Vec::new(),
         }
     }
 

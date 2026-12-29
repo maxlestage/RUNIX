@@ -55,6 +55,8 @@ fn job(state: JobState) -> JobRow {
         coverage: None,
         findings: None,
         mutants: None,
+        outputs: Default::default(),
+        measures: None,
         received: 0,
         queued_at: None,
         started_at: None,
@@ -163,6 +165,7 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
             version: "cargo 1.91.0".into(),
         }],
         tests: vec![runix_tests::TestCase {
+            file: None,
             suite: "app".into(),
             name: "login".into(),
             outcome: runix_tests::Outcome::Failed,
@@ -173,6 +176,7 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
             covered: 3,
             lines: 4,
             files: vec![("src/lib.rs".into(), 3, 4)],
+            ran: [("src/lib.rs".to_owned(), "2n3cu".to_owned())].into(),
         }),
         findings: Some(runix_tests::sarif::Findings {
             tools: ["Semgrep".to_owned()].into(),
@@ -187,6 +191,7 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
                 line: Some(4),
             }],
         }),
+        outputs: [("VERSION".to_owned(), "1.2\n3".to_owned())].into(),
         mutants: Some(runix_tests::mutants::Mutants {
             tools: ["PIT".to_owned()].into(),
             killed: 4,
@@ -199,6 +204,17 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
                 change: "replaced int return with 0 in unseen".into(),
                 unseen: true,
             }],
+        }),
+        measures: Some(runix_tests::measures::Measures {
+            tools: ["go test".to_owned()].into(),
+            list: vec![runix_tests::measures::Measure {
+                name: "shop.BenchmarkSum".into(),
+                unit: "ns".into(),
+                value: 289.05,
+                more_is_better: false,
+                before: Some(1e-7),
+            }],
+            left_out: 3,
         }),
         received: 2,
         // Milliseconds since 1970: they come back to the millisecond.
@@ -374,7 +390,7 @@ async fn thousands_of_jobs_are_written_together_each_with_its_own() {
             .then(|| runix_tests::coverage::Coverage {
                 covered: i as u64,
                 lines: JOBS as u64,
-                files: Vec::new(),
+                ..Default::default()
             }),
         received: i as u64,
         queued_at: Some(1_764_000_000_000 + i as u64),

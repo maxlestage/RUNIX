@@ -396,3 +396,146 @@ fn an_agent_is_given_the_files_its_job_downloads_and_no_others() {
     let (code, body) = get(&first, &public);
     assert!((400..500).contains(&code), "{code} {body}");
 }
+
+/// `outputs:`: what a job gives goes with those after it to their machines; run again
+/// alone, one of them has it still; an agent that gives none of it fails its job.
+#[test]
+fn a_job_on_another_machine_is_given_the_variables_of_an_earlier_one() {
+    const CHAIN: &str = "jobs:\n  version:\n    runner: here\n    cache: { inputs: [input.txt] }\n    outputs: [VERSION, NOTE]\n    steps:\n      - checkout\n      - run: |\n          echo \"VERSION=1.2 $(cat input.txt)\" >> \"$RUNIX_ENV\"\n          echo 'NOTE=<b>$HOME</b>' >> \"$RUNIX_ENV\"\n  build:\n    runner: here\n    depends_on: version\n    steps:\n      - run: echo \"built $VERSION\"\n  ship:\n    runner: here\n    depends_on: build\n    steps:\n      - run: echo \"shipped $VERSION $NOTE\"\n";
+    let lab = Lab::start("outputs", 2);
+    // The second time, its result is reused, on this machine or the other.
+    for _ in 0..2 {
+        let id = lab.submit(CHAIN);
+        let view = lab.ended(id);
+        let log = lab.log(id, 2);
+        assert_eq!(view.outcome, Some(Outcome::Passed), "{log}");
+        assert!(log.contains("shipped 1.2 hello <b>$HOME</b>"), "{log}");
+        assert!(log.contains("given: VERSION, from version"), "{log}");
+        assert!(lab.log(id, 1).contains("built 1.2 hello"));
+        assert_eq!(view.jobs[0].outputs["VERSION"], "1.2 hello");
+        assert!(view.jobs[1].outputs.is_empty());
+    }
+    // What it gave decides whether another runs.
+    let id = lab.submit(&CHAIN.replace(
+        "    depends_on: build\n",
+        "    depends_on: build\n    if: outputs.VERSION == 'other'\n",
+    ));
+    let view = lab.ended(id);
+    assert_eq!(view.outcome, Some(Outcome::Passed));
+    let left = Status::Skipped("if outputs.VERSION == 'other'".into());
+    assert_eq!(view.jobs[2].state, JobState::Done(left));
+    let view = lab.view(2);
+    assert!(
+        matches!(view.jobs[0].state, JobState::Done(Status::Reused(_))),
+        "{:?}",
+        view.jobs[0].state
+    );
+    for (path, body) in [
+        (protocol::replay(2), json!({ "job": "ship" })),
+        (protocol::replay(2), json!({})),
+    ] {
+        let (_, body) = lab.send("POST", &path, &body);
+        let again = serde_json::from_str::<Submitted>(&body).unwrap().pipeline;
+        let view = lab.ended(again);
+        let log = lab.log(again, view.jobs.len() - 1);
+        assert_eq!(view.outcome, Some(Outcome::Passed), "{log}");
+        assert!(log.contains("shipped 1.2 hello <b>$HOME</b>"), "{log}");
+    }
+    drop(lab);
+
+    let lab = Lab::start("outputs-older", 0);
+    let id = lab.submit(&CHAIN.replace("    cache: { inputs: [input.txt] }\n", ""));
+    let (one, _) = agent(&lab, "one");
+    let given = next(&one);
+    assert_eq!(given.job.outputs, ["VERSION", "NOTE"]);
+    passed(&one, &given, "none", "nothing\n");
+    let view = lab.ended(id);
+    assert_eq!(view.outcome, Some(Outcome::Failed));
+    let log = lab.log(id, 0);
+    assert!(log.contains("its agent gave no VERSION, NOTE"), "{log}");
+    assert!(matches!(
+        view.jobs[1].state,
+        JobState::Done(Status::Skipped(_))
+    ));
+}
+
+/// The parts of a job, on several machines, are told the same durations: those known when
+/// the pipeline started, also when one runs again later.
+#[test]
+fn the_parts_of_a_job_on_several_machines_share_its_tests_out() {
+    let lab = Lab::start("shared", 2);
+    let hold = temp("shared-hold").join("broken");
+    let workflow = |long: &str| {
+        format!(
+            r#"jobs:
+  test:
+    runner: here
+    parallel: 2
+    steps:
+      - run: printf 'all::a\nall::b\nall::c\nall::d\n' > all.txt
+      - split: {{ names: all.txt, to: mine.txt }}
+      - run: |
+          {{
+            echo '<testsuite name="s">'
+            while read -r test; do
+              time=1
+              if [ "$test" = "{long}" ]; then time=60; fi
+              echo "<testcase classname=\"all\" name=\"${{test#all::}}\" time=\"$time\"/>"
+            done < mine.txt
+            echo '</testsuite>'
+          }} > junit.xml
+      - tests: junit.xml
+      - run: echo "share:" $(cat mine.txt)
+      - run: test ! -e {hold} || test "$RUNIX_SHARD" = 1
+"#,
+            hold = hold.display()
+        )
+    };
+    let shares = |id: u64| {
+        [0, 1].map(|job| {
+            let log = lab.log(id, job);
+            let share = log
+                .lines()
+                .rfind(|l| l.contains("share: ") && !l.contains('$'));
+            let share = share.unwrap_or_else(|| panic!("{log}"));
+            share.split_once("share: ").unwrap().1.trim().to_owned()
+        })
+    };
+    let first = lab.submit(&workflow("all::a"));
+    assert_eq!(lab.ended(first).outcome, Some(Outcome::Passed));
+    assert_eq!(shares(first), ["all::a all::c", "all::b all::d"]);
+    assert!(lab.log(first, 0).contains("is not known yet"));
+
+    std::fs::write(&hold, "").unwrap();
+    let second = lab.submit(&workflow("all::d"));
+    assert_eq!(lab.ended(second).outcome, Some(Outcome::Failed));
+    let known = ["all::a", "all::b all::c all::d"];
+    assert_eq!(shares(second), known);
+    let log = lab.log(second, 1);
+    assert!(
+        log.contains("split: 3 lines for part 2 of 2, 3.0 s of 1 min 3 s as they usually take"),
+        "{log}"
+    );
+    std::fs::remove_file(&hold).unwrap();
+
+    // Others have run since, that say otherwise.
+    for _ in 0..3 {
+        let id = lab.submit(&workflow("all::d"));
+        assert_eq!(lab.ended(id).outcome, Some(Outcome::Passed));
+    }
+    let last = lab.submit(&workflow("all::d"));
+    assert_eq!(lab.ended(last).outcome, Some(Outcome::Passed));
+    assert_eq!(shares(last), ["all::d", "all::a all::b all::c"]);
+    let (code, body) = lab.send(
+        "POST",
+        &format!("{}/jobs/1/retry", protocol::pipeline(second)),
+        &Value::Null,
+    );
+    assert_eq!(code, 200, "{body}");
+    let started = Instant::now();
+    while lab.view(second).outcome != Some(Outcome::Passed) {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(shares(second), known);
+}

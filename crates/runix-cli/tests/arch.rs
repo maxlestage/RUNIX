@@ -118,7 +118,14 @@ fn a_job_runs_on_the_architecture_it_names() {
     .and_then(|_| {
         let _ = docker(&["image", "rm", "--force", IMAGE]);
         let platform = format!("--platform=linux/{}", other.2);
-        docker(&["pull", "--quiet", &platform, IMAGE])
+        // A registry fails, or refuses, now and then: asked again, as a job does.
+        let pull = || docker(&["pull", "--quiet", &platform, IMAGE]);
+        [5, 15, 45].iter().fold(pull(), |pulled, wait| {
+            pulled.or_else(|_| {
+                std::thread::sleep(Duration::from_secs(*wait));
+                pull()
+            })
+        })
     });
     if let Err(why) = &boxed {
         assert!(

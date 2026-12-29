@@ -47,8 +47,24 @@ fn instead(name: &str) -> String {
             "declare it under `parameters:`, it is `${{{{ parameters.{input} }}}}`, and the variable {} in a command",
             parameters::variable(input)
         ),
-        _ => "only `${{ matrix.NAME }}` and `${{ parameters.NAME }}` are".to_owned(),
+        Some(("steps", output)) => match output.split_once(".outputs.") {
+            Some((step, variable)) if word(step.trim()) && word(variable) => format!(
+                "a step writes it in $RUNIX_ENV (`echo \"{variable}=...\" >> \"$RUNIX_ENV\"`), those after it have the variable {variable}"
+            ),
+            _ => other(),
+        },
+        Some(("needs" | "jobs", output)) => match output.split_once(".outputs.") {
+            Some((job, variable)) if word(&job.replace('-', "_")) && word(variable) => format!(
+                "job `{job}` gives it with `outputs: [{variable}]` (its steps write it in $RUNIX_ENV), the jobs that depend on it have the variable {variable}"
+            ),
+            _ => other(),
+        },
+        _ => other(),
     }
+}
+
+fn other() -> String {
+    "only `${{ matrix.NAME }}` and `${{ parameters.NAME }}` are".to_owned()
 }
 
 /// The expressions of a job that nothing would fill in.
@@ -100,12 +116,6 @@ pub(crate) fn check(job: &Job, say: &mut dyn FnMut(String)) {
             }
         }
     }
-    if let Some(Cache::Spec(cache)) = &job.cache {
-        let inputs = cache.inputs.iter().flatten();
-        for text in inputs.chain(&cache.directories).chain(&cache.key) {
-            whole("cache", text, "");
-        }
-    }
     let container = job.container.as_ref().and_then(|c| c.volumes());
     let services = job.services.values().map(|s| &s.volumes);
     for volume in container
@@ -114,6 +124,17 @@ pub(crate) fn check(job: &Job, say: &mut dyn FnMut(String)) {
         .flat_map(|v| v.values())
     {
         whole("volumes", volume.path(), "");
+    }
+    if let Some(Cache::Spec(cache)) = &job.cache {
+        let inputs = cache.inputs.iter().flatten();
+        // A value somebody gives a pipeline would choose what its cache is read from.
+        for text in inputs.chain(&cache.directories).chain(&cache.key) {
+            for name in references(text, parameters::PREFIX) {
+                say(format!(
+                    "cache: `${{{{ parameters.{name} }}}}`: only `${{{{ matrix.NAME }}}}` is filled in there"
+                ));
+            }
+        }
     }
 }
 
@@ -271,6 +292,15 @@ mod tests {
             ),
             ("${{ branch }}", "RUNIX_BRANCH"),
             ("${{ secrets.TOKEN }}", "`secrets: [TOKEN]`"),
+            (
+                "${{ needs.the-build.outputs.VERSION }}",
+                "job `the-build` gives it with `outputs: [VERSION]`",
+            ),
+            (
+                "${{ steps.meta.outputs.tag }}",
+                "a step writes it in $RUNIX_ENV",
+            ),
+            ("${{ needs.build.result }}", "only `${{ matrix.NAME }}`"),
             ("${{ env.HOME }}", "the variable HOME"),
             (
                 "${{ inputs.target }}",
@@ -317,9 +347,24 @@ mod tests {
                 "matrix: `${{ x }}`: nothing",
             ),
             (
-                "cache: { directories: ['a-${{ matrix.v }}'] }",
+                "cache: { directories: ['a-${{ parameters.target }}'] }",
                 "checkout",
-                "cache: `${{ matrix.v }}`: nothing",
+                "cache: `${{ parameters.target }}`: only `${{ matrix.NAME }}`",
+            ),
+            (
+                "cache: { directories: ['a-${{ github.sha }}'] }",
+                "checkout",
+                "RUNIX_COMMIT",
+            ),
+            (
+                "cache: { key: ['a-${{ matrix.v }}'], directories: [a] }",
+                "checkout",
+                "`matrix.v` is used, but the job has no matrix",
+            ),
+            (
+                "matrix: { v: [a, ../b] }\n    cache: { directories: ['${{ matrix.v }}/out'] }",
+                "checkout",
+                "`../b/out` is not a folder of the workspace",
             ),
             (
                 "container: { image: x, volumes: { a: '/${{ matrix.v }}' } }",
@@ -333,6 +378,10 @@ mod tests {
         for (own, step) in [
             ("matrix: { v: [1] }", "{ run: 'echo ${{ matrix.v }}' }"),
             ("env: { A: '${{ parameters.target }}' }", "checkout"),
+            (
+                "matrix: { v: [a, b/c] }\n    cache: { inputs: ['${{ matrix.v }}/**'], directories: ['${{ matrix.v }}/out'], key: ['${{ matrix.v }}/lock'] }",
+                "checkout",
+            ),
             ("shell: sh", "{ run: \"echo '${{ github.sha }}'\" }"),
         ] {
             assert_eq!(wrong(own, step), "", "{own} {step}");

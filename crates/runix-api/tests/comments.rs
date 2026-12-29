@@ -202,6 +202,8 @@ fn hook(server: &str, event: &str, body: &[u8]) -> u64 {
 }
 
 const REPORT: &str = r#"<testsuite name="app"><testcase classname="app" name="login" time="0.1"/><testcase classname="app" name="logout" time="0.2"><failure message="expected 200, got 500"/></testcase></testsuite>"#;
+/// The line the other job misses, alone.
+const THE_LAST_LINE: &str = "SF:src/lib.rs\nDA:1,0\nDA:2,0\nDA:3,1\nend_of_record\n";
 const GREEN: &str = r#"<testsuite name="app"><testcase classname="app" name="login" time="0.1"/><testcase classname="app" name="logout" time="0.2"/></testsuite>"#;
 
 #[test]
@@ -238,7 +240,7 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
     std::fs::write(
         repo.join(".runix/pipeline.yml"),
         format!(
-            "pipeline:\n  name: app\n  trigger:\n    push:\n      branches: [main]\n    pull_request: true\n  jobs:\n    test:\n      runner: {os}\n      steps:\n        - checkout\n        - artifact:\n            upload: report.xml\n            name: report\n            when: always\n        - run: test -f ok || {{ cp more.sarif found.sarif; cp more.json outcomes.json; }}; test -f ok\n        - tests: report.xml\n        - coverage: lcov.info\n        - sarif: found.sarif\n        - mutants: outcomes.json\n"
+            "pipeline:\n  name: app\n  trigger:\n    push:\n      branches: [main]\n    pull_request: true\n  jobs:\n    test:\n      runner: {os}\n      steps:\n        - checkout\n        - artifact:\n            upload: report.xml\n            name: report\n            when: always\n        - run: test -f ok || {{ cp more.sarif found.sarif; cp more.json outcomes.json; cp slow.txt bench.txt; }}; test -f ok\n        - tests: report.xml\n        - coverage: lcov.info\n        - sarif: found.sarif\n        - mutants: outcomes.json\n        - measures: bench.txt\n"
         ),
     )
     .unwrap();
@@ -250,6 +252,11 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
         "SF:src/lib.rs\nDA:1,1\nDA:2,1\nDA:3,0\nLF:3\nLH:2\nend_of_record\nSF:src/main.rs\nDA:1,3\nDA:2,1\nend_of_record\n",
     )
     .unwrap();
+    // As `cargo bench` writes it: half as slow again without `ok`.
+    for (file, time) in [("bench.txt", "1,000"), ("slow.txt", "1,500")] {
+        let line = format!("test sum `x` ... bench:       {time} ns/iter (+/- 12)\n");
+        std::fs::write(repo.join(file), line).unwrap();
+    }
     // As cargo-mutants writes it: one mutant not noticed on `main`; without `ok`, the same,
     // moved, and another.
     let missed = |line: u32, change: &str| {
@@ -411,6 +418,11 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
         "{body}"
     );
 
+    assert!(
+        body.contains("**Measures**: 1 measure, nothing to compare them with yet.\n"),
+        "{body}"
+    );
+
     // `main` passes.
     let base = push(&server, &forge, &repo, &main);
     let started = Instant::now();
@@ -463,6 +475,12 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
         "{body}"
     );
     assert!(
+        body.contains(
+            "**Measures**: 1 measure; 1 worse and 0 better, by 5 % or more, than what `main` usually gives:\n\n- worse · `sum 'x'` (test): 1.50 µs, was 1 µs (+50.0 %)\n"
+        ),
+        "{body}"
+    );
+    assert!(
         body.contains("- coverage of test: 80.0 % against 80.0 %"),
         "{body}"
     );
@@ -495,6 +513,12 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
         body.contains("1 finding: 1 high; none that `main` does not have.\n"),
         "{body}"
     );
+    assert!(
+        body.contains(
+            "1 measure; none changed by 5 % or more against what `main` usually gives.\n"
+        ),
+        "{body}"
+    );
     assert_eq!(comments.lock().unwrap().len(), 1);
     let v = view(third);
     assert_eq!(v.pull_request, Some(1));
@@ -503,6 +527,39 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
         (coverage.covered, coverage.lines, coverage.files.len()),
         (4, 5, 2)
     );
+    assert!(!body.contains("the jobs together"), "{body}");
+
+    // A second job covers what the first does not: together, all of it.
+    std::fs::write(repo.join("last.info"), THE_LAST_LINE).unwrap();
+    let workflow = repo.join(".runix/pipeline.yml");
+    let more = format!(
+        "    more:\n      runner: {os}\n      steps:\n        - checkout\n        - coverage: last.info\n"
+    );
+    let text = std::fs::read_to_string(&workflow).unwrap() + &more;
+    std::fs::write(&workflow, text).unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "--quiet", "-m", "more"]);
+    let more = git(&repo, &["rev-parse", "HEAD"]);
+    let fourth = pull_request(&server, &forge, &repo, "synchronize", &more);
+    let body = wait_for(&format!("pipeline #{fourth}"));
+    assert!(
+        body.contains("\n**Coverage**, the jobs together: 100.0 % (5/5 lines)\n"),
+        "{body}"
+    );
+    let told = |id: u64| -> runix_tests::coverage::Told {
+        ureq::get(format!("{server}{}", protocol::coverage(id)))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap()
+    };
+    assert_eq!((told(fourth).covered, told(fourth).lines), (5, 5));
+    let alone = told(third);
+    assert_eq!((alone.percent, alone.files.len()), (80.0, 2));
+    assert_eq!(alone.files[0].path, "src/lib.rs");
+    assert_eq!(alone.files[0].missed, [(3, 3)]);
 
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();

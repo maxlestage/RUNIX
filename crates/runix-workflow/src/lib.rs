@@ -24,8 +24,10 @@ mod downloads;
 mod filled;
 pub mod include;
 pub mod model;
+pub mod outputs;
 pub mod parameters;
 mod plan;
+pub mod shards;
 mod size;
 mod templates;
 pub mod trigger;
@@ -187,6 +189,11 @@ pub fn parse(source: &str) -> Result<Workflow, Error> {
         &mut copied,
         &mut problems,
     )?;
+    for (id, job) in &mut jobs {
+        if let Err(e) = shards::lay_out(job) {
+            problems.push(format!("job `{id}`: {e}"));
+        }
+    }
     // The variables of the workflow go to every job, under those it declares itself.
     let workflow = env;
     let mut both = usual;
@@ -222,8 +229,15 @@ pub fn parse(source: &str) -> Result<Workflow, Error> {
     }
     // The artifacts its jobs download are told apart once its matrices are laid out.
     let downloads = |job: &Job| job.steps.iter().any(|s| matches!(s, Step::Download(_)));
-    if problems.is_empty() && workflow.jobs.values().any(downloads) {
-        problems = downloads::check(&plan::plan(&workflow, &Context::default()).jobs);
+    // And so are the names of what they give one another.
+    let gives = |job: &Job| {
+        let tests = |c: &String| c.contains("outputs.");
+        !job.outputs.is_empty() || job.condition.as_ref().is_some_and(tests)
+    };
+    if problems.is_empty() && workflow.jobs.values().any(|j| downloads(j) || gives(j)) {
+        let jobs = plan::plan(&workflow, &Context::default()).jobs;
+        problems = downloads::check(&jobs);
+        problems.extend(outputs::check(&jobs));
     }
     if problems.is_empty() {
         Ok(workflow)
@@ -298,6 +312,22 @@ pub(crate) fn references(text: &str, prefix: &str) -> Vec<String> {
     found
 }
 
+/// Why a variable cannot have that name.
+pub(crate) fn named(name: &str) -> Result<(), &'static str> {
+    let mut chars = name.chars();
+    let ok = matches!(chars.next(), Some('A'..='Z' | 'a'..='z' | '_'))
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !ok {
+        Err("a name of letters, digits and `_`, not starting with a digit")
+    } else if name.to_ascii_uppercase().starts_with("RUNIX") {
+        Err("the names starting with RUNIX are those RUNIX gives")
+    } else if name == "PATH" {
+        Err("RUNIX sets it (its `toolchains:` come first in it)")
+    } else {
+        Ok(())
+    }
+}
+
 /// The texts of a job where `${{ matrix.* }}` and `${{ parameters.* }}` may appear.
 pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
     let mut texts = Vec::new();
@@ -317,6 +347,7 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
         model::Scalar::Text(t) => Some(t.as_str()),
         _ => None,
     }));
+    texts.extend(job.outputs.iter().map(String::as_str));
     texts.extend(job.toolchains.values().filter_map(|v| match v {
         model::Scalar::Text(t) => Some(t.as_str()),
         _ => None,
@@ -333,6 +364,15 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
         texts.push(machine.os.as_str());
         texts.extend(machine.pool.as_deref());
         texts.extend(machine.architecture.as_deref());
+    }
+    if let Some(model::Cache::Spec(cache)) = &job.cache {
+        let inputs = cache.inputs.iter().flatten();
+        texts.extend(
+            inputs
+                .chain(&cache.directories)
+                .chain(&cache.key)
+                .map(String::as_str),
+        );
     }
     for step in &job.steps {
         match step {
@@ -361,6 +401,12 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
             Step::Coverage(c) => texts.push(&c.coverage),
             Step::Sarif(s) => texts.push(&s.sarif),
             Step::Mutants(m) => texts.push(&m.mutants),
+            Step::Measures(m) => texts.push(&m.measures),
+            Step::Split(s) => {
+                texts.extend(s.split.files.iter().map(String::as_str));
+                texts.extend(s.split.names.as_deref());
+                texts.push(&s.split.to);
+            }
             Step::Federate(f) => {
                 texts.push(&f.federate.peer);
                 texts.extend(f.federate.workflow.as_deref());
@@ -383,7 +429,7 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
 
 /// How each step that is not an action is written: what to say of one that has a key too
 /// many, or lacks one.
-const WRITTEN: [(&str, &str); 8] = [
+const WRITTEN: [(&str, &str); 9] = [
     (
         "run",
         "`run: COMMAND`, with `name`, `with` and `when` when needed",
@@ -396,9 +442,16 @@ const WRITTEN: [(&str, &str); 8] = [
         "tests",
         "`tests: REPORT`, with `artifact: NAME` when needed",
     ),
-    ("coverage", "`coverage: REPORT`"),
+    (
+        "coverage",
+        "`coverage: REPORT`, with `at_least` when needed",
+    ),
     ("sarif", "`sarif: REPORT`, with `fail_on` when needed"),
     ("mutants", "`mutants: REPORT`, with `at_least` when needed"),
+    (
+        "measures",
+        "`measures: REPORT`, with `worse_by` when needed",
+    ),
     (
         "plugin",
         "`plugin: NAME@VERSION`, with `name` and `with` when needed",
@@ -498,19 +551,8 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
             }
         }
         for name in job.env.keys() {
-            let mut chars = name.chars();
-            let ok = matches!(chars.next(), Some('A'..='Z' | 'a'..='z' | '_'))
-                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-            if !ok {
-                say(format!(
-                    "variable `{name}`: a name of letters, digits and `_`, not starting with a digit"
-                ));
-            } else if name.to_ascii_uppercase().starts_with("RUNIX") {
-                say(format!(
-                    "variable `{name}`: the names starting with RUNIX are those RUNIX gives"
-                ));
-            } else if name == "PATH" {
-                say("variable `PATH`: RUNIX sets it (its `toolchains:` come first in it)".into());
+            if let Err(why) = named(name) {
+                say(format!("variable `{name}`: {why}"));
             } else if job.secrets.contains(name) {
                 say(format!("`{name}` is both a variable and a secret"));
             }
@@ -527,8 +569,29 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
             }
         }
         if let Some(model::Cache::Spec(spec)) = &job.cache {
-            for pattern in spec.inputs.iter().flatten() {
-                if let Err(e) = trigger::glob(pattern) {
+            // Each as every job of the matrix has it: a value is a part of a path, or
+            // several (`services/api`), and `..` is not one.
+            let combos: Vec<_> = (job.matrix.as_ref())
+                .filter(|m| size::combinations(m) <= MAX_MATRIX && m.include.len() <= MAX_MATRIX)
+                .map(plan::combinations)
+                .unwrap_or_default();
+            let named = spec.inputs.iter().flatten();
+            let named = named.chain(&spec.directories).chain(&spec.key);
+            if named.filter(|t| t.contains("${{")).count() > MAX_MATRIX {
+                say(format!(
+                    "cache: more than {MAX_MATRIX} of its paths have a value of the matrix"
+                ));
+                continue;
+            }
+            let each = |text: &String| -> std::collections::BTreeSet<String> {
+                if text.contains("${{") {
+                    combos.iter().map(|c| plan::fill(text, c)).collect()
+                } else {
+                    [text.clone()].into()
+                }
+            };
+            for pattern in spec.inputs.iter().flatten().flat_map(each) {
+                if let Err(e) = trigger::glob(&pattern) {
                     say(format!("cache: {e}"));
                 }
             }
@@ -546,15 +609,15 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                     && p.components()
                         .any(|c| matches!(c, std::path::Component::Normal(_)))
             };
-            for dir in &spec.directories {
-                if !inside(dir) {
+            for dir in spec.directories.iter().flat_map(each) {
+                if !inside(&dir) {
                     say(format!(
                         "cache: directories: `{dir}` is not a folder of the workspace (a relative path, without `..`)"
                     ));
                 }
             }
-            for file in &spec.key {
-                if !inside(file) {
+            for file in spec.key.iter().flat_map(each) {
+                if !inside(&file) {
                     say(format!(
                         "cache: key: `{file}` is not a file of the project (a relative path, without `..`)"
                     ));
@@ -847,6 +910,16 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                         c.coverage
                     ));
                 }
+                Step::Coverage(c) if c.at_least.is_some_and(|percent| percent > 100) => {
+                    say(format!(
+                        "step {n}: `at_least` is a share of the lines, from 0 to 100"
+                    ));
+                }
+                Step::Coverage(c) if c.at_least.is_some() && job.parallel.is_some() => {
+                    say(format!(
+                        "step {n}: `at_least` in a `parallel` job: each part covers only the lines its tests run (`runix policy set --min-coverage` is for the parts together)"
+                    ));
+                }
                 Step::Sarif(s)
                     if s.sarif.trim().is_empty()
                         || s.sarif.starts_with('/')
@@ -879,6 +952,21 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                 Step::Mutants(m) if m.at_least.is_some_and(|percent| percent > 100) => {
                     say(format!(
                         "step {n}: `at_least` is a share of the mutants, from 0 to 100"
+                    ));
+                }
+                Step::Measures(m)
+                    if m.measures.trim().is_empty()
+                        || m.measures.starts_with('/')
+                        || m.measures.split('/').any(|p| p == "..") =>
+                {
+                    say(format!(
+                        "step {n}: `measures` is a path inside the working directory, not `{}`",
+                        m.measures
+                    ));
+                }
+                Step::Measures(m) if m.worse_by.is_some_and(|percent| percent > 1000) => {
+                    say(format!(
+                        "step {n}: `worse_by` is a change in percent, from 0 to 1000"
                     ));
                 }
                 // A plugin of a matrix is checked once filled in, when it runs.
@@ -960,6 +1048,18 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                 ));
             }
         }
+        if let Some(when) = &job.when {
+            match plan::When::named(when) {
+                None => say(format!(
+                    "when: `{when}` is not {}",
+                    plan::When::NAMES.join(", ")
+                )),
+                Some(when) if !when.is_success() && job.depends_on.is_empty() => say(format!(
+                    "when: {when}: it depends on no job (`depends_on: [JOB]`)"
+                )),
+                Some(_) => {}
+            }
+        }
         if let Some(condition) = &job.condition {
             match condition::parse(condition) {
                 Ok(read) => {
@@ -975,6 +1075,7 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                 Err(e) => say(format!("if: {e}")),
             }
         }
+        shards::check(job).into_iter().for_each(&mut say);
         // The names a step may use: the axes, and the values of the included combinations.
         let mut axes: HashSet<&String> = HashSet::new();
         if let Some(matrix) = &job.matrix {
@@ -1162,6 +1263,28 @@ fn find_cycle(jobs: &IndexMap<String, Job>) -> Option<Vec<String>> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod needs {
+    #[test]
+    fn a_job_may_depend_on_one_named_without_a_list() {
+        let of = |needs: &str| {
+            crate::parse(&format!(
+                "jobs:\n  a:\n    runner: linux\n    steps: [{{ run: a }}]\n  b:\n    needs: {needs}\n    runner: linux\n    steps: [{{ run: b }}]\n"
+            ))
+            .map(|w| w.jobs["b"].depends_on.clone())
+            .map_err(|e| e.problems().join("\n"))
+        };
+        assert_eq!(of("a").unwrap(), ["a"]);
+        assert_eq!(of("[a]").unwrap(), ["a"]);
+        assert!(of("nobody").unwrap_err().contains("nobody"));
+        let said = of("{ a: 1 }").unwrap_err();
+        assert!(
+            said.contains("the name of a job, or a list of them"),
+            "{said}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1485,7 +1608,7 @@ mod gpus {
     }
 
     #[test]
-    fn the_report_and_the_share_of_mutants_are_checked() {
+    fn the_reports_of_mutants_and_measures_are_checked() {
         let problems = |step: &str| {
             let text = format!(
                 "jobs:\n  t:\n    runner: linux\n    steps:\n      - checkout\n      - {step}\n"
@@ -1493,6 +1616,11 @@ mod gpus {
             super::parse(&text).map_or_else(|e| e.to_string(), |_| String::new())
         };
         assert_eq!(problems("{ mutants: out/m.json, at_least: 100 }"), "");
+        assert_eq!(problems("{ measures: out/m.json, worse_by: 10 }"), "");
+        assert_eq!(problems("{ coverage: lcov.info, at_least: 80 }"), "");
+        let text = "jobs:\n  t:\n    runner: linux\n    parallel: 2\n    steps:\n      - { coverage: lcov.info, at_least: 80 }\n";
+        let said = super::parse(text).unwrap_err().to_string();
+        assert!(said.contains("each part covers only"), "{said}");
         for (step, why) in [
             ("{ mutants: /m.json }", "path inside the working directory"),
             (
@@ -1500,6 +1628,20 @@ mod gpus {
                 "path inside the working directory",
             ),
             ("{ mutants: m.json, at_least: 101 }", "from 0 to 100"),
+            ("{ coverage: c.xml, at_least: 101 }", "a share of the lines"),
+            (
+                "{ coverage: c.xml, below: 80 }",
+                "`coverage: REPORT`, with `at_least`",
+            ),
+            (
+                "{ measures: a/../../m }",
+                "path inside the working directory",
+            ),
+            ("{ measures: m.json, worse_by: 1001 }", "from 0 to 1000"),
+            (
+                "{ measures: m.json, worse: 5 }",
+                "`measures: REPORT`, with `worse_by`",
+            ),
             (
                 "{ mutants: m.json, atleast: 80 }",
                 "`mutants: REPORT`, with `at_least`",

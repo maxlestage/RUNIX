@@ -306,10 +306,12 @@ project that includes it starts from, and each says what is its own.
 | `machine` | `{ os, execution, pool, architecture }`: `execution: simulated` for a machine that is not there (a Mac in RUNIX LAB); a simulated result is never presented as a real one; `pool` and `architecture`: see [Architectures and pools](#architectures-and-pools) |
 | `container` | An image (`rust:1`, or `{ image: rust:1 }`): the steps run in a new Linux container, destroyed afterwards; of the architecture the job names, if it names one; with `volumes`, those it shares with its [services](#services) |
 | `shell` | The shell its steps run in: `sh` (by default), `bash`, `pwsh`, `powershell` or `cmd` (below) |
-| `depends_on` (or `needs`) | The jobs that must pass first; the jobs form a DAG, run in stages |
-| `if` | A condition on `branch`, `tag`, `event` and the [parameters](#parameters) (`parameters.NAME`), with `==`, `!=`, `&&`, `\|\|`, `!` and parentheses |
+| `depends_on` (or `needs`) | The jobs that must pass first: a list, or the name of one; the jobs form a DAG, run in stages |
+| `if` | A condition on `branch`, `tag`, `event`, the [parameters](#parameters) (`parameters.NAME`) and what the jobs before it gave ([`outputs.NAME`](#from-one-job-to-another)), with `==`, `!=`, `&&`, `\|\|`, `!` and parentheses |
+| `when` | `success` (when it is not said): once every job it depends on let it through; `failure`: once one before it failed; `always`: once they ended, however they did ([below](#after-the-others-however-they-ended)) |
 | `manual` | Waits for an approval: given in advance (`--approve NAME` or `--approve all`), or, on a server, once it waits (`runix job approve PIPELINE JOB`, the button of its page in the web interface, or the API), with the `approve` permission; it then runs, and so do the jobs left out because it waited. Run again after it failed or was cancelled, it waits for an approval again, unless who asks may give it |
 | `matrix` | One job per combination of the values of its axes; `${{ matrix.NAME }}` in the steps; `exclude`, `include` and `allow_failures`: the combinations removed, added and allowed to fail (below) |
+| `parallel` | Its parts, from 2 to 64, that run side by side, each on a machine: `parallel: 4` ([below](#parts-that-share-the-tests-out)) |
 | `allow_failure` | `true`: its failure does not fail the pipeline, nor stop the jobs that depend on it; it is shown as allowed to fail |
 | `steps` | What it does, in order (below) |
 | `resources` | `cpu`, `gpu` (GPUs: the NVIDIA ones its agent finds with `nvidia-smi`, on a Mac those with Metal; a container is given them with `docker run --gpus`), `memory`, `disk`, `timeout`, `network` (`none`, `restricted`, `full`), and with `restricted` its `hosts` (`allow`, `deny`: see below); the job is only given to a machine with at least as many CPUs and GPUs, as much memory and as much disk free (as its agent last measured it), the others saying why (`linux-01: 4 CPUs, the job asks for 8`, `no GPU, the job asks for 1`, `8 GB of memory, the job asks for 16 GB`, `20 GB of disk free, the job asks for 100 GB`), and only while its running jobs leave that much free (`linux-01: 2 of 8 CPUs free, the job asks for 4`): what a job asks for is held until it ends (see [operations](operations.md#agents)); in a container, Docker enforces CPUs, memory without extra swap, processes and the network, and `disk` is what the container writes (its writable layer, and the volumes its image declares where the agent can read them, the log saying when it cannot; measured every second; not what its services write), beyond which the running step is stopped, and the container killed when the step cannot be stopped otherwise; on the machine itself (Linux), the sandbox does: a cgroup of its own (v1 or v2) for memory without swap, CPUs and 1024 processes at most, a network namespace with only a loopback for `none`, and what the job leaves running is stopped; on a Mac, a Seatbelt profile (`sandbox-exec`) leaves `none` only the loopback, a watcher of the process groups of the job (every 100 ms) stops them beyond their memory or 1024 processes, and pauses them (`SIGSTOP`, then `SIGCONT`) when they use more time of CPU than their CPUs allow, and what the job leaves running is stopped by process group (as on Linux where no cgroup can be made); on Windows, a Job Object of its own: memory beyond its limit is refused (all its processes together), a process beyond 1024 is not created, its CPUs are a hard cap, what it leaves running is stopped (even if the agent dies), and for `none` an AppContainer of its own without any capability: no network, not even the loopback of the machine, and of the files only those Windows gives every application (the system, the programs) and those of the job (its workspace, the temporary folder of its AppContainer in `TEMP` and `TMP`, the scripts of its steps), each step started in it by the program of the agent run again, at the root of a drive letter of its own that names its workspace for the time of the step (`RUNIX_WORKSPACE` gives it: PowerShell reads back the folders above where it starts, which it may not list); on all of them, `disk` is the size of the workspace of the job, measured every second, beyond which what it runs is stopped; the log says what holds, what does not, and a command killed for lack of memory or disk |
@@ -318,6 +320,7 @@ project that includes it starts from, and each says what is its own.
 | `cache` | `true`, or `{ inputs: [...] }`: its earlier result is reused when its steps and inputs are unchanged; on a server, the job goes first to the agent that holds its cache, and its result is shared with the other agents of the same system and architecture. `cargo`, or `[cargo, npm]`: what these tools download, and build, is kept from one run to the next. `{ tools: [...], directories: [...], key: [...], inputs: [...] }`: the same tools, other folders of its workspace, and the files their key is made of (below) |
 | `secrets` | The secrets it is given as environment variables, by name; their values are masked in its log |
 | `env` | Variables given to its steps, over those of the workflow (see [Variables](#variables)) |
+| `outputs` | The variables it gives to the jobs that depend on it, out of those its steps write in `$RUNIX_ENV` (see [From one job to another](#from-one-job-to-another)) |
 | `packages` | The packages of the monorepo it builds or tests: it runs only when a change touches one of them, or what they depend on |
 | `services` | Containers started before its steps and removed after them (a database, a queue, a search engine, any OCI image), by name: `image`, `env`, `ports`, `ready` (a command run in it until it succeeds), `timeout` (`60s` by default), `volumes` (shared with the job, or among them; see [below](#services)); the machine needs Docker |
 
@@ -447,6 +450,65 @@ Six jobs: `test (linux, stable)`, `test (linux, beta)`, `test (linux, nightly)`,
 `test (macos, stable)`, `test (macos, nightly)` and `test (linux, 1.85, true)`; the two
 `nightly` ones may fail.
 
+### Parts that share the tests out
+
+`parallel: 4` runs a job in four parts, side by side on the machines there are: `test (1/4)`
+to `test (4/4)`. Each does the same steps; what it is to do is what its `split:` step gives
+it.
+
+```yaml
+jobs:
+  web:
+    runner: linux
+    parallel: 4
+    steps:
+      - checkout
+      - split: { files: "tests/**/*.spec.ts", to: mine.txt }
+      - run: npx vitest run --reporter=junit --outputFile=junit.xml $(cat mine.txt)
+      - tests: junit.xml
+  server:
+    runner: linux
+    parallel: 3
+    steps:
+      - checkout
+      - run: go list ./... > packages.txt
+      - split: { names: packages.txt, to: mine.txt }
+      - run: go test -json -coverprofile=cover.out $(cat mine.txt) > tests.json
+      - tests: tests.json
+      - coverage: cover.out
+```
+
+- `files` is a pattern of files of the project, or a list of them: those its `checkout`
+  brought, never what a step made or installed (`node_modules`). `names` is a file of the
+  workspace that lists what to share out, one by line. `to` is given the share, one by
+  line: those that failed in the last runs and the new ones first, the most likely to fail
+  before the others, then the rest in the order of the list. A tool that runs them in the
+  order it is given then fails sooner. Without `parallel`, the job has them all, in that
+  order.
+- The shares take as long as each other, by how long the tests took in the last runs of the
+  job (its [`tests:`](#steps)): the longest first, each to the part that has the least to do.
+  A file is known by what the report says of its tests: their `file`, or their suite when it
+  is a path, the end of one, or a module (`tests.test_cart`, `com.acme.CartTest`), as
+  pytest, vitest, Playwright, RSpec and Maven write them; a package of Go, by its name. Jest
+  says it once asked to:
+  `JEST_JUNIT_ADD_FILE_ATTRIBUTE=true npx jest $(cat mine.txt) --reporters=jest-junit`. What
+  was never seen counts as long as the median; when nothing was, each part has as many. The
+  log says how long the share takes.
+- No test is lost, nor run twice: all the parts of a job share out by what was known when
+  the pipeline started, also one that is run again later. They must have the same list: one
+  that changes from a machine to the other is not one to share out.
+- The job fails when there is less to share out than parts: a tool given an empty list often
+  runs everything.
+- Each part has `RUNIX_SHARD` (from 1) and `RUNIX_SHARDS`, for the tools that share out by
+  themselves: `cargo nextest run --partition count:$RUNIX_SHARD/$RUNIX_SHARDS`,
+  `npx playwright test --shard=$RUNIX_SHARD/$RUNIX_SHARDS`. `${{ matrix.shard }}` is `1/4`.
+- With a `matrix:`, each of its combinations has its parts (its `include` is then refused).
+- The result of a part is not reused in place of a run (`cache: true`, `inputs`): folders
+  and tools are kept as ever.
+
+`runix tests`, and the page of the tests, say how many parts would be worth it. An agent of
+an earlier version does not know `split:`.
+
 ### Folders kept from one run to the next
 
 `cache: { directories: [...] }` keeps folders of the workspace of a job (dependencies,
@@ -520,6 +582,23 @@ jobs:
       - run: cargo build --locked
 ```
 
+Each job of a matrix has folders, a key and `inputs` of its own when their paths name one
+of its values:
+
+```yaml
+jobs:
+  test:
+    runner: linux
+    matrix:
+      package: [api, web]
+    cache:
+      directories: ["packages/${{ matrix.package }}/node_modules"]
+      key: ["packages/${{ matrix.package }}/package-lock.json"]
+    steps:
+      - checkout
+      - run: cd packages/${{ matrix.package }} && npm ci && npm test
+```
+
 The log of each run says what happened: `none kept yet for this job`, `restored (key
 3f2a…)`, `no archive of key 9c01…; restored from the newest, of key 3f2a… (changed since:
 Cargo.lock)`, `kept (key 9c01…, 41.2 MB, 1.3 MB of it new)`; and on a server `fetched and
@@ -576,17 +655,23 @@ jobs:
 | `npm` | its cache | `package-lock.json`, `npm-shrinkwrap.json` | `npm_config_cache` |
 | `pnpm` | its store and its cache; the pnpm that Corepack downloads | `pnpm-lock.yaml` | `npm_config_store_dir`, `npm_config_cache_dir`, the same two as `pnpm_config_…` (pnpm 11 and later), `COREPACK_HOME` |
 | `yarn` | its cache (for Yarn 2 and 3, `.yarn/cache` next to each `yarn.lock`, unless the repository holds it); the Yarn that Corepack downloads | `yarn.lock` | `YARN_CACHE_FOLDER` (Yarn 1) or `YARN_GLOBAL_FOLDER` (later ones), `COREPACK_HOME` |
-| `python` | the caches of pip, uv (and of the Pythons it downloads) and Poetry | `requirements*.txt`, `requirements/*.txt`, `uv.lock`, `poetry.lock` | `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `UV_PYTHON_CACHE_DIR`, `POETRY_CACHE_DIR` |
+| `python` | the caches of pip, uv (and of the Pythons it downloads), Poetry, pdm and Pipenv | `requirements*.txt`, `requirements/*.txt`, `uv.lock`, `poetry.lock`, `pdm.lock`, `Pipfile.lock`, `pylock.toml`, `pylock.*.toml` | `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `UV_PYTHON_CACHE_DIR`, `POETRY_CACHE_DIR`, `PDM_CACHE_DIR`, `PIPENV_CACHE_DIR` |
 | `maven` | the local repository, and the Maven that `mvnw` downloads | `pom.xml`, `.mvn/extensions.xml`, `maven-wrapper.properties` | `MAVEN_OPTS` (`-Dmaven.repo.local=…`), `MAVEN_USER_HOME` |
 | `gradle` | its caches, the Gradle that `gradlew` downloads, and the JDKs it downloads for a toolchain | `*.gradle`, `*.gradle.kts`, `gradle.lockfile`, `gradle/*.versions.toml`, `gradle-wrapper.properties` | `GRADLE_USER_HOME`, `GRADLE_OPTS` (`-Dorg.gradle.daemon=false`) |
 | `swift` | the `.build` of SwiftPM next to each `Package.resolved` of a package, or `Package.swift` that is under none (not what Xcode keeps for a project of its own): the dependencies it cloned, and what it built | `Package.resolved` | none |
 | `rythme` | the packages `rythme install` downloads (from the registry or from Git) | `rythme.lock` | `RYTHME_HOME` |
+| `go` | the modules it downloads (and the Go of a `toolchain` line), and what it built | `go.sum`, `go.work.sum`, `go.mod` | `GOMODCACHE`, `GOCACHE` |
+| `bundler` | the gems it installed, with what they compiled | `Gemfile.lock`, `gems.locked` | `BUNDLE_PATH` |
+| `composer` | the packages it downloads | `composer.lock` | `COMPOSER_CACHE_DIR` |
+| `nuget` | the packages `dotnet restore` downloads | `packages.lock.json`, `packages.*.lock.json`, `*.csproj`, `*.fsproj`, `*.vbproj`, `Directory.Packages.props`, `global.json` | `NUGET_PACKAGES` |
+| `bun` | its cache | `bun.lock`, `bun.lockb` | `BUN_INSTALL_CACHE_DIR` |
+| `deno` | the packages (npm, JSR) and the modules it downloads | `deno.lock` | `DENO_DIR` |
 
 - **Key.** It is made of all these files in the project, those of its sub-folders too (a
   monorepo), but not those under `vendor` or `node_modules`; the files under `key:` are
   added to them. They are read, as those of `key:`, in the commit the job runs for,
   before its first step: a lockfile that a step writes does not count. The lockfiles of
-  npm, pnpm, Yarn and Rythme say all there is in what is kept: it is kept once for each
+  npm, pnpm, Yarn, Bun, Deno, Bundler, Composer and Rythme say all there is in what is kept: it is kept once for each
   key, and again only when a job downloaded more files than were put back. What the other tools
   keep changes without them (`target`, a plugin of Maven) and is kept again after each
   run that changed it, only the pieces that changed being added.
@@ -678,12 +763,14 @@ Those RUNIX gives to every step:
 | `RUNIX_DELETED_BRANCH` | for the event `branch_deleted`, the branch that is no more |
 | `RUNIX_PARAMETER_*` | the [parameters](#parameters) |
 | `RUNIX_UPSTREAM_*` | the pipeline whose end started this one |
+| `RUNIX_SHARD`, `RUNIX_SHARDS` | for a job that is [`parallel`](#parts-that-share-the-tests-out), which part it is, from 1, and of how many |
+| `RUNIX_BEFORE_STATUS` | for a job that says [`when`](#after-the-others-however-they-ended), how those before it ended |
 | `RUNIX_JOB_STATUS` | for its last steps, how the job ended |
 
 Only `${{ matrix.NAME }}` and `${{ parameters.NAME }}` are filled in: any other `${{ … }}`,
 as `${{ github.sha }}` or `${{ secrets.TOKEN }}` of GitHub Actions, is refused when the
 workflow is read, with the variable to use instead. So is any of them in the values of a
-matrix, in `cache:` and in the paths of `volumes:`. A command that writes one for another
+matrix and in the paths of `volumes:`, and a parameter in `cache:`. A command that writes one for another
 tool has it between single quotes, or in a here-document whose word is quoted
 (`<<'EOF'`): it is left as it is.
 
@@ -718,12 +805,70 @@ the same name, those that run after a failure too; the log says their names, nev
 values. The file is read, then removed, when each step ends. A line that is no variable
 fails the step, as do a name starting with `RUNIX`, one of the job's `secrets`, and more
 than 64 KB at once. A value made from a secret is not hidden in the log as the secret is.
-The other jobs have none of them: give them an [artifact](#from-one-job-to-another).
+The other jobs have none of them, but those the job names in its
+[`outputs:`](#from-one-job-to-another).
 
 ### From one job to another
 
-Each job starts from nothing, on any machine: what one makes and another needs is an
-artifact. What is tested, then deployed, is the very file that was built:
+A job gives variables to those that depend on it, directly or through another, on any
+machine: its steps write them in `$RUNIX_ENV`, and its `outputs:` names them:
+
+```yaml
+jobs:
+  version:
+    runner: linux
+    outputs: [VERSION]
+    steps:
+      - checkout
+      - run: echo "VERSION=$(git describe --tags --always)" >> "$RUNIX_ENV"
+  build:
+    runner: linux
+    depends_on: version
+    steps:
+      - checkout
+      - run: make VERSION="$VERSION"
+  publish:
+    runner: linux
+    depends_on: build
+    steps:
+      - run: echo "published $VERSION"      # given by version, through build
+```
+
+They are there instead of the variables of the workflow of the same name, and the log says
+which job each comes from. The page of a job shows what it was given and what it gives: never
+put there what nobody should read. A job that passes without one of its `outputs` fails, and
+so does a step that writes one of the secrets of its job in one of them. Two jobs cannot give
+the same name to a third; the jobs of a matrix name each its own
+(`outputs: ["DIGEST_${{ matrix.arch }}"]`). A job allowed to fail gives, when it does, what it
+wrote until then. They hold 64 KB in all for a job, and are a part of what the cache of the
+jobs after it compares; a result reused gives them again, and a job replayed or debugged alone
+has those of its pipeline. An agent of an earlier version gives none: its job fails, and says
+so.
+
+What a job gives may decide whether another runs, once the first ended:
+
+```yaml
+jobs:
+  look:
+    runner: linux
+    outputs: [DOCS]
+    steps:
+      - checkout
+      - run: echo "DOCS=$(test -d docs && echo yes || echo no)" >> "$RUNIX_ENV"
+  site:
+    runner: linux
+    depends_on: look
+    if: branch == "main" && outputs.DOCS == "yes"
+    steps:
+      - checkout
+      - run: make site
+```
+
+`outputs.DOCS` alone holds when it was given, neither empty nor `false`. A job left out so
+is skipped, with those that depend on it, and does not fail the pipeline.
+
+Each job starts from nothing, on any machine: the files one makes and another needs are
+an artifact. What is tested, then deployed, is the very file that was built:
 
 ```yaml
 jobs:
@@ -766,6 +911,54 @@ server, lets it. A `cache:` compares the files downloaded as it does the inputs 
 job run again alone (`runix pipeline replay 12 --job test`), or opened in a shell, works on those of its first
 pipeline. A job that downloads what a [simulated job](#machines-that-are-not-there) would have
 made is simulated too.
+
+### After the others, however they ended
+
+A job that failed stops those that depend on it. `when:` says otherwise, with the words of
+the [steps](#after-a-failure): what must be taken down, or told, whatever became of the
+rest.
+
+```yaml
+jobs:
+  up:
+    runner: linux
+    outputs: [PLACE]
+    steps:
+      - checkout
+      - run: echo "PLACE=$(./environment.sh up)" >> "$RUNIX_ENV"
+  test:
+    runner: linux
+    depends_on: up
+    steps:
+      - checkout
+      - run: make test-against "$PLACE"
+  explain:
+    runner: linux
+    depends_on: test
+    when: failure
+    steps:
+      - checkout
+      - run: ./environment.sh logs "$PLACE"
+  down:
+    runner: linux
+    depends_on: [test, explain]
+    when: always
+    steps:
+      - checkout
+      - run: ./environment.sh down "$PLACE"
+      - run: echo "the jobs before ended with $RUNIX_BEFORE_STATUS"
+```
+
+- `failure`: once a job before it, near or far, failed, ran out of time or found no
+  machine; not when only jobs allowed to fail did. Otherwise it is skipped, and says so.
+- `always`: also when those before it were skipped or cancelled. Both wait until every job
+  before them, near or far, ended, and an approval one of them waits for.
+- Their steps are given `RUNIX_BEFORE_STATUS`: `success`, or `failure` where `when:
+  failure` would run.
+- The pipeline still fails for the job that failed; it ends once they ended.
+- A job that is run again takes them with it: they run again, or are skipped, once it
+  ended. While one of them runs, it is refused.
+- A pipeline that is cancelled runs nothing more, not even them.
 
 ### Parameters
 
@@ -826,10 +1019,10 @@ have the same values. They are not secrets: the page of the pipeline shows them,
 
 `toolchains:` names the version of each language its steps use, as Travis CI's
 `node_js:`, `go:`, `rust:`, `python:` or `jdk:` do: `node` (Node.js), `go`, `rust`,
-`python` (CPython), `java` and `rythme`. Before its first step, the machine that runs the
+`python` (CPython), `java`, `rythme`, `dotnet` (the SDK of .NET), `bun` and `deno`. Before its first step, the machine that runs the
 job resolves each version from the official index of the language, downloads it for its
-system and processor (Linux or macOS, x86-64 or ARM64), and checks its SHA-256 against
-the one its source publishes: a mismatch fails the job and installs nothing. A site that
+system and processor (Linux, macOS or Windows, x86-64 or ARM64), and checks its SHA-256
+(its SHA-512, for .NET) against the one its source publishes: a mismatch fails the job and installs nothing. A site that
 fails, or cuts an archive in its middle, is asked again for some forty seconds before the
 job fails; when a version that matches is on the machine, the job uses it without waiting.
 
@@ -840,6 +1033,9 @@ job fails; when a version that matches is on the machine, the job uses it withou
 | `rust` | `stable`, `beta`, `nightly`, `"1.84"` (the latest 1.84.x), `1.84.1` | static.rust-lang.org: its installer, run into the cache (`rustc`, `cargo`, the standard library) |
 | `python` | `"3.13"` (the latest 3.13.x), `latest`, `3.13.1` | python-build-standalone (the builds `uv` uses; python.org has none for Linux) |
 | `java` | `21` (the latest Java 21), `lts`, `latest` | Eclipse Temurin (api.adoptium.net); `JAVA_HOME` is set for the steps |
+| `dotnet` | `10` or `"10.0"` (the latest SDK of .NET 10), `lts`, `latest`, `10.0.405` | Microsoft (builds.dotnet.microsoft.com); `DOTNET_ROOT` is set for the steps |
+| `bun` | `1` (the latest 1.x), `"1.5"`, `latest`, `1.5.0` | its releases (github.com/oven-sh/bun), the list of its versions from the npm registry; `bunx` too |
+| `deno` | `2` (the latest 2.x), `"2.9"`, `lts`, `latest`, `2.9.10` | dl.deno.land; a version whose SHA-256 is not published there (2.0, and 1.x) is not installed |
 | `rythme` | `"5.2"` (the latest 5.2.x), `latest`, `5.2.0` (see below) | the site of its releases (`pub-557c67d3ac8344c8a14acaf22f106562.r2.dev`) |
 
 The versions of Rythme are those its site lists in `versions.txt`, when it does, and its
@@ -880,6 +1076,19 @@ jobs:
       - run: go test ./...
 ```
 
+On Windows:
+
+- `python3`, `pip` and `pip3` are there under these names, as on the other systems, and
+  what `pip` installs is in the `PATH` of the steps too;
+- Rust is the one that links with the tools of Visual Studio (`x86_64-pc-windows-msvc`,
+  `aarch64-pc-windows-msvc`): they must be on the machine (the "Desktop development with
+  C++" of its Build Tools). Its installer is a script for `sh`, which a Windows has not:
+  what it would copy is copied, but its documentation;
+- there is no Rythme for ARM64: that of x86-64 is installed, which Windows runs there.
+  Temurin has a Java for ARM64 for most versions, sometimes later than the others;
+- a job without network (`network: none`) reads and runs its toolchains, and cannot
+  change them.
+
 Quote a version that ends in 0 (`"1.20"`): YAML reads 1.20 as the number 1.2. A
 container brings its own tools: a job with `container:` cannot also declare toolchains.
 
@@ -887,7 +1096,7 @@ container brings its own tools: a job with `container:` cannot also declare tool
 
 `node: "22"` or `container: rust:1` is not the same thing from one day to the next.
 `runix lock` writes `.runix/lock.toml`, to commit beside the workflow: for each toolchain
-its exact version and the SHA-256 of its archive on Linux and macOS, x86-64 and ARM64; for
+its exact version and the SHA-256 (for .NET, the SHA-512) of its archive on Linux, macOS and Windows, x86-64 and ARM64; for
 each image of a `container:` or of a service, its digest.
 
 ```toml
@@ -919,7 +1128,8 @@ themselves (`apt-get install`, `curl`): the lockfiles of the languages are for t
 `runix lock` leaves what is locked already as it is; `runix lock --update` moves to the
 versions of the day, and `runix lock --check`, in a job, fails when the file is not that of
 the workflow. The cached result of a job is not reused when the toolchain or the image it
-is locked to changes.
+is locked to changes. An agent older than a platform the file names refuses the file, and
+says which: update the agents before a lock written by a newer `runix`.
 
 ### Built twice
 
@@ -1068,8 +1278,15 @@ through it too.
   loopback, where the proxy listens. As with `none`, Seatbelt counts the addresses of
   the machine itself as its loopback: a server of the Mac stays reachable without the
   proxy; the other machines do not.
-- On Windows, a job on its machine has no proxy: `restricted` is no network at all,
-  in an AppContainer of its own as for `none`, and the log says so.
+- On Windows, the job is in an AppContainer of its own as for `none`, where the agent
+  opens the port of the proxy before its first step: what runs in it reaches that port,
+  and no other of the machine. The `curl.exe` of Windows checks whether a certificate was
+  revoked without going through a proxy: give it `--ssl-revoke-best-effort`.
+  Windows Server 2025 closes `NUL` to every AppContainer (Windows 11 25H2 does not), and
+  most tools open it: git, cargo and npm fail there with `Access is denied`. An agent that
+  is an administrator opens it to them, for the whole machine and until it restarts; its
+  service is not one: run `runix agent status` as an administrator each time the machine
+  starts (a scheduled task does it), which opens it too.
 
 ### What a container may do
 
@@ -1171,15 +1388,18 @@ itself has counts in its `disk`.
 
 ### What a job consumes
 
-The machine that runs a job measures what its steps consume, on Linux and macOS: the
+The machine that runs a job measures what its steps consume: the
 CPU time of each step (user and system, with the processes it waited for) added up, the
-most memory one of its processes held at once (its peak resident set), and what its
-workspace holds once its steps ended. `runix pipeline run` prints it after each job
+most memory one of its processes held at once (its peak resident set; on Windows, the
+memory it was given), and what its workspace holds once its steps ended. `runix pipeline run` prints it after each job
 (`CPU 0.46s · peak memory 105.8 MB · workspace 2.9 MB`), the report of the run
 (`run.json`) keeps it, and on a server the page of the job shows it (with the CPUs it
 kept busy on average), as `GET /api/v1/pipelines/{pipeline}` does, kept in PostgreSQL.
-The steps of a job in a `container:` are not measured from the machine; nor is a job
-on Windows.
+For a job in a `container:`, it is what the kernel says of the container: the CPU time of
+all that ran in it, and the most memory it held as a whole, the files it read or wrote that
+stay in memory included, which it gives back when it needs room. It is not measured when its
+image has no `cat`, nor when its runtime has a kernel of its own that does not say it
+(gVisor).
 
 ## Steps
 
@@ -1189,10 +1409,12 @@ on Windows.
 | `run: COMMAND` | A shell command, with optional `with:` parameters (given as `RUNIX_WITH_*` variables) and an optional `name:` (one line, `Install the tools`), said in its log and wherever the job is told to have failed (`failed at step 2 "Install the tools"`: its page, `runix job diagnose`, the notifications, the summary on the pull request); a failure stops the job with its exit code. `when:` says after which steps it runs: `success` (while every step before it passed: by default), `failure` (only once one failed, as Travis CI's `after_failure`) or `always` (`after_script`); see below |
 | `artifact: { upload: PATH, name: NAME, expire_in: 7d }` | Keeps files of the job; on a server, they are sent to it (by SHA-256, each file once) and can be downloaded until they expire: after `expire_in` (`d`, `h`, `m`, `s`), or the retention of the server. `when:` as for `run`: with `failure` or `always`, kept from a job that failed too (its diagnostics); see below |
 | `artifact: { download: NAME }` | Brings into the workspace the files a job it depends on kept, in the folder `NAME`, or `to: FOLDER` (`.`: the workspace itself); `from: JOB` when several keep an artifact of this name. See [From one job to another](#from-one-job-to-another) |
-| `tests: PATH` | A JUnit XML report, or that of `rythme test` or `rythme verify` with `--format json` (or a folder of them), read even when a step before it failed: the tests, the failed ones, the slowest, the flaky ones and how each evolved over the commits (and, with `coverage:`, whether the coverage dropped since the run before, and where), which tests to run first and which may be useless, how long the tests would take on the next run, and how many shards they would split into with a real gain. With `artifact: NAME` beside it, the reports are kept too, as an artifact of that name, whether the job passes or fails |
-| `coverage: PATH` | A coverage report, LCOV (cargo-llvm-cov, grcov, Istanbul/Jest, c8) or Cobertura XML (coverage.py, cargo-llvm-cov, Istanbul), read even when a step before it failed: the lines that ran, file by file; several reports of a job add up |
+| `tests: PATH` | A JUnit XML report, that of `go test -json`, of `dotnet test --logger trx`, or of `rythme test` or `rythme verify` with `--format json` (or a folder of them), read even when a step before it failed: the tests, the failed ones, the slowest, the flaky ones and how each evolved over the commits (and, with `coverage:`, whether the coverage dropped since the run before, and where), which tests to run first and which may be useless, how long the tests would take on the next run, and how many shards they would split into with a real gain. With `artifact: NAME` beside it, the reports are kept too, as an artifact of that name, whether the job passes or fails |
+| `coverage: PATH` | A coverage report: LCOV (cargo-llvm-cov, grcov, Istanbul/Jest, c8), Cobertura XML (coverage.py, cargo-llvm-cov, Istanbul, coverlet), Clover XML (PHPUnit, Istanbul), the XML of JaCoCo, or the profile of `go test -coverprofile`; read even when a step before it failed: the lines that ran, file by file. The reports of a job, and those of the jobs of a pipeline (the parts of a `parallel:` one, unit and integration tests), are added up line by line: a line counts once, and ran when it did in one of them. The page of the job, and that of the pipeline, show the files that miss the most lines, and which lines, as `runix pipeline coverage` does. `at_least: 80` fails the job when less than 80 % of the lines of this report ran; not in a `parallel` job, whose parts are judged together by `--min-coverage` ([Releases](operations.md)) |
 | `sarif: PATH` | What an analysis of the code found, in SARIF, the format most tools write (Semgrep, CodeQL, Bandit, Ruff, gosec, ESLint, Clippy through `clippy-sarif`…), read even when a step before it failed; `fail_on: high` (or `critical`, `medium`, `low`) fails the job on a finding that serious, or more (see [Analysis of the code](#analysis-of-the-code)) |
 | `mutants: PATH` | What the tests let through, from the report of a tool that changes the code to try them (cargo-mutants, Stryker, PIT), read even when a step before it failed; `at_least: 80` fails the job when fewer than 80 % of the mutants are noticed (see [Mutants](#mutants)) |
+| `measures: PATH` | What a benchmark or a load test measured, from the report of its tool (Criterion, `go test -bench`, hyperfine, pytest-benchmark, Google Benchmark, JMH, BenchmarkDotNet, Vitest, k6, Locust, autocannon) or from a list of your own, read even when a step before it failed, and compared with what the branch usually gives; `worse_by: 10` fails the job when a measure is worse by more than 10 % (see [Measures](#measures)) |
+| `split: { files: PATTERNS, to: FILE }` | The share of this part (all of it, when the job is not `parallel`) of the files of the project that match (or `names: FILE`, of the lines of a file), by how long their tests usually take, those that failed lately first ([above](#parts-that-share-the-tests-out)) |
 | `plugin: NAME` | A plugin (below), `NAME` or `NAME@1.2` for the versions it takes, with its inputs under `with:` |
 | `federate: { peer: NAME }` | A pipeline run by another RUNIX, a peer (below), at the same commit: the step waits for it and passes when it passes; with `artifacts: [NAME]`, its artifacts come into the workspace |
 
@@ -1255,8 +1477,8 @@ jobs:
 
 ### Analysis of the code
 
-RUNIX does not analyse the code itself: the tool of your choice does, in a step, and
-`sarif:` reads its report.
+The code itself is analysed by the tool of your choice, in a step, and `sarif:` reads its
+report.
 
 ```yaml
 jobs:
@@ -1268,6 +1490,25 @@ jobs:
       - run: semgrep scan --config auto --sarif --sarif-output found.sarif
       - sarif: found.sarif
         fail_on: high
+```
+
+RUNIX has its own scanners for what is around the code: `runix iac` (Dockerfiles,
+Kubernetes, Compose, Terraform), `runix scripts`, `runix leaks` (secrets) and `runix dast`
+(an application that runs). `--sarif FILE` gives their findings the same place, beside
+those of the other tools:
+
+```yaml
+jobs:
+  scan:
+    runner: linux
+    steps:
+      - checkout
+      - run: runix iac --sarif found/iac.sarif --fail-on never
+      - run: runix leaks --sarif found/leaks.sarif || true
+      - sarif: found/iac.sarif
+        fail_on: high
+      - sarif: found/leaks.sarif
+        fail_on: low
 ```
 
 A finding is as serious as its score says (`security-severity`, from 0 to 10: `critical`
@@ -1328,10 +1569,71 @@ interface, in `GET /api/v1/pipelines/{id}` (`mutants`), in the comment of a pull
 runix pipeline mutants 42 --server http://127.0.0.1:7878
 ```
 
+### Measures
+
+How long a benchmark takes, how many requests a load test gets answered, how big a binary
+is: `measures:` reads the report of the tool that measured it, and compares each measure
+with what it usually is.
+
+```yaml
+jobs:
+  bench:
+    runner: linux
+    steps:
+      - checkout
+      - run: cargo bench -- --output-format bencher > bench.txt
+      - measures: bench.txt
+        worse_by: 10
+```
+
+| Tool | Its report |
+|---|---|
+| Criterion, `cargo bench` | what `cargo bench -- --output-format bencher` writes |
+| Go | what `go test -bench .` writes; with `-benchmem`, the memory and the allocations too |
+| hyperfine | `--export-json FILE` |
+| pytest-benchmark | `--benchmark-json FILE` |
+| Google Benchmark | `--benchmark_out=FILE --benchmark_out_format=json` |
+| JMH | `-rf json -rff FILE` |
+| BenchmarkDotNet | `--exporters json`: `BenchmarkDotNet.Artifacts/results/…-report-full-compressed.json`; with `[MemoryDiagnoser]`, the memory allocated too |
+| Vitest | `vitest bench --run --reporter=json --outputFile=FILE` since Vitest 5, `vitest bench --run --outputJson FILE` before |
+| k6 | `--summary-export FILE`: the median and the 95th percentile of the durations, the requests a second, the share that failed |
+| Locust | `--headless --json --json-file NAME` (it writes `NAME.json`): the same, for each request |
+| autocannon | what `autocannon --json URL` writes: the same, the 97.5th percentile in place of the 95th |
+| anything else | a list your script writes: `[{ "name": "binary", "value": 4096, "unit": "B" }]`, with `"better": "higher"` when more is better |
+
+What a measure usually is: its median over the last five runs of the same job on the
+branch that a pull request targets, or on its own branch otherwise. One odd run counts for
+nothing, and a change that is kept becomes what is usual after a few runs. The first run
+has nothing to be compared with, nor has `runix run` on your machine: `worse_by` then fails
+nothing. A measure that was 0 and is not any more (an allocation where there was none) is
+worse whatever the threshold.
+
+Two different machines do not give the same durations: keep these jobs to one kind of
+machine, that runs one job at a time (what an agent does unless told otherwise), with a tag
+of its own (`runix agent run --tags bench`, and `runner: { labels: [bench] }`). A benchmark
+run several times (`-count`, `--benchmark_repetitions`) is read as the median of
+its runs.
+
+The log of the job has the first 20 measures, the worst first. The job keeps 1,000: they
+are on its page in the web interface, in `GET /api/v1/pipelines/{id}` (`measures`), in the
+comment of a pull request (those that changed by 5 % or more), and with
+
+```sh
+runix pipeline measures 42 --server http://127.0.0.1:7878
+```
+
+A job that becomes 2 % slower at each commit is never 10 % slower than its last five runs.
+How each measure changed over the runs of a branch is on the page `/measures` of the web
+interface, a line for each, the worst change first, and in a terminal:
+
+```sh
+runix measures --branch main --name BenchmarkSum --server http://127.0.0.1:7878
+```
+
 ### After a failure
 
 A failed step stops its job: the steps after it do not run, except the reports of
-the tests, of the coverage, of the analysis and of the mutants (`tests:`, `coverage:`, `sarif:`, `mutants:`), and the `run` steps whose `when:` says so. `when: failure` runs only once
+the tests, of the coverage, of the analysis, of the mutants and of the measures (`tests:`, `coverage:`, `sarif:`, `mutants:`, `measures:`), and the `run` steps whose `when:` says so. `when: failure` runs only once
 a step failed (to print a log, keep what explains the failure), `when: always` whether
 they passed or not (to clean up, stop what was started). The job still fails at its
 first failure, with its exit code, whatever fails after it; a job out of time runs
