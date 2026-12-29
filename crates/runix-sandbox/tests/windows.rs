@@ -374,12 +374,15 @@ fn without_network_a_command_reaches_nothing_and_writes_only_its_own_folders() {
     let temp = sandbox.env();
     let (code, text) = run_in(Some(&mut sandbox), &workspace, &what);
     assert_eq!(code, Some(0), "{text}");
-    println!("{text}");
     let reach = result(&text, "reach");
     assert!(
         reach.len() == 1 && reach[0].starts_with("reach refused"),
         "{text}"
     );
+    // What it opens on its own loopback, it reaches; the program it starts to do so has
+    // `NUL` for its input.
+    assert_eq!(result(&text, "own"), ["own connected"], "{text}");
+    assert_eq!(result(&text, "other"), ["other connected"], "{text}");
     assert_eq!(
         result(&text, "wrote"),
         ["wrote workspace", "wrote temp"],

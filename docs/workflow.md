@@ -1103,6 +1103,9 @@ through it too.
   opens the port of the proxy before its first step: what runs in it reaches that port,
   and no other of the machine. The `curl.exe` of Windows checks whether a certificate was
   revoked without going through a proxy: give it `--ssl-revoke-best-effort`.
+  Windows closes `NUL` to every AppContainer, and most tools open it (git, cargo, npm):
+  the agent opens it to them, for the whole machine and until it restarts, when it is an
+  administrator (its service is). Otherwise they fail with `Access is denied`.
 
 ### What a container may do
 

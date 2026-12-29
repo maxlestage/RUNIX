@@ -1881,27 +1881,30 @@ mod imp {
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, GENERIC_ALL, HANDLE,
-        HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation,
+        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE,
-        SDDL_REVISION_1, SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID,
-        TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+        EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, GetSecurityInfo,
+        NO_MULTIPLE_TRUSTEE, SDDL_REVISION_1, SE_FILE_OBJECT, SE_KERNEL_OBJECT, SetEntriesInAclW,
+        SetNamedSecurityInfoW, SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP,
+        TRUSTEE_W,
     };
     use windows_sys::Win32::Security::Isolation::{
         CreateAppContainerProfile, DeleteAppContainerProfile,
         DeriveAppContainerSidFromAppContainerName, GetAppContainerFolderPath,
     };
     use windows_sys::Win32::Security::{
-        ACL, DACL_SECURITY_INFORMATION, FreeSid, IsWellKnownSid, NO_INHERITANCE,
-        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-        SECURITY_CAPABILITIES, SUB_CONTAINERS_AND_OBJECTS_INHERIT, WinBuiltinAdministratorsSid,
+        ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION, FreeSid, IsWellKnownSid,
+        NO_INHERITANCE, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SECURITY_MAX_SID_SIZE,
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT, WinBuiltinAdministratorsSid, WinBuiltinAnyPackageSid,
         WinLocalSystemSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateDirectoryW, DDD_EXACT_MATCH_ON_REMOVE, DDD_NO_BROADCAST_SYSTEM,
-        DDD_REMOVE_DEFINITION, DefineDosDeviceW, QueryDosDeviceW,
+        CreateDirectoryW, CreateFileW, DDD_EXACT_MATCH_ON_REMOVE, DDD_NO_BROADCAST_SYSTEM,
+        DDD_REMOVE_DEFINITION, DefineDosDeviceW, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, QueryDosDeviceW, READ_CONTROL, WRITE_DAC,
     };
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::System::Console::{
@@ -2196,6 +2199,9 @@ mod imp {
         /// Its profile (made again if one of this name is left), its temporary folder,
         /// and `workspace` given to it.
         pub(super) fn new(name: &str, workspace: Option<&Path>) -> Result<Container, String> {
+            // Where it is not an administrator, `NUL` stays closed to the job.
+            static NUL: std::sync::Once = std::sync::Once::new();
+            NUL.call_once(|| drop(open_nul()));
             let wide_name = wide(name);
             let mut sid: PSID = std::ptr::null_mut();
             let mut made = unsafe {
@@ -2454,6 +2460,93 @@ mod imp {
                 DeleteAppContainerProfile(wide(&self.name).as_ptr());
                 FreeSid(self.sid);
             }
+        }
+    }
+
+    /// Lets the AppContainers of this machine read and write `NUL`, until it restarts:
+    /// Windows closes it to them, and most tools open it for the programs they start
+    /// (git, cargo, npm: "Access is denied"). What is written there goes nowhere. Only an
+    /// administrator may.
+    fn open_nul() -> std::io::Result<()> {
+        let ok = |code: u32| match code {
+            0 => Ok(()),
+            code => Err(std::io::Error::from_raw_os_error(code as i32)),
+        };
+        // All of them: what is given to one would be left there after it.
+        let mut every = [0u32; SECURITY_MAX_SID_SIZE as usize / 4];
+        let mut size = SECURITY_MAX_SID_SIZE;
+        unsafe {
+            if CreateWellKnownSid(
+                WinBuiltinAnyPackageSid,
+                std::ptr::null_mut(),
+                every.as_mut_ptr().cast(),
+                &mut size,
+            ) == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            let nul = CreateFileW(
+                wide(r"\\.\NUL").as_ptr(),
+                READ_CONTROL | WRITE_DAC,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            );
+            if nul == INVALID_HANDLE_VALUE {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut old: *mut ACL = std::ptr::null_mut();
+            let mut new: *mut ACL = std::ptr::null_mut();
+            let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            let access = EXPLICIT_ACCESS_W {
+                grfAccessPermissions: FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                grfAccessMode: GRANT_ACCESS,
+                grfInheritance: NO_INHERITANCE,
+                Trustee: TRUSTEE_W {
+                    pMultipleTrustee: std::ptr::null_mut(),
+                    MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                    TrusteeForm: TRUSTEE_IS_SID,
+                    TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
+                    ptstrName: every.as_mut_ptr().cast(),
+                },
+            };
+            let done = ok(GetSecurityInfo(
+                nul,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut old,
+                std::ptr::null_mut(),
+                &mut descriptor,
+            ))
+            .and_then(|()| {
+                // No list at all: open to everything already, and one made here would
+                // close it to everything else.
+                if old.is_null() {
+                    return Ok(());
+                }
+                ok(SetEntriesInAclW(1, &access, old, &mut new))?;
+                ok(SetSecurityInfo(
+                    nul,
+                    SE_KERNEL_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    new,
+                    std::ptr::null(),
+                ))
+            });
+            if !new.is_null() {
+                LocalFree(new.cast());
+            }
+            if !descriptor.is_null() {
+                LocalFree(descriptor);
+            }
+            CloseHandle(nul);
+            done
         }
     }
 
