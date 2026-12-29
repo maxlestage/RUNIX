@@ -2,7 +2,8 @@
 //! is a script for `sh`, `GET /install.ps1` one for the PowerShell of Windows, `GET
 //! /install/runix-OS-ARCH` the program. The server has its own,
 //! for the system and the processor it runs on; those of the others are put in the folder
-//! `programs` of its data, under the same names.
+//! `programs` of its data, under the same names, and one of its own system there is given
+//! rather than its own.
 //!
 //! Without a token: a machine that joins has none yet, and nothing of what the server holds
 //! is in there.
@@ -61,7 +62,10 @@ fn programs(folder: &Path) -> Programs {
         }
     }
     if let Some(own) = own() {
-        out.insert(named(std::env::consts::OS, std::env::consts::ARCH), own);
+        // One put in the folder for this very system is there on purpose: built to run on
+        // older machines than the server's.
+        out.entry(named(std::env::consts::OS, std::env::consts::ARCH))
+            .or_insert(own);
     }
     out
 }

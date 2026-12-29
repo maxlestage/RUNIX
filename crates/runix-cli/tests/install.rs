@@ -1965,6 +1965,15 @@ fn a_machine_takes_runix_from_its_server_and_becomes_an_agent() {
     let now = String::from_utf8(curl("/install").1).unwrap();
     assert!(now.contains("linux-riscv64) sum=") && !now.contains("notes"));
 
+    // One for the system of the server is given rather than its own.
+    let other = data.join(format!("programs/runix-{own}"));
+    std::fs::write(&other, "one that runs anywhere").unwrap();
+    assert_eq!(
+        curl(&format!("/install/runix-{own}")).1,
+        b"one that runs anywhere"
+    );
+    std::fs::remove_file(&other).unwrap();
+
     // The script of Windows: its programs, where it is asked, and nothing before its end
     // (tests/windows_service.rs runs it on a real one).
     std::fs::write(data.join("programs/runix-windows-x86_64.exe"), "a program").unwrap();

@@ -217,6 +217,33 @@ pub fn here() -> Result<Platform, String> {
     ))
 }
 
+/// Whether what the site of a language publishes for Linux runs on this one: all but Go
+/// (and Rythme, which says it when it is tried) need the C library of GNU, whose loader is
+/// always at the same place. Said before anything is downloaded.
+fn runs_here(language: &str) -> Result<(), String> {
+    if !cfg!(target_os = "linux") {
+        return Ok(());
+    }
+    let loader = match std::env::consts::ARCH {
+        "x86_64" => "/lib64/ld-linux-x86-64.so.2",
+        "aarch64" => "/lib/ld-linux-aarch64.so.1",
+        _ => return Ok(()),
+    };
+    needs(language, Path::new(loader))
+}
+
+fn needs(language: &str, loader: &Path) -> Result<(), String> {
+    if matches!(language, "go" | "rythme") || loader.exists() {
+        return Ok(());
+    }
+    Err(format!(
+        "this machine has no glibc ({} is not there, as on Alpine), and the {language} \
+         published for Linux needs it: use `container:` with an image that has {language}, \
+         install it on the machine, or give the job to another one",
+        loader.display()
+    ))
+}
+
 /// The toolchain a lock says, from the cache of the machine (`home`), or installed there
 /// first: this version, this build, and this SHA-256 or nothing.
 pub fn ensure_locked(home: &Path, locked: &lock::Locked) -> Result<Toolchain, String> {
@@ -231,6 +258,7 @@ pub fn ensure_locked_from(
     locked: &lock::Locked,
 ) -> Result<Toolchain, String> {
     let name = format!("toolchain {} {}", locked.language, locked.version);
+    runs_here(&locked.language).map_err(|e| format!("{name}: {e}"))?;
     let platform = here().map_err(|e| format!("{name}: {e}"))?;
     let sum = locked.sum(platform.name).ok_or_else(|| {
         format!(
@@ -435,6 +463,7 @@ fn from(
     if wanted.is_empty() {
         return Err(format!("toolchain {language}: no version"));
     }
+    runs_here(language).map_err(|e| format!("toolchain {language} {wanted}: {e}"))?;
     let dir = home.join(language);
     let ready =
         |version: &str, how: How| ready(&dir.join(version), language, &wanted, version, how);
@@ -1579,6 +1608,26 @@ fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_linux_without_glibc_is_told_before_any_download() {
+        let none = Path::new("/no/such/ld-linux.so");
+        for (language, _) in LANGUAGES {
+            let said = needs(language, none);
+            if ["go", "rythme"].contains(&language) {
+                assert_eq!(said, Ok(()));
+            } else {
+                let said = said.unwrap_err();
+                assert!(said.contains("has no glibc") && said.contains(language));
+            }
+            assert_eq!(needs(language, Path::new("/")), Ok(()));
+            assert_eq!(
+                runs_here(language),
+                Ok(()),
+                "the machine of the tests has one"
+            );
+        }
+    }
 
     #[test]
     fn versions_asked_and_found() {

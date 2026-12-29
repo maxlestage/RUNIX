@@ -69,7 +69,7 @@ main() {
     [ "${got#\\}" = "$sum" ] || fail "$from is not the one the server announced (SHA-256 $got, not $sum)"
 
     chmod 755 "$new"
-    version=$("$new" --version) || fail "the runix of this server does not run on this machine (an older system?): build it here: cargo build --release -p runix-cli"
+    version=$("$new" --version) || fail "the runix of this server does not run on this machine (an older system, or Alpine?): put one that runs on any Linux there, as docs/operations.md says, or build it here: cargo build --release -p runix-cli"
     mv -f "$new" "$dir/runix"
     say "✓ $version is $dir/runix"
     case ":$PATH:" in
