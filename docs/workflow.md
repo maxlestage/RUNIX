@@ -1021,7 +1021,7 @@ have the same values. They are not secrets: the page of the pipeline shows them,
 
 `toolchains:` names the version of each language its steps use, as Travis CI's
 `node_js:`, `go:`, `rust:`, `python:` or `jdk:` do: `node` (Node.js), `go`, `rust`,
-`python` (CPython), `java`, `rythme`, `dotnet` (the SDK of .NET), `bun` and `deno`. Before its first step, the machine that runs the
+`python` (CPython), `java`, `rythme`, `dotnet` (the SDK of .NET), `bun`, `deno` and `dart`. Before its first step, the machine that runs the
 job resolves each version from the official index of the language, downloads it for its
 system and processor (Linux, macOS or Windows, x86-64 or ARM64), and checks its SHA-256
 (its SHA-512, for .NET) against the one its source publishes: a mismatch fails the job and installs nothing. A site that
@@ -1038,6 +1038,7 @@ job fails; when a version that matches is on the machine, the job uses it withou
 | `dotnet` | `10` or `"10.0"` (the latest SDK of .NET 10), `lts`, `latest`, `10.0.405` | Microsoft (builds.dotnet.microsoft.com); `DOTNET_ROOT` is set for the steps |
 | `bun` | `1` (the latest 1.x), `"1.5"`, `latest`, `1.5.0` | its releases (github.com/oven-sh/bun), the list of its versions from the npm registry; `bunx` too |
 | `deno` | `2` (the latest 2.x), `"2.9"`, `lts`, `latest`, `2.9.10` | dl.deno.land; a version whose SHA-256 is not published there (2.0, and 1.x) is not installed |
+| `dart` | `3` (the latest 3.x), `"3.14"`, `stable`, `latest`, `3.14.5` | the archive of dart.dev (storage.googleapis.com/dart-archive), its stable releases; Flutter is not installed |
 | `rythme` | `"5.2"` (the latest 5.2.x), `latest`, `5.2.0` (see below) | the site of its releases (`pub-557c67d3ac8344c8a14acaf22f106562.r2.dev`) |
 
 The versions of Rythme are those its site lists in `versions.txt`, when it does, and its

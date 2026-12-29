@@ -46,6 +46,7 @@ fn what_is_locked_is_what_is_installed_elsewhere() {
         ("dotnet", "10", "dotnet", "--version"),
         ("bun", "1", "bun", "--version"),
         ("deno", "2", "deno", "--version"),
+        ("dart", "3", "dart", "--version"),
     ];
     let lock = Lock::new(
         asked

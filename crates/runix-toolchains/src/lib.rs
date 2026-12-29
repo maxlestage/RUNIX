@@ -1,5 +1,5 @@
 //! The toolchains a job declares (`toolchains: { node: 22, go: "1.23", rust: stable,
-//! python: "3.13", java: 21, dotnet: 10, bun: 1, deno: 2, rythme: latest }`), as Travis CI installs the version of a
+//! python: "3.13", java: 21, dotnet: 10, bun: 1, deno: 2, dart: 3, rythme: latest }`), as Travis CI installs the version of a
 //! language a build asks for, but kept on the machine.
 //!
 //! - **Resolved** from the index of the language: `22` is the latest Node.js 22.x, `lts`
@@ -14,7 +14,7 @@
 //!   the documentation), Java from Eclipse Temurin (Adoptium), CPython from
 //!   python-build-standalone (the builds `uv` uses; python.org has none for Linux),
 //!   the SDK of .NET from Microsoft (builds.dotnet.microsoft.com), Bun from its releases,
-//!   Deno from dl.deno.land, Rythme from the site of its releases. It is **checked**: its
+//!   Deno from dl.deno.land, Dart from its archive (dart.dev), Rythme from the site of its releases. It is **checked**: its
 //!   SHA-256 (its SHA-512, for .NET) must be the one its source publishes, or nothing is installed. A site that fails (a 504, an archive
 //!   cut in the middle) is asked again, for some forty seconds.
 //! - **Kept** in the cache of the machine (`~/.cache/runix/toolchains`, or
@@ -45,7 +45,7 @@ use again::{Fault, Haste, patiently};
 use unpacked::{components, settle, unpack};
 
 /// The languages a job may declare, with where they come from.
-pub const LANGUAGES: [(&str, &str); 9] = [
+pub const LANGUAGES: [(&str, &str); 10] = [
     ("node", "nodejs.org"),
     ("go", "go.dev"),
     ("rust", "static.rust-lang.org"),
@@ -55,6 +55,7 @@ pub const LANGUAGES: [(&str, &str); 9] = [
     ("dotnet", "builds.dotnet.microsoft.com"),
     ("bun", "the releases of oven-sh/bun"),
     ("deno", "dl.deno.land"),
+    ("dart", "the archive of dart.dev"),
 ];
 
 /// Whether `language` is one RUNIX installs.
@@ -288,6 +289,7 @@ fn address(
         "dotnet" => format!("{DOTNET}/Sdk/{version}/dotnet-sdk-{version}-{os}-{arch}.{packed}"),
         "bun" => format!("{BUN}/bun-v{version}/bun-{os}-{arch}.zip"),
         "deno" => format!("{DENO}/v{version}/deno-{}.zip", platform.triple()),
+        "dart" => format!("{DART}/{version}/sdk/dartsdk-{os}-{arch}-release.zip"),
         _ => format!("{rythme_releases}/v{version}/rythme-{os}-{arch}.{packed}"),
     })
 }
@@ -714,7 +716,7 @@ impl Platform {
         let os = match (language, self.system()) {
             (_, System::Linux) => "linux",
             ("java", System::Mac) => "mac",
-            ("rythme", System::Mac) => "macos",
+            ("rythme" | "dart", System::Mac) => "macos",
             ("dotnet", System::Mac) => "osx",
             (_, System::Mac) => "darwin",
             ("node" | "dotnet", System::Windows) => "win",
@@ -725,7 +727,7 @@ impl Platform {
             ("rythme", true) if self.system() == System::Windows => "x86_64",
             ("java" | "bun", true) => "aarch64",
             (_, true) => "arm64",
-            ("node" | "java" | "dotnet" | "bun", false) => "x64",
+            ("node" | "java" | "dotnet" | "bun" | "dart", false) => "x64",
             ("go", false) => "amd64",
             (_, false) => "x86_64",
         };
@@ -791,6 +793,7 @@ fn resolve(language: &str, wanted: &str, platform: Platform) -> Result<Option<Re
         "dotnet" => dotnet(wanted, platform),
         "bun" => bun(wanted, platform),
         "deno" => deno(wanted, platform),
+        "dart" => dart(wanted, platform),
         _ => java(wanted, platform),
     }
 }
@@ -1273,6 +1276,58 @@ fn deno(wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
     }))
 }
 
+/// The stable releases of Dart, and the list of their folders.
+const DART: &str = "https://storage.googleapis.com/dart-archive/channels/stable/release";
+const DART_INDEX: &str = "https://storage.googleapis.com/storage/v1/b/dart-archive/o?delimiter=/&fields=prefixes,nextPageToken&prefix=channels/stable/release/";
+
+fn dart(wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
+    #[derive(Deserialize)]
+    struct Index {
+        #[serde(default)]
+        prefixes: Vec<String>,
+        #[serde(rename = "nextPageToken")]
+        next: Option<String>,
+    }
+    let version = if whole(wanted) {
+        wanted.to_owned()
+    } else {
+        let mut found: Option<String> = None;
+        let mut page = DART_INDEX.to_owned();
+        loop {
+            let index: Index =
+                serde_json::from_str(&get_text(&page)?).map_err(|e| format!("{page}: {e}"))?;
+            // `channels/stable/release/3.14.5/`; those of before 1.11 are numbers alone.
+            let versions = (index.prefixes.iter())
+                .filter_map(|folder| folder.trim_end_matches('/').rsplit('/').next())
+                .filter(|v| whole(v) && matches(v, wanted));
+            found = (versions.map(str::to_owned).chain(found)).max_by_key(|v| numbers(v));
+            match index.next {
+                Some(next) => page = format!("{DART_INDEX}&pageToken={next}"),
+                None => break,
+            }
+        }
+        found.ok_or_else(|| format!("Dart has no release {wanted}"))?
+    };
+    let url = address("", "dart", &version, None, platform)?;
+    let sums_url = format!("{url}.sha256sum");
+    let said = match get_text(&sums_url) {
+        Ok(said) => said,
+        // The older ones have no build for every processor.
+        Err(e) if e.contains("404") => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let sum = (said.split_whitespace())
+        .find(|w| w.len() == 64 && w.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| format!("{sums_url}: no SHA-256 in it"))?;
+    Ok(Some(Release {
+        sum: sum.to_owned(),
+        version,
+        url,
+        holds: Holds::Folder,
+        build: None,
+    }))
+}
+
 /// Downloads the archive of a release, checks its sum, and unpacks it (its first
 /// folder left out) into `dir/VERSION`, or the folder `named`; its version, SHA-256 and
 /// size.
@@ -1399,6 +1454,7 @@ mod tests {
             ("dotnet", "10"),
             ("bun", "1.5.0"),
             ("deno", "2"),
+            ("dart", "3"),
         ] {
             let _kept = Remembered::start();
             for platform in Platform::ALL {
@@ -1440,7 +1496,9 @@ mod tests {
     fn an_unknown_language_is_refused() {
         let e = ensure(Path::new("/nonexistent"), "cobol", "1").unwrap_err();
         assert!(
-            e.contains("RUNIX installs node, go, rust, python, java, rythme, dotnet, bun, deno"),
+            e.contains(
+                "RUNIX installs node, go, rust, python, java, rythme, dotnet, bun, deno, dart"
+            ),
             "{e}"
         );
     }

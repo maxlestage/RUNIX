@@ -70,10 +70,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Create a workflow to start from, in .runix/pipeline.yml: for the kind of project
-    /// its files say (Cargo.toml, package.json, go.mod, pyproject.toml or
-    /// requirements.txt, pom.xml or build.gradle, rythme.toml), with the version of the language it
-    /// pins (rust-toolchain.toml, .nvmrc, go.mod, .python-version, pom.xml) as its
-    /// toolchains.
+    /// its files say (Cargo.toml, package.json, go.mod, pyproject.toml or requirements.txt,
+    /// pom.xml or build.gradle, a project of .NET, deno.json, Gemfile, composer.json,
+    /// Package.swift, pubspec.yaml, mix.exs, CMakeLists.txt, rythme.toml), with the version
+    /// of the language it pins (rust-toolchain.toml, .nvmrc, go.mod, .python-version,
+    /// pom.xml, global.json, .tool-versions) as its toolchains.
     Init {
         /// Replace the file if it exists.
         #[arg(long)]

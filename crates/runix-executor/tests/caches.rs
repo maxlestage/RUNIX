@@ -1055,11 +1055,9 @@ fn deno_downloads_once() {
     }
 }
 
+/// With the Dart RUNIX installs.
 #[test]
 fn dart_downloads_once() {
-    if !here("dart") {
-        return;
-    }
     let project = Project::new("dart");
     project
         .write(
@@ -1072,8 +1070,13 @@ fn dart_downloads_once() {
         );
     let home = project.home();
     let env = [("HOME", home.as_str())];
-    let script = "cd app\nls \"$PUB_CACHE\"\ndart pub get || dart pub get --offline\ndart run bin/app.dart\n";
-    if let Some((first, second)) = twice(&project, "dart", "", &env, script) {
+    let dart = runix_toolchains::ensure(&project.0.join("tools"), "dart", "3.14.5").unwrap();
+    let dart = dart.bin.join("dart");
+    let dart = dart.display();
+    let script = format!(
+        "cd app\nls \"$PUB_CACHE\"\n{dart} pub get || {dart} pub get --offline\n{dart} run bin/app.dart\n"
+    );
+    if let Some((first, second)) = twice(&project, "dart", "", &env, &script) {
         assert!(
             first.contains(
                 "runix: cache dart: PUB_CACHE in .runix-cache/dart; key: app/pubspec.yaml"
