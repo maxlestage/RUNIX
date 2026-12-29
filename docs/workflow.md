@@ -1708,6 +1708,9 @@ stderr. A line that is a JSON object, as a program that writes structured logs p
 `lvl` field, and is shown as its message (`msg`, `message` or `event`) then its fields. The page of a job marks the errors and warnings, counts them and narrows its log
 to them; the API and `runix job follow --level warning` keep only those lines.
 
+A line that a program writes over itself (the progress bar of `curl` or `pip`) is in the
+log as it was last, as a terminal shows it in the end.
+
 The log of a pipeline is the lines of all its jobs in the order they were written, each
 after the job that wrote it (`build    out | …`): `runix pipeline logs 12`, the API, or
 the page of the pipeline, to save; `--level`, `--timestamps` and `--json` (each entry
