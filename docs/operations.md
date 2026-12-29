@@ -969,7 +969,9 @@ Its options are given so: `& ([scriptblock]::Create((irm https://…/install.ps1
 A server has the program it runs itself. For machines of another system or processor, put
 theirs in the folder `programs` of its data (`--data`), named as the system and the
 processor are: `runix-linux-aarch64`, `runix-macos-aarch64`, `runix-macos-x86_64`,
-`runix-windows-x86_64.exe`. The script says which there are when it has none for the machine. No token is asked for these
+`runix-windows-x86_64.exe`, `runix-windows-aarch64.exe`. The script says which there are
+when it has none for the machine; a Windows on ARM takes that of x86-64 when there is no
+other, and its jobs are then given the toolchains of x86-64. No token is asked for these
 addresses: a machine that joins has none, and what is given is the program, nothing the
 server holds.
 

@@ -130,3 +130,68 @@ fn a_job_without_network_runs_in_an_appcontainer_of_its_own() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_toolchains_of_a_job_are_installed_and_read_even_without_network() {
+    let dir = folder("toolchains");
+    let home = dir.join("home");
+    std::fs::write(
+        dir.join(".runix/pipeline.yml"),
+        r#"jobs:
+  tools:
+    runner: windows
+    toolchains: { node: "22", python: "3.13" }
+    steps:
+      - run: |
+          node -p "'node for ' + process.arch"
+          python3 -c "print('python', 6 * 7)"
+          pip --version
+          (Get-Command node).Source
+  apart:
+    needs: tools
+    runner: windows
+    toolchains: { node: "22", python: "3.13" }
+    resources:
+      network: none
+    steps:
+      - run: |
+          node -p "'apart, node ' + process.version"
+          python3 -c "print('apart, python', 6 * 7)"
+          $bin = Split-Path (Get-Command node).Source
+          try { [IO.File]::WriteAllText("$bin\left.txt", 'x'); 'the toolchain was written' }
+          catch { 'the toolchain is not to write' }
+"#,
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_runix"))
+        .args(["pipeline", "run"])
+        .current_dir(&dir)
+        .env("RUNIX_TOOLCHAINS", &home)
+        .env("NO_COLOR", "1")
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("GITHUB_STEP_SUMMARY")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    println!("{stdout}{stderr}");
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        _ => "x64",
+    };
+    for said in [
+        "installed from https://nodejs.org/dist/v22.",
+        "in the cache of the machine",
+        &format!("node for {arch}"),
+        "python 42",
+        "(python 3.13)",
+        &format!("{}\\node\\22.", home.display()),
+        "apart, node v22.",
+        "apart, python 42",
+        "the toolchain is not to write",
+    ] {
+        assert!(stdout.contains(said), "{said}: {stdout}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

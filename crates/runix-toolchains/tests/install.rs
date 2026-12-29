@@ -63,7 +63,7 @@ fn run(bin: &Path, program: &str, args: &[&str], env: &[(String, String)], dir: 
         .output()
         .unwrap_or_else(|e| panic!("{}: {e}", bin.join(program).display()));
     assert!(out.status.success(), "{program} {args:?}: {out:?}");
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n")
 }
 
 #[test]
@@ -90,8 +90,9 @@ fn rust_python_and_java_are_installed_and_build_and_run() {
             .starts_with(&format!("rustc {}", rust.version))
     );
     assert!(run(&rust.bin, "cargo", &["--version"], &[], &work).starts_with("cargo 1.84."));
-    run(&rust.bin, "rustc", &["hello.rs", "-o", "hello"], &[], &work);
-    assert_eq!(run(&work, "hello", &[], &[], &work), "hello from rust\n");
+    let hello = format!("hello{}", std::env::consts::EXE_SUFFIX);
+    run(&rust.bin, "rustc", &["hello.rs", "-o", &hello], &[], &work);
+    assert_eq!(run(&work, &hello, &[], &[], &work), "hello from rust\n");
     assert_eq!(ensure(&home, "rust", &rust.version).unwrap().how, How::Kept);
 
     // CPython 3.13: the latest 3.13.x of python-build-standalone.
@@ -109,6 +110,13 @@ fn rust_python_and_java_are_installed_and_build_and_run() {
         python.version
     );
     assert_eq!(ensure(&home, "python", "3.13").unwrap().how, How::Kept);
+    // Its `pip`: on Windows, in a folder of its own, where it puts what it installs.
+    let pip = match &python.scripts {
+        Some(scripts) => run(scripts, "pip.cmd", &["--version"], &[], &work),
+        None => run(&python.bin, "pip3", &["--version"], &[], &work),
+    };
+    assert!(pip.contains("(python 3.13)"), "{pip}");
+    assert_eq!(python.scripts.is_some(), cfg!(windows));
 
     // Java 21 of Eclipse Temurin, with its JAVA_HOME; a source file runs.
     let java = ensure(&home, "java", "21").unwrap();
@@ -126,6 +134,13 @@ fn rust_python_and_java_are_installed_and_build_and_run() {
         "hello from java 21\n"
     );
     assert_eq!(ensure(&home, "java", "21").unwrap().how, How::Kept);
+
+    // The last Rythme, from the site of its releases.
+    let rythme = ensure(&home, "rythme", "latest").unwrap();
+    assert_eq!(
+        run(&rythme.bin, "rythme", &["--version"], &[], &work).trim(),
+        format!("rythme {}", rythme.version)
+    );
 
     let e = ensure(&home, "java", "21.0.x").unwrap_err();
     assert!(

@@ -828,7 +828,7 @@ have the same values. They are not secrets: the page of the pipeline shows them,
 `node_js:`, `go:`, `rust:`, `python:` or `jdk:` do: `node` (Node.js), `go`, `rust`,
 `python` (CPython), `java` and `rythme`. Before its first step, the machine that runs the
 job resolves each version from the official index of the language, downloads it for its
-system and processor (Linux or macOS, x86-64 or ARM64), and checks its SHA-256 against
+system and processor (Linux, macOS or Windows, x86-64 or ARM64), and checks its SHA-256 against
 the one its source publishes: a mismatch fails the job and installs nothing. A site that
 fails, or cuts an archive in its middle, is asked again for some forty seconds before the
 job fails; when a version that matches is on the machine, the job uses it without waiting.
@@ -880,6 +880,19 @@ jobs:
       - run: go test ./...
 ```
 
+On Windows:
+
+- `python3`, `pip` and `pip3` are there under these names, as on the other systems, and
+  what `pip` installs is in the `PATH` of the steps too;
+- Rust is the one that links with the tools of Visual Studio (`x86_64-pc-windows-msvc`,
+  `aarch64-pc-windows-msvc`): they must be on the machine (the "Desktop development with
+  C++" of its Build Tools). Its installer is a script for `sh`, which a Windows has not:
+  what it would copy is copied, but its documentation;
+- there is no Rythme for ARM64: that of x86-64 is installed, which Windows runs there.
+  Temurin has a Java for ARM64 for most versions, sometimes later than the others;
+- a job without network (`network: none`) reads and runs its toolchains, and cannot
+  change them.
+
 Quote a version that ends in 0 (`"1.20"`): YAML reads 1.20 as the number 1.2. A
 container brings its own tools: a job with `container:` cannot also declare toolchains.
 
@@ -887,7 +900,7 @@ container brings its own tools: a job with `container:` cannot also declare tool
 
 `node: "22"` or `container: rust:1` is not the same thing from one day to the next.
 `runix lock` writes `.runix/lock.toml`, to commit beside the workflow: for each toolchain
-its exact version and the SHA-256 of its archive on Linux and macOS, x86-64 and ARM64; for
+its exact version and the SHA-256 of its archive on Linux, macOS and Windows, x86-64 and ARM64; for
 each image of a `container:` or of a service, its digest.
 
 ```toml
@@ -919,7 +932,8 @@ themselves (`apt-get install`, `curl`): the lockfiles of the languages are for t
 `runix lock` leaves what is locked already as it is; `runix lock --update` moves to the
 versions of the day, and `runix lock --check`, in a job, fails when the file is not that of
 the workflow. The cached result of a job is not reused when the toolchain or the image it
-is locked to changes.
+is locked to changes. An agent older than a platform the file names refuses the file, and
+says which: update the agents before a lock written by a newer `runix`.
 
 ### Built twice
 

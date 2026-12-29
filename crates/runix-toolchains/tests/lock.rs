@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use runix_toolchains::lock::{Lock, Locked, PLATFORMS};
-use runix_toolchains::{How, ensure, ensure_locked, locked, precise};
+use runix_toolchains::{How, ensure, ensure_locked, here, locked, precise};
 
 fn temp(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("runix-lock-{name}-{}", std::process::id()));
@@ -57,7 +57,17 @@ fn what_is_locked_is_what_is_installed_elsewhere() {
     for (language, wanted, program, arg) in asked {
         let one = lock.toolchain(language, wanted).unwrap();
         for platform in PLATFORMS {
-            assert!(one.sha256.contains_key(platform), "{one:?}");
+            // Temurin builds its Java for a Windows on ARM after the others, or not.
+            assert!(
+                one.sha256.contains_key(platform)
+                    || (language, platform) == ("java", "windows-arm64"),
+                "{one:?}"
+            );
+        }
+        if !one.sha256.contains_key(here().unwrap().name) {
+            let e = ensure_locked(&home, one).unwrap_err();
+            assert!(e.contains("is not locked for windows-arm64"), "{e}");
+            continue;
         }
         assert_eq!(one.build.is_some(), language == "python", "{one:?}");
         let got = ensure_locked(&home, one).unwrap();
@@ -95,6 +105,9 @@ fn what_is_locked_is_what_is_installed_elsewhere() {
             .iter()
             .find(|t| t.language == language)
             .unwrap();
+        if !one.sha256.contains_key(here().unwrap().name) {
+            continue;
+        }
         let other = temp("other");
         let got = ensure(
             &other,

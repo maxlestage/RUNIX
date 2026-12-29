@@ -18,7 +18,14 @@ use crate::known;
 pub const FILE: &str = ".runix/lock.toml";
 
 /// The platforms RUNIX installs toolchains on.
-pub const PLATFORMS: [&str; 4] = ["linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64"];
+pub const PLATFORMS: [&str; 6] = [
+    "linux-x86_64",
+    "linux-arm64",
+    "macos-x86_64",
+    "macos-arm64",
+    "windows-x86_64",
+    "windows-arm64",
+];
 
 /// The largest one read.
 pub const LARGEST: u64 = 1 << 20;

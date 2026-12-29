@@ -2018,6 +2018,7 @@ fn run_attempt(
                     });
                     env.extend(toolchain.env);
                     bins.push(toolchain.bin);
+                    bins.extend(toolchain.scripts);
                 }
                 Err(e) => {
                     output.line(Stream::Runix, &e);
