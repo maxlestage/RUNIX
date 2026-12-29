@@ -311,6 +311,7 @@ project that includes it starts from, and each says what is its own.
 | `when` | `success` (when it is not said): once every job it depends on let it through; `failure`: once one before it failed; `always`: once they ended, however they did ([below](#after-the-others-however-they-ended)) |
 | `manual` | Waits for an approval: given in advance (`--approve NAME` or `--approve all`), or, on a server, once it waits (`runix job approve PIPELINE JOB`, the button of its page in the web interface, or the API), with the `approve` permission; it then runs, and so do the jobs left out because it waited. Run again after it failed or was cancelled, it waits for an approval again, unless who asks may give it |
 | `matrix` | One job per combination of the values of its axes; `${{ matrix.NAME }}` in the steps; `exclude`, `include` and `allow_failures`: the combinations removed, added and allowed to fail (below) |
+| `parallel` | Its parts, from 2 to 64, that run side by side, each on a machine: `parallel: 4` ([below](#parts-that-share-the-tests-out)) |
 | `allow_failure` | `true`: its failure does not fail the pipeline, nor stop the jobs that depend on it; it is shown as allowed to fail |
 | `steps` | What it does, in order (below) |
 | `resources` | `cpu`, `gpu` (GPUs: the NVIDIA ones its agent finds with `nvidia-smi`, on a Mac those with Metal; a container is given them with `docker run --gpus`), `memory`, `disk`, `timeout`, `network` (`none`, `restricted`, `full`), and with `restricted` its `hosts` (`allow`, `deny`: see below); the job is only given to a machine with at least as many CPUs and GPUs, as much memory and as much disk free (as its agent last measured it), the others saying why (`linux-01: 4 CPUs, the job asks for 8`, `no GPU, the job asks for 1`, `8 GB of memory, the job asks for 16 GB`, `20 GB of disk free, the job asks for 100 GB`), and only while its running jobs leave that much free (`linux-01: 2 of 8 CPUs free, the job asks for 4`): what a job asks for is held until it ends (see [operations](operations.md#agents)); in a container, Docker enforces CPUs, memory without extra swap, processes and the network, and `disk` is what the container writes (its writable layer, and the volumes its image declares where the agent can read them, the log saying when it cannot; measured every second; not what its services write), beyond which the running step is stopped, and the container killed when the step cannot be stopped otherwise; on the machine itself (Linux), the sandbox does: a cgroup of its own (v1 or v2) for memory without swap, CPUs and 1024 processes at most, a network namespace with only a loopback for `none`, and what the job leaves running is stopped; on a Mac, a Seatbelt profile (`sandbox-exec`) leaves `none` only the loopback, a watcher of the process groups of the job (every 100 ms) stops them beyond their memory or 1024 processes, and pauses them (`SIGSTOP`, then `SIGCONT`) when they use more time of CPU than their CPUs allow, and what the job leaves running is stopped by process group (as on Linux where no cgroup can be made); on Windows, a Job Object of its own: memory beyond its limit is refused (all its processes together), a process beyond 1024 is not created, its CPUs are a hard cap, what it leaves running is stopped (even if the agent dies), and for `none` an AppContainer of its own without any capability: no network, not even the loopback of the machine, and of the files only those Windows gives every application (the system, the programs) and those of the job (its workspace, the temporary folder of its AppContainer in `TEMP` and `TMP`, the scripts of its steps), each step started in it by the program of the agent run again, at the root of a drive letter of its own that names its workspace for the time of the step (`RUNIX_WORKSPACE` gives it: PowerShell reads back the folders above where it starts, which it may not list); on all of them, `disk` is the size of the workspace of the job, measured every second, beyond which what it runs is stopped; the log says what holds, what does not, and a command killed for lack of memory or disk |
@@ -448,6 +449,57 @@ jobs:
 Six jobs: `test (linux, stable)`, `test (linux, beta)`, `test (linux, nightly)`,
 `test (macos, stable)`, `test (macos, nightly)` and `test (linux, 1.85, true)`; the two
 `nightly` ones may fail.
+
+### Parts that share the tests out
+
+`parallel: 4` runs a job in four parts, side by side on the machines there are: `test (1/4)`
+to `test (4/4)`. Each does the same steps; what it is to do is what its `split:` step gives
+it.
+
+```yaml
+jobs:
+  web:
+    runner: linux
+    parallel: 4
+    steps:
+      - checkout
+      - split: { files: "tests/**/*.spec.ts", to: mine.txt }
+      - run: npx jest --reporters=jest-junit $(cat mine.txt)
+      - tests: junit.xml
+  server:
+    runner: linux
+    parallel: 3
+    steps:
+      - checkout
+      - run: ./list-the-tests.sh > all.txt
+      - split: { names: all.txt, to: mine.txt }
+      - run: ./run-the-tests.sh --only-those-of mine.txt --junit junit.xml
+      - tests: junit.xml
+```
+
+- `files` is a pattern of files of the project, or a list of them: those its `checkout`
+  brought, never what a step made or installed (`node_modules`). `names` is a file of the
+  workspace that lists what to share out, one by line. `to` is given the share, one by
+  line, in the same order.
+- The shares take as long as each other, by how long the tests took in the last runs of the
+  job (its [`tests:`](#steps)): the longest first, each to the part that has the least to do.
+  A file is known by the name its report gives its tests: its path, the end of it, or its
+  module (`tests.test_cart`, `com.acme.CartTest`). What was never seen counts as long as the
+  median; when nothing was, each part has as many. The log says how long the share takes.
+- No test is lost, nor run twice: all the parts of a job share out by what was known when
+  the pipeline started, also one that is run again later. They must have the same list: one
+  that changes from a machine to the other is not one to share out.
+- The job fails when there is less to share out than parts: a tool given an empty list often
+  runs everything.
+- Each part has `RUNIX_SHARD` (from 1) and `RUNIX_SHARDS`, for the tools that share out by
+  themselves: `cargo nextest run --partition count:$RUNIX_SHARD/$RUNIX_SHARDS`,
+  `npx playwright test --shard=$RUNIX_SHARD/$RUNIX_SHARDS`. `${{ matrix.shard }}` is `1/4`.
+- With a `matrix:`, each of its combinations has its parts (its `include` is then refused).
+- The result of a part is not reused in place of a run (`cache: true`, `inputs`): folders
+  and tools are kept as ever.
+
+`runix tests`, and the page of the tests, say how many parts would be worth it. An agent of
+an earlier version does not know `split:`.
 
 ### Folders kept from one run to the next
 
@@ -697,6 +749,7 @@ Those RUNIX gives to every step:
 | `RUNIX_DELETED_BRANCH` | for the event `branch_deleted`, the branch that is no more |
 | `RUNIX_PARAMETER_*` | the [parameters](#parameters) |
 | `RUNIX_UPSTREAM_*` | the pipeline whose end started this one |
+| `RUNIX_SHARD`, `RUNIX_SHARDS` | for a job that is [`parallel`](#parts-that-share-the-tests-out), which part it is, from 1, and of how many |
 | `RUNIX_BEFORE_STATUS` | for a job that says [`when`](#after-the-others-however-they-ended), how those before it ended |
 | `RUNIX_JOB_STATUS` | for its last steps, how the job ended |
 
@@ -1344,6 +1397,7 @@ image has no `cat`, nor when its runtime has a kernel of its own that does not s
 | `sarif: PATH` | What an analysis of the code found, in SARIF, the format most tools write (Semgrep, CodeQL, Bandit, Ruff, gosec, ESLint, Clippy through `clippy-sarif`…), read even when a step before it failed; `fail_on: high` (or `critical`, `medium`, `low`) fails the job on a finding that serious, or more (see [Analysis of the code](#analysis-of-the-code)) |
 | `mutants: PATH` | What the tests let through, from the report of a tool that changes the code to try them (cargo-mutants, Stryker, PIT), read even when a step before it failed; `at_least: 80` fails the job when fewer than 80 % of the mutants are noticed (see [Mutants](#mutants)) |
 | `measures: PATH` | What a benchmark or a load test measured, from the report of its tool (Criterion, `go test -bench`, hyperfine, pytest-benchmark, Google Benchmark, JMH, k6) or from a list of your own, read even when a step before it failed, and compared with what the branch usually gives; `worse_by: 10` fails the job when a measure is worse by more than 10 % (see [Measures](#measures)) |
+| `split: { files: PATTERNS, to: FILE }` | In a job that is `parallel`, the share of this part of the files of the project that match (or `names: FILE`, of the lines of a file), by how long their tests usually take ([above](#parts-that-share-the-tests-out)) |
 | `plugin: NAME` | A plugin (below), `NAME` or `NAME@1.2` for the versions it takes, with its inputs under `with:` |
 | `federate: { peer: NAME }` | A pipeline run by another RUNIX, a peer (below), at the same commit: the step waits for it and passes when it passes; with `artifacts: [NAME]`, its artifacts come into the workspace |
 

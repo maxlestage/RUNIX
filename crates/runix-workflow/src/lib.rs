@@ -27,6 +27,7 @@ pub mod model;
 pub mod outputs;
 pub mod parameters;
 mod plan;
+pub mod shards;
 mod size;
 mod templates;
 pub mod trigger;
@@ -188,6 +189,11 @@ pub fn parse(source: &str) -> Result<Workflow, Error> {
         &mut copied,
         &mut problems,
     )?;
+    for (id, job) in &mut jobs {
+        if let Err(e) = shards::lay_out(job) {
+            problems.push(format!("job `{id}`: {e}"));
+        }
+    }
     // The variables of the workflow go to every job, under those it declares itself.
     let workflow = env;
     let mut both = usual;
@@ -396,6 +402,11 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
             Step::Sarif(s) => texts.push(&s.sarif),
             Step::Mutants(m) => texts.push(&m.mutants),
             Step::Measures(m) => texts.push(&m.measures),
+            Step::Split(s) => {
+                texts.extend(s.split.files.iter().map(String::as_str));
+                texts.extend(s.split.names.as_deref());
+                texts.push(&s.split.to);
+            }
             Step::Federate(f) => {
                 texts.push(&f.federate.peer);
                 texts.extend(f.federate.workflow.as_deref());
@@ -1051,6 +1062,7 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                 Err(e) => say(format!("if: {e}")),
             }
         }
+        shards::check(job).into_iter().for_each(&mut say);
         // The names a step may use: the axes, and the values of the included combinations.
         let mut axes: HashSet<&String> = HashSet::new();
         if let Some(matrix) = &job.matrix {

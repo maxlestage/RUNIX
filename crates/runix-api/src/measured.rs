@@ -23,7 +23,7 @@ fn place(p: &Pipeline) -> Option<String> {
     Some(url.replace(&p.source.revision, ""))
 }
 
-fn same_project(a: &Pipeline, b: &Pipeline) -> bool {
+pub(crate) fn same_project(a: &Pipeline, b: &Pipeline) -> bool {
     a.plan.name == b.plan.name
         && (a.source.repository == b.source.repository
             || place(a).is_some_and(|mine| place(b) == Some(mine)))

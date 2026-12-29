@@ -102,6 +102,16 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worse_by: Option<u16>,
     },
+    /// What of a list is for this part of its job ([`crate::shards`]).
+    Split {
+        /// Patterns of files of the project.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<String>,
+        /// Or the file that lists them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        names: Option<String>,
+        to: String,
+    },
     /// A plugin (`greet`, `greet@1.2`), found in the project or on the machine, with
     /// its inputs.
     Plugin {
@@ -280,6 +290,12 @@ pub struct PlannedJob {
     /// the start of its log.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub given: Vec<String>,
+    /// Which part of a `parallel:` job it is, from 1, and of how many.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard: Option<(u32, u32)>,
+    /// How long its tests usually take, for its `split:` steps, once it is to run.
+    #[serde(default, skip_serializing_if = "crate::shards::Times::is_empty")]
+    pub times: crate::shards::Times,
     /// The toolchains its steps use, by language, their versions as asked (`22`).
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub toolchains: IndexMap<String, String>,
@@ -361,8 +377,23 @@ pub struct Plan {
     #[serde(default, skip_serializing_if = "Context::is_empty")]
     pub context: Context,
     pub jobs: Vec<PlannedJob>,
+    /// How long the tests of its jobs that share them out usually took when it was started,
+    /// by job: the same for all the parts of one, whenever each runs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub times: BTreeMap<String, crate::shards::Times>,
     /// Indexes of the jobs of each stage.
     pub stages: Vec<Vec<usize>>,
+}
+
+impl PlannedJob {
+    /// Its `split:` steps, and whether one shares out names, not files.
+    pub fn splits(&self) -> Option<bool> {
+        let split = |action: &Action| match action {
+            Action::Split { names, .. } => Some(names.is_some()),
+            _ => None,
+        };
+        self.actions.iter().filter_map(split).max()
+    }
 }
 
 /// A step as it is told, from 1, by what its workflow calls it.
@@ -634,6 +665,11 @@ fn action(step: &Step, values: &IndexMap<String, String>) -> Option<Action> {
             report: fill(&m.measures, values),
             worse_by: m.worse_by,
         },
+        Step::Split(s) => Action::Split {
+            files: s.split.files.iter().map(|f| fill(f, values)).collect(),
+            names: s.split.names.as_deref().map(|n| fill(n, values)),
+            to: fill(&s.split.to, values),
+        },
         Step::Plugin(p) => Action::Plugin {
             plugin: fill(&p.plugin, values),
             with: p
@@ -746,6 +782,13 @@ fn step_text(step: &Step, values: &IndexMap<String, String>) -> String {
         Step::Sarif(s) => format!("sarif {}", fill(&s.sarif, values)),
         Step::Mutants(m) => format!("mutants {}", fill(&m.mutants, values)),
         Step::Measures(m) => format!("measures {}", fill(&m.measures, values)),
+        Step::Split(s) => {
+            let of = match &s.split.names {
+                Some(names) => names.clone(),
+                None => s.split.files.join(" "),
+            };
+            fill(&format!("split {of} to {}", s.split.to), values)
+        }
         Step::Plugin(p) => format!("plugin {}", fill(&p.plugin, values)),
         Step::Federate(f) => format!(
             "federate {} to {}",
@@ -796,6 +839,9 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                 Some((text, None)) => (None, Some(text.clone())),
                 _ => (None, None),
             };
+            let shard = crate::shards::part(job, &values);
+            let parts = shard.map(|(part, parts)| [("RUNIX_SHARD", part), ("RUNIX_SHARDS", parts)]);
+            let parts = parts.into_iter().flatten();
             mine.push(jobs.len());
             jobs.push(PlannedJob {
                 debug: false,
@@ -839,7 +885,10 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                     .env
                     .iter()
                     .map(|(k, v)| (k.clone(), fill(&v.to_string(), &values)))
+                    .chain(parts.map(|(k, v)| (k.to_owned(), v.to_string())))
                     .collect(),
+                shard,
+                times: Default::default(),
                 toolchains: job
                     .toolchains
                     .iter()
@@ -994,6 +1043,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
         fast_finish: workflow.fast_finish,
         parameters,
         jobs,
+        times: BTreeMap::new(),
         stages,
     }
 }

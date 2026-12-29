@@ -370,6 +370,11 @@ fn texts(job: &mut Job) -> Vec<&mut String> {
             Step::Sarif(s) => texts.push(&mut s.sarif),
             Step::Mutants(m) => texts.push(&mut m.mutants),
             Step::Measures(m) => texts.push(&mut m.measures),
+            Step::Split(s) => {
+                texts.extend(&mut s.split.files);
+                texts.extend(&mut s.split.names);
+                texts.push(&mut s.split.to);
+            }
             Step::Federate(f) => {
                 texts.push(&mut f.federate.peer);
                 texts.extend(f.federate.workflow.as_mut());

@@ -4470,6 +4470,9 @@ async fn finish(
 /// Job `i` of `plan`, with what the jobs it depends on gave it.
 fn given_to(plan: &Plan, i: usize, jobs: &Jobs) -> runix_workflow::PlannedJob {
     let mut planned = plan.jobs[i].clone();
+    if let Some(times) = plan.times.get(&planned.job) {
+        planned.times = times.clone();
+    }
     runix_workflow::outputs::give(&mut planned, &plan.jobs, i, |n| {
         jobs.get(n).map(|j| &j.outputs)
     });
@@ -5076,6 +5079,10 @@ impl Inner {
             untold: Default::default(),
             asked: origin.asked.clone(),
         };
+        let times = tests::times(&self.pipelines, &pipeline);
+        if !times.is_empty() {
+            Arc::make_mut(&mut pipeline.plan).times = times;
+        }
         for planned in &mut Arc::make_mut(&mut pipeline.plan).jobs {
             if let Some(folders) = &mut planned.folders {
                 // A fork's code reads the folders its jobs keep, never writes them.

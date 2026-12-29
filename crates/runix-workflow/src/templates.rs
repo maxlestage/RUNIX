@@ -175,6 +175,7 @@ fn under(job: &mut Job, template: &Job, copied: &mut size::Copied) -> Result<(),
         when,
         manual,
         matrix,
+        parallel,
         allow_failure,
         reproducible,
         steps,
@@ -216,6 +217,7 @@ fn under(job: &mut Job, template: &Job, copied: &mut size::Copied) -> Result<(),
     option(&mut job.when, when);
     option(&mut job.manual, manual);
     option(&mut job.matrix, matrix);
+    option(&mut job.parallel, parallel);
     option(&mut job.allow_failure, allow_failure);
     option(&mut job.reproducible, reproducible);
     list(&mut job.steps, steps);

@@ -31,7 +31,7 @@ pub mod mutants;
 pub mod rythme;
 pub mod sarif;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
 use quick_xml::Reader;
@@ -797,6 +797,43 @@ pub fn parallelism(runs: &[Run]) -> Option<Parallelism> {
         shards,
         split: split(&cases, shards),
     })
+}
+
+/// How many of the last runs of a job say which tests it has, and how long they take.
+const TIMED: (usize, usize) = (5, 20);
+
+/// How long the tests of a job usually take, in milliseconds, by the tests of its runs (the
+/// latest first): their median, of each that the last runs had. By suite, all its tests
+/// together; and by name, alone and after its suite.
+pub fn times<'a>(
+    runs: impl Iterator<Item = &'a [TestCase]>,
+) -> (BTreeMap<String, u64>, BTreeMap<String, u64>) {
+    let mut all: HashMap<(&str, &str), Vec<Duration>> = HashMap::new();
+    for (at, cases) in runs.filter(|r| !r.is_empty()).take(TIMED.1).enumerate() {
+        for case in cases.iter().filter(|c| c.outcome != Outcome::Skipped) {
+            let key = (case.suite.as_str(), case.name.as_str());
+            if at < TIMED.0 {
+                all.entry(key).or_default().push(case.duration);
+            } else if let Some(known) = all.get_mut(&key) {
+                known.push(case.duration);
+            }
+        }
+    }
+    let (mut suites, mut tests) = (BTreeMap::new(), BTreeMap::new());
+    for ((suite, name), durations) in all {
+        let time = median(durations).unwrap_or_default().as_millis();
+        let time = u64::try_from(time).unwrap_or(u64::MAX);
+        let mut add = |to: &mut BTreeMap<String, u64>, name: String| {
+            let sum = to.entry(name).or_default();
+            *sum = sum.saturating_add(time);
+        };
+        add(&mut tests, name.to_owned());
+        if !suite.is_empty() {
+            add(&mut suites, suite.to_owned());
+            add(&mut tests, format!("{suite}::{name}"));
+        }
+    }
+    (suites, tests)
 }
 
 /// What the memory of the tests says, over some runs (the latest first).

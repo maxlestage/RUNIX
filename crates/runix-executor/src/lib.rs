@@ -23,6 +23,7 @@ pub mod pieces;
 mod process;
 mod received;
 pub mod rule;
+pub mod split;
 
 /// How a command of the agent itself is run.
 pub use process::{End, on_path, run_quietly, run_read};
@@ -466,6 +467,8 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
         unlimited: false,
     });
 
+    let times = split::local(plan, options);
+
     loop {
         // Every job whose fate is now known without running it.
         let mut changed = true;
@@ -566,6 +569,9 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
             runix_workflow::outputs::give(&mut job, &plan.jobs, i, |n| {
                 results[n].as_ref().map(|r| &r.outputs)
             });
+            if let Some(times) = times.get(&job.job) {
+                job.times = times.clone();
+            }
             rule::tell(&mut job, plan, i, |n| {
                 results[n].as_ref().map(|r| &r.status)
             });
@@ -2120,6 +2126,8 @@ fn run_attempt(
     }
     let mut artifacts = Vec::new();
     let mut result = None;
+    // The files of the project, once its checkout brought them.
+    let mut checked_out: Option<Vec<PathBuf>> = None;
     let stage = Stage {
         workdir: &workdir,
         held,
@@ -2175,7 +2183,7 @@ fn run_attempt(
         // does the rest.
         let brings = match action {
             Action::Builtin { name } => name == "checkout",
-            Action::Download { .. } => true,
+            Action::Download { .. } | Action::Split { .. } => true,
             _ => false,
         };
         if job.debug && !brings {
@@ -2202,6 +2210,7 @@ fn run_attempt(
                 match copied {
                     Ok((files, dated)) => {
                         output.line(Stream::Runix, &format!("{} files copied", files.len()));
+                        checked_out = Some(files);
                         if let Some(line) = dated {
                             output.line(Stream::Runix, &line);
                         }
@@ -2673,6 +2682,28 @@ fn run_attempt(
                 };
                 if failed && result.is_none() {
                     result = Some(Attempt::Failed { step, code: None });
+                }
+            }
+            Action::Split { files, names, to } => {
+                let asked = split::Asked {
+                    files,
+                    names: names.as_deref(),
+                    to,
+                };
+                let place = split::Place {
+                    workdir: &workdir,
+                    held,
+                    container: container.as_ref(),
+                    deadline,
+                };
+                let told = (job.steps.get(step - 1)).map_or("split", String::as_str);
+                output.line(Stream::Runix, &format!("$ {told}"));
+                match split::step(job, &asked, checked_out.as_deref(), &place, output) {
+                    Ok(said) => output.line(Stream::Runix, &said),
+                    Err(e) => {
+                        output.line(Stream::Runix, &format!("split: {e}"));
+                        result = Some(Attempt::Failed { step, code: None });
+                    }
                 }
             }
             Action::Measures { report, worse_by } => {

@@ -337,6 +337,9 @@ pub fn play(
             Action::Mutants { report, .. } => {
                 say(format!("$ mutants {report} (simulated: no report read)"));
             }
+            Action::Split { to, .. } => {
+                say(format!("$ split to {to} (simulated: nothing shared out)"));
+            }
             Action::Measures { report, .. } => {
                 say(format!("$ measures {report} (simulated: no report read)"));
             }

@@ -4,13 +4,16 @@
 //! failed on the same commit), the duration regressions, and whether the coverage
 //! dropped since the pipeline before.
 
+use std::collections::BTreeMap;
+
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
-use crate::{Inner, Shared};
+use crate::measured::same_project;
+use crate::{Inner, Pipeline, Shared};
 
 /// Which pipelines and jobs to look at.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -80,6 +83,32 @@ pub(crate) fn memory(inner: &Inner, filter: &Filter) -> Vec<runix_tests::Run> {
         }
     }
     runs
+}
+
+/// How long the tests of the jobs of a new pipeline that share them out between their parts
+/// (`split:`) usually take, by the pipelines of the project before it.
+pub(crate) fn times(
+    before: &[Pipeline],
+    new: &Pipeline,
+) -> BTreeMap<String, runix_workflow::shards::Times> {
+    let of = |job: &str| {
+        let runs = before.iter().rev().filter(|p| same_project(p, new));
+        let tests = |p: &Pipeline| {
+            let jobs = p.jobs.iter().zip(&p.plan.jobs);
+            jobs.filter(|(_, planned)| planned.job == job)
+                .flat_map(|(ran, _)| ran.tests.iter().cloned())
+                .collect::<Vec<_>>()
+        };
+        let runs = runs.map(tests).filter(|tests| !tests.is_empty());
+        runs.take(20).collect::<Vec<_>>()
+    };
+    (runix_executor::split::sharing(&new.plan).into_iter())
+        .map(|(job, names)| {
+            let times = runix_executor::split::usual(&of(job), names);
+            (job.to_owned(), times)
+        })
+        .filter(|(_, times)| !times.is_empty())
+        .collect()
 }
 
 /// The coverage of the last two pipelines the filter keeps that had a coverage report

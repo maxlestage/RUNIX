@@ -35,6 +35,14 @@ pipeline:
         - run: cargo test --locked
         - run: |
             echo "matrix ${{ matrix.rust }}"
+    web:
+      runner: linux
+      parallel: 4           # four parts side by side, each on a machine
+      steps:
+        - checkout
+        - split: { files: "web/**/*.spec.ts", to: mine.txt }   # the share of this part
+        - run: npx jest --reporters=jest-junit $(cat mine.txt)
+        - tests: junit.xml
     package:
       runner: linux
       depends_on: [test]

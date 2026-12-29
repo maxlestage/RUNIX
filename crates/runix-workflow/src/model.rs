@@ -209,6 +209,23 @@ fn one_or_more<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<String>,
     })
 }
 
+/// `files: "tests/**"`, or `files: ["unit/**", "web/**"]`.
+fn patterns<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(
+        untagged,
+        expecting = "split: `files` takes a pattern of files (\"tests/**/*.spec.ts\"), or a list of them"
+    )]
+    enum Patterns {
+        One(String),
+        More(Vec<String>),
+    }
+    Ok(match Patterns::deserialize(from)? {
+        Patterns::One(pattern) => vec![pattern],
+        Patterns::More(patterns) => patterns,
+    })
+}
+
 /// A job, as it is written.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -244,6 +261,9 @@ pub struct Job {
     /// One job per combination of the values of the axes.
     #[serde(default)]
     pub matrix: Option<Matrix>,
+    /// Its parts, that run side by side: an axis `shard` of its matrix, `1/4`, `2/4`…
+    #[serde(default)]
+    pub parallel: Option<u32>,
     /// Its failure does not fail the pipeline, nor stop the jobs that depend on it:
     /// it is shown, as allowed to fail.
     #[serde(default)]
@@ -617,6 +637,10 @@ pub enum Step {
     /// compared with what the branch usually gives; read even when a step before it failed.
     #[serde(deserialize_with = "keyed")]
     Measures(MeasuresStep),
+    /// `split: { files: "tests/**/*.spec.ts", to: mine.txt }`: the share of this part of a
+    /// `parallel:` job.
+    #[serde(deserialize_with = "keyed")]
+    Split(SplitStep),
     /// `plugin: greet@1.2`, with its inputs under `with:`.
     #[serde(deserialize_with = "keyed")]
     Plugin(PluginStep),
@@ -707,6 +731,25 @@ pub struct MeasuresStep {
     /// The job fails when a measure is worse than usual by more than this, in percent.
     #[serde(default)]
     pub worse_by: Option<u16>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SplitStep {
+    pub split: Split,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Split {
+    /// Patterns of files of the project, those its `checkout` brought.
+    #[serde(default, deserialize_with = "patterns")]
+    pub files: Vec<String>,
+    /// A file of the workspace that lists what to share, one by line.
+    #[serde(default)]
+    pub names: Option<String>,
+    /// The file that is given the share of this part, one by line.
+    pub to: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]

@@ -1475,9 +1475,17 @@ pub(crate) async fn tests(
             .join(" · ");
         let _ = write!(
             body,
-            "</div><p class=\"meta\">At their usual durations, the longest shard by number of shards: {} · the longest test takes {}.</p>",
+            "</div><p class=\"meta\">At their usual durations, the longest shard by number of shards: {} · the longest test takes {}.{}</p>",
             esc(&options),
-            tenths(p.longest)
+            tenths(p.longest),
+            if p.shards > 1 {
+                format!(
+                    " <code>parallel: {}</code> on their job, and a <code>split:</code> step, share them out.",
+                    p.shards
+                )
+            } else {
+                String::new()
+            }
         );
         if p.shards > 1 {
             body.push_str("<ul class=\"files\">");

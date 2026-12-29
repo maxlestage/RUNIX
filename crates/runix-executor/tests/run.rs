@@ -1998,3 +1998,185 @@ fn a_job_cleans_up_after_the_others_however_they_ended() {
     assert!(matches!(status(&third, "clean"), Status::Reused(_)));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// What a job that failed kept to say why, given to the one that runs after the failure.
+#[test]
+fn what_a_failed_job_kept_reaches_the_job_after_the_failure() {
+    let dir = project("after-files");
+    let os = std::env::consts::OS;
+    let run = |name: &str| {
+        let text = format!(
+            r#"jobs:
+  test:
+    runner: {os}
+    steps:
+      - run: echo why > why.txt && echo app > app
+      - artifact: {{ upload: app, name: app }}
+      - run: exit 3
+      - artifact: {{ upload: why.txt, name: why, when: failure }}
+  explain:
+    runner: {os}
+    depends_on: test
+    when: failure
+    steps:
+      - artifact: {{ download: {name}, to: got }}
+      - run: ls got && cat got/*
+"#
+        );
+        let (report, lines) = go(&dir, &text, |_| {});
+        assert_eq!(report.outcome, Outcome::Failed);
+        (report, lines)
+    };
+    let (report, lines) = run("why");
+    assert_eq!(status(&report, "explain"), &Status::Passed, "{lines:#?}");
+    assert!(lines.iter().any(|(_, l)| l == "why.txt"), "{lines:#?}");
+    // It keeps none of the others.
+    let (report, _) = run("app");
+    assert!(
+        matches!(status(&report, "explain"), Status::Failed { step: 1, .. }),
+        "{:?}",
+        status(&report, "explain")
+    );
+    let log = std::fs::read_to_string(report.jobs[1].log.as_ref().unwrap()).unwrap();
+    assert!(log.contains("kept no artifact `app`"), "{log}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `parallel:` and `split:`: the parts of a job share its tests out by how long they took,
+/// and as they did when a part runs again.
+#[test]
+fn the_parts_of_a_job_share_its_tests_out() {
+    let dir = project("shared");
+    let os = std::env::consts::OS;
+    std::fs::create_dir_all(dir.join("t/deep")).unwrap();
+    // Each says how long it takes.
+    for (name, seconds) in [("a", 9), ("b", 3), ("c", 3), ("deep/d", 2), ("e", 1)] {
+        std::fs::write(dir.join(format!("t/{name}.sh")), format!("{seconds}\n")).unwrap();
+    }
+    std::fs::write(dir.join("t/notes.txt"), "not a test\n").unwrap();
+    let text = format!(
+        r#"jobs:
+  test:
+    runner: {os}
+    parallel: 2
+    steps:
+      - checkout
+      - split: {{ files: "t/**/*.sh", to: lists/mine.txt }}
+      - run: |
+          {{
+            echo '<testsuite name="all">'
+            while read -r file; do
+              echo "<testcase classname=\"$file\" name=\"works\" time=\"$(cat "$file")\"/>"
+            done < lists/mine.txt
+            echo '</testsuite>'
+          }} > junit.xml
+      - tests: junit.xml
+      - run: echo "part $RUNIX_SHARD of $RUNIX_SHARDS:" $(cat lists/mine.txt)
+      - run: test ! -e {broken} || test "$RUNIX_SHARD" = 1
+"#,
+        broken = dir.join("broken").display()
+    );
+    let shares = |lines: &[(_, String)]| {
+        let mut shares: Vec<String> = (lines.iter())
+            .filter(|(_, l)| l.starts_with("part "))
+            .map(|(_, l)| l.clone())
+            .collect();
+        shares.sort();
+        shares
+    };
+    let log = |report: &Report, part: usize| {
+        std::fs::read_to_string(report.jobs[part - 1].log.as_ref().unwrap()).unwrap()
+    };
+    // Nothing known: as many each, whatever they take.
+    let (first, lines) = go(&dir, &text, |_| {});
+    assert_eq!(first.outcome, Outcome::Passed, "{lines:#?}");
+    assert_eq!(first.jobs[0].id, "test (1/2)");
+    assert_eq!(
+        shares(&lines),
+        [
+            "part 1 of 2: t/a.sh t/c.sh t/e.sh",
+            "part 2 of 2: t/b.sh t/deep/d.sh"
+        ]
+    );
+    let said = log(&first, 1);
+    assert!(said.contains("split t/**/*.sh to lists/mine.txt"), "{said}");
+    assert!(said.contains("split: 3 files for part 1 of 2, as many as the others"));
+
+    // Then by how long they take, the new one as long as the median.
+    std::fs::write(dir.join("broken"), "").unwrap();
+    std::fs::write(dir.join("t/new.sh"), "50\n").unwrap();
+    let (second, lines) = go(&dir, &text, |_| {});
+    assert_eq!(second.outcome, Outcome::Failed);
+    let known = [
+        "part 1 of 2: t/a.sh t/deep/d.sh",
+        "part 2 of 2: t/b.sh t/c.sh t/e.sh t/new.sh",
+    ];
+    assert_eq!(shares(&lines), known);
+    let said = log(&second, 1);
+    assert!(
+        said.contains("split: 2 files for part 1 of 2, 11.0 s of 21.0 s as they usually take"),
+        "{said}"
+    );
+
+    // The part that failed runs again, with what it had; and once more.
+    let (third, lines) = go(&dir, &text, |o| o.retry = Some(second.clone()));
+    assert_eq!(shares(&lines), known[1..]);
+    assert!(matches!(status(&third, "test (1/2)"), Status::Reused(_)));
+    std::fs::remove_file(dir.join("broken")).unwrap();
+    let (fourth, lines) = go(&dir, &text, |o| o.retry = Some(third.clone()));
+    assert_eq!(shares(&lines), known[1..]);
+    assert_eq!(fourth.outcome, Outcome::Passed);
+
+    // A new run knows how long the new one takes.
+    let (_, lines) = go(&dir, &text, |_| {});
+    assert_eq!(
+        shares(&lines),
+        [
+            "part 1 of 2: t/new.sh",
+            "part 2 of 2: t/a.sh t/b.sh t/c.sh t/deep/d.sh t/e.sh"
+        ]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn what_cannot_be_shared_out_fails_the_job() {
+    let dir = project("not-shared");
+    let os = std::env::consts::OS;
+    let run = |steps: &str| {
+        let text = format!("jobs:\n  t:\n    runner: {os}\n    parallel: 3\n    steps: {steps}\n");
+        let (report, _) = go(&dir, &text, |_| {});
+        assert_eq!(report.outcome, Outcome::Failed);
+        std::fs::read_to_string(report.jobs[2].log.as_ref().unwrap()).unwrap()
+    };
+    for (steps, why) in [
+        (
+            "[{ split: { files: '*', to: mine } }]",
+            "split: no file of the project is here: `checkout` goes before it",
+        ),
+        (
+            "[checkout, { split: { files: ['*.spec', './*.test'], to: mine } }]",
+            "split: no file of the project matches *.spec, ./*.test",
+        ),
+        (
+            "[{ run: 'printf \"a\\n\\nb\\na\\n\" > all' }, { split: { names: all, to: mine } }]",
+            "split: 2 items for 3 parts: some would have nothing to do",
+        ),
+        (
+            "[{ run: 'echo > all' }, { split: { names: all, to: mine } }]",
+            "split: `all` lists nothing",
+        ),
+    ] {
+        let log = run(steps);
+        assert!(log.contains(why), "{log}");
+    }
+    // Names, in the order of the list.
+    let text = format!(
+        "jobs:\n  t:\n    runner: {os}\n    parallel: 2\n    steps:\n      - run: printf 'z\\ny\\nx\\nw\\n' > all\n      - split: {{ names: all, to: mine }}\n      - run: echo $(cat mine)\n"
+    );
+    let (_, lines) = go(&dir, &text, |_| {});
+    let mut said: Vec<String> = lines.into_iter().map(|(_, l)| l).collect();
+    said.sort();
+    assert_eq!(said, ["y w", "z x"]);
+    let _ = std::fs::remove_dir_all(dir);
+}

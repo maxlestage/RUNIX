@@ -942,3 +942,41 @@ fn what_a_container_built_is_downloaded_in_another() {
     assert_eq!(count(".runix-in"), 0, "{lines:#?}");
     assert_eq!(count("runix: 2 files of job build, 27 bytes, in dist/"), 1);
 }
+
+/// The parts of a job in containers: the files of the project, and what a step lists there.
+#[test]
+fn the_parts_of_a_job_in_containers_share_its_tests_out() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = project("parts");
+    for name in ["one", "two", "three"] {
+        std::fs::write(dir.join(format!("{name}.spec")), "").unwrap();
+    }
+    let (report, lines) = go(
+        &dir,
+        &format!(
+            r#"jobs:
+  test:
+    runner: linux
+    container: {IMAGE}
+    parallel: 2
+    steps:
+      - checkout
+      - split: {{ files: "*.spec", to: lists/files }}
+      - run: echo "files:" $(cat lists/files)
+      - run: ls *.spec > all
+      - split: {{ names: all, to: mine }}
+      - run: echo "names:" $(cat mine) && echo more >> mine
+"#
+        ),
+    );
+    assert_eq!(report.outcome, Outcome::Passed, "{lines:#?}");
+    for of in ["files", "names"] {
+        for share in ["one.spec two.spec", "three.spec"] {
+            let line = format!("{of}: {share}");
+            assert!(lines.contains(&line), "{line}: {lines:#?}");
+        }
+    }
+    assert!(leftover_containers("test").is_empty());
+}
