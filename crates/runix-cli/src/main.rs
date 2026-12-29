@@ -360,6 +360,10 @@ enum Command {
         /// Rules not reported, separated by commas.
         #[arg(long, value_delimiter = ',')]
         ignore: Vec<String>,
+        /// Also written to this file in SARIF, for a `sarif:` step (or another tool): the
+        /// server keeps them, and shows them.
+        #[arg(long, value_name = "FILE")]
+        sarif: Option<PathBuf>,
         /// As JSON.
         #[arg(long)]
         json: bool,
@@ -375,6 +379,10 @@ enum Command {
         /// Also every commit, on every branch.
         #[arg(long)]
         history: bool,
+        /// Also written to this file in SARIF, for a `sarif:` step (or another tool): the
+        /// server keeps them, and shows them.
+        #[arg(long, value_name = "FILE")]
+        sarif: Option<PathBuf>,
         /// As JSON.
         #[arg(long)]
         json: bool,
@@ -394,6 +402,10 @@ enum Command {
         /// critical, high, medium, low, or never.
         #[arg(long, default_value = "high")]
         fail_on: String,
+        /// Also written to this file in SARIF, for a `sarif:` step (or another tool): the
+        /// server keeps them, and shows them.
+        #[arg(long, value_name = "FILE")]
+        sarif: Option<PathBuf>,
         /// As JSON.
         #[arg(long)]
         json: bool,
@@ -411,6 +423,10 @@ enum Command {
         /// critical, high, medium, low, or never.
         #[arg(long, default_value = "high")]
         fail_on: String,
+        /// Also written to this file in SARIF, for a `sarif:` step (or another tool): the
+        /// server keeps them, and shows them.
+        #[arg(long, value_name = "FILE")]
+        sarif: Option<PathBuf>,
         /// As JSON.
         #[arg(long)]
         json: bool,
@@ -3687,8 +3703,57 @@ fn give(
     })
 }
 
+/// A finding of a scanner of RUNIX as a report tells it (line 0: none).
+fn reported(
+    tool: &str,
+    severity: runix_security::vulns::Severity,
+    rule: &str,
+    message: String,
+    path: &str,
+    line: usize,
+) -> runix_tests::sarif::Finding {
+    use runix_security::vulns::Severity as Of;
+    use runix_tests::sarif::Severity;
+    runix_tests::sarif::Finding {
+        severity: match severity {
+            Of::Critical => Severity::Critical,
+            Of::High => Severity::High,
+            Of::Medium => Severity::Medium,
+            Of::Low | Of::Unknown => Severity::Low,
+        },
+        tool: tool.to_owned(),
+        rule: rule.to_owned(),
+        message,
+        path: Some(path.to_owned()),
+        line: u64::try_from(line).ok().filter(|line| *line > 0),
+    }
+}
+
+/// Writes what a scanner found in SARIF (`--sarif FILE`), its folder made if need be.
+fn write_sarif(
+    file: Option<&Path>,
+    tool: &str,
+    found: Vec<runix_tests::sarif::Finding>,
+) -> Result<(), String> {
+    let Some(file) = file else {
+        return Ok(());
+    };
+    let failed = |e: std::io::Error| format!("{}: {e}", file.display());
+    if let Some(folder) = file.parent().filter(|f| !f.as_os_str().is_empty()) {
+        std::fs::create_dir_all(folder).map_err(failed)?;
+    }
+    let report = runix_tests::sarif::write(tool, env!("CARGO_PKG_VERSION"), &found);
+    std::fs::write(file, format!("{report:#}\n")).map_err(failed)
+}
+
 /// `runix leaks`.
-fn leaks(project: &Path, history: bool, json: bool, paint: &Paint) -> ExitCode {
+fn leaks(
+    project: &Path,
+    history: bool,
+    sarif: Option<&Path>,
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
     let mut found = runix_security::leaks::in_tree(project);
     if history {
         match runix_security::leaks::in_history(project) {
@@ -3698,6 +3763,23 @@ fn leaks(project: &Path, history: bool, json: bool, paint: &Paint) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+    }
+    let told = found.iter().map(|l| {
+        let commit = l.commit.as_deref().map(|c| &c[..c.len().min(12)]);
+        let of = commit.map_or(String::new(), |c| format!(", in the commit {c}"));
+        let message = format!("a secret: {}{of}", l.excerpt);
+        reported(
+            "runix leaks",
+            runix_security::vulns::Severity::High,
+            l.rule,
+            message,
+            &l.file,
+            l.line,
+        )
+    });
+    if let Err(e) = write_sarif(sarif, "runix leaks", told.collect()) {
+        eprintln!("{} {e}", paint.err("✗"));
+        return ExitCode::FAILURE;
     }
     if json {
         let list: Vec<serde_json::Value> = found
@@ -3742,7 +3824,7 @@ fn leaks(project: &Path, history: bool, json: bool, paint: &Paint) -> ExitCode {
 }
 
 /// `runix iac`.
-fn iac(project: &Path, fail_on: &str, json: bool, paint: &Paint) -> ExitCode {
+fn iac(project: &Path, fail_on: &str, sarif: Option<&Path>, json: bool, paint: &Paint) -> ExitCode {
     let Some(threshold) = threshold_of(fail_on, paint) else {
         return ExitCode::FAILURE;
     };
@@ -3763,11 +3845,25 @@ fn iac(project: &Path, fail_on: &str, json: bool, paint: &Paint) -> ExitCode {
         scan.terraform,
         plural(scan.terraform),
     );
+    let told = scan.findings.iter().map(|f| {
+        let message = format!("{} ({})", f.message, f.place);
+        reported("runix iac", f.severity, f.rule, message, &f.file, f.line)
+    });
+    if let Err(e) = write_sarif(sarif, "runix iac", told.collect()) {
+        eprintln!("{} {e}", paint.err("✗"));
+        return ExitCode::FAILURE;
+    }
     findings(&scan.findings, threshold, &looked, json, paint)
 }
 
 /// `runix scripts`.
-fn scripts(project: &Path, fail_on: &str, json: bool, paint: &Paint) -> ExitCode {
+fn scripts(
+    project: &Path,
+    fail_on: &str,
+    sarif: Option<&Path>,
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
     let Some(threshold) = threshold_of(fail_on, paint) else {
         return ExitCode::FAILURE;
     };
@@ -3784,6 +3880,21 @@ fn scripts(project: &Path, fail_on: &str, json: bool, paint: &Paint) -> ExitCode
         scan.steps,
         plural(scan.steps),
     );
+    let told = scan.findings.iter().map(|f| {
+        let message = format!("{} ({})", f.message, f.place);
+        reported(
+            "runix scripts",
+            f.severity,
+            f.rule,
+            message,
+            &f.file,
+            f.line,
+        )
+    });
+    if let Err(e) = write_sarif(sarif, "runix scripts", told.collect()) {
+        eprintln!("{} {e}", paint.err("✗"));
+        return ExitCode::FAILURE;
+    }
     findings(&scan.findings, threshold, &looked, json, paint)
 }
 
@@ -3892,6 +4003,7 @@ fn dast(
     max_pages: usize,
     fail_on: &str,
     ignore: &[String],
+    sarif: Option<&Path>,
     json: bool,
     paint: &Paint,
 ) -> ExitCode {
@@ -3925,6 +4037,20 @@ fn dast(
         .iter()
         .filter(|f| !ignore.iter().any(|i| i == f.rule))
         .collect();
+    let told = findings.iter().map(|f| {
+        reported(
+            "runix dast",
+            f.severity,
+            f.rule,
+            f.detail.clone(),
+            &f.url,
+            0,
+        )
+    });
+    if let Err(e) = write_sarif(sarif, "runix dast", told.collect()) {
+        eprintln!("{} {e}", paint.err("✗"));
+        return ExitCode::FAILURE;
+    }
     let failing = threshold.is_some_and(|t| findings.iter().any(|f| f.severity >= t));
     if json {
         let list: Vec<serde_json::Value> = findings
@@ -6142,8 +6268,17 @@ fn main() -> ExitCode {
             max_pages,
             fail_on,
             ignore,
+            sarif,
             json,
-        } => dast(&url, max_pages, &fail_on, &ignore, json, &paint),
+        } => dast(
+            &url,
+            max_pages,
+            &fail_on,
+            &ignore,
+            sarif.as_deref(),
+            json,
+            &paint,
+        ),
         Command::Risky {
             project,
             fail_on,
@@ -6168,18 +6303,21 @@ fn main() -> ExitCode {
         Command::Leaks {
             project,
             history,
+            sarif,
             json,
-        } => leaks(&project, history, json, &paint),
+        } => leaks(&project, history, sarif.as_deref(), json, &paint),
         Command::Iac {
             project,
             fail_on,
+            sarif,
             json,
-        } => iac(&project, &fail_on, json, &paint),
+        } => iac(&project, &fail_on, sarif.as_deref(), json, &paint),
         Command::Scripts {
             project,
             fail_on,
+            sarif,
             json,
-        } => scripts(&project, &fail_on, json, &paint),
+        } => scripts(&project, &fail_on, sarif.as_deref(), json, &paint),
         Command::Doctor {
             server,
             token,

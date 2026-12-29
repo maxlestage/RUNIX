@@ -1333,6 +1333,25 @@ fn the_infrastructure_as_code_is_checked_and_can_stop_a_pipeline() {
     assert!(stdout.contains("✗ 4 findings in 1 Dockerfile"), "{stdout}");
     assert!(stdout.contains("1 Terraform file\n"), "{stdout}");
 
+    // The same in a report, that a `sarif:` step reads: the job keeps them, and fails.
+    let exe = env!("CARGO_BIN_EXE_runix").replace('\\', "/");
+    let os = std::env::consts::OS;
+    std::fs::write(
+        dir.join("scan.yml"),
+        format!(
+            "jobs:\n  scan:\n    runner: {os}\n    steps:\n      - checkout\n      - run: '{exe} iac --sarif found/iac.sarif --fail-on never'\n      - run: '{exe} scripts --sarif found/scripts.sarif'\n      - sarif: found/scripts.sarif\n        fail_on: low\n      - sarif: found/iac.sarif\n        fail_on: critical\n      - sarif: found/iac.sarif\n        fail_on: high\n"
+        ),
+    )
+    .unwrap();
+    let out = runix(&dir, &["pipeline", "run", "scan.yml"]);
+    let said = text(&out.stdout) + &text(&out.stderr);
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("scan failed at step 6"), "{said}");
+    assert!(
+        said.contains("terraform-public-database") && said.contains("infra/main.tf:3"),
+        "{said}"
+    );
+
     // A privileged pod, read from its manifest.
     std::fs::create_dir_all(dir.join("deploy")).unwrap();
     let manifest = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: agent\nspec:\n  containers:\n    - name: agent\n      image: example/agent:1.2\n      securityContext:\n        privileged: true\n";

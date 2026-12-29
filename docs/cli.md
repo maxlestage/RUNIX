@@ -118,6 +118,7 @@ runix dast http://127.0.0.1:8080/
 runix dast https://pr-12.preview.example.org/ --max-pages 200 --fail-on medium --ignore version-disclosed --json
 runix iac
 runix iac --fail-on critical --json
+runix iac --sarif found/iac.sarif --fail-on never
 runix scripts
 runix scripts --fail-on medium --json
 runix plugin list

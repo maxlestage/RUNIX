@@ -1463,8 +1463,8 @@ jobs:
 
 ### Analysis of the code
 
-RUNIX does not analyse the code itself: the tool of your choice does, in a step, and
-`sarif:` reads its report.
+The code itself is analysed by the tool of your choice, in a step, and `sarif:` reads its
+report.
 
 ```yaml
 jobs:
@@ -1476,6 +1476,25 @@ jobs:
       - run: semgrep scan --config auto --sarif --sarif-output found.sarif
       - sarif: found.sarif
         fail_on: high
+```
+
+RUNIX has its own scanners for what is around the code: `runix iac` (Dockerfiles,
+Kubernetes, Compose, Terraform), `runix scripts`, `runix leaks` (secrets) and `runix dast`
+(an application that runs). `--sarif FILE` gives their findings the same place, beside
+those of the other tools:
+
+```yaml
+jobs:
+  scan:
+    runner: linux
+    steps:
+      - checkout
+      - run: runix iac --sarif found/iac.sarif --fail-on never
+      - run: runix leaks --sarif found/leaks.sarif || true
+      - sarif: found/iac.sarif
+        fail_on: high
+      - sarif: found/leaks.sarif
+        fail_on: low
 ```
 
 A finding is as serious as its score says (`security-severity`, from 0 to 10: `critical`
