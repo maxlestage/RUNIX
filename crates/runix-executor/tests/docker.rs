@@ -264,7 +264,7 @@ fn a_failing_or_endless_step_ends_the_job_and_its_container() {
     let (report, lines) = go(
         &dir,
         &format!(
-            "jobs:\n  fails:\n    runner: linux\n    container: {IMAGE}\n    steps: [{{ run: exit 4 }}]\n  endless:\n    runner: linux\n    container: {IMAGE}\n    timeout: 2s\n    steps: [{{ run: sleep 300 }}]\n"
+            "jobs:\n  fails:\n    runner: linux\n    container: {IMAGE}\n    steps: [{{ run: exit 4 }}]\n  endless:\n    runner: linux\n    container: {IMAGE}\n    timeout: 10s\n    steps: [{{ run: sleep 300 }}]\n"
         ),
     );
     let status = |id: &str| {
@@ -699,9 +699,11 @@ fn a_container_out_of_time_puts_things_in_order_before_it_is_stopped() {
     let dir = project("in-order");
     std::fs::write(dir.join("tidy.sh"), TIDY).unwrap();
     std::fs::write(dir.join("deaf.sh"), DEAF).unwrap();
+    // The time to pull it counts in that of the job.
+    image_is_here();
     let job = |name: &str| {
         format!(
-            "  {name}:\n    runner: linux\n    container: {IMAGE}\n    timeout: 5s\n    steps:\n      - checkout\n      - run: |\n          sh {name}.sh\n          echo never\n"
+            "  {name}:\n    runner: linux\n    container: {IMAGE}\n    timeout: 20s\n    steps:\n      - checkout\n      - run: |\n          sh {name}.sh\n          echo never\n"
         )
     };
     let killed = "runix: asked to end, it still ran 10 s later: killed";

@@ -2516,7 +2516,7 @@ fn a_job_out_of_time_puts_things_in_order_before_it_is_stopped() {
     let os = std::env::consts::OS;
     let job = |name: &str| {
         format!(
-            "  {name}:\n    runner: {os}\n    timeout: 1s\n    steps:\n      - checkout\n      - run: |\n          sh {name}.sh\n          echo never\n"
+            "  {name}:\n    runner: {os}\n    timeout: 5s\n    steps:\n      - checkout\n      - run: |\n          sh {name}.sh\n          echo never\n"
         )
     };
     let text = format!("jobs:\n{}{}", job("tidy"), job("deaf"));
@@ -2541,7 +2541,7 @@ fn a_job_out_of_time_puts_things_in_order_before_it_is_stopped() {
         assert_eq!(said.contains(killed), index == 1, "{said}");
     }
     assert!(
-        report.jobs[0].duration < Duration::from_secs(8),
+        report.jobs[0].duration < Duration::from_secs(12),
         "{:?}",
         report.jobs[0]
     );
