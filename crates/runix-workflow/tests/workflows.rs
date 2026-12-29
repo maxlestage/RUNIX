@@ -1095,3 +1095,16 @@ fn a_job_says_when_it_runs_after_the_others() {
         .to_string();
     assert!(e.contains("`when` is that of a job"), "{e}");
 }
+
+/// Between quotes, as other tools write them, a number and a yes are what they are.
+#[test]
+fn numbers_and_booleans_between_quotes() {
+    let text = |two: &str, yes: &str| {
+        format!(
+            "version: 1\njobs:\n  a:\n    runner: linux-arm64\n    parallel: {two}\n    allow_failure: {yes}\n    steps:\n      - run: echo hi\n"
+        )
+    };
+    let read = |text: &str| format!("{:?}", runix_workflow::parse(text).unwrap());
+    assert_eq!(read(&text("\"2\"", "'true'")), read(&text("2", "true")));
+    assert!(runix_workflow::parse(&text("\"two\"", "true")).is_err());
+}

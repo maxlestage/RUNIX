@@ -155,7 +155,9 @@ fn includes(document: &Document, within: Option<&Include>) -> Vec<Include> {
 }
 
 fn read(text: &str) -> Result<Document, Error> {
-    serde_saphyr::from_str(text).map_err(|e| Error::Syntax(e.to_string()))
+    // `retries: "2"` is that number, as in the tools these files come from.
+    let options = serde_saphyr::options! { coerce_quoted_scalars: true };
+    serde_saphyr::from_str_with_options(text, options).map_err(|e| Error::Syntax(e.to_string()))
 }
 
 /// The files a workflow includes, those they include too, each once: `found` gives the
