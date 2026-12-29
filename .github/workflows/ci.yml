@@ -222,7 +222,9 @@ jobs:
           RUNIX_REQUIRE_ARCH: arm64
         run: cargo test -p runix-cli --test arch -- --nocapture
       - name: The toolchains of a lock written elsewhere, installed on a Mac
-        run: cargo test -p runix-toolchains --test lock -- --nocapture
+        run: |
+          cargo test -p runix-toolchains --lib --test lock -- --nocapture
+          cargo test -p runix-toolchains --test install what_a_job_installs -- --nocapture
       - name: The agent installed as a LaunchAgent
         run: cargo test -p runix-cli --bin runix service && cargo test -p runix-cli --test install
       - name: A server hands real jobs to the agent of a Mac
