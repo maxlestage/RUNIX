@@ -10,7 +10,9 @@ use std::time::Duration;
 use runix_db::Packed;
 use runix_runner::protocol::Task;
 
-use crate::Server;
+use crate::{Inner, Server};
+
+type Guard<'a> = tokio::sync::MutexGuard<'a, Inner>;
 
 /// How long to wait before a log the database did not pack is packed again.
 const AGAIN: Duration = Duration::from_secs(5);
@@ -47,6 +49,19 @@ pub(crate) fn schedule(server: Weak<Server>) {
         return;
     };
     runtime.spawn(async move {
+        // What a server of before did not write of the logs it packed.
+        if let Some(server) = crate::there(&server).filter(|s| s.db.is_some()) {
+            let inner = server.inner.lock().await;
+            let jobs = inner.pipelines.iter().flat_map(|p| {
+                let untold = p.jobs.iter().enumerate();
+                let untold = untold.filter(|(_, job)| job.log.is_untold());
+                untold.map(|(job, _)| Task {
+                    pipeline: p.id,
+                    job,
+                })
+            });
+            server.packing.ask(jobs);
+        }
         loop {
             // From time to time, to end with the server.
             let _ = tokio::time::timeout(AGAIN, asked.notified()).await;
@@ -77,8 +92,8 @@ async fn pack(server: &Server, pipeline: u64, index: usize) -> bool {
                 let lines = server.db.is_none().then(|| job.log.lines().into_owned());
                 (job.saved_lines, lines)
             }
-            // Packed since it was asked for, or gone.
-            _ => return true,
+            // Packed since it was asked for (what is known of it may be left to say), or gone.
+            _ => return say(server, inner, pipeline, index).await,
         }
     };
     let packed = match (&server.db, lines) {
@@ -107,12 +122,36 @@ async fn pack(server: &Server, pipeline: u64, index: usize) -> bool {
     job.packed_upto = match packed {
         Some(packed) => {
             let lines = packed.lines;
-            job.log.pack(packed, job.ended.map(crate::epoch_millis));
+            let place = server.place(pipeline, index);
+            (job.log).pack(packed, job.ended.map(crate::epoch_millis), place);
             crate::folded::freed();
             lines
         }
         None => written,
     };
     // Lines came meanwhile.
-    !job.to_pack()
+    !job.to_pack() && say(server, inner, pipeline, index).await
+}
+
+/// Writes what is known of a log that is packed, for the server not to read it to know it
+/// when it starts; whether there is nothing left to do for it now.
+async fn say(server: &Server, inner: Guard<'_>, pipeline: u64, index: usize) -> bool {
+    let Some(db) = &server.db else { return true };
+    let job = inner.pipelines.iter().find(|p| p.id == pipeline);
+    let untold = job.and_then(|p| p.jobs.get(index)?.log.untold());
+    drop(inner);
+    let Some((lines, said)) = untold else {
+        return true;
+    };
+    if let Err(e) = db.say_log(pipeline, index, lines, &said).await {
+        tracing::warn!("what is known of a log is not written yet, tried again: {e}");
+        return false;
+    }
+    let mut inner = server.inner.lock().await;
+    let job = inner.pipelines.iter_mut().find(|p| p.id == pipeline);
+    // Nothing of it is to be written for that.
+    if let Some(job) = job.and_then(|p| p.jobs.list.get_mut(index)) {
+        job.log.told(lines);
+    }
+    true
 }

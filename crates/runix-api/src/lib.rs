@@ -1591,7 +1591,12 @@ async fn open_with(
             for (index, (mut row, log)) in stored.jobs.into_iter().enumerate() {
                 let packed = stored.packed.get(index).cloned().flatten();
                 let packed_upto = packed.as_ref().map_or(0, |p| p.lines);
-                let log = joblog::Log::stored(packed, log);
+                let place = joblog::Place {
+                    db: db.clone(),
+                    pipeline: id,
+                    job: index,
+                };
+                let log = joblog::Log::stored(packed, log, place);
                 // The values to mask in what a running job still sends.
                 let masks = if row.state == JobState::Running {
                     let (job, names, approved) = stored
@@ -1803,7 +1808,7 @@ fn read_reports(pipelines: &[Pipeline]) {
         for part in over.chunks(over.len().div_ceil(processors).max(1)) {
             scope.spawn(move || {
                 for job in part {
-                    if job.log.packed().is_some() {
+                    if job.log.is_packed() {
                         job.log.read(job.ended.map(epoch_millis));
                     }
                     job.tests.fold();
@@ -2640,6 +2645,25 @@ impl Server {
             }
             pipeline.jobs.touched = Touched::none();
         }
+    }
+
+    /// Brings from the database the log of a job, for nobody to wait for that once the
+    /// server is locked.
+    async fn bring_log(&self, id: u64, job: usize) {
+        let away = {
+            let mut inner = self.inner.lock().await;
+            let p = inner.pipeline(id);
+            p.and_then(|p| p.jobs.get(job)?.log.away())
+        };
+        if let Some(log) = away {
+            log.bring().await;
+        }
+    }
+
+    /// Where the database has the log of a job.
+    fn place(&self, pipeline: u64, job: usize) -> Option<joblog::Place> {
+        let db = self.db.clone()?;
+        Some(joblog::Place { db, pipeline, job })
     }
 
     /// Whether what memory says of a job is kept: written to the database, when there is
@@ -5957,9 +5981,13 @@ async fn log(
     // Nobody waits while it is written out.
     let log = p.jobs[job].log.clone();
     drop(inner);
+    let log = match log.whole() {
+        Ok(log) => log,
+        Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, e).into_response(),
+    };
     (
         [(axum::http::header::CONTENT_TYPE, log_type(how))],
-        log_text(&log.lines(), 0, how),
+        log_text(&log, 0, how),
     )
         .into_response()
 }
@@ -6002,9 +6030,12 @@ async fn pipeline_log(
         Ok(how) => how,
         Err(e) => return refuse(StatusCode::BAD_REQUEST, &e).into_response(),
     };
+    // Nobody waits while it is written out.
+    let p = p.clone();
+    drop(inner);
     (
         [(axum::http::header::CONTENT_TYPE, log_type(how))],
-        pipeline_text(p, how),
+        pipeline_text(&p, how),
     )
         .into_response()
 }
@@ -6090,6 +6121,7 @@ async fn job_diagnosis(
     if let Err(refusal) = server.user(&headers) {
         return refusal.into_response();
     }
+    server.bring_log(id, job).await;
     let inner = server.inner.lock().await;
     let Some((p, j)) = inner
         .pipelines

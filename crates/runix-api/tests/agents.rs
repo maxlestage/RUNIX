@@ -600,6 +600,24 @@ fn a_server_that_restarts_carries_on_where_it_was() {
     assert_eq!((test.job.id.as_str(), test.attempt), ("test", 1));
     agent.finish(test.task, passed("test")).unwrap();
 
+    // Once the log is packed, and what is asked of it known, a server that starts leaves it
+    // in the database.
+    let packed = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let db = runix_db::Db::connect(&postgres.url).await.unwrap();
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let some = db.read_pipelines().await.unwrap().next().await.unwrap();
+            if let Some(packed) = &some.unwrap()[0].packed[0]
+                && packed.data.is_none()
+            {
+                break packed.clone();
+            }
+            assert!(Instant::now() < until, "the log of build is not packed");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    assert!(packed.said.is_some());
+
     // And a third one sees the end, and numbers the next pipeline after it.
     let third = start_on(&postgres.url);
     let v = view(&third, id);
@@ -617,7 +635,7 @@ fn a_server_that_restarts_carries_on_where_it_was() {
     let packed = stored[0].packed[0]
         .as_ref()
         .expect("the log of build, packed");
-    assert!(packed.lines >= 1 && packed.stored() > 0, "{packed:?}");
+    assert!(packed.lines >= 1 && packed.stored > 0, "{packed:?}");
     assert_eq!(stored[0].jobs[0].1, [], "kept twice");
     assert_eq!(packed.open().unwrap().len(), packed.lines);
     assert_eq!(submit(&third, workflow, source), id + 1);
@@ -644,7 +662,16 @@ fn a_server_that_restarts_carries_on_where_it_was() {
     assert_eq!((code, h.status.as_str()), (200, "ok"), "{h:?}");
     let db = h.checks.iter().find(|c| c.service == "database").unwrap();
     assert!(db.detail.starts_with("PostgreSQL answered"), "{db:?}");
+    // Of a server that has just started, nobody read the log yet.
+    let fourth = start_on(&postgres.url);
     drop(postgres);
+    let unread = http()
+        .get(format!("{fourth}{}/{id}/jobs/0/log", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap();
+    assert_eq!(unread.status().as_u16(), 503);
+    assert!(log(&third, id, 0).contains("compiling app"), "read before");
     let (code, h) = health(&third);
     assert_eq!((code, h.status.as_str()), (503, "degraded"), "{h:?}");
     assert!(

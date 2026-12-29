@@ -233,6 +233,8 @@ pub struct Reading {
     /// Those asked for, in their order.
     coming: std::collections::VecDeque<tokio::task::JoinHandle<Result<Vec<Stored>, Error>>>,
     ahead: usize,
+    /// With the logs, even those of which all that is asked was said.
+    logs: bool,
 }
 
 impl Reading {
@@ -241,10 +243,10 @@ impl Reading {
         while self.coming.len() < self.ahead
             && let Some((from, to)) = self.left.pop_front()
         {
-            let db = self.db.clone();
-            self.coming.push_back(tokio::spawn(
-                async move { db.pipelines_between(from, to).await },
-            ));
+            let (db, logs) = (self.db.clone(), self.logs);
+            self.coming.push_back(tokio::spawn(async move {
+                db.pipelines_between(from, to, logs).await
+            }));
         }
         match self.coming.pop_front() {
             None => Ok(None),
@@ -305,7 +307,12 @@ impl Stored {
 pub struct Packed {
     pub lines: usize,
     pub raw: u64,
-    pub data: std::sync::Arc<[u8]>,
+    /// None when it was left in the database ([`Db::read_pipelines`], [`Db::log`]).
+    pub data: Option<std::sync::Arc<[u8]>>,
+    /// What it takes compressed.
+    pub stored: u64,
+    /// What was found in these lines ([`Db::say_log`]).
+    pub said: Option<serde_json::Value>,
 }
 
 impl Packed {
@@ -321,21 +328,25 @@ impl Packed {
 
     fn by(lines: &[Line], how: flate2::Compression) -> Result<Packed, Error> {
         let (raw, data) = compress(lines, how)?;
-        Ok(Packed {
-            lines: lines.len(),
+        Ok(Packed::new(lines.len(), raw, data))
+    }
+
+    fn new(lines: usize, raw: u64, data: Vec<u8>) -> Packed {
+        Packed {
+            lines,
             raw,
-            data: data.into(),
-        })
+            stored: data.len() as u64,
+            data: Some(data.into()),
+            said: None,
+        }
     }
 
     /// Its lines.
     pub fn open(&self) -> Result<Vec<Line>, Error> {
-        decompress(&self.data)
-    }
-
-    /// What it takes.
-    pub fn stored(&self) -> u64 {
-        self.data.len() as u64
+        match &self.data {
+            Some(data) => decompress(data),
+            None => Err(Error::Decode("a log left in the database".into())),
+        }
     }
 }
 
@@ -344,9 +355,7 @@ impl std::fmt::Debug for Packed {
         write!(
             f,
             "{} lines, {} bytes in {}",
-            self.lines,
-            self.raw,
-            self.stored()
+            self.lines, self.raw, self.stored
         )
     }
 }
@@ -840,13 +849,13 @@ impl Db {
         };
         sqlx::query(
             "INSERT INTO job_logs (pipeline, index, lines, raw, data) VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (pipeline, index) DO UPDATE SET lines = $3, raw = $4, data = $5",
+             ON CONFLICT (pipeline, index) DO UPDATE SET lines = $3, raw = $4, data = $5, said = NULL",
         )
         .bind(int(pipeline))
         .bind(int32(index))
         .bind(int32(packed.lines))
         .bind(int(packed.raw))
-        .bind(&packed.data[..])
+        .bind(packed.data.as_deref().unwrap_or_default())
         .execute(&mut *tx)
         .await?;
         for sql in [
@@ -862,6 +871,40 @@ impl Db {
         }
         tx.commit().await?;
         Ok(Some(packed))
+    }
+
+    /// The log of job `index`, as [`Db::pack_lines`] keeps it.
+    pub async fn log(&self, pipeline: u64, index: usize) -> Result<Option<Packed>, Error> {
+        sqlx::query("SELECT lines, raw, data FROM job_logs WHERE pipeline = $1 AND index = $2")
+            .bind(int(pipeline))
+            .bind(int32(index))
+            .fetch_optional(&self.pool)
+            .await?
+            .as_ref()
+            .map(packed_of)
+            .transpose()
+    }
+
+    /// Notes what was found in the log of job `index`, packed up to `lines`: it is not read
+    /// again to know that.
+    pub async fn say_log(
+        &self,
+        pipeline: u64,
+        index: usize,
+        lines: usize,
+        said: &serde_json::Value,
+    ) -> Result<(), Error> {
+        sqlx::query(
+            "UPDATE job_logs SET said = jsonb_build_object('lines', lines, 'said', $4::jsonb)
+             WHERE pipeline = $1 AND index = $2 AND lines = $3",
+        )
+        .bind(int(pipeline))
+        .bind(int32(index))
+        .bind(int32(lines))
+        .bind(said)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Sets a secret, sealed; replaces it if it exists (rotation).
@@ -2334,7 +2377,7 @@ impl Db {
     }
 
     /// What the pipelines `from` to `to` are made of.
-    async fn parts(&self, from: i64, to: i64) -> Result<Parts, Error> {
+    async fn parts(&self, from: i64, to: i64, logs: bool) -> Result<Parts, Error> {
         let ask = async |sql: &'static str| -> Result<Rows, Error> {
             let mut rows = Rows::new();
             for row in sqlx::query(sql)
@@ -2364,9 +2407,21 @@ impl Db {
                  WHERE pipeline BETWEEN $1 AND $2 ORDER BY pipeline, index, first",
             )
             .await?,
-            logs: ask(
-                "SELECT pipeline, index, lines, raw, data FROM job_logs WHERE pipeline BETWEEN $1 AND $2",
-            )
+            // What was said of fewer lines (a server of before packed the others), or before
+            // others came, does not say it all.
+            logs: ask(match logs {
+                true => "SELECT pipeline, index, lines, raw, data, NULL::jsonb AS said, 0 AS size
+                         FROM job_logs WHERE pipeline BETWEEN $1 AND $2",
+                false => "SELECT pipeline, index, lines, raw, length(data) AS size,
+                                 CASE WHEN whole THEN said->'said' END AS said,
+                                 CASE WHEN whole THEN NULL ELSE data END AS data
+                          FROM (SELECT *, said IS NOT NULL AND (said->>'lines')::int = lines
+                                  AND NOT EXISTS (SELECT FROM job_chunks c
+                                    WHERE c.pipeline = l.pipeline AND c.index = l.index)
+                                  AND NOT EXISTS (SELECT FROM job_lines n
+                                    WHERE n.pipeline = l.pipeline AND n.index = l.index) AS whole
+                                FROM job_logs l WHERE pipeline BETWEEN $1 AND $2) kept",
+            })
             .await?,
         })
     }
@@ -2374,7 +2429,7 @@ impl Db {
     /// Every pipeline, with its jobs and their logs, in the order they were submitted.
     pub async fn pipelines(&self) -> Result<Vec<Stored>, Error> {
         let mut all = Vec::new();
-        let mut reading = self.read_pipelines().await?;
+        let mut reading = self.read(true).await?;
         while let Some(some) = reading.next().await? {
             all.extend(some);
         }
@@ -2382,8 +2437,13 @@ impl Db {
     }
 
     /// [`Db::pipelines`], some at a time: those of years take several times more memory as
-    /// they are read than once they are kept.
+    /// they are read than once they are kept. A log of which all that is asked is known
+    /// ([`Db::say_log`]) is left there.
     pub async fn read_pipelines(&self) -> Result<Reading, Error> {
+        self.read(false).await
+    }
+
+    async fn read(&self, logs: bool) -> Result<Reading, Error> {
         let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM pipelines ORDER BY id")
             .fetch_all(&self.pool)
             .await?;
@@ -2395,11 +2455,17 @@ impl Db {
                 .collect(),
             coming: std::collections::VecDeque::new(),
             ahead: std::thread::available_parallelism().map_or(1, |n| n.get().min(AHEAD)),
+            logs,
         })
     }
 
     /// The pipelines `from` to `to`.
-    async fn pipelines_between(&self, from: i64, to: i64) -> Result<Vec<Stored>, Error> {
+    async fn pipelines_between(
+        &self,
+        from: i64,
+        to: i64,
+        logs: bool,
+    ) -> Result<Vec<Stored>, Error> {
         let pipelines = sqlx::query(
             "SELECT id, repository, revision, plan, approve, branch, replay_of, paused, held, pull_request, fork, status_url, comments_url, tag, workflow, proven, attested, rebuild, proposal, untold_status, untold_comment, asked_by, asked_key FROM pipelines WHERE id BETWEEN $1 AND $2 ORDER BY id",
         )
@@ -2410,7 +2476,7 @@ impl Db {
         let mut stored = Vec::with_capacity(pipelines.len());
         // What each needs is asked for many at once: a question for each, one after the
         // other, took the server of years most of its start.
-        let mut parts = self.parts(from, to).await?;
+        let mut parts = self.parts(from, to, logs).await?;
         for row in &pipelines {
             let id: i64 = row.try_get("id")?;
             let pipeline = PipelineRow {
@@ -2521,7 +2587,16 @@ impl Db {
             for log in logs {
                 let index = usize::try_from(log.try_get::<i32, _>("index")?).unwrap_or(0);
                 if let Some(packed) = packed.get_mut(index) {
-                    *packed = Some(packed_of(&log)?);
+                    *packed = Some(match log.try_get::<Option<serde_json::Value>, _>("said")? {
+                        None => packed_of(&log)?,
+                        said => Packed {
+                            lines: usize::try_from(log.try_get::<i32, _>("lines")?).unwrap_or(0),
+                            raw: u64::try_from(log.try_get::<i64, _>("raw")?).unwrap_or(0),
+                            stored: u64::try_from(log.try_get::<i32, _>("size")?).unwrap_or(0),
+                            data: None,
+                            said,
+                        },
+                    });
                 }
             }
             for line in lines {
@@ -2583,21 +2658,15 @@ fn end_to_end(before: Option<&Packed>, chunks: &[(usize, Packed)]) -> Option<Pac
         }
         lines += chunk.lines;
     }
-    let data: Vec<&[u8]> = pieces.iter().map(|p| &p.data[..]).collect();
-    Some(Packed {
-        lines,
-        raw,
-        data: data.concat().into(),
-    })
+    let data: Option<Vec<&[u8]>> = pieces.iter().map(|p| p.data.as_deref()).collect();
+    Some(Packed::new(lines, raw, data?.concat()))
 }
 
 /// Packed lines, from their row.
 fn packed_of(row: &sqlx::postgres::PgRow) -> Result<Packed, Error> {
-    Ok(Packed {
-        lines: usize::try_from(row.try_get::<i32, _>("lines")?).unwrap_or(0),
-        raw: u64::try_from(row.try_get::<i64, _>("raw")?).unwrap_or(0),
-        data: row.try_get::<Vec<u8>, _>("data")?.into(),
-    })
+    let lines = usize::try_from(row.try_get::<i32, _>("lines")?).unwrap_or(0);
+    let raw = u64::try_from(row.try_get::<i64, _>("raw")?).unwrap_or(0);
+    Ok(Packed::new(lines, raw, row.try_get("data")?))
 }
 
 /// A line of a log, from its row in job_lines.
@@ -2651,7 +2720,7 @@ async fn insert_lines<'e, E: Executor<'e, Database = sqlx::Postgres>>(
     .bind(chunks.iter().map(|c| int32(c.1)).collect::<Vec<_>>())
     .bind(chunks.iter().map(|c| int32(c.2.lines)).collect::<Vec<_>>())
     .bind(chunks.iter().map(|c| int(c.2.raw)).collect::<Vec<_>>())
-    .bind(chunks.iter().map(|c| &c.2.data[..]).collect::<Vec<_>>())
+    .bind(chunks.iter().map(|c| c.2.data.as_deref().unwrap_or_default()).collect::<Vec<_>>())
     .execute(executor)
     .await?;
     Ok(())

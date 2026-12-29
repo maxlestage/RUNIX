@@ -215,7 +215,7 @@ impl<R: Report> Held<R> {
 }
 
 /// A report left open, whatever it is.
-trait Open: Send + Sync {
+pub(crate) trait Open: Send + Sync {
     /// Folds it when nobody read it for `idle`; whether it is still open.
     fn fold(&self, idle: Duration) -> bool;
 }
@@ -257,8 +257,9 @@ impl<R: Report> Open for Held<R> {
 /// Those that are open, to be folded.
 static OPENED: Mutex<Vec<Weak<dyn Open>>> = Mutex::new(Vec::new());
 
-fn opened<R: Report + 'static>(held: &Arc<Held<R>>) {
-    let held: Weak<Held<R>> = Arc::downgrade(held);
+/// It is open from now on: it is folded once nobody reads it.
+pub(crate) fn opened<O: Open + 'static>(held: &Arc<O>) {
+    let held: Weak<O> = Arc::downgrade(held);
     let mut all = OPENED.lock().unwrap_or_else(PoisonError::into_inner);
     all.push(held);
 }

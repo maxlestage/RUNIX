@@ -342,6 +342,7 @@ pub(crate) async fn explained(
     job: usize,
 ) -> Result<Explanation, Refusal> {
     let assistant = allowed(server, About::Failures)?;
+    server.bring_log(pipeline, job).await;
     let (text, lines) = {
         let inner = server.inner.lock().await;
         let p = (inner.pipelines.iter())

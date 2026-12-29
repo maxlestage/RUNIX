@@ -1296,12 +1296,38 @@ async fn the_log_of_a_job_that_ended_is_kept_compressed() {
     let packed = db.pack_lines(7, 0).await.unwrap().expect("lines to pack");
     assert_eq!(packed.lines, 2000);
     assert!(packed.raw > 100_000, "{packed:?}");
-    assert!(packed.stored() * 5 < packed.raw, "{packed:?}");
+    assert!(packed.stored * 5 < packed.raw, "{packed:?}");
     let stored = db.pipelines().await.unwrap();
     assert_eq!(stored[0].log(0).unwrap(), first);
     assert_eq!(stored[0].packed, [Some(packed.clone())]);
     // Packed once.
     assert_eq!(db.pack_lines(7, 0).await.unwrap(), None);
+
+    // Once what is asked of it is known, the server that starts leaves it there, and reads
+    // it when someone does.
+    let kept = async || {
+        let some = db.read_pipelines().await.unwrap().next().await.unwrap();
+        some.unwrap()[0].packed[0].clone().unwrap()
+    };
+    assert_eq!(kept().await, packed);
+    let said = serde_json::json!({ "leaked": false });
+    // Of other lines than those there are: not kept.
+    db.say_log(7, 0, 1999, &said).await.unwrap();
+    assert_eq!(kept().await, packed);
+    db.say_log(7, 0, 2000, &said).await.unwrap();
+    let left = kept().await;
+    assert_eq!((left.data, left.said), (None, Some(said)));
+    assert_eq!(
+        (left.lines, left.raw, left.stored),
+        (2000, packed.raw, packed.stored)
+    );
+    assert_eq!(db.log(7, 0).await.unwrap(), Some(packed.clone()));
+    assert_eq!(db.log(7, 1).await.unwrap(), None);
+    // A server of before packs more of them, and says nothing of it.
+    postgres.psql("UPDATE job_logs SET lines = 1500").unwrap();
+    assert!(kept().await.data.is_some());
+    postgres.psql("UPDATE job_logs SET lines = 2000").unwrap();
+    assert!(kept().await.data.is_none());
 
     // Retried: the lines of its new attempt come after, then join the others; a line
     // of before sent again is not kept twice.
@@ -1309,6 +1335,10 @@ async fn the_log_of_a_job_that_ended_is_kept_compressed() {
     db.add_lines(7, 0, 2000, &second).await.unwrap();
     db.add_lines(7, 0, 0, &first[..2]).await.unwrap();
     let all: Vec<Line> = first.iter().chain(&second).cloned().collect();
+    assert!(
+        kept().await.data.is_some(),
+        "more came than what was said of"
+    );
     let stored = db.pipelines().await.unwrap();
     assert_eq!(stored[0].log(0).unwrap(), all);
     assert_eq!(stored[0].packed, [Some(packed.clone())]);
@@ -1322,6 +1352,8 @@ async fn the_log_of_a_job_that_ended_is_kept_compressed() {
         .unwrap();
     assert_eq!(stored[0].log(0).unwrap(), all);
     assert_eq!(stored[0].packed, [Some(again.clone())]);
+    // What was known was of the first attempt.
+    assert_eq!(kept().await, again);
 
     // Lines a server of before wrote one by one, then others, at once: read in order, and
     // packed together.
@@ -1353,7 +1385,8 @@ async fn the_log_of_a_job_that_ended_is_kept_compressed() {
     }
     assert_eq!(db.pipelines().await.unwrap()[0].log(0).unwrap(), all);
     let joined = db.pack_lines(7, 0).await.unwrap().unwrap();
-    assert!(joined.data.starts_with(&packed.data), "compressed again");
+    let (joined_data, data) = (joined.data.as_ref().unwrap(), packed.data.as_ref().unwrap());
+    assert!(joined_data.starts_with(data), "compressed again");
     assert_eq!((joined.lines, joined.open().unwrap()), (9000, all.clone()));
     // One line far after them: it waits for those before it.
     db.add_lines(7, 0, 9500, &all[..1]).await.unwrap();

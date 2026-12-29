@@ -38,7 +38,7 @@ runix-secrets = { path = "../runix-secrets" }
 runix-security = { path = "../runix-security" }
 runix-tests = { path = "../runix-tests" }
 runix-workflow = { path = "../runix-workflow" }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 semver = "1.0"
 serde_json = "1"
 sha2 = "0.11"

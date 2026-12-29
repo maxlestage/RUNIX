@@ -2644,6 +2644,10 @@ pub(crate) async fn log_text(
     // Nobody waits while it is written out.
     let log = job.log.clone();
     drop(inner);
+    let log = match log.whole() {
+        Ok(log) => log,
+        Err(e) => return (StatusCode::SERVICE_UNAVAILABLE, e).into_response(),
+    };
     (
         [
             (header::CONTENT_TYPE, crate::log_type(how).to_owned()),
@@ -2655,7 +2659,7 @@ pub(crate) async fn log_text(
                 ),
             ),
         ],
-        crate::log_text(&log.lines(), 0, how),
+        crate::log_text(&log, 0, how),
     )
         .into_response()
 }
@@ -2678,6 +2682,9 @@ pub(crate) async fn pipeline_log_text(
         Ok(how) => how,
         Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
     };
+    // Nobody waits while it is written out.
+    let p = p.clone();
+    drop(inner);
     (
         [
             (header::CONTENT_TYPE, crate::log_type(how).to_owned()),
@@ -2689,7 +2696,7 @@ pub(crate) async fn pipeline_log_text(
                 ),
             ),
         ],
-        crate::pipeline_text(p, how),
+        crate::pipeline_text(&p, how),
     )
         .into_response()
 }
@@ -2929,6 +2936,9 @@ pub(crate) async fn job(
     if !signed_in(&server, &mut inner, &headers) {
         return to_login();
     }
+    drop(inner);
+    server.bring_log(id, index).await;
+    let inner = server.inner.lock().await;
     let Some(p) = inner.pipelines.iter().find(|p| p.id == id) else {
         return not_found("No such pipeline");
     };
@@ -3303,13 +3313,13 @@ pub(crate) async fn job(
                     format!("{} of {}", kept.len(), plural(log.len(), "line"))
                 };
                 // How it is kept, once the job ended.
-                if let Some(p) = job.log.packed().filter(|p| p.raw > 0) {
+                if let Some((raw, stored)) = job.log.sizes().filter(|(raw, _)| *raw > 0) {
                     let _ = write!(
                         count,
                         " · {}, kept compressed in {} ({}% saved)",
-                        size(p.raw),
-                        size(p.stored()),
-                        100u64.saturating_sub(p.stored() * 100 / p.raw)
+                        size(raw),
+                        size(stored),
+                        100u64.saturating_sub(stored * 100 / raw)
                     );
                 }
                 count
