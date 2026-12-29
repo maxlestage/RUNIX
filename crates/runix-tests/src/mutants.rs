@@ -179,13 +179,8 @@ pub fn parse(text: &str, roots: &[&str]) -> Result<Mutants, String> {
         }
     };
     for survivor in &mut all.list {
-        let path = survivor.path.replace('\\', "/");
-        let inside = roots.iter().find_map(|root| {
-            let root = root.replace('\\', "/");
-            let rest = path.strip_prefix(root.trim_end_matches('/'))?;
-            rest.strip_prefix('/').map(str::to_owned)
-        });
-        survivor.path = short(&inside.unwrap_or(path));
+        let inside = crate::within(&survivor.path, roots);
+        survivor.path = short(&inside.unwrap_or_else(|| survivor.path.replace('\\', "/")));
     }
     all.settle();
     Ok(all)

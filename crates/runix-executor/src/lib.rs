@@ -1382,7 +1382,7 @@ fn read_reports(
     base: &Path,
     relative: &Path,
     held: bool,
-    root: &str,
+    roots: &[String],
 ) -> Result<Vec<runix_tests::TestCase>, String> {
     let path = inside::read(base, relative, held)?;
     let folder = path.is_dir();
@@ -1416,13 +1416,25 @@ fn read_reports(
         let text = read?;
         cases.extend(runix_tests::parse(&text).map_err(|e| format!("{}: {e}", file.display()))?);
     }
-    let root = format!("{}/", root.replace('\\', "/").trim_end_matches('/'));
+    let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
     for file in cases.iter_mut().filter_map(|c| c.file.as_mut()) {
-        if let Some(inside) = file.strip_prefix(&root) {
-            *file = inside.to_owned();
+        if let Some(inside) = runix_tests::within(file, &roots) {
+            *file = inside;
         }
     }
     Ok(cases)
+}
+
+/// The names of the folder of a job, for the reports of tools that write their paths whole:
+/// the one it was given, and the one the machine knows it by, where a link leads to it.
+fn names_of(container: bool, workdir: &Path) -> Vec<String> {
+    if container {
+        return vec![docker::WORKSPACE.to_owned()];
+    }
+    let given = workdir.display().to_string();
+    let real = fs::canonicalize(workdir).map(|real| real.display().to_string());
+    let real = real.ok().filter(|real| *real != given);
+    [given].into_iter().chain(real).collect()
 }
 
 type LookUp = (
@@ -2454,9 +2466,9 @@ fn run_attempt(
                 let read = safe_relative(report).and_then(|relative| match &container {
                     Some(c) => {
                         copied_out(c, report, &base, relative)?;
-                        read_reports(&base, relative, held, docker::WORKSPACE)
+                        read_reports(&base, relative, held, &names_of(true, &base))
                     }
-                    None => read_reports(&base, relative, held, &base.display().to_string()),
+                    None => read_reports(&base, relative, held, &names_of(false, &base)),
                 });
                 match read {
                     Ok(cases) => {
@@ -2521,17 +2533,18 @@ fn run_attempt(
             }
             Action::Coverage { report, at_least } => {
                 output.line(Stream::Runix, &format!("$ coverage {report}"));
-                let here = workdir.display().to_string();
+                let names = names_of(container.is_some(), &workdir);
                 let read = safe_relative(report).and_then(|relative| {
-                    let (text, root) = match &container {
+                    let text = match &container {
                         Some(c) => {
                             let base = workdir.join(".runix-reports");
                             copied_out(c, report, &base, relative)?;
-                            (inside::text(&base, relative, held)?, docker::WORKSPACE)
+                            inside::text(&base, relative, held)?
                         }
-                        None => (inside::text(&workdir, relative, held)?, here.as_str()),
+                        None => inside::text(&workdir, relative, held)?,
                     };
-                    runix_tests::coverage::parse(&text).map(|c| c.inside(root))
+                    let roots: Vec<&str> = names.iter().map(String::as_str).collect();
+                    runix_tests::coverage::parse(&text).map(|c| c.inside(&roots))
                 });
                 match read {
                     Ok(coverage) => {
@@ -2572,17 +2585,18 @@ fn run_attempt(
             Action::Sarif { report, fail_on } => {
                 output.line(Stream::Runix, &format!("$ sarif {report}"));
                 // Where the project is for a tool that writes its paths whole.
-                let here = workdir.display().to_string();
+                let names = names_of(container.is_some(), &workdir);
                 let read = safe_relative(report).and_then(|relative| {
-                    let (text, root) = match &container {
+                    let text = match &container {
                         Some(c) => {
                             let base = workdir.join(".runix-reports");
                             copied_out(c, report, &base, relative)?;
-                            (inside::text(&base, relative, held)?, docker::WORKSPACE)
+                            inside::text(&base, relative, held)?
                         }
-                        None => (inside::text(&workdir, relative, held)?, here.as_str()),
+                        None => inside::text(&workdir, relative, held)?,
                     };
-                    runix_tests::sarif::parse(&text, &[root])
+                    let roots: Vec<&str> = names.iter().map(String::as_str).collect();
+                    runix_tests::sarif::parse(&text, &roots)
                 });
                 match read {
                     Ok(mut findings) => {
@@ -2640,17 +2654,18 @@ fn run_attempt(
             }
             Action::Mutants { report, at_least } => {
                 output.line(Stream::Runix, &format!("$ mutants {report}"));
-                let here = workdir.display().to_string();
+                let names = names_of(container.is_some(), &workdir);
                 let read = safe_relative(report).and_then(|relative| {
-                    let (text, root) = match &container {
+                    let text = match &container {
                         Some(c) => {
                             let base = workdir.join(".runix-reports");
                             copied_out(c, report, &base, relative)?;
-                            (inside::text(&base, relative, held)?, docker::WORKSPACE)
+                            inside::text(&base, relative, held)?
                         }
-                        None => (inside::text(&workdir, relative, held)?, here.as_str()),
+                        None => inside::text(&workdir, relative, held)?,
                     };
-                    runix_tests::mutants::parse(&text, &[root])
+                    let roots: Vec<&str> = names.iter().map(String::as_str).collect();
+                    runix_tests::mutants::parse(&text, &roots)
                 });
                 let failed = match read {
                     Ok(mut mutants) => {

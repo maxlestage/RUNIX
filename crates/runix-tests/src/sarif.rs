@@ -290,11 +290,7 @@ fn path_of(uri: &str, roots: &[&str]) -> Option<String> {
         }
     }
     let path = String::from_utf8_lossy(&bytes).into_owned();
-    let inside = roots.iter().find_map(|root| {
-        let after = path.strip_prefix(root.trim_end_matches('/'))?;
-        after.strip_prefix('/')
-    });
-    let path = inside.unwrap_or(&path);
+    let path = crate::within(&path, roots).unwrap_or(path);
     text(&Value::from(path.trim_start_matches("./")))
 }
 

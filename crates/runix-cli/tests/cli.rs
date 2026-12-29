@@ -8522,3 +8522,52 @@ fn a_release_is_verified_for_the_version_asked_and_while_it_is_published() {
         );
     }
 }
+
+/// A temporary folder reached by a link, as that of a Mac is: a tool that writes its paths
+/// whole writes the real ones, and they are still told from the project.
+#[test]
+#[cfg(unix)]
+fn a_report_is_read_from_the_project_behind_a_link() {
+    let dir = folder("link");
+    for made in ["project", "real"] {
+        std::fs::create_dir(dir.join(made)).unwrap();
+    }
+    std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+    let project = dir.join("project");
+    let (os, seen) = (std::env::consts::OS, "$(pwd -P)/src/a.rs");
+    std::fs::write(
+        project.join("w.yml"),
+        format!(
+            r#"jobs:
+  a:
+    runner: {os}
+    steps:
+      - run: |
+          printf 'SF:%s\nDA:1,1\nend_of_record\n' "{seen}" > lcov.info
+          printf '{{"version":"2.1.0","runs":[{{"tool":{{"driver":{{"name":"d"}}}},"results":[{{"ruleId":"r","message":{{"text":"m"}},"locations":[{{"physicalLocation":{{"artifactLocation":{{"uri":"file://%s"}}}}}}]}}]}}]}}' "{seen}" > a.sarif
+          printf '<testsuite><testcase name="t" file="%s"/></testsuite>' "{seen}" > junit.xml
+      - coverage: lcov.info
+      - sarif: a.sarif
+      - tests: junit.xml
+"#
+        ),
+    )
+    .unwrap();
+    let out = bin()
+        .args(["pipeline", "run", "w.yml"])
+        .current_dir(&project)
+        .env("TMPDIR", dir.join("link"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stdout));
+    let run = std::fs::read_to_string(project.join(".runix/runs/1/run.json")).unwrap();
+    let run: serde_json::Value = serde_json::from_str(&run).unwrap();
+    let job = &run["jobs"][0];
+    let told = [
+        &job["coverage"]["files"][0][0],
+        &job["findings"]["list"][0]["path"],
+        &job["tests"][0]["file"],
+    ];
+    assert_eq!(told, ["src/a.rs"; 3], "{job}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

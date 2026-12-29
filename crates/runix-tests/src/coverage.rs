@@ -221,13 +221,12 @@ impl Coverage {
             .filter(|all| all.lines > 0)
     }
 
-    /// The paths of the files, from the folder of the project (`root`) when they are in it:
+    /// The paths of the files, from the folder of the project (`roots`: its names, [`crate::within`]) when they are
+    /// in it:
     /// each job has its own, and the same file is then the same one for all of them.
-    pub fn inside(mut self, root: &str) -> Coverage {
-        let root = format!("{}/", root.replace('\\', "/").trim_end_matches('/'));
+    pub fn inside(mut self, roots: &[&str]) -> Coverage {
         let name = |path: String| {
-            let path = path.replace('\\', "/");
-            let inside = path.strip_prefix(&root).unwrap_or(&path);
+            let inside = crate::within(&path, roots).unwrap_or_else(|| path.replace('\\', "/"));
             inside.trim_start_matches("./").to_owned()
         };
         let mut ran = std::mem::take(&mut self.ran);
@@ -530,7 +529,7 @@ mod tests {
     </file>
     <file name="/work/src/Cart.php"><class name="Cart" namespace="App"><metrics/></class><line num="8" type="stmt" count="3"/></file>
   </project></coverage>"#;
-        let c = parse(clover).unwrap().inside("/work");
+        let c = parse(clover).unwrap().inside(&["/work"]);
         assert_eq!(
             c.files,
             [("src/Cart.php".into(), 1, 1), ("src/cart.js".into(), 1, 2)]
@@ -551,7 +550,7 @@ mod tests {
     fn the_jobs_of_a_pipeline_are_added_up_line_by_line() {
         let one = parse("SF:/a/x\nDA:1,1\nDA:2,0\nDA:10,1\nend_of_record\n").unwrap();
         let two = parse("SF:/b/x\nDA:1,0\nDA:2,4\nDA:11,0\nend_of_record\n").unwrap();
-        let (one, two) = (one.inside("/a/"), two.inside("/b"));
+        let (one, two) = (one.inside(&["/a/"]), two.inside(&["/c", "/b"]));
         assert_eq!(one.ran["x"], "cu7nc");
         let all = Coverage::together([&one, &two].into_iter()).unwrap();
         assert_eq!((all.covered, all.lines), (3, 4));

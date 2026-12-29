@@ -33,6 +33,34 @@ pub mod rythme;
 pub mod sarif;
 pub mod trx;
 
+/// `path`, as a report wrote it, from the first of the `roots` it is in: the folder of the
+/// project on the machine of the job, by each of the names it may have (a temporary folder
+/// is a link on a Mac, and has a short name on Windows). None when it is in none of them.
+pub fn within(path: &str, roots: &[&str]) -> Option<String> {
+    let plain = |path: &str| {
+        let path = path.replace('\\', "/");
+        let path = path.strip_prefix("//?/").unwrap_or(&path);
+        // That of a `file:///C:/…`.
+        match path.as_bytes() {
+            [b'/', drive, b':', b'/', ..] if drive.is_ascii_alphabetic() => path[1..].to_owned(),
+            _ => path.to_owned(),
+        }
+    };
+    let path = plain(path);
+    roots.iter().find_map(|root| {
+        let root = plain(root);
+        let root = root.trim_end_matches('/');
+        let before = path.get(..root.len())?;
+        // Windows does not mind the case of its names.
+        let same = match root.as_bytes().get(1) {
+            Some(b':') => before.eq_ignore_ascii_case(root),
+            _ => before == root,
+        };
+        let inside = path[root.len()..].strip_prefix('/').filter(|_| same)?;
+        Some(inside.to_owned())
+    })
+}
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
@@ -946,6 +974,31 @@ mod tests {
     use super::*;
 
     /// As jest (with `JEST_JUNIT_ADD_FILE_ATTRIBUTE`), RSpec, vitest and others write them.
+    #[test]
+    fn a_path_is_told_from_the_project_by_any_of_its_names() {
+        let mac = ["/var/folders/x/T/job", "/private/var/folders/x/T/job/"];
+        for path in [
+            "/var/folders/x/T/job/src/a.rs",
+            "/private/var/folders/x/T/job/src/a.rs",
+        ] {
+            assert_eq!(within(path, &mac).unwrap(), "src/a.rs");
+        }
+        let windows = [
+            r"C:\Users\RUNNER~1\Temp\job",
+            r"\\?\C:\Users\runner\Temp\job",
+        ];
+        for path in [
+            r"C:\Users\runner\Temp\job\src\a.rs",
+            r"c:\Users\RUNNER~1\Temp\job\src/a.rs",
+            "/C:/Users/runner/Temp/job/src/a.rs",
+        ] {
+            assert_eq!(within(path, &windows).unwrap(), "src/a.rs", "{path}");
+        }
+        for path in ["src/a.rs", "/var/folders/x/T/jobs/a.rs", "/var", "/é"] {
+            assert_eq!(within(path, &mac), None, "{path}");
+        }
+    }
+
     #[test]
     fn the_file_of_a_test_is_kept_when_its_report_says_it() {
         let report = r#"<testsuites>
