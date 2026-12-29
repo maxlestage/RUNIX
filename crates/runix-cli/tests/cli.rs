@@ -1612,6 +1612,87 @@ fn an_image_whose_packages_rpm_installed() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("✗ 1 vulnerability in 3 packages"), "{text}");
 
+    // A jar without a name, looked for by its SHA-1; one that nobody knows; and a package
+    // of npm, whose flaw says where it is.
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let deps_dev = {
+        let asked = asked.clone();
+        stand_in(move |path, _| {
+            asked.lock().unwrap().push(path.to_owned());
+            if asked.lock().unwrap().len() > 1 {
+                return (404, serde_json::json!({}));
+            }
+            let key = |name: &str| {
+                let key =
+                    serde_json::json!({ "system": "MAVEN", "name": name, "version": "1.8.0" });
+                serde_json::json!({ "version": { "versionKey": key } })
+            };
+            let results = [key("elsewhere:other"), key("org.lz4:lz4-java")];
+            (200, serde_json::json!({ "results": results }))
+        })
+    };
+    let layer = archive(&[
+        (
+            "app/lz4-java-1.8.0.jar",
+            b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+        ),
+        (
+            "app/node_modules/left/package.json",
+            br#"{"name":"left","version":"1.0.0"}"#,
+        ),
+    ]);
+    let whole = archive(&[
+        ("manifest.json", br#"[{"Layers":["layer.tar"]}]"#),
+        ("layer.tar", &layer),
+    ]);
+    std::fs::write(dir.join("bare.tar"), whole).unwrap();
+    let left = stand_in(|path, body| {
+        if path != "/v1/querybatch" {
+            return (
+                200,
+                serde_json::json!({ "id": "GHSA-1", "summary": "bad", "affected": [] }),
+            );
+        }
+        let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+        let results: Vec<serde_json::Value> = (body["queries"].as_array().unwrap().iter())
+            .map(|q| match q["package"]["purl"].as_str() {
+                Some("pkg:npm/left@1.0.0") => serde_json::json!({ "vulns": [{ "id": "GHSA-1" }] }),
+                _ => serde_json::json!({}),
+            })
+            .collect();
+        (200, serde_json::json!({ "results": results }))
+    });
+    let bare = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(args)
+            .current_dir(&dir)
+            .env("RUNIX_DEPS_DEV_URL", &deps_dev)
+            .output()
+            .unwrap()
+    };
+    let out = bare(&["sbom", "--image", "bare.tar"]);
+    let bom: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let purls: Vec<&str> = (bom["components"].as_array().unwrap().iter())
+        .filter_map(|c| c["purl"].as_str())
+        .collect();
+    assert_eq!(
+        purls,
+        ["pkg:npm/left@1.0.0", "pkg:maven/org.lz4/lz4-java@1.8.0"]
+    );
+    assert!(
+        asked.lock().unwrap()[0].starts_with("/v3/query?hash.type=SHA1&hash.value="),
+        "{asked:?}"
+    );
+    let out = bare(&["vulns", "--image", "bare.tar", "--osv", &left]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in [
+        "pkg:npm/left@1.0.0 GHSA-1 bad · no fixed version · in app/node_modules/left/package.json",
+        "not covered by OSV: 1 package (app/lz4-java-1.8.0.jar)",
+        "(bare.tar: no distribution)",
+    ] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+
     // Of a distribution OSV has no advisories for, that is said.
     let out = runix(&dir, &["vulns", "--image", "fedora.tar", "--osv", &osv]);
     let text = String::from_utf8_lossy(&out.stdout);

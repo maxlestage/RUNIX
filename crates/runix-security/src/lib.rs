@@ -16,6 +16,7 @@ mod charts;
 pub mod dast;
 mod distributions;
 pub mod formats;
+pub mod holds;
 pub mod iac;
 pub mod image;
 pub mod languages;

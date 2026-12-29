@@ -180,7 +180,7 @@ enum Command {
     /// The software bill of materials of the project, from its lockfiles (Cargo.lock,
     /// package-lock.json): every third-party package, its exact version, package URL,
     /// checksum and dependencies, as CycloneDX 1.6 or SPDX 2.3 (JSON). With --image,
-    /// that of the packages of the distribution of a container image.
+    /// that of the packages of a container image.
     Sbom {
         /// The project.
         #[arg(default_value = ".")]
@@ -210,7 +210,8 @@ enum Command {
     /// The lockfiles of its sub-folders are read too; one that RUNIX does not read
     /// (Cartfile.resolved, the binary bun.lockb…) is named, and fails as well: nothing is known of its packages.
     /// With --image, those of the packages installed in a container image (Alpine, Wolfi,
-    /// Debian, Ubuntu, Red Hat, Rocky, Alma, SUSE, Azure Linux…); with --sbom, those an SBOM lists.
+    /// Debian, Ubuntu, Red Hat, Rocky, Alma, SUSE, Azure Linux…), and of those of npm,
+    /// Python, Ruby, PHP, .NET, Java, Go and Rust it holds; with --sbom, those an SBOM lists.
     Vulns {
         /// The project.
         #[arg(default_value = ".")]
@@ -3999,7 +4000,9 @@ fn findings(
 fn image_packages(image: &str) -> Result<runix_security::image::Image, String> {
     let path = Path::new(image);
     if path.is_file() {
-        return runix_security::image::read_archive(path);
+        let mut read = runix_security::image::read_archive(path)?;
+        name_jars(&mut read);
+        return Ok(read);
     }
     let archive = std::env::temp_dir().join(format!("runix-image-{}.tar", std::process::id()));
     let saved = std::process::Command::new("docker")
@@ -4016,7 +4019,18 @@ fn image_packages(image: &str) -> Result<runix_security::image::Image, String> {
     }
     let read = runix_security::image::read_archive(&archive);
     let _ = std::fs::remove_file(&archive);
-    read
+    let mut read = read?;
+    name_jars(&mut read);
+    Ok(read)
+}
+
+/// The jars of an image that do not say which one they are, looked for by their content.
+fn name_jars(image: &mut runix_security::image::Image) {
+    let site = std::env::var("RUNIX_DEPS_DEV_URL").ok();
+    let site = site.unwrap_or_else(|| runix_security::outdated::Registries::default().deps_dev);
+    if let Err(e) = image.name_jars(&site) {
+        eprintln!("the jars without a name were not looked for: {e}");
+    }
 }
 
 /// `runix dast`.
@@ -4492,6 +4506,8 @@ fn vulns(
     let Some(threshold) = threshold_of(fail_on, paint) else {
         return ExitCode::FAILURE;
     };
+    // Where the packages of languages of an image are.
+    let mut places = std::collections::BTreeMap::new();
     // The packages, what they were read from, those nothing can be asked about, and the
     // lockfiles that were not read.
     let read = match (image, sbom) {
@@ -4519,15 +4535,19 @@ fn vulns(
                 )
             }),
         (Some(image), None) => image_packages(image).map(|i| {
-            let mut name = format!("{} {}", i.distro.id, i.distro.version);
+            places = i.places;
+            let mut name = match &i.distro {
+                Some(distro) => format!("{} {}", distro.id, distro.version),
+                None => "no distribution".into(),
+            };
             if let Some(tag) = i.tags.first().filter(|t| t.as_str() != image) {
                 name = format!("{tag}, {name}");
             }
             (
                 i.components,
                 format!("{image}: {name}"),
-                Vec::new(),
-                Vec::new(),
+                i.nameless.into_iter().map(|jar| jar.path).collect(),
+                i.unread,
             )
         }),
         (None, None) => runix_security::everything(project).and_then(|(components, found)| {
@@ -4607,7 +4627,7 @@ fn vulns(
         let list: Vec<serde_json::Value> = findings
             .iter()
             .map(|f| {
-                serde_json::json!({
+                let mut one = serde_json::json!({
                     "package": f.purl,
                     "ids": f.ids,
                     "summary": f.summary,
@@ -4616,7 +4636,11 @@ fn vulns(
                     "fixed": f.fixed,
                     "malicious": f.malicious,
                     "accepted": accepted(f),
-                })
+                });
+                if let Some(paths) = places.get(&f.purl) {
+                    one["paths"] = serde_json::json!(paths);
+                }
+                one
             })
             .collect();
         println!("{}", serde_json::Value::Array(list));
@@ -4639,6 +4663,10 @@ fn vulns(
                 .find(|c| c.purl == f.purl)
                 .and_then(|c| c.from_elsewhere())
                 .map(|from| paint.dim(&format!(" · from {from}")))
+                .or_else(|| {
+                    let paths = places.get(&f.purl)?;
+                    Some(paint.dim(&format!(" · in {}", first_of(paths, 2))))
+                })
                 .unwrap_or_default();
             println!(
                 "{mark} {} {} {}{}{elsewhere}{}",
@@ -4804,7 +4832,15 @@ fn sbom(
     paint: &Paint,
 ) -> ExitCode {
     let inventory = match image {
-        Some(image) => image_packages(image).map(|found| found.inventory(image)),
+        Some(image) => image_packages(image).map(|found| {
+            for what in &found.unread {
+                eprintln!("{}", paint.err(&format!("not read: {what}")));
+            }
+            for jar in &found.nameless {
+                eprintln!("no known package: {}", jar.path);
+            }
+            found.inventory(image)
+        }),
         None => runix_security::inventory(project),
     };
     let mut inventory = match inventory {
@@ -4861,6 +4897,9 @@ fn sbom(
             );
         }
         None => print!("{text}"),
+    }
+    if image.is_some() {
+        return ExitCode::SUCCESS;
     }
     // It describes the project at its root: the lockfiles it does not hold are said.
     match runix_security::lockfiles::find(project) {

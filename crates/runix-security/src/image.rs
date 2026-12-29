@@ -5,14 +5,16 @@
 //! and the `status.d` of distroless images), whose packages are named after their source
 //! package, the one the advisories of these distributions are about; Wolfi (`apk` too)
 //! and those of RPM (Red Hat, Rocky, Alma, SUSE, Azure Linux…), whose advisories name the
-//! packages themselves, their source, or both.
+//! packages themselves, their source, or both. And what other means installed there:
+//! `node_modules`, the packages of Python, the modules of a program of Go ([`crate::holds`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 use serde_json::Value;
 
+use crate::holds::{self, Held, Nameless};
 use crate::{Component, Inventory, rpm};
 
 /// The distribution of an image, from its `os-release`.
@@ -29,15 +31,43 @@ pub struct Distro {
 /// What an image is made of.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Image {
-    pub distro: Distro,
-    /// Its source packages, each once at each version.
+    /// None in an image that holds a program and nothing else.
+    pub distro: Option<Distro>,
+    /// The packages of its distribution, and those of languages, each once at each version.
     pub components: Vec<Component>,
+    /// Where the packages of languages are, by their package URL.
+    pub places: BTreeMap<String, Vec<String>>,
+    /// The jars that do not say which one they are.
+    pub nameless: Vec<Nameless>,
+    /// What there is in it that is not read.
+    pub unread: Vec<String>,
     pub layers: usize,
     /// Its names (`alpine:3`), when the archive gives them.
     pub tags: Vec<String>,
 }
 
 impl Image {
+    /// Looks for the jars without a name in deps.dev, by their content.
+    pub fn name_jars(&mut self, deps_dev: &str) -> Result<(), String> {
+        if self.nameless.is_empty() {
+            return Ok(());
+        }
+        let known = holds::known(deps_dev, &self.nameless)?;
+        self.nameless = known.unknown;
+        for (path, package) in known.packages {
+            // Where it is in the image: the jar that carries it.
+            let path = path.split('!').next().unwrap_or(&path).to_owned();
+            let at = self.places.entry(package.purl.clone()).or_default();
+            if !at.contains(&path) {
+                at.push(path);
+            }
+            if !self.components.iter().any(|c| c.purl == package.purl) {
+                self.components.push(package);
+            }
+        }
+        Ok(())
+    }
+
     /// Its packages as those of a project: `image` is what it was asked by, a name or an
     /// archive, that stands for its name when it has none.
     pub fn inventory(self, image: &str) -> Inventory {
@@ -55,10 +85,10 @@ impl Image {
             name,
             version,
             components: self.components,
-            lockfiles: vec![format!(
-                "{} {} ({image})",
-                self.distro.id, self.distro.version
-            )],
+            lockfiles: vec![match self.distro {
+                Some(distro) => format!("{} {} ({image})", distro.id, distro.version),
+                None => image.to_owned(),
+            }],
             licenses: BTreeMap::new(),
         }
     }
@@ -72,13 +102,15 @@ enum Content {
     Symlink(String),
     /// A hard link, to this path of the image.
     Hardlink(String),
+    /// The packages of languages it says are there.
+    Holds(Held),
 }
 
 /// What a layer changes among the files that matter.
 #[derive(Clone, Debug, Default)]
 struct Layer {
     files: BTreeMap<String, Content>,
-    /// Paths it deletes (`.wh.NAME`).
+    /// Paths it deletes (`.wh.NAME`), or puts something else at.
     removed: Vec<String>,
     /// Folders whose content below it hides (`.wh..wh..opq`).
     opaque: Vec<String>,
@@ -98,6 +130,34 @@ fn wanted(path: &str) -> bool {
         || path
             .strip_prefix("var/lib/dpkg/status.d/")
             .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+        || path
+            .strip_prefix(DPKG_LISTS)
+            .is_some_and(|rest| rest.ends_with(".list"))
+}
+
+/// The files each package of dpkg brought.
+const DPKG_LISTS: &str = "var/lib/dpkg/info/";
+
+/// The programs that are looked into: a smaller one is not of Go, and what is larger than
+/// that is no program.
+const PROGRAMS: std::ops::Range<u64> = 64 * 1024..1024 * 1024 * 1024;
+
+/// What a file says of the packages of languages: by its name, or as a program.
+fn holds(path: &str, entry: &mut impl Read, size: u64) -> std::io::Result<Option<Held>> {
+    let mut data = Vec::new();
+    let kind = match holds::kind(path) {
+        Some(kind) => kind,
+        None => {
+            entry.by_ref().take(4).read_to_end(&mut data)?;
+            if data != *b"\x7fELF" || !PROGRAMS.contains(&size) {
+                return Ok(None);
+            }
+            holds::Kind::Program
+        }
+    };
+    entry.read_to_end(&mut data)?;
+    let held = holds::read(kind, path, &data);
+    Ok((held != Held::default()).then_some(held))
 }
 
 /// Where apk keeps its database: the newer place first.
@@ -153,10 +213,21 @@ fn read_layer(reader: impl Read) -> Result<Layer, String> {
             out.removed.push(format!("{dir}{gone}"));
             continue;
         }
+        let kind = entry.header().entry_type();
         if !wanted(&path) {
+            if !kind.is_dir() {
+                let size = entry.size();
+                let held = match kind.is_file() {
+                    true => holds(&path, &mut entry, size).map_err(|e| e.to_string())?,
+                    false => None,
+                };
+                match held {
+                    Some(held) => drop(out.files.insert(path, Content::Holds(held))),
+                    None => out.removed.push(path),
+                }
+            }
             continue;
         }
-        let kind = entry.header().entry_type();
         let content = if kind.is_symlink() {
             let target = entry.link_name().map_err(|e| e.to_string())?;
             Content::Symlink(
@@ -192,7 +263,15 @@ fn merge(layers: &[Layer]) -> BTreeMap<String, Content> {
             files.retain(|path, _| !path.starts_with(dir.as_str()));
         }
         for gone in &layer.removed {
-            files.retain(|path, _| path != gone && !path.starts_with(&format!("{gone}/")));
+            files.remove(gone);
+            let below = format!("{gone}/");
+            let inside: Vec<String> = (files.range(below.clone()..))
+                .map(|(path, _)| path.clone())
+                .take_while(|path| path.starts_with(&below))
+                .collect();
+            for path in inside {
+                files.remove(&path);
+            }
         }
         for (path, content) in &layer.files {
             files.insert(path.clone(), content.clone());
@@ -222,6 +301,7 @@ fn read(files: &BTreeMap<String, Content>, path: &str) -> Option<Vec<u8>> {
     for _ in 0..8 {
         match files.get(&path)? {
             Content::Data(data) => return Some(data.clone()),
+            Content::Holds(_) => return None,
             Content::Hardlink(target) => path = target.clone(),
             Content::Symlink(target) => {
                 let joined = if target.starts_with('/') {
@@ -450,35 +530,43 @@ const OF_RPM: [&str; 16] = [
 /// Those of apk whose advisories name the packages and not only their sources.
 const OF_APK: [&str; 3] = ["wolfi", "chainguard", "minimos"];
 
-/// What an image is made of, from the files of its layers, laid in order.
-fn inventory(layers: &[Layer], tags: Vec<String>) -> Result<Image, String> {
-    let files = merge(layers);
-    let release = read(&files, "etc/os-release")
-        .or_else(|| read(&files, "usr/lib/os-release"))
-        .ok_or("no os-release in the image (etc/os-release, usr/lib/os-release)")?;
-    let release = String::from_utf8_lossy(&release);
-    let mut distro = os_release(&release).ok_or("an os-release without ID in the image")?;
-    // `24.03 (LTS-SP1)`: the version alone does not say which.
-    if distro.id == "openEuler"
-        && let Some((_, kind)) = distro.name.split_once('(')
-    {
-        distro.version = format!("{}-{}", distro.version, kind.trim_end_matches(')'));
-    }
+/// The packages of the distribution, and the files these brought.
+#[derive(Default)]
+struct Installed {
+    components: Vec<Component>,
+    files: HashSet<String>,
+}
+
+fn text(data: Vec<u8>) -> String {
+    String::from_utf8_lossy(&data).into_owned()
+}
+
+/// What the package manager of a distribution installed; nothing for one that is not read.
+fn installed(
+    distro: &Distro,
+    files: &BTreeMap<String, Content>,
+) -> Result<Option<Installed>, String> {
     let id = distro.id.to_lowercase();
+    let apk = || {
+        (APK.iter().find_map(|path| read(files, path)))
+            .map(text)
+            .ok_or("no apk database in the image (lib/apk/db/installed)")
+    };
     let with_source = if OF_RPM.iter().any(|start| id.starts_with(start)) {
-        Some(("rpm", rpm_packages(&files)?))
+        let packages = rpm_packages(files)?;
+        let brought = packages.iter().flat_map(|p| p.files.clone()).collect();
+        Some(("rpm", packages, brought))
     } else if OF_APK.contains(&id.as_str()) {
-        let db = (APK.iter().find_map(|path| read(&files, path)))
-            .ok_or("no apk database in the image")?;
-        Some(("apk", apk_packages(&String::from_utf8_lossy(&db))))
+        let database = apk()?;
+        Some(("apk", apk_packages(&database), holds::of_apk(&database)))
     } else {
         None
     };
-    if let Some((kind, packages)) = with_source {
+    if let Some((kind, packages, files)) = with_source {
         let mut components: Vec<Component> = (packages.into_iter())
             .map(|package| Component {
                 ecosystem: kind,
-                purl: purl_with_source(kind, &distro, &package),
+                purl: purl_with_source(kind, distro, &package),
                 name: package.name,
                 version: package.version,
                 hash: None,
@@ -490,48 +578,46 @@ fn inventory(layers: &[Layer], tags: Vec<String>) -> Result<Image, String> {
         components.sort_by(|a, b| a.purl.cmp(&b.purl));
         // The same for two architectures.
         components.dedup_by(|a, b| a.purl == b.purl);
-        return Ok(Image {
-            distro,
-            components,
-            layers: layers.len(),
-            tags,
-        });
+        return Ok(Some(Installed { components, files }));
     }
-    let packages = match distro.id.as_str() {
+    let (packages, brought) = match id.as_str() {
         "alpine" => {
-            let db = (APK.iter().find_map(|path| read(&files, path)))
-                .ok_or("no apk database in the image (lib/apk/db/installed)")?;
-            apk_installed(&String::from_utf8_lossy(&db))
+            let database = apk()?;
+            (apk_installed(&database), holds::of_apk(&database))
         }
         "debian" | "ubuntu" => {
-            let mut text = read(&files, "var/lib/dpkg/status")
-                .map(|d| String::from_utf8_lossy(&d).into_owned())
+            let mut status = read(files, "var/lib/dpkg/status")
+                .map(text)
                 .unwrap_or_default();
+            let mut brought = HashSet::new();
             for path in files.keys() {
-                if path.starts_with("var/lib/dpkg/status.d/")
-                    && let Some(data) = read(&files, path)
-                {
-                    text.push_str("\n\n");
-                    text.push_str(&String::from_utf8_lossy(&data));
+                let content = || read(files, path).map(text).unwrap_or_default();
+                if path.starts_with(DPKG_LISTS) {
+                    brought.extend(holds::of_dpkg(&content()));
+                } else if path.starts_with("var/lib/dpkg/status.d/") {
+                    // `5f3b…  usr/bin/x`, of the distroless images.
+                    if path.ends_with(".md5sums") {
+                        let sums = content();
+                        let files = sums.lines().filter_map(|line| line.split_once("  "));
+                        brought.extend(files.map(|(_, file)| file.to_owned()));
+                    } else {
+                        status.push_str("\n\n");
+                        status.push_str(&content());
+                    }
                 }
             }
-            if text.trim().is_empty() {
+            if status.trim().is_empty() {
                 return Err("no dpkg database in the image (var/lib/dpkg/status)".into());
             }
-            dpkg_status(&text)
+            (dpkg_status(&status), brought)
         }
-        _ => {
-            return Err(format!(
-                "the packages of {} are not read (those of Alpine, Wolfi, Debian, Ubuntu and the distributions of RPM are)",
-                distro.name
-            ));
-        }
+        _ => return Ok(None),
     };
     let components = packages
         .into_iter()
         .map(|(name, version)| Component {
-            ecosystem: if distro.id == "alpine" { "apk" } else { "deb" },
-            purl: purl(&distro, &name, &version),
+            ecosystem: if id == "alpine" { "apk" } else { "deb" },
+            purl: purl(distro, &name, &version),
             name,
             version,
             hash: None,
@@ -540,9 +626,73 @@ fn inventory(layers: &[Layer], tags: Vec<String>) -> Result<Image, String> {
             unpinned: false,
         })
         .collect();
+    Ok(Some(Installed {
+        components,
+        files: brought,
+    }))
+}
+
+/// What an image is made of, from the files of its layers, laid in order.
+fn inventory(layers: &[Layer], tags: Vec<String>) -> Result<Image, String> {
+    let files = merge(layers);
+    let release = (read(&files, "etc/os-release"))
+        .or_else(|| read(&files, "usr/lib/os-release"))
+        .map(text);
+    let mut distro = match &release {
+        Some(release) => Some(os_release(release).ok_or("an os-release without ID in the image")?),
+        None => None,
+    };
+    // `24.03 (LTS-SP1)`: the version alone does not say which.
+    if let Some(distro) = &mut distro
+        && distro.id == "openEuler"
+        && let Some((_, kind)) = distro.name.split_once('(')
+    {
+        distro.version = format!("{}-{}", distro.version, kind.trim_end_matches(')'));
+    }
+    let mut unread = Vec::new();
+    let found = match &distro {
+        Some(distro) => installed(distro, &files)?.unwrap_or_else(|| {
+            unread.push(format!("the packages of {}", distro.name));
+            Installed::default()
+        }),
+        None => Installed::default(),
+    };
+    let mut components = found.components;
+    let mut languages: BTreeMap<String, Component> = BTreeMap::new();
+    let mut places: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut nameless = Vec::new();
+    for (path, content) in &files {
+        let Content::Holds(held) = content else {
+            continue;
+        };
+        // Installed by the distribution, and told with its packages.
+        if found.files.contains(path) {
+            continue;
+        }
+        nameless.extend(held.nameless.iter().cloned());
+        for package in &held.packages {
+            let at = places.entry(package.purl.clone()).or_default();
+            if !at.contains(path) {
+                at.push(path.clone());
+            }
+            languages
+                .entry(package.purl.clone())
+                .or_insert_with(|| package.clone());
+        }
+    }
+    components.extend(languages.into_values());
+    if components.is_empty() && nameless.is_empty() && unread.is_empty() {
+        return Err(
+            "nothing in the image says what it holds: no distribution, no package of a language, no program of Go"
+                .into(),
+        );
+    }
     Ok(Image {
         distro,
         components,
+        places,
+        nameless,
+        unread,
         layers: layers.len(),
         tags,
     })
@@ -774,7 +924,7 @@ mod tests {
         let image = read_archive(&file).unwrap();
         assert_eq!(image.layers, 3);
         assert_eq!(image.tags, ["app:1"]);
-        assert_eq!(image.distro.name, "Debian GNU/Linux 12 (bookworm)");
+        assert_eq!(image.distro.unwrap().name, "Debian GNU/Linux 12 (bookworm)");
         let packages: Vec<&str> = image.components.iter().map(|c| c.purl.as_str()).collect();
         assert_eq!(
             packages,

@@ -198,11 +198,21 @@ of their source, by their own or by both, as each distribution writes them, with
 versions of that release that fix them; an advisory about another stream of a module of
 Red Hat (`nodejs:20` for `nodejs:18`) is left out. When it does not say how serious it
 is, the CVE it is about does. OSV has no advisories for Fedora, Amazon Linux and
-CentOS Stream: their packages are counted as not covered. What is installed there
-by other means than the distribution (`node_modules`, a binary of Go…) is not read: it is
-by the SBOM of a tool that does, given to `--sbom`; that of Syft and that of Trivy tell
-the source of each package, and give the same answers as the image itself.
-`runix sbom --image` writes the SBOM of those packages.
+CentOS Stream: their packages are counted as not covered. An image of another
+distribution is said not to be read, and fails unless `--allow-unread` is given.
+What else was installed there is read too, and each flaw tells in which file: the packages
+of npm (`node_modules`, and the application itself unless it is `private`), of Python
+(`dist-info`, `egg-info`), of RubyGems, of Composer (`vendor/composer/installed.json`) and
+of NuGet (`*.deps.json`, the runtime of .NET included), the modules a program of Go was
+built from, with the version of Go itself, the crates of a program of Rust built with
+`cargo auditable` (another says nothing of them), and the packages of Maven in the jars,
+the wars and the jars these carry. A jar that does not say which one it is is looked for
+by its SHA-1, and by nothing else, in deps.dev (`RUNIX_DEPS_DEV_URL`); one it does not know
+is counted as not covered. What the distribution installed itself (its
+`python3-requests`) is told by its own advisories only. An image that holds a program and
+no distribution is read as well.
+`runix sbom --image` writes the SBOM of all this. The SBOM that Syft or Trivy wrote of an
+image can be given to `--sbom`: the source they tell of each package is what is asked.
 `runix licenses` gives the licence of every package of the lockfiles, as an SPDX
 expression (`MIT OR Apache-2.0`, `(MIT OR Apache-2.0) AND Unicode-3.0`; the old
 `MIT/Apache-2.0` of Cargo reads as an `OR`). It is read first on this machine, else in

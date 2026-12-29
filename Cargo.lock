@@ -3264,15 +3264,18 @@ dependencies = [
  "flate2",
  "getrandom 0.4.4",
  "hcl-edit",
+ "memchr",
  "regex",
  "ruzstd",
  "semver",
  "serde-saphyr",
  "serde_json",
+ "sha1 0.11.0",
  "tar",
  "toml",
  "ureq",
  "url",
+ "zip",
 ]
 
 [[package]]
