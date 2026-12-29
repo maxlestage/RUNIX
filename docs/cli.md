@@ -150,7 +150,7 @@ licence by its name when what the package writes is not an expression), its
 `runix vulns` asks OSV (osv.dev, which gathers the RustSec, GitHub, npm and
 other advisories) about the packages of all the lockfiles of the project, those of its
 sub-folders included: each known vulnerability once (under all its
-ids), its severity (from its CVSS v3 vector, or its advisory) and the versions that fix
+ids), its severity (from its CVSS vectors, v3 or v4, or its advisory) and the versions that fix
 it; exit code 1 when one is at least as serious as `--fail-on` (`critical` by
 default, or `high`, `medium`, `low`, `never`). A package known to be malicious (a `MAL-`
 id, of the OpenSSF) is said first and fails at every level but `never`; a vulnerability

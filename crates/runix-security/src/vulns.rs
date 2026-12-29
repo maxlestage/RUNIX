@@ -58,6 +58,12 @@ impl Severity {
     }
 }
 
+/// The score of a CVSS v4.0 vector. Many advisories have no other.
+fn cvss4(vector: &str) -> Option<f64> {
+    let vector: cvss::v4::Vector = vector.trim().parse().ok()?;
+    Some(vector.score().value())
+}
+
 /// The base score of a CVSS v3.0 or v3.1 vector, as the specification computes it.
 pub fn cvss3(vector: &str) -> Option<f64> {
     let mut parts = vector.split('/');
@@ -261,14 +267,18 @@ fn informational(record: &Value) -> bool {
     })
 }
 
-/// The severity of an OSV record: its CVSS v3 vector, or what its database says.
+/// The severity of an OSV record: its CVSS vectors (v3 and v4, the worst of them), or what
+/// its database says.
 fn severity(record: &Value) -> (Severity, Option<f64>) {
     let score = record["severity"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|s| s["type"].as_str().is_some_and(|t| t.starts_with("CVSS_V3")))
-        .filter_map(|s| cvss3(s["score"].as_str()?))
+        .filter_map(|s| match (s["type"].as_str()?, s["score"].as_str()?) {
+            (kind, vector) if kind.starts_with("CVSS_V3") => cvss3(vector),
+            ("CVSS_V4", vector) => cvss4(vector),
+            _ => None,
+        })
         .fold(None, |best: Option<f64>, s| {
             Some(best.map_or(s, |b| b.max(s)))
         });
@@ -649,6 +659,33 @@ mod tests {
             assert_eq!(cvss3(vector), Some(score), "{vector}");
         }
         assert_eq!(cvss3("CVSS:4.0/AV:N"), None);
+        for (vector, score) in [
+            (
+                "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
+                9.3,
+            ),
+            (
+                "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:H/SI:H/SA:H",
+                10.0,
+            ),
+            (
+                "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:N/VA:N/SC:N/SI:N/SA:N",
+                0.0,
+            ),
+        ] {
+            assert_eq!(cvss4(vector), Some(score), "{vector}");
+        }
+        assert_eq!(cvss4("CVSS:4.0/AV:N"), None);
+        assert_eq!(cvss4("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"), None);
+        // RUSTSEC-2025-0149, that has no other; then the worst of two.
+        let v4 = "CVSS:4.0/AV:L/AC:L/AT:P/PR:L/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N";
+        let only = serde_json::json!({ "severity": [{ "type": "CVSS_V4", "score": v4 }] });
+        assert_eq!(severity(&only), (Severity::High, Some(7.3)));
+        let both = serde_json::json!({ "severity": [
+            { "type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N" },
+            { "type": "CVSS_V4", "score": v4 },
+        ] });
+        assert_eq!(severity(&both), (Severity::High, Some(7.3)));
         assert_eq!(Severity::of_score(9.8), Severity::Critical);
         assert_eq!(Severity::of_score(7.2), Severity::High);
         assert_eq!(Severity::parse("MODERATE"), Some(Severity::Medium));
