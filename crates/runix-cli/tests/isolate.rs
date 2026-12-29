@@ -510,3 +510,136 @@ fn a_socket_that_goes_away_between_two_steps_stops_no_job() {
     assert!(log().contains("| third"), "{}", log());
     assert!(!log().contains(KEY), "{}", log());
 }
+
+/// The toolchains of a job kept apart are its own to change: `npm install -g` and Flutter
+/// write in their own folder. It sees its changes from one step to the next; the other
+/// jobs, and the machine, never do.
+#[test]
+fn what_a_job_changes_in_its_toolchains_is_its_own() {
+    let dir = Folder(std::env::temp_dir().join(format!("runix-over-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    let (home, app, work) = (dir.0.join("home"), dir.0.join("app"), dir.0.join("work"));
+    std::fs::create_dir_all(app.join(".runix")).unwrap();
+    // One already on the machine, whose whole version needs no index; what the options of
+    // a mount are separated by is in its path.
+    let toolchains = home.join(".cache/tool,chains");
+    let node = toolchains.join("node/22.99.0");
+    std::fs::create_dir_all(node.join("bin")).unwrap();
+    std::fs::create_dir_all(node.join("lib")).unwrap();
+    std::fs::write(
+        node.join(".runix-installed"),
+        "https://example.org/n\nabc\n",
+    )
+    .unwrap();
+    std::fs::write(node.join("lib/there"), "of the machine\n").unwrap();
+    std::fs::write(node.join("lib/old"), "old\n").unwrap();
+    let node_program = node.join("bin/node");
+    std::fs::write(&node_program, "#!/bin/sh\ncat \"${0%/bin/*}/lib/\"*\n").unwrap();
+    std::fs::set_permissions(
+        &node_program,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::write(
+        app.join(".runix/pipeline.yml"),
+        r#"jobs:
+  first:
+    runner: linux
+    toolchains: { node: "22.99.0" }
+    steps:
+      - run: at="$(dirname "$(command -v node)")/.."; echo changed > "$at/lib/there"; echo new > "$at/lib/new"; rm "$at/lib/old"
+      - run: echo "first has $(node | tr '\n' ' ')"
+  second:
+    runner: linux
+    depends_on: [first]
+    toolchains: { node: "22.99.0" }
+    steps:
+      - run: echo "second has $(node | tr '\n' ' ')"
+      - run: 'touch "$(dirname "$(command -v node)")/../../beside" || echo beside refused'
+"#,
+    )
+    .unwrap();
+    for args in [
+        &["init", "--quiet"][..],
+        &["add", "."],
+        &["commit", "--quiet", "-m", "pipeline"],
+    ] {
+        done(
+            Command::new("git")
+                .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+                .args(args)
+                .current_dir(&app),
+        );
+    }
+    let mut server = Running(
+        runix(&home)
+            .args(["server", "--listen", "127.0.0.1:0", "--data"])
+            .arg(dir.0.join("data"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut first = String::new();
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = (first.split_whitespace())
+        .find(|word| word.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let said = dir.0.join("agent.txt");
+    let mut agent = Running(
+        runix(&home)
+            .env("RUNIX_TOOLCHAINS", &toolchains)
+            .args(["agent", "run", "--isolate", "--server", &address, "--work"])
+            .arg(&work)
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&said).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    done(
+        runix(&home)
+            .args(["pipeline", "submit", "--server", &address])
+            .current_dir(&app),
+    );
+    let started = Instant::now();
+    loop {
+        if agent.0.try_wait().unwrap().is_some() {
+            let why = std::fs::read_to_string(&said).unwrap();
+            assert!(
+                why.contains("this machine cannot keep a job apart")
+                    && std::env::var_os("RUNIX_REQUIRE_ISOLATION").is_none(),
+                "{why}"
+            );
+            eprintln!("skipped: {why}");
+            return;
+        }
+        let (_, body) = get(&format!("{address}/api/v1/pipelines/1"));
+        let pipeline: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if !pipeline["outcome"].is_null() {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "{pipeline}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let log = done(
+        runix(&home)
+            .args(["pipeline", "logs", "1", "--server", &address])
+            .current_dir(&dir.0),
+    );
+    // Where its files are cannot hold the changes of a job (a container without a volume
+    // for its work): it only reads its toolchains, and says so.
+    if log.contains("stays read-only for this job") && std::env::var_os("CI").is_none() {
+        eprintln!("skipped: {log}");
+    } else {
+        assert!(log.contains("| first has new changed "), "{log}");
+    }
+    assert!(log.contains("| second has old of the machine "), "{log}");
+    assert!(log.contains("| beside refused"), "{log}");
+    let read = |name: &str| std::fs::read_to_string(node.join("lib").join(name));
+    assert_eq!(read("there").unwrap(), "of the machine\n");
+    assert_eq!(read("old").unwrap(), "old\n");
+    assert!(read("new").is_err());
+}

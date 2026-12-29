@@ -2136,6 +2136,16 @@ fn run_attempt(
                         locked: one.locked.is_some(),
                     });
                     installed |= matches!(toolchain.how, runix_toolchains::How::Installed { .. });
+                    // Flutter writes in its own folder, `npm install -g` in that of Node.js:
+                    // a job kept apart does it for itself alone.
+                    if let Some(sandbox) = &mut sandbox
+                        && let Err(e) = sandbox.over(&toolchain.at)
+                    {
+                        output.line(
+                            Stream::Runix,
+                            &format!("its toolchains stay read-only: {e}"),
+                        );
+                    }
                     env.extend(toolchain.env);
                     bins.push(toolchain.bin);
                     bins.extend(toolchain.scripts);

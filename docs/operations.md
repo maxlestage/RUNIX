@@ -822,8 +822,10 @@ root), made by the program of the agent run again as its launcher:
   and every socket something listens on at a path of the machine when the job starts
   (Docker, LXD, systemd, the agents of keys, a database: each of them may be a way out. A
   job reaches a database through the network, or declares it in `services:`);
-- its tools are still there, read-only: the folders of the `PATH` of the agent, the
-  toolchains and the plugins of the machine, `~/.rustup`. A tool that keeps the rest of
+- its toolchains (`toolchains:`) are its own to change: what it writes in them (`npm
+  install -g`, Flutter that keeps its cache there) is seen by it alone, and goes with it;
+- its other tools are still there, read-only: the folders of the `PATH` of the agent, the
+  plugins of the machine, `~/.rustup`. A tool that keeps the rest of
   itself somewhere else in the home (`pipx`) is not: install it for the machine. As they
   are read-only, what installs in them fails (`cargo install`, `rustup component add`,
   a toolchain named by `rust-toolchain.toml` that is not there): install it beforehand,
