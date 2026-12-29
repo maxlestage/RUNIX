@@ -43,10 +43,12 @@ printf 'package main\n\nfunc main() { println("built here") }\n' > "$work/app/ma
 git -C "$work/app" init --quiet
 git -C "$work/app" add .
 git -C "$work/app" -c user.name=RUNIX -c user.email=runix@localhost commit --quiet --message systems
+# It is of the user of this machine. In a file: Git reads it whatever its age.
+printf '[safe]\n\tdirectory = *\n' > "$work/gitconfig"
 chmod -R a+rX "$work"
 
 common=(--network "$network" --env RUNIX_TOKEN --volume "$work/app:/app:ro"
-  --env GIT_CONFIG_COUNT=1 --env GIT_CONFIG_KEY_0=safe.directory --env "GIT_CONFIG_VALUE_0=*")
+  --volume "$work/gitconfig:/etc/gitconfig:ro")
 # What reaches the internet from here goes to the containers too.
 for name in HTTPS_PROXY NO_PROXY; do
   [ -z "${!name:-}" ] || common+=(--env "$name")
