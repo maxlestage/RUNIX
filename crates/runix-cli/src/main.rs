@@ -5593,6 +5593,23 @@ fn run_pipeline(
     code
 }
 
+/// `runix sbom | head`: once nobody reads what it prints, the command ends without a word,
+/// as the others do (with the code a shell gives those that a closed pipe stopped).
+fn ends_with_its_reader() {
+    let others = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let said = info.payload_as_str().unwrap_or_default();
+        // What `println!` says; its error by the codes of Unix and of Windows, whose words
+        // are those of the system.
+        let closed = ["(os error 32)", "(os error 109)", "(os error 232)"];
+        if said.starts_with("failed printing to stdout") && closed.iter().any(|e| said.ends_with(e))
+        {
+            std::process::exit(141);
+        }
+        others(info);
+    }));
+}
+
 fn main() -> ExitCode {
     // Run again by the sandbox of a job, to start one of its commands (Windows).
     if let Some(code) = runix_sandbox::launched() {
@@ -5604,6 +5621,18 @@ fn main() -> ExitCode {
     }
     let cli = Cli::parse();
     let paint = Paint::new();
+    // What runs jobs ends them, whether somebody still reads what it prints or not.
+    let runs = matches!(
+        &cli.command,
+        Command::Agent { .. }
+            | Command::Server { .. }
+            | Command::Pipeline {
+                command: PipelineCommand::Run { .. } | PipelineCommand::Retry { .. }
+            }
+    );
+    if !runs {
+        ends_with_its_reader();
+    }
     match cli.command {
         Command::Init { force, template } => init(force, template, &paint),
         Command::Validate { file, whole: false } => validate(&file, &paint),

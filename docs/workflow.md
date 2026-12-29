@@ -1820,8 +1820,9 @@ jobs:
 
 ## Monorepos
 
-RUNIX reads the Cargo, npm, Go and uv workspaces and the Maven reactor of the project: `runix affected --since main`
-lists the packages a change touches, directly or through what depends on them, and
+RUNIX reads the Cargo, npm, Go, uv and Dart workspaces, the Maven reactor, the Gradle build
+and the solution of .NET of the project: `runix affected --since main` lists the packages a
+change touches, directly or through what depends on them, and
 `runix pipeline run --since main` runs only the jobs whose `packages` are touched (when
 in doubt, every job runs). On the server, a push received by the webhook does the same
 with the files it changes, and a pull request with the files it changes since it left
@@ -1884,4 +1885,34 @@ jobs:
     steps:
       - checkout
       - run: uv run --package acme-api pytest packages/api
+```
+
+In a Gradle build, the packages are the projects that `settings.gradle` (or
+`settings.gradle.kts`) includes, each named by its path without its first `:`
+(`include(":libs:core")` is `libs:core`). A project depends on those its script names
+(`project(":core")`, `projects.libs.core`, a task `:core:jar`), on its parent when that one
+has a script, and on those that a script of no project or the sources of `buildSrc` and
+`build-logic` name. A change to the scripts of the root, to the settings, to
+`gradle.properties`, `gradle/`, `buildSrc/` or `build-logic/` runs every job, and so does a
+build that cannot be read for sure: names that a script computes, a `projectDir`.
+
+In a repository with a solution of .NET at its root (`.sln`, `.slnx`), the packages are its
+projects (`.csproj`, `.fsproj`, `.vbproj`), each named as its file (`Acme.Api`); a project
+depends on those of its `ProjectReference`, and on those whose files it takes
+(`<Compile Include="..\Core\*.cs" />`). A change to the solution, to `global.json`, to
+`nuget.config` or to a `Directory.*.props` or `.targets` runs every job.
+
+In a workspace of Dart, the packages are the members of the `workspace:` of its
+`pubspec.yaml`, each depending on the members among its `dependencies`, its
+`dev_dependencies` and its `dependency_overrides`. A change to the root `pubspec.yaml` or
+to `pubspec.lock` runs every job.
+
+```yaml
+jobs:
+  api:
+    runner: linux
+    packages: ["libs:api"]
+    steps:
+      - checkout
+      - run: ./gradlew :libs:api:check
 ```

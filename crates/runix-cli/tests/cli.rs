@@ -35,6 +35,28 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// `runix … | head`: ends without a word once nobody reads.
+#[test]
+fn a_command_ends_quietly_when_nobody_reads_it_any_more() {
+    let dir = folder("closed-pipe");
+    let packages: String = (0..5000)
+        .map(|n| format!("[[package]]\nname = \"p{n}\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"))
+        .collect();
+    std::fs::write(dir.join("Cargo.lock"), format!("version = 4\n{packages}")).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_runix"))
+        .arg("sbom")
+        .current_dir(&dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(command.stdout.take());
+    let out = command.wait_with_output().unwrap();
+    assert_eq!(text(&out.stderr), "");
+    assert_eq!(out.status.code(), Some(141));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn init_then_validate_then_inspect() {
     let dir = folder("cycle");

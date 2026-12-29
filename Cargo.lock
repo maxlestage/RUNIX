@@ -3109,6 +3109,7 @@ dependencies = [
  "quick-xml",
  "runix-workflow",
  "serde",
+ "serde-saphyr",
  "serde_json",
  "toml",
 ]
