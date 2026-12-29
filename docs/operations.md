@@ -630,13 +630,17 @@ which agent.
   reservations and the system of a machine are only taken from its registration.
 - **Its disk.** A machine with less than 500 MB free on the disk of its working folder
   takes no new job, and the jobs waiting say so (`mac-mini: its disk is nearly full (80 MB
-  free of 50 GB)`), until there is room.
-  What fills it slowly is what the jobs share: the toolchains (those no job asked for in
-  90 days are removed, `runix toolchains prune` removes sooner), the images of the jobs in
-  containers, which Docker keeps (`docker image prune --all --filter until=720h`, in a
-  timer of the machine, removes those made more than 30 days ago that no container uses:
-  the next job pulls what it needs), and what the programs of the jobs leave in the
-  temporary folder of the machine (Swift leaves empty folders there), unless its jobs are
+  free of 50 GB)`), until there is room. Before that, below 2 GB (or a tenth of a small
+  disk), the agent removes what no job has used for a day: its log says what.
+  What fills it slowly is what the jobs share, that the agent looks after once a day: the
+  toolchains (those no job asked for in 90 days are removed, `runix toolchains prune`
+  removes sooner), the images it pulled for the containers of the jobs and their services
+  (after 30 days, `RUNIX_IMAGES_UNUSED`: another duration, or `never`; those a container
+  uses, or that came otherwise, stay), the caches of the projects it has had no job of for
+  90 days. It does not look after what the jobs build themselves with Docker (`docker
+  builder prune --force --filter until=720h`, in a timer of the machine, removes what no
+  build has used for 30 days), nor what the programs of the jobs leave in the temporary
+  folder of the machine (Swift leaves empty folders there), unless its jobs are
   kept apart (`--isolate`): theirs goes with them.
 - **Its clock.** One wrong by more than 30 seconds is said (`runix agent list`, the page of
   the agent, the alert `agent-clock-wrong`), never refused; the lines of the log of the

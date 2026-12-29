@@ -71,6 +71,8 @@ import UIKit
 #endif
 
 final class GreeterTests: XCTestCase {
+    flaky: None,
+tried_again: false,
     func testGreeting() {
         XCTAssertEqual(greeting("RUNIX"), "Hello, RUNIX!")
     }

@@ -55,6 +55,8 @@ pub fn parse(xml: &str) -> Result<Vec<TestCase>, String> {
                 };
                 let took = attribute(tag, "duration");
                 let case = TestCase {
+                    flaky: None,
+                    tried_again: false,
                     suite: String::new(),
                     name: attribute(tag, "testName").unwrap_or_default(),
                     outcome,

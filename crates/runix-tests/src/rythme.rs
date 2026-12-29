@@ -197,6 +197,8 @@ fn promises(document: Verified) -> Vec<TestCase> {
             name.push_str(&format!(" ({nth})"));
         }
         cases.push(TestCase {
+            flaky: None,
+            tried_again: false,
             file: None,
             suite: promise.at.path,
             name,
@@ -219,6 +221,8 @@ fn tests(document: Document) -> Vec<TestCase> {
         let place = test.range.map(|r| r.start.line);
         let key = (test.file.clone(), test.name.clone(), place);
         let case = TestCase {
+            flaky: None,
+            tried_again: false,
             file: None,
             suite: test.file.unwrap_or_default(),
             name: test.name,
@@ -264,6 +268,8 @@ fn tests(document: Document) -> Vec<TestCase> {
             _ => "it has errors, or a file it uses has: its tests could not run".to_owned(),
         };
         cases.push(TestCase {
+            flaky: None,
+            tried_again: false,
             file: None,
             suite: String::new(),
             name: file.file.clone(),

@@ -7560,6 +7560,8 @@ fn tests_report(runs: usize, first: bool, paint: &Paint) -> ExitCode {
             .iter()
             .flat_map(|job| {
                 job.tests.iter().map(move |t| runix_tests::TestCase {
+                    flaky: None,
+                    tried_again: false,
                     suite: format!("{} › {}", job.id, t.suite),
                     ..t.clone()
                 })

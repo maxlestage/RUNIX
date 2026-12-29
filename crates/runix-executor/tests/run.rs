@@ -174,6 +174,52 @@ fn a_job_has_the_history_of_the_project_and_changes_none_of_it() {
 }
 
 #[test]
+fn a_command_that_fails_in_a_step_of_several_lines_is_never_hidden() {
+    let dir = project("lines");
+    let (report, lines) = go(
+        &dir,
+        r#"jobs:
+  tests:
+    runner: linux
+    steps:
+      - run: |
+          echo before
+          sh -c 'exit 4'
+          echo after
+  pipe:
+    runner: linux
+    shell: bash
+    steps:
+      - run: |
+          (echo tested; exit 5) | cat
+          echo after
+  expected:
+    runner: linux
+    steps:
+      - run: |
+          false || echo "it may"
+          if false; then echo never; fi
+          set +e
+          false
+          echo "went on"
+"#,
+        |_| {},
+    );
+    let failed = |code| Status::Failed {
+        step: 1,
+        code: Some(code),
+    };
+    assert_eq!(*status(&report, "tests"), failed(4), "{lines:?}");
+    assert_eq!(*status(&report, "pipe"), failed(5), "{lines:?}");
+    assert_eq!(*status(&report, "expected"), Status::Passed, "{lines:?}");
+    let said: Vec<_> = lines.iter().map(|(_, line)| line.as_str()).collect();
+    for line in ["before", "tested", "it may", "went on"] {
+        assert!(said.contains(&line), "{line}: {said:?}");
+    }
+    assert!(!said.contains(&"after"), "{said:?}");
+}
+
+#[test]
 fn a_failure_stops_its_job_and_what_depends_on_it_but_not_the_others() {
     let dir = project("failure");
     let (report, lines) = go(
@@ -1469,7 +1515,12 @@ fn the_report_of_rythme_is_read_as_the_others() {
     ] {
         assert!(file.contains(said), "{file}");
     }
-    assert_eq!(job("folder").status, Status::Passed, "{}", log("folder"));
+    // Read, and no command said that a test failed: the job does.
+    let failed = Status::Failed {
+        step: 2,
+        code: None,
+    };
+    assert_eq!(job("folder").status, failed, "{}", log("folder"));
     assert_eq!(job("folder").tests.len(), 6 + 14);
     let folder = log("folder");
     for said in [
@@ -2448,6 +2499,47 @@ fn the_parts_of_a_job_share_its_tests_out() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The tool that tried a test again and says in the end that it passes is believed; a
+/// failure that its command hides is not.
+#[test]
+fn a_test_tried_again_until_it_passes_fails_no_job() {
+    let dir = project("tried-again");
+    let bad = "<testcase classname='s' name='t'><failure message='not ready'/></testcase>";
+    let good = "<testcase classname='s' name='t'/>";
+    std::fs::write(
+        dir.join("again.xml"),
+        format!("<testsuite name='s'>{bad}{good}</testsuite>"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("hidden.xml"),
+        format!("<testsuite name='s'>{bad}</testsuite>"),
+    )
+    .unwrap();
+    let os = std::env::consts::OS;
+    let text = format!(
+        "jobs:\n  again:\n    runner: {os}\n    steps: [checkout, {{ tests: again.xml }}]\n  hidden:\n    runner: {os}\n    steps: [checkout, {{ run: 'false || true' }}, {{ tests: hidden.xml }}]\n"
+    );
+    let (report, _) = go(&dir, &text, |_| {});
+    let log =
+        |index: usize| std::fs::read_to_string(report.jobs[index].log.as_ref().unwrap()).unwrap();
+    assert_eq!(report.jobs[0].status, Status::Passed, "{}", log(0));
+    for said in [
+        "unstable: s::t failed, and passed when tried again (not ready)",
+        "tests: 1 passed, 0 failed, 0 skipped",
+    ] {
+        assert!(log(0).contains(said), "{}", log(0));
+    }
+    let failed = Status::Failed {
+        step: 3,
+        code: None,
+    };
+    assert_eq!(report.jobs[1].status, failed, "{}", log(1));
+    let said = "tests: the job fails: not all of its tests pass";
+    assert!(log(1).contains(said), "{}", log(1));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Those that failed lately come first, also in a job of one part.
 #[test]
 fn the_tests_that_failed_lately_come_first() {
@@ -2471,8 +2563,8 @@ fn the_tests_that_failed_lately_come_first() {
             done < mine
             echo '</testsuite>'
           }} > junit.xml
-      - tests: junit.xml
       - run: echo "order:" $(cat mine)
+      - tests: junit.xml
 "#
         );
         let (report, lines) = go(&dir, &text, |_| {});

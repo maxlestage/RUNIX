@@ -1933,6 +1933,7 @@ fn serve_agent(
     let beat = Duration::from_secs(registered.offline_after.max(3) / 3);
     // The first right away, so that the server knows what the machine uses.
     let mut last_beat: Option<Instant> = None;
+    let mut room = Room::default();
     let mut running: HashMap<Task, Running> = HashMap::new();
     // Its results not delivered yet are kept on disk, by an agent that keeps its
     // identity: delivered when it starts again, if it stops before.
@@ -2238,6 +2239,7 @@ fn serve_agent(
                 t.elapsed() >= every || (said && t.elapsed() >= Duration::from_secs(1))
             }) {
                 let machine = protocol::MachineLoad::measure(&config.work);
+                room.look(&machine, &config.work, say);
                 let log = outbox
                     .lock()
                     .map(|mut l| std::mem::take(&mut *l))
@@ -2976,7 +2978,7 @@ fn execute(
     let made = std::fs::create_dir_all(&logs)
         .and_then(|()| std::fs::write(dir.join(runix_executor::leftovers::OWN), &attempt));
     let started = Instant::now();
-    let deadline = (assignment.job.timeout).map(|t| started + Duration::from_secs(t));
+    let deadline = runix_executor::longest(assignment.job.timeout, true).map(|t| started + t);
     let cloned = match made {
         Err(e) => Err((End::Error(String::new()), e.to_string())),
         Ok(()) => source::clone(assignment, &attempt, &source, deadline, &cancel, &say),
@@ -3002,6 +3004,7 @@ fn execute(
         })
     };
     let cache = cache_dir(dir, &assignment.source.repository);
+    let _used = runix_executor::room::using(&cache);
     // Kept apart, or not run: an agent that promised it does not run a job otherwise.
     let view = match isolate.map(|more| private(dir.parent().unwrap_or(dir), more)) {
         None => None,
@@ -3068,6 +3071,54 @@ fn execute(
     result
 }
 
+/// The room on the disk of an agent, looked after as it runs: once a day, and when little
+/// is left ([`runix_executor::room`]).
+#[derive(Default)]
+struct Room {
+    last: Option<Instant>,
+    making: Option<std::thread::JoinHandle<Vec<String>>>,
+    /// Little is left, and it was said.
+    told: bool,
+}
+
+/// Below it (or a tenth of a small disk), an agent makes room: before the server gives it no
+/// job any more.
+const LITTLE: u64 = 2 << 30;
+
+impl Room {
+    /// Whether what is left on the disk is little.
+    fn little(machine: &protocol::MachineLoad) -> bool {
+        machine.disk_total > 0 && machine.disk_available < LITTLE.min(machine.disk_total / 10)
+    }
+
+    /// Begins to make room when it is time, and says what the last time removed.
+    fn look(&mut self, machine: &protocol::MachineLoad, work: &Path, say: &dyn Fn(&str)) {
+        if let Some(made) = self.making.take_if(|m| m.is_finished()) {
+            for line in made.join().unwrap_or_default() {
+                say(&line);
+            }
+        }
+        let little = Self::little(machine);
+        self.told &= little;
+        let every = Duration::from_secs(if little { 600 } else { 86_400 });
+        if self.making.is_some() || self.last.is_some_and(|at| at.elapsed() < every) {
+            return;
+        }
+        self.last = Some(Instant::now());
+        if little && !std::mem::replace(&mut self.told, true) {
+            say(&format!(
+                "little room is left on its disk ({} MB): what no job has used for a day is removed",
+                machine.disk_available >> 20
+            ));
+        }
+        let caches = work.join("cache");
+        self.making = std::thread::Builder::new()
+            .name("runix-room".into())
+            .spawn(move || runix_executor::room::make(&caches, little))
+            .ok();
+    }
+}
+
 /// Where the agent keeps the cache of a repository, from one job to the next: next to
 /// the folders of its jobs, one per repository.
 pub fn cache_dir(job_dir: &Path, repository: &str) -> PathBuf {
@@ -3081,6 +3132,21 @@ pub fn cache_dir(job_dir: &Path, repository: &str) -> PathBuf {
 #[cfg(test)]
 mod lines_tests {
     use super::*;
+
+    #[test]
+    fn room_is_made_before_an_agent_gets_no_job_any_more() {
+        let left = |available: u64, total: u64| {
+            Room::little(&protocol::MachineLoad {
+                disk_total: total,
+                disk_available: available,
+                ..Default::default()
+            })
+        };
+        assert!(left(1 << 30, 100 << 30) && !left(3 << 30, 100 << 30));
+        assert!(left(900 << 20, 10 << 30) && !left(1200 << 20, 10 << 30));
+        // Not known.
+        assert!(!left(0, 0));
+    }
 
     #[test]
     fn a_command_that_prints_without_end_is_slowed_once_many_lines_wait() {

@@ -13,6 +13,7 @@
 //! ([`CAPABILITIES`]), none to gain. And two jobs never reach each other: their
 //! containers are on a network where none speaks to another ([`NETWORK`]).
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -102,6 +103,10 @@ pub struct Apart {
     pub runtime: Option<String>,
     /// The profile of AppArmor that holds them ([`apparmor`]): that of Docker when none.
     pub apparmor: Option<String>,
+    /// Whether the registry of an image that is here is asked if its tag moved, as an agent
+    /// does: `app:latest` is the one of the day on every machine. On the machine of who
+    /// writes the workflow, the image that is there is used.
+    pub asked_again: bool,
 }
 
 /// Whether this Docker can hold the containers of jobs by the profile `name` of AppArmor,
@@ -666,6 +671,7 @@ fn architecture(arch: &str) -> &str {
 pub(crate) fn pull(
     image: &str,
     arch: Option<&str>,
+    ask: bool,
     deadline: Option<Instant>,
     output: &Output,
 ) -> Result<(), String> {
@@ -674,11 +680,14 @@ pub(crate) fn pull(
         return Err(format!("`{image}` is not an image name"));
     }
     let arch = arch.map(architecture);
-    let mut inspect = docker();
-    inspect.args(["image", "inspect", "--format", "{{.Architecture}}", image]);
-    let present = looked(inspect, Duration::from_secs(60))
-        .is_some_and(|said| arch.is_none_or(|a| said.trim() == a));
-    if !present {
+    let here = here(image).filter(|(has, _)| arch.is_none_or(|a| has == a));
+    let mine = crate::images::used(image);
+    if let Some((has, id)) = &here {
+        // A digest never moves.
+        if ask && !image.contains('@') {
+            moved(image, has, id, mine.as_ref(), deadline, output);
+        }
+    } else {
         let platform = arch.map(|a| format!("--platform=linux/{a}"));
         output.line(
             Stream::Runix,
@@ -717,6 +726,7 @@ pub(crate) fn pull(
             };
             return Err(format!("cannot pull {image}{why}"));
         }
+        new(image, output);
     }
     let used = used(image);
     if let Ok(mut images) = output.images.lock()
@@ -725,6 +735,130 @@ pub(crate) fn pull(
         images.push(used);
     }
     Ok(())
+}
+
+/// The architecture and the identifier of an image that is here.
+fn here(image: &str) -> Option<(String, String)> {
+    let mut inspect = docker();
+    let what = "{{.Architecture}} {{.Id}}";
+    inspect.args(["image", "inspect", "--format", what, image]);
+    let said = looked(inspect, Duration::from_secs(60))?;
+    let (arch, id) = said.trim().split_once(' ')?;
+    Some((arch.to_owned(), id.to_owned()))
+}
+
+/// One more image on the disk, pulled for a job: noted, and those no job has used for long
+/// make room.
+fn new(image: &str, output: &Output) {
+    if let Some((_, id)) = here(image) {
+        crate::images::pulled(image, &id);
+    }
+    if let Some(line) = unused_images(false) {
+        output.line(Stream::Runix, &line);
+    }
+}
+
+/// Removes the images RUNIX pulled that no job has used for long (see [`crate::images`]).
+pub(crate) fn unused_images(full: bool) -> Option<String> {
+    crate::images::unused(full, remove_image)
+}
+
+/// Removes an image that no container uses.
+fn remove_image(image: &str) -> crate::images::Removed {
+    use crate::images::Removed;
+    let mut size = docker();
+    size.args(["image", "inspect", "--format", "{{.Size}}", image]);
+    let took = looked(size, Duration::from_secs(60)).and_then(|said| said.trim().parse().ok());
+    let mut remove = docker();
+    remove.args(["image", "rm", image]);
+    let began = Instant::now();
+    match answer(remove, &|| began.elapsed() >= Duration::from_secs(60)) {
+        Ok(out) if out.status.success() => Removed::Gone(took.unwrap_or(0)),
+        Ok(out) if reason(&out).to_lowercase().contains("no such image") => Removed::Unknown,
+        _ => Removed::Kept,
+    }
+}
+
+/// When a registry that did not answer, by its name, is asked again whether a tag moved.
+static SILENT: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
+const SILENT_FOR: Duration = Duration::from_secs(300);
+
+/// Asks the registry of `image`, that is here (`has`, its architecture, and `id`), whether
+/// its tag is of another image now, that then takes its place; the one that is here is used
+/// when the registry does not say: it has none of that name, or does not answer. `mine` is
+/// what the tag was when RUNIX pulled it.
+fn moved(
+    image: &str,
+    has: &str,
+    id: &str,
+    mine: Option<&String>,
+    deadline: Option<Instant>,
+    output: &Output,
+) {
+    // `ci.example.org/app:1`; that of Docker for `rust:1` and `acme/app:1`.
+    let registry = match image.split_once('/') {
+        Some((host, _)) if host.contains(['.', ':']) || host == "localhost" => host,
+        _ => "docker.io",
+    };
+    let silent = |at: &Instant| at.elapsed() < SILENT_FOR;
+    if SILENT
+        .lock()
+        .is_ok_and(|s| s.get(registry).is_some_and(silent))
+    {
+        return;
+    }
+    let mut pull = docker();
+    pull.args(["pull", "--quiet"]);
+    // The one that is here may be of another machine than this one, on purpose.
+    if has != architecture(std::env::consts::ARCH) {
+        pull.arg(format!("--platform=linux/{has}"));
+    }
+    pull.arg(image);
+    let (began, told) = (Instant::now(), std::cell::Cell::new(false));
+    let said = answer(pull, &|| {
+        if !told.get() && began.elapsed() >= Duration::from_secs(3) {
+            told.set(true);
+            output.line(
+                Stream::Runix,
+                &format!("image {image}: is there a newer one? its registry is asked"),
+            );
+        }
+        over(deadline, output)
+    });
+    let why = match said {
+        Ok(out) if out.status.success() => {
+            let Some((_, now)) = here(image).filter(|(_, now)| now != id) else {
+                return;
+            };
+            output.line(
+                Stream::Runix,
+                &format!("$ docker pull {image}: its tag moved, this is the new one"),
+            );
+            if let Some(mine) = mine {
+                // Nothing names the one RUNIX had pulled any more.
+                if mine == id {
+                    let _ = remove_image(id);
+                }
+                crate::images::pulled(image, &now);
+            }
+            return;
+        }
+        Ok(out) => reason(&out),
+        Err(why) => why,
+    };
+    if over(deadline, output) {
+        return;
+    }
+    if told.get()
+        && again::silent(&why)
+        && let Ok(mut silent) = SILENT.lock()
+    {
+        silent.insert(registry.to_owned(), Instant::now());
+    }
+    output.line(
+        Stream::Runix,
+        &format!("image {image}: the one this machine has, its registry did not give it ({why})"),
+    );
 }
 
 /// What an image that is here is: its digest, as Docker keeps it from the registry it
@@ -1117,7 +1251,7 @@ impl Container {
         output: &Output,
     ) -> Result<Container, String> {
         let runtime = apart.runtime.as_deref();
-        pull(image, arch, deadline, output)?;
+        pull(image, arch, apart.asked_again, deadline, output)?;
         let (args, notes) = limits(resources);
         for note in notes {
             output.line(Stream::Runix, &format!("note: {note}"));
@@ -1264,7 +1398,7 @@ impl Container {
     /// Runs a command of the shell of the container, in the workspace.
     pub(crate) fn run(
         &self,
-        shell: &str,
+        shell: process::Shell,
         command: &str,
         env: &[(String, String)],
         deadline: Option<Instant>,
@@ -1282,12 +1416,19 @@ impl Container {
         output: &Output,
         input: &process::Input,
     ) -> End {
-        self.exec("sh", command, env, deadline, output, Some(input))
+        self.exec(
+            process::Shell::Sh,
+            command,
+            env,
+            deadline,
+            output,
+            Some(input),
+        )
     }
 
     fn exec(
         &self,
-        shell: &str,
+        shell: process::Shell,
         command: &str,
         env: &[(String, String)],
         deadline: Option<Instant>,
@@ -1324,11 +1465,12 @@ impl Container {
             exec.env(&name, value);
         }
         if back.is_empty() {
-            exec.args([&self.name, shell, "-c", command]);
+            exec.args([&self.name, shell.name()]);
         } else {
-            back += "exec \"$0\" -c \"$1\"";
-            exec.args([&self.name, "sh", "-c", &back, shell, command]);
+            back += "exec \"$0\" \"$@\"";
+            exec.args([&self.name, "sh", "-c", &back, shell.name()]);
         }
+        exec.args(shell.strict()).args(["-c", command]);
         let end = match input {
             Some(input) => process::run_command_fed(exec, deadline, output, input),
             None => process::run_command(exec, deadline, output),

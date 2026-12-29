@@ -295,6 +295,8 @@ struct ContentView: View {
         r#"import XCTest
 
 final class RunixDemoUITests: XCTestCase {
+    flaky: None,
+tried_again: false,
     func testTappingAddCounts() {
         let app = XCUIApplication()
         app.launch()
@@ -317,6 +319,8 @@ final class RunixDemoUITests: XCTestCase {
         r#"import XCTest
 
 final class CounterTests: XCTestCase {
+    flaky: None,
+tried_again: false,
     func testCounts() {
         var counter = Counter()
         XCTAssertEqual(counter.label, "Count: 0")

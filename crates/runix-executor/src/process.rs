@@ -103,16 +103,33 @@ impl Shell {
         }
     }
 
+    /// The options that make it stop at the first command that fails: of a step of several
+    /// lines, tests that fail are never hidden by what comes after them. In `bash`, a
+    /// command that fails in the middle of a pipe too, which `sh` cannot say everywhere.
+    pub(crate) fn strict(self) -> &'static [&'static str] {
+        match self {
+            Shell::Sh => &["-e"],
+            Shell::Bash => &["-e", "-o", "pipefail"],
+            Shell::Pwsh | Shell::PowerShell | Shell::Cmd => &[],
+        }
+    }
+
     /// The program and its arguments that run `command`, and the script it is
     /// written to when this shell reads one from a file (removed when dropped).
     ///
+    /// `sh` and `bash` stop at the first command that fails ([`Shell::strict`]).
     /// PowerShell stops at the first error (`$ErrorActionPreference = 'Stop'`) and
     /// ends with the exit code of the last program it ran, so that a program that
     /// fails fails the step; `cmd` ends with the exit code of its last command.
     pub fn program(self, command: &str) -> std::io::Result<(Vec<String>, Option<Script>)> {
         let owned = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
         Ok(match self {
-            Shell::Sh | Shell::Bash => (owned(&[self.name(), "-c", command]), None),
+            Shell::Sh | Shell::Bash => {
+                let mut args = owned(&[self.name()]);
+                args.extend(owned(self.strict()));
+                args.extend(owned(&["-c", command]));
+                (args, None)
+            }
             Shell::Pwsh | Shell::PowerShell => {
                 // A BOM, or Windows PowerShell reads the file in the code page of
                 // the machine.

@@ -4288,6 +4288,8 @@ mod tests {
     #[test]
     fn a_list_cut_says_how_many_more() {
         let test = |i: usize| runix_tests::TestCase {
+            flaky: None,
+            tried_again: false,
             suite: String::new(),
             name: format!("<{i}>"),
             outcome: match i % 2 {

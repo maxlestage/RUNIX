@@ -408,6 +408,8 @@ fn a_result_too_large_goes_without_its_reports_then_without_its_artifacts() {
     let play: Play = Arc::new(|assignment, dir, a, b, c, d, client| {
         let mut result = play()(assignment, dir, a, b, c, d, client);
         result.tests = vec![runix_tests::TestCase {
+            flaky: None,
+            tried_again: false,
             suite: "s".into(),
             name: "t".into(),
             outcome: runix_tests::Outcome::Passed,

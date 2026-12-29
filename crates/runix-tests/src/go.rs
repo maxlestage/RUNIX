@@ -66,6 +66,8 @@ pub fn parse(text: &str) -> Result<Vec<TestCase>, String> {
     let mut events = 0;
     let mut add = |suite: String, name: String, outcome, elapsed: f64, message| {
         cases.push(TestCase {
+            flaky: None,
+            tried_again: false,
             suite,
             name,
             outcome,
@@ -143,6 +145,10 @@ pub fn parse(text: &str) -> Result<Vec<TestCase>, String> {
     }
     if events == 0 {
         return Err("not a report of `go test -json`".into());
+    }
+    let mut tries = crate::Tries::default();
+    for index in 0..cases.len() {
+        tries.told(0, &mut cases[..=index]);
     }
     // Those above a part, and above one that failed.
     let mut above: HashMap<(String, String), bool> = HashMap::new();

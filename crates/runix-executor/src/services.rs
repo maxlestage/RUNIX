@@ -136,7 +136,7 @@ impl Services {
         deadline: Option<Instant>,
         output: &Output,
     ) -> Result<(), String> {
-        docker::pull(&service.image, None, deadline, output)?;
+        docker::pull(&service.image, None, apart.asked_again, deadline, output)?;
         let name = format!("{prefix}-{}", service.name);
         let mut run = docker();
         run.args(["run", "--detach", "--name", &name])

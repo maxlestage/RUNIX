@@ -316,7 +316,7 @@ project that includes it starts from, and each says what is its own.
 | `steps` | What it does, in order (below) |
 | `resources` | `cpu`, `gpu` (GPUs: the NVIDIA ones its agent finds with `nvidia-smi`, on a Mac those with Metal; a container is given them with `docker run --gpus`), `memory`, `disk`, `timeout`, `network` (`none`, `restricted`, `full`), and with `restricted` its `hosts` (`allow`, `deny`: see below); the job is only given to a machine with at least as many CPUs and GPUs, as much memory and as much disk free (as its agent last measured it), the others saying why (`linux-01: 4 CPUs, the job asks for 8`, `no GPU, the job asks for 1`, `8 GB of memory, the job asks for 16 GB`, `20 GB of disk free, the job asks for 100 GB`), and only while its running jobs leave that much free (`linux-01: 2 of 8 CPUs free, the job asks for 4`): what a job asks for is held until it ends (see [operations](operations.md#agents)); in a container, Docker enforces CPUs, memory without extra swap, processes and the network, and `disk` is what the container writes (its writable layer, and the volumes its image declares where the agent can read them, the log saying when it cannot; measured every second; not what its services write), beyond which the running step is stopped, and the container killed when the step cannot be stopped otherwise; on the machine itself (Linux), the sandbox does: a cgroup of its own (v1 or v2) for memory without swap, CPUs and 1024 processes at most, a network namespace with only a loopback for `none`, and what the job leaves running is stopped; on a Mac, a Seatbelt profile (`sandbox-exec`) leaves `none` only the loopback, a watcher of the process groups of the job (every 100 ms) stops them beyond their memory or 1024 processes, and pauses them (`SIGSTOP`, then `SIGCONT`) when they use more time of CPU than their CPUs allow, and what the job leaves running is stopped by process group (as on Linux where no cgroup can be made); on Windows, a Job Object of its own: memory beyond its limit is refused (all its processes together), a process beyond 1024 is not created, its CPUs are a hard cap, what it leaves running is stopped (even if the agent dies), and for `none` an AppContainer of its own without any capability: no network, not even the loopback of the machine, and of the files only those Windows gives every application (the system, the programs) and those of the job (its workspace, the temporary folder of its AppContainer in `TEMP` and `TMP`, the scripts of its steps), each step started in it by the program of the agent run again, at the root of a drive letter of its own that names its workspace for the time of the step (`RUNIX_WORKSPACE` gives it: PowerShell reads back the folders above where it starts, which it may not list); on all of them, `disk` is the size of the workspace of the job, measured every second, beyond which what it runs is stopped; the log says what holds, what does not, and a command killed for lack of memory or disk |
 | `retry` | `{ max, on: [runner_lost, timeout, failure] }`: runs a failed job again, for those reasons only |
-| `timeout` | A duration: `90s`, `30m`, `2h`, `1d`, counted from the start of its services and of its container, their images pulled included; the clone of its source, with the artifacts and the shared cache it receives, may take as long again, and no longer. A step ends with its command: a program it leaves running (`npm start &`) goes on for the next steps, and what it writes is shown for 5 s more (with `resources` or `--isolate`, it is stopped with the step or the job) |
+| `timeout` | A duration: `90s`, `30m`, `2h`, `1d` (6 hours on an agent when it says none, no limit in `runix pipeline run`), counted from the start of its services and of its container, their images pulled included; the clone of its source, with the artifacts and the shared cache it receives, may take as long again, and no longer. A step ends with its command: a program it leaves running (`npm start &`) goes on for the next steps, and what it writes is shown for 5 s more (with `resources` or `--isolate`, it is stopped with the step or the job) |
 | `cache` | `true`, or `{ inputs: [...] }`: its earlier result is reused when its steps and inputs are unchanged; on a server, the job goes first to the agent that holds its cache, and its result is shared with the other agents of the same system and architecture. `cargo`, or `[cargo, npm]`: what these tools download, and build, is kept from one run to the next. `{ tools: [...], directories: [...], key: [...], inputs: [...] }`: the same tools, other folders of its workspace, and the files their key is made of (below) |
 | `secrets` | The secrets it is given as environment variables, by name; their values are masked in its log |
 | `env` | Variables given to its steps, over those of the workflow (see [Variables](#variables)) |
@@ -389,9 +389,13 @@ makes is for ARM64. Name the `arch` of what is built.
 A container has the architecture of its machine. When the job names one, its image is
 pulled and run for that one (`docker pull --platform=linux/arm64`), even where the same tag
 is already there for another; an image that does not exist for it cannot be pulled, and the
-job fails saying so. A registry that fails for a moment is asked again, for some forty
+job fails saying so. A tag that moved in its registry is that of the new image for the next
+job of every agent (`its tag moved` in the log); a registry that does not have the image,
+or does not answer, leaves the job the one its machine has, and the log says so. `runix
+pipeline run` uses the image that is there, as `docker run` does.
+A registry that fails for a moment is asked again, for some forty
 seconds, less when it does not answer at all, and within the `timeout` of the job. When
-the job names no architecture, Docker decides: an image that is there is used as it is, by
+the job names no architecture, Docker decides: an image that is there keeps its own, run by
 emulation if Docker has it. The images of its `services` are always left to Docker.
 
 `machine: { os, pool, architecture }` asks for a pool. A machine joins them by itself, from
@@ -1117,7 +1121,8 @@ container brings its own tools: a job with `container:` cannot also declare tool
 
 ### Lock
 
-`node: "22"` or `container: rust:1` is not the same thing from one day to the next.
+`node: "22"` or `container: rust:1` is not the same thing from one day to the next: an
+agent asks the registry of an image, at each job, whether its tag moved.
 `runix lock` writes `.runix/lock.toml`, to commit beside the workflow: for each toolchain
 its exact version and the SHA-256 (for .NET, the SHA-512) of its archive on Linux, macOS and Windows, x86-64 and ARM64; for
 each image of a `container:` or of a service, its digest.
@@ -1215,8 +1220,9 @@ its own modules, whichever PowerShell started the agent).
 
 | Shell | How a step runs |
 |---|---|
-| `sh`, `bash` | `sh -c` or `bash -c`, the step as written; it fails with the exit code of its last command |
-| `pwsh`, `powershell` | The step is written to a script that stops at its first error (`$ErrorActionPreference = 'Stop'`) and ends with the exit code of the last program it ran: a program that fails fails the step |
+| `sh` | `sh -e -c`: the step stops at the first command that fails, with its exit code |
+| `bash` | `bash -e -o pipefail -c`: the same, and a command that fails in the middle of a pipe (`npm test \| tee log.txt`) fails the step too |
+| `pwsh`, `powershell` | The step is written to a script that stops at its first error (`$ErrorActionPreference = 'Stop'`) and ends with the exit code of the last program it ran |
 | `cmd` | The step is written to a batch file (`.cmd`), run with `cmd /D /E:ON /V:OFF`; it fails with the exit code of its last command |
 
 ```yaml
@@ -1234,6 +1240,14 @@ jobs:
     steps:
       - run: build.cmd
 ```
+
+Tests that fail in the middle of a step are thus never hidden by a command that passes
+after them. A command that may fail says so: `grep -q TODO src || true`,
+`if ! diff a b; then …`; `set +e` leaves the step go on. In `sh` a pipe is judged by its
+last command: name `shell: bash` to judge the others. **PowerShell and `cmd` do not stop at
+a program that fails** (PowerShell stops at its own errors only): give it a step of its
+own, or follow it with `if ($LASTEXITCODE) { exit $LASTEXITCODE }` in PowerShell,
+`|| exit /b 1` in `cmd`.
 
 `cmd` and `powershell` are shells of Windows: a job of another system cannot name
 them. A container runs `sh` or `bash`. Out of time or cancelled, a step on Windows is
@@ -1432,7 +1446,7 @@ image has no `cat`, nor when its runtime has a kernel of its own that does not s
 | `run: COMMAND` | A shell command, with optional `with:` parameters (given as `RUNIX_WITH_*` variables) and an optional `name:` (one line, `Install the tools`), said in its log and wherever the job is told to have failed (`failed at step 2 "Install the tools"`: its page, `runix job diagnose`, the notifications, the summary on the pull request); a failure stops the job with its exit code. `when:` says after which steps it runs: `success` (while every step before it passed: by default), `failure` (only once one failed, as Travis CI's `after_failure`) or `always` (`after_script`); see below |
 | `artifact: { upload: PATH, name: NAME, expire_in: 7d }` | Keeps files of the job; on a server, they are sent to it (by SHA-256, each file once) and can be downloaded until they expire: after `expire_in` (`d`, `h`, `m`, `s`), or the retention of the server. `when:` as for `run`: with `failure` or `always`, kept from a job that failed too (its diagnostics); see below |
 | `artifact: { download: NAME }` | Brings into the workspace the files a job it depends on kept, in the folder `NAME`, or `to: FOLDER` (`.`: the workspace itself); `from: JOB` when several keep an artifact of this name. See [From one job to another](#from-one-job-to-another) |
-| `tests: PATH` | A JUnit XML report, that of `go test -json`, of `dotnet test --logger trx`, or of `rythme test` or `rythme verify` with `--format json` (or a folder of them), read even when a step before it failed: the tests, the failed ones with why (the first cause the report gives; a test turned off, `DISABLED_` of GoogleTest or `DISABLED` of CTest, is skipped), the slowest, the flaky ones and how each evolved over the commits (and, with `coverage:`, whether the coverage dropped since the run before, and where), which tests to run first and which may be useless, how long the tests would take on the next run, and how many shards they would split into with a real gain. With `artifact: NAME` beside it, the reports are kept too, as an artifact of that name, whether the job passes or fails |
+| `tests: PATH` | A JUnit XML report, that of `go test -json`, of `dotnet test --logger trx`, or of `rythme test` or `rythme verify` with `--format json` (or a folder of them), read even when a step before it failed; a failed test fails the job, whatever the command that ran it said (`\|\| true`), unless its tool tried it again and it passed (gotestsum, the retry plugin of Gradle, Surefire, nextest: it is then one of the flaky ones); `allow_failure: true` on the job lets its tests fail: the tests, the failed ones with why (the first cause the report gives; a test turned off, `DISABLED_` of GoogleTest or `DISABLED` of CTest, is skipped), the slowest, the flaky ones and how each evolved over the commits (and, with `coverage:`, whether the coverage dropped since the run before, and where), which tests to run first and which may be useless, how long the tests would take on the next run, and how many shards they would split into with a real gain. With `artifact: NAME` beside it, the reports are kept too, as an artifact of that name, whether the job passes or fails |
 | `coverage: PATH` | A coverage report: LCOV (cargo-llvm-cov, grcov, Istanbul/Jest, c8), Cobertura XML (coverage.py, cargo-llvm-cov, Istanbul, coverlet), Clover XML (PHPUnit, Istanbul), the XML of JaCoCo, or the profile of `go test -coverprofile`; read even when a step before it failed: the lines that ran, file by file. Each file is named by its path in the project, also when its report names it from a folder of sources, by its package (JaCoCo) or by its module (Go), unless two files may be it. The reports of a job, and those of the jobs of a pipeline (the parts of a `parallel:` one, unit and integration tests), are added up line by line: a line counts once, and ran when it did in one of them. The page of the job, and that of the pipeline, show the files that miss the most lines, and which lines, as `runix pipeline coverage` does. `at_least: 80` fails the job when less than 80 % of the lines of this report ran; not in a `parallel` job, whose parts are judged together by `--min-coverage` ([Releases](operations.md)) |
 | `sarif: PATH` | What an analysis of the code found, in SARIF, the format most tools write (Semgrep, CodeQL, Bandit, Ruff, gosec, ESLint, Clippy through `clippy-sarif`…), read even when a step before it failed; `fail_on: high` (or `critical`, `medium`, `low`) fails the job on a finding that serious, or more (see [Analysis of the code](#analysis-of-the-code)) |
 | `mutants: PATH` | What the tests let through, from the report of a tool that changes the code to try them (cargo-mutants, Stryker, PIT), read even when a step before it failed; `at_least: 80` fails the job when fewer than 80 % of the mutants are noticed (see [Mutants](#mutants)) |
@@ -1449,7 +1463,7 @@ jobs:
       - checkout
       - run: swift build -c release
         name: build
-      - run: swift test --xunit-output tests.xml || true
+      - run: swift test --xunit-output tests.xml
       - tests: tests.xml
       - run: cargo llvm-cov --lcov --output-path lcov.info
       - coverage: lcov.info

@@ -46,6 +46,8 @@ impl Kept {
         let Kept(run, commit, jobs) = self;
         let named = |(job, tests): &(String, Arc<[runix_tests::TestCase]>)| {
             let case = |t: &runix_tests::TestCase| runix_tests::TestCase {
+                flaky: None,
+                tried_again: false,
                 suite: format!("{job} › {}", t.suite),
                 ..t.clone()
             };

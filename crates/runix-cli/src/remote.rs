@@ -978,6 +978,7 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
         runix_executor::docker::Apart {
             runtime: options.container_runtime,
             apparmor: options.container_apparmor,
+            asked_again: true,
         },
     );
     let served = if options.ephemeral {

@@ -104,6 +104,12 @@ pub fn wait(said: &str, tries: usize) -> Option<Duration> {
     waits.get(tries).map(|s| Duration::from_secs(*s))
 }
 
+/// Whether `said` is that nobody answered.
+pub(crate) fn silent(said: &str) -> bool {
+    let said = said.to_lowercase();
+    SILENCE.iter().any(|w| said.contains(w))
+}
+
 /// Waits so long, or until `over`.
 pub fn pause(wait: Duration, over: &dyn Fn() -> bool) {
     let until = Instant::now() + wait;

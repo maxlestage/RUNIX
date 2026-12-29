@@ -178,7 +178,7 @@ fn an_image_whose_tag_moves_stays_the_one_the_commit_locks() {
     let registry = place.address.strip_prefix("http://").unwrap();
     let image = format!("{registry}/lock/tools:1");
     let app = place.app();
-    let made = Images(&place.dir, vec![image.clone()]);
+    let mut made = Images(&place.dir, vec![image.clone()]);
     // Its docker commands, and the agent's, are signed in to the registry.
     let (ok, text) = docker(
         &place.dir,
@@ -285,5 +285,33 @@ fn an_image_whose_tag_moves_stays_the_one_the_commit_locks() {
     std::fs::write(app.join(LOCK), &locked).unwrap();
     assert_eq!(lock(&[]), locked);
     assert_eq!(lock(&["--update", &image]), locked.replace(&digest, now));
-    drop(made);
+
+    // The tag moves again, while the machine still has what it was: an agent asks.
+    publish("third");
+    let by_digest = |digest: &str| format!("{registry}/lock/tools@{digest}");
+    made.1.extend([by_digest(&digest), by_digest(now)]);
+    for args in [
+        vec!["pull", "--quiet", &by_digest(now)],
+        vec!["tag", &by_digest(now), &image],
+    ] {
+        let (ok, text) = docker(&place.dir, &args);
+        assert!(ok, "{text}");
+    }
+    let (_, images, log) = run(&without);
+    assert!(log.contains("it is the third"), "{log}");
+    assert!(
+        log.contains(": its tag moved, this is the new one"),
+        "{log}"
+    );
+    let third = images[0]["digest"].as_str().unwrap();
+    assert!(third != digest && third != now, "{images}");
+    made.1.push(by_digest(third));
+    // Nothing new: nothing said, the locked one never asked.
+    for revision in [&without, &with] {
+        let (_, _, log) = run(revision);
+        assert!(
+            !log.contains("moved") && !log.contains("docker pull"),
+            "{log}"
+        );
+    }
 }

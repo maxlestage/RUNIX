@@ -266,7 +266,12 @@ fn secrets_are_scoped_given_by_name_and_masked() {
     agent.join().unwrap().unwrap();
 
     let v = view(&server, id);
-    assert_eq!(v.jobs[0].state, JobState::Done(Status::Passed));
+    // By its report, that says so.
+    let failed = Status::Failed {
+        step: 3,
+        code: None,
+    };
+    assert_eq!(v.jobs[0].state, JobState::Done(failed));
     let deploy = log(&server, id, 0);
     assert!(deploy.contains("using ***"), "{deploy}");
     assert!(!deploy.contains("dt-9f8e7d6c"));

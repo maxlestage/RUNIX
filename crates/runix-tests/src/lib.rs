@@ -91,6 +91,13 @@ pub struct TestCase {
     /// The file it is in, when its report says so and its suite is not that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
+    /// It passed, but only once tried again: why it had failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flaky: Option<String>,
+    /// A failure that its tool tried again, and that passed then: it follows, in the report
+    /// (see [`settled`]).
+    #[serde(skip)]
+    pub tried_again: bool,
 }
 
 impl TestCase {
@@ -149,11 +156,61 @@ pub fn parse(text: &str) -> Result<Vec<TestCase>, String> {
     }
 }
 
+/// The failures of a report that its tool tried again, until they passed (gotestsum, the
+/// plugin of Gradle): the same test follows, in the same suite.
+#[derive(Default)]
+struct Tries(HashMap<(usize, String), Vec<usize>>);
+
+impl Tries {
+    /// Of the last of `cases`, in the suite `within`.
+    fn told(&mut self, within: usize, cases: &mut [TestCase]) {
+        let Some((last, before)) = cases.split_last_mut() else {
+            return;
+        };
+        match last.outcome {
+            Outcome::Failed => {
+                let tries = self.0.entry((within, last.key())).or_default();
+                tries.push(before.len());
+            }
+            // Its key is costly to make, and most reports have no failure.
+            Outcome::Passed if !self.0.is_empty() => {
+                for index in self.0.remove(&(within, last.key())).unwrap_or_default() {
+                    before[index].tried_again = true;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The tests of `cases` as their tool settled them, when it says that they pass: a failure
+/// that was tried again and passed is told by the test that passed, [`TestCase::flaky`].
+pub fn settled(cases: Vec<TestCase>) -> Vec<TestCase> {
+    let mut whys: HashMap<String, String> = HashMap::new();
+    let mut out = Vec::with_capacity(cases.len());
+    for mut case in cases {
+        if case.tried_again {
+            let why = case.message.take().unwrap_or_default();
+            whys.entry(case.key()).or_insert(why);
+            continue;
+        }
+        if case.outcome == Outcome::Passed && !whys.is_empty() {
+            case.flaky = whys.remove(&case.key()).or(case.flaky);
+        }
+        out.push(case);
+    }
+    out
+}
+
 /// The tests of a JUnit XML report.
 pub fn parse_junit(xml: &str) -> Result<Vec<TestCase>, String> {
     let mut reader = Reader::from_str(xml);
     // Those it is in, by their name and their file.
     let mut suites: Vec<(String, Option<String>)> = Vec::new();
+    // Which suite of the report, not those of the same name.
+    let (mut count, mut within) = (0, Vec::new());
+    let mut tries = Tries::default();
+    let mut again = false;
     let mut cases = Vec::new();
     let mut current: Option<TestCase> = None;
     // What the test is said to be, with the message of the report, and the text that follows.
@@ -172,12 +229,37 @@ pub fn parse_junit(xml: &str) -> Result<Vec<TestCase>, String> {
             Event::Start(tag) if tag.name().as_ref() == "testsuite" => {
                 let file = ["file", "filepath"].iter().find_map(|k| attribute(&tag, k));
                 suites.push((attribute(&tag, "name").unwrap_or_default(), file));
+                count += 1;
+                within.push(count);
             }
             Event::Start(tag) if tag.name().as_ref() == "testcase" => {
                 current = Some(case(&tag, &suites));
             }
             Event::Empty(tag) if tag.name().as_ref() == "testcase" => {
                 cases.push(case(&tag, &suites));
+                tries.told(within.last().copied().unwrap_or(0), &mut cases);
+            }
+            // It passed, tried again (Surefire, nextest).
+            Event::Start(tag) if flaky_element(&tag) && current.is_some() => {
+                said = Some((Outcome::Passed, attribute(&tag, "message")));
+                again = true;
+                body.clear();
+            }
+            Event::Empty(tag) if flaky_element(&tag) => {
+                if let Some(case) = current.as_mut().filter(|c| c.flaky.is_none()) {
+                    let why = reason(case, attribute(&tag, "message"), "");
+                    case.flaky = Some(why.unwrap_or_default());
+                }
+            }
+            Event::End(tag)
+                if again && ["flakyFailure", "flakyError"].contains(&tag.name().as_ref()) =>
+            {
+                again = false;
+                if let (Some(case), Some((_, message))) = (current.as_mut(), said.take())
+                    && case.flaky.is_none()
+                {
+                    case.flaky = Some(reason(case, message, &body).unwrap_or_default());
+                }
             }
             Event::Start(tag) if current.is_some() && result(&tag).is_some() => {
                 said = result(&tag).map(|outcome| (outcome, attribute(&tag, "message")));
@@ -216,16 +298,22 @@ pub fn parse_junit(xml: &str) -> Result<Vec<TestCase>, String> {
             }
             Event::End(tag) if tag.name().as_ref() == "testcase" => {
                 cases.extend(current.take());
+                tries.told(within.last().copied().unwrap_or(0), &mut cases);
                 said = None;
             }
             Event::End(tag) if tag.name().as_ref() == "testsuite" => {
                 suites.pop();
+                within.pop();
             }
             Event::Eof => break,
             _ => {}
         }
     }
     Ok(cases)
+}
+
+fn flaky_element(tag: &BytesStart) -> bool {
+    ["flakyFailure", "flakyError"].contains(&tag.name().as_ref())
 }
 
 /// What an element says its test is.
@@ -306,6 +394,8 @@ fn case(tag: &BytesStart, suites: &[(String, Option<String>)]) -> TestCase {
         None => (String::new(), suite),
     };
     TestCase {
+        flaky: None,
+        tried_again: false,
         file,
         suite,
         name,
@@ -363,7 +453,7 @@ pub fn flaky(runs: &[Run]) -> Vec<Flaky> {
     // Only those that failed once: most never did, and there may be very many.
     let failed: HashSet<String> = (runs.iter().filter(|run| run.commit.is_some()))
         .flat_map(|run| &run.cases)
-        .filter(|case| case.outcome == Outcome::Failed)
+        .filter(|case| case.outcome == Outcome::Failed || case.flaky.is_some())
         .map(TestCase::key)
         .collect();
     if failed.is_empty() {
@@ -378,6 +468,9 @@ pub fn flaky(runs: &[Run]) -> Vec<Flaky> {
                 continue;
             }
             let entry = seen.entry((key, commit.clone())).or_default();
+            if case.flaky.is_some() {
+                entry.1.push(run.run);
+            }
             match case.outcome {
                 Outcome::Passed => entry.0.push(run.run),
                 Outcome::Failed => entry.1.push(run.run),
@@ -432,7 +525,7 @@ pub fn flakiness(runs: &[Run]) -> Vec<Flakiness> {
             let Some((test, on)) = flaky_on.get_key_value(&case.key()) else {
                 continue;
             };
-            let failed = case.outcome == Outcome::Failed;
+            let failed = case.outcome == Outcome::Failed || case.flaky.is_some();
             // Whether its latest failure was found: a flaky test failed at least once.
             let (told, found) = evolved.entry(test).or_insert_with(|| {
                 let none = Flakiness {
@@ -1271,6 +1364,75 @@ more</error></testcase></testsuite></testsuites>"#;
         assert_eq!(keys, ["test::alone", "math::ok", "math > deep::ok"]);
     }
 
+    /// As gotestsum, the plugin of Gradle, Surefire and nextest write it.
+    #[test]
+    fn a_test_that_passes_when_tried_again_is_unstable_and_not_failed() {
+        let told = |xml: &str| {
+            let cases = settled(parse(xml).unwrap());
+            let told: Vec<(String, Outcome, Option<String>)> = (cases.into_iter())
+                .map(|c| (c.name, c.outcome, c.flaky))
+                .collect();
+            told
+        };
+        let why = |why: &str| Some(why.to_owned());
+        let of_go = "<testsuites><testsuite name=\"p\"><testcase classname=\"p\" name=\"TestWobbly\"><failure message=\"Failed\" type=\"\">=== RUN   TestWobbly&#xA;    a_test.go:5: not ready yet&#xA;--- FAIL: TestWobbly (0.00s)&#xA;</failure></testcase><testcase classname=\"p\" name=\"TestSteady\"/><testcase classname=\"p\" name=\"TestWobbly\"></testcase></testsuite></testsuites>";
+        assert_eq!(
+            told(of_go),
+            [
+                ("TestSteady".into(), Outcome::Passed, None),
+                (
+                    "TestWobbly".into(),
+                    Outcome::Passed,
+                    why("a_test.go:5: not ready yet")
+                ),
+            ]
+        );
+        let of_gradle = "<testsuite name=\"W\"><testcase name=\"wobbly()\" classname=\"W\"><failure message=\"first\"/></testcase><testcase name=\"wobbly()\" classname=\"W\"><failure message=\"second\"/></testcase><testcase name=\"wobbly()\" classname=\"W\"/><testcase name=\"never()\" classname=\"W\"><failure message=\"no\"/></testcase><testcase name=\"never()\" classname=\"W\"><failure message=\"no\"/></testcase></testsuite>";
+        let never = ("never()".to_owned(), Outcome::Failed, None);
+        assert_eq!(
+            told(of_gradle),
+            [
+                ("wobbly()".into(), Outcome::Passed, why("first")),
+                never.clone(),
+                never
+            ]
+        );
+        let of_surefire = "<testsuite name=\"W\" flakes=\"1\"><testcase name=\"wobbly\" classname=\"W\"><flakyFailure message=\"not ready\" type=\"E\"><stackTrace>at x</stackTrace></flakyFailure><flakyError message=\"later\"/></testcase><testcase name=\"bad\" classname=\"W\"><failure message=\"no\"/><rerunFailure message=\"no\"/></testcase></testsuite>";
+        assert_eq!(
+            told(of_surefire),
+            [
+                ("wobbly".into(), Outcome::Passed, why("not ready")),
+                ("bad".into(), Outcome::Failed, None),
+            ]
+        );
+        // The same test of two suites (two browsers, two versions): it failed in one.
+        let two = "<testsuites><testsuite name=\"b\"><testcase name=\"t\" classname=\"c\"><failure/></testcase></testsuite><testsuite name=\"b\"><testcase name=\"t\" classname=\"c\"/></testsuite></testsuites>";
+        assert_eq!(summary(&settled(parse(two).unwrap())).failed, 1);
+        let json = [
+            r#"{"Action":"run","Package":"p","Test":"T"}"#,
+            r#"{"Action":"output","Package":"p","Test":"T","Output":"    a_test.go:5: not yet\n"}"#,
+            r#"{"Action":"fail","Package":"p","Test":"T"}"#,
+            r#"{"Action":"fail","Package":"p"}"#,
+            r#"{"Action":"run","Package":"p","Test":"T"}"#,
+            r#"{"Action":"pass","Package":"p","Test":"T"}"#,
+            r#"{"Action":"pass","Package":"p"}"#,
+        ];
+        let cases = settled(parse(&json.join("\n")).unwrap());
+        assert_eq!(cases.len(), 1);
+        assert_eq!(cases[0].flaky.as_deref(), Some("a_test.go:5: not yet"));
+        // It is one of the flaky tests, by this run alone.
+        let run = Run {
+            run: 7,
+            commit: Some("c".into()),
+            cases,
+        };
+        let found = flaky(&[run]);
+        assert_eq!(
+            (&*found[0].passed_in, &*found[0].failed_in),
+            (&[7][..], &[7][..])
+        );
+    }
+
     #[test]
     fn junit_reports_are_read() {
         let cases = parse_junit(NEXTEST).unwrap();
@@ -1304,6 +1466,8 @@ more</error></testcase></testsuite></testsuites>"#;
 
     fn case(name: &str, outcome: Outcome, ms: u64) -> TestCase {
         TestCase {
+            flaky: None,
+            tried_again: false,
             file: None,
             suite: "s".into(),
             name: name.into(),

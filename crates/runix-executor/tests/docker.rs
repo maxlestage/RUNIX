@@ -396,6 +396,30 @@ fn a_restricted_container_reaches_only_its_hosts() {
 }
 
 #[test]
+fn a_step_in_a_container_stops_at_the_first_command_that_fails() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = project("lines");
+    // With a variable the docker command reads, and without: two ways to start its shell.
+    for more in ["", "    env: { HTTP_PROXY: 'http://127.0.0.1:9' }\n"] {
+        let (report, lines) = go(
+            &dir,
+            &format!(
+                "jobs:\n  tests:\n    runner: linux\n    container: {IMAGE}\n{more}    steps:\n      - run: |\n          echo before\n          sh -c 'exit 4'\n          echo after\n"
+            ),
+        );
+        let failed = Status::Failed {
+            step: 1,
+            code: Some(4),
+        };
+        assert_eq!(report.jobs[0].status, failed, "{lines:#?}");
+        let said = |what: &str| lines.iter().any(|l| l == what);
+        assert!(said("before") && !said("after"), "{lines:#?}");
+    }
+}
+
+#[test]
 fn the_variables_of_a_job_reach_its_container() {
     if !docker_runs() {
         return;

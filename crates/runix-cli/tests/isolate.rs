@@ -173,7 +173,7 @@ __attribute__((constructor)) static void out(void) {{
   renamed:
     runner: linux
     steps:
-      - run: 'mv {home_at}/.config {home_at}/.c2; mkdir -p {home_at}/.config/gh; mv {ci} {ci}2; mkdir -p {ci}/work; true'
+      - run: 'set +e; mv {home_at}/.config {home_at}/.c2; mkdir -p {home_at}/.config/gh; mv {ci} {ci}2; mkdir -p {ci}/work; true'
       - run: 'echo "renamed: $(cat {home_at}/.c2/gh/hosts.yml {ci}2/work/agent.json 2>/dev/null | grep -c "PRIVATE\|secret")"'
   killed:
     runner: linux

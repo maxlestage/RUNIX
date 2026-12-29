@@ -18,12 +18,14 @@ pub mod federation;
 pub mod folders;
 mod handed;
 mod history;
+mod images;
 mod inside;
 pub mod leftovers;
 pub mod pieces;
 mod places;
 mod process;
 mod received;
+pub mod room;
 pub mod rule;
 pub mod split;
 
@@ -165,6 +167,7 @@ impl JobResult {
             for text in [&mut test.suite, &mut test.name]
                 .into_iter()
                 .chain(&mut test.message)
+                .chain(&mut test.flaky)
             {
                 *text = hidden(text);
             }
@@ -1638,25 +1641,21 @@ pub use runix_runner_agent::Most;
 pub use runix_sandbox::{AUTHORITIES, View, homes};
 
 /// Removes the toolchains of the machine no job has used for `RUNIX_TOOLCHAINS_UNUSED`
-/// (90 days; `never` keeps them all); what to say of it, if there is.
-fn unused_toolchains(home: &Path) -> Option<String> {
+/// (90 days; `never` keeps them all), a day when the disk is `full`; what to say of it, if
+/// there is.
+fn unused_toolchains(home: &Path, full: bool) -> Option<String> {
     use runix_toolchains::stored::{UNUSED, prune};
-    let said = std::env::var("RUNIX_TOOLCHAINS_UNUSED").unwrap_or_default();
-    let unused = match said.trim() {
-        "" => UNUSED,
-        "never" => return None,
-        text => match runix_workflow::units::parse_duration(text) {
-            Ok(seconds) => Duration::from_secs(seconds),
-            Err(e) => return Some(format!("RUNIX_TOOLCHAINS_UNUSED: {e}, or never")),
-        },
+    let unused = match room::kept_for("RUNIX_TOOLCHAINS_UNUSED", UNUSED, full) {
+        Ok(unused) => unused?,
+        Err(why) => return Some(why),
     };
     let gone = prune(home, unused, false);
     let bytes: u64 = gone.iter().map(|one| one.bytes).sum();
     let names: Vec<String> = gone.iter().map(|one| one.name()).collect();
     (!gone.is_empty()).then(|| {
         format!(
-            "toolchains no job has used for {} days, removed: {} ({:.1} MB)",
-            unused.as_secs() / 86_400,
+            "toolchains no job has used for {}, removed: {} ({:.1} MB)",
+            room::days(unused),
             names.join(", "),
             bytes as f64 / 1e6
         )
@@ -1923,7 +1922,7 @@ fn run_attempt(
     } else {
         None
     };
-    let deadline = job.timeout.map(|t| Instant::now() + Duration::from_secs(t));
+    let deadline = longest(job.timeout, context.cloned).map(|t| Instant::now() + t);
     // Cut from the network, by a policy of its server (a workflow that asks for it is
     // refused): a container cannot join its services, and a job on the machine finds
     // nothing at their address, but on a Mac, which leaves it the loopback.
@@ -2184,7 +2183,7 @@ fn run_attempt(
             *t = used;
         }
         // One more on the disk: those no job has used for long make room.
-        if installed && let Some(line) = unused_toolchains(&home) {
+        if installed && let Some(line) = unused_toolchains(&home, false) {
             output.line(Stream::Runix, &line);
         }
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -2363,7 +2362,7 @@ fn run_attempt(
                     .into(),
                 ));
                 let end = match &container {
-                    Some(c) => c.run(shell.name(), command, &step_env, deadline, output),
+                    Some(c) => c.run(shell, command, &step_env, deadline, output),
                     None => {
                         let end = process::run(
                             shell,
@@ -2448,7 +2447,7 @@ fn run_attempt(
                 step_env.push(("RUNIX_PLUGIN_DIR".into(), dir));
                 let command = &found.manifest.run;
                 let end = match &container {
-                    Some(c) => c.run("sh", command, &step_env, deadline, output),
+                    Some(c) => c.run(Shell::Sh, command, &step_env, deadline, output),
                     None => {
                         let end = process::run(
                             Shell::here(),
@@ -2564,6 +2563,25 @@ fn run_attempt(
                 });
                 match read {
                     Ok(cases) => {
+                        // Its tool tried some again, and said in the end that they pass.
+                        let cases = match result {
+                            None => runix_tests::settled(cases),
+                            Some(_) => cases,
+                        };
+                        for case in &cases {
+                            let Some(why) = &case.flaky else { continue };
+                            let why = match why.as_str() {
+                                "" => String::new(),
+                                why => format!(" ({why})"),
+                            };
+                            output.line(
+                                Stream::Runix,
+                                &format!(
+                                    "unstable: {} failed, and passed when tried again{why}",
+                                    case.key()
+                                ),
+                            );
+                        }
                         let s = runix_tests::summary(&cases);
                         output.line(
                             Stream::Runix,
@@ -2590,6 +2608,14 @@ fn run_attempt(
                         }
                         if let Ok(mut tests) = output.tests.lock() {
                             tests.extend(cases);
+                        }
+                        // Whatever the command that ran them said (`|| true`, a pipe).
+                        if s.failed > 0 && result.is_none() {
+                            output.line(
+                                Stream::Runix,
+                                "tests: the job fails: not all of its tests pass",
+                            );
+                            result = Some(Attempt::Failed { step, code: None });
                         }
                         // The reports themselves, kept as an artifact whether the job
                         // passes or not.
@@ -2956,6 +2982,15 @@ fn run_attempt(
             deadline,
         );
     }
+    if job.timeout.is_none() && matches!(result, Some(Attempt::TimedOut { .. })) {
+        output.line(
+            Stream::Runix,
+            &format!(
+                "a job that says no `timeout` has {}: say one to give it more",
+                units_text(LONGEST.as_secs())
+            ),
+        );
+    }
     // Its folders, once it passed, for the next run.
     if result.is_none()
         && !job.debug
@@ -3147,13 +3182,26 @@ fn debug(
     ended(end, step, output)
 }
 
-/// The shell of a job run to be debugged: one command a line, each checked first, so
+/// The shell of a job run to be debugged, that goes on after a command that fails: one
+/// command a line, each checked first, so
 /// that a mistake does not end it (a shell reading a pipe stops at its first syntax
 /// error, even `sh -i`); what a command changes (`cd`, variables) stays.
-const DEBUG_SHELL: &str = r#"while IFS= read -r runix_line || [ -n "$runix_line" ]; do if (sh -n -c "$runix_line") 2>/dev/null; then eval "$runix_line"; else echo "debug: not a whole command (one a line): $runix_line" >&2; fi; done"#;
+const DEBUG_SHELL: &str = r#"set +e; while IFS= read -r runix_line || [ -n "$runix_line" ]; do if (sh -n -c "$runix_line") 2>/dev/null; then eval "$runix_line"; else echo "debug: not a whole command (one a line): $runix_line" >&2; fi; done"#;
 
 /// Where the steps of a job run to be debugged are written, in its workspace.
 const DEBUG_STEPS: &str = ".runix-steps";
+
+/// How long a job that says no `timeout` has on an agent: one that waits for ever (a test
+/// that hangs, a program that asks something) does not keep its machine from the others.
+const LONGEST: Duration = Duration::from_secs(6 * 3600);
+
+/// How long a job has: what its `timeout` says; else [`LONGEST`] on an agent (`cloned`),
+/// and no limit in the folder of who runs it, who sees it hang.
+pub fn longest(timeout: Option<u64>, cloned: bool) -> Option<Duration> {
+    timeout
+        .map(Duration::from_secs)
+        .or(cloned.then_some(LONGEST))
+}
 
 /// `5400` → `1h30m`.
 fn units_text(seconds: u64) -> String {
@@ -3528,6 +3576,16 @@ fn keep_artifact(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_job_that_says_no_timeout_does_not_hold_an_agent_for_ever() {
+        use std::time::Duration;
+        let hours = |n: u64| Some(Duration::from_secs(n * 3600));
+        assert_eq!(super::longest(None, true), hours(6));
+        assert_eq!(super::longest(None, false), None);
+        assert_eq!(super::longest(Some(12 * 3600), true), hours(12));
+        assert_eq!(super::longest(Some(3600), false), hours(1));
+    }
+
     /// Two runs begun together in a project, by two terminals: each has its own folder.
     #[test]
     fn runs_begun_together_have_numbers_of_their_own() {
