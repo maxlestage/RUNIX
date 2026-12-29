@@ -242,11 +242,22 @@ pub struct Need {
     pub disk: Option<u64>,
     /// The GPUs its `resources` ask for: the machine has at least as many.
     pub gpu: Option<u32>,
+    /// Its repository is cloned there first: the machine needs Git.
+    pub cloned: bool,
 }
 
 impl Need {
+    /// A job a server hands out: the machine clones its repository first.
+    pub fn cloned(job: &PlannedJob) -> Need {
+        Need {
+            cloned: true,
+            ..Need::of(job)
+        }
+    }
+
     pub fn of(job: &PlannedJob) -> Need {
         Need {
+            cloned: false,
             os: job.os.clone(),
             arch: job.arch.clone(),
             pool: job.pool.clone(),
@@ -398,6 +409,16 @@ pub fn size(bytes: u64) -> String {
 /// Whether `profile` can run a job that needs `need`, or why not.
 pub fn fits(need: &Need, profile: &Profile) -> Result<(), String> {
     let m = &profile.machine;
+    // Only when its agent says so: every job would fail there, at once.
+    if need.cloned
+        && let Some(git) = profile.capabilities.iter().find(|c| c.name == "git")
+        && !git.available
+    {
+        return Err(format!(
+            "{}: {}: it cannot clone the repository",
+            m.name, git.detail
+        ));
+    }
     if need.services && !profile.has("docker") {
         return Err(format!("{}: no Docker to run its services", m.name));
     }
@@ -879,6 +900,7 @@ mod tests {
 
     fn need(os: Option<&str>, arch: Option<&str>, pool: Option<&str>, docker: bool) -> Need {
         Need {
+            cloned: false,
             os: os.map(str::to_owned),
             arch: arch.map(str::to_owned),
             pool: pool.map(str::to_owned),
@@ -934,6 +956,28 @@ mod tests {
         );
         // A job that names nothing goes anywhere: the first, least loaded machine.
         assert_eq!(place(&Need::default(), &fleet), Placement::On(0));
+    }
+
+    #[test]
+    fn a_machine_without_git_gets_no_job_of_a_repository() {
+        let mut bare = machine("box", "linux", "x86_64", &["git"]);
+        let any = need(None, None, None, false);
+        let cloned = Need {
+            cloned: true,
+            ..any.clone()
+        };
+        assert_eq!(fits(&cloned, &bare), Ok(()));
+        bare.capabilities[0].available = false;
+        bare.capabilities[0].detail = "git is not installed".into();
+        assert_eq!(
+            fits(&cloned, &bare).unwrap_err(),
+            "box: git is not installed: it cannot clone the repository"
+        );
+        // A job run in the folder where it is started clones nothing.
+        assert_eq!(fits(&any, &bare), Ok(()));
+        // Not said by its agent: it is not refused for it.
+        bare.capabilities.clear();
+        assert_eq!(fits(&cloned, &bare), Ok(()));
     }
 
     #[test]

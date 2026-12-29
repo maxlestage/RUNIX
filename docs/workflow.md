@@ -1049,6 +1049,13 @@ time. A job cancelled or out of time meanwhile stops there. When a version that 
 | `flutter` | `3` (the latest 3.x), `"3.50"`, `stable`, `latest`, `3.50.4` | the archive of flutter.dev (storage.googleapis.com/flutter_infra_release), its stable releases, with their own `dart`; for Linux and Windows on x86-64 and for macOS: there is none for the others. It needs `git`, and some 4 GB on the machine |
 | `rythme` | `"5.2"` (the latest 5.2.x), `latest`, `5.2.0` (see below) | the site of its releases (`pub-557c67d3ac8344c8a14acaf22f106562.r2.dev`) |
 
+A toolchain brings its language, not what the language expects of the system. On a machine
+that has little (a slim image), these are to be installed, or the job run in a
+`container:`: on Linux, `libatomic1` for Node.js, `libicu…` for .NET, a C compiler
+(`build-essential`, `gcc`) for Rust, which links with it, and for what npm, pip or Go build
+in C; on a Mac, the command line tools of Xcode; on Windows, the build tools of Visual
+Studio for Rust. A job that fails for want of one of them says which one, and its package.
+
 The versions of Rythme are those its site lists in `versions.txt`, when it does, and its
 `latest` does not say which one it is:
 

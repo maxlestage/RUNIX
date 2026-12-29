@@ -7,6 +7,10 @@
 # From a `runix` built already (the binary, named `runix`, alone in the context):
 #
 #   docker build --build-arg BINARY=prebuilt -f Dockerfile -t runix DIR
+#
+# For agents whose jobs compile, the same with a C compiler, which Rust links with:
+#
+#   docker build --target agent -t runix-agent .
 ARG BINARY=source
 
 FROM rust:1-trixie AS source
@@ -19,10 +23,11 @@ COPY runix /runix
 
 FROM ${BINARY} AS binary
 
-FROM debian:trixie-slim
-# Git: an agent clones the sources of its jobs; the certificates: HTTPS.
+FROM debian:trixie-slim AS runix
+# Git: an agent clones the sources of its jobs; the certificates: HTTPS; what the toolchains
+# RUNIX installs need of the system: libatomic for Node.js, ICU for .NET.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates git \
+ && apt-get install -y --no-install-recommends ca-certificates git libatomic1 libicu76 \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 --user-group --home-dir /var/lib/runix --create-home runix
 COPY --from=binary /runix /usr/local/bin/runix
@@ -32,3 +37,13 @@ VOLUME /var/lib/runix
 EXPOSE 7878
 ENTRYPOINT ["runix"]
 CMD ["server", "--listen", "0.0.0.0:7878", "--data", "/var/lib/runix"]
+
+FROM runix AS agent
+USER root
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends g++ make pkg-config \
+ && rm -rf /var/lib/apt/lists/*
+USER runix
+
+# The one built when no target is named.
+FROM runix

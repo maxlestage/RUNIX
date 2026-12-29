@@ -185,6 +185,10 @@ fn meaning(
     let mut hints = Vec::new();
     match code {
         127 => {
+            // Found, but a library it needs is not: `told` says which.
+            if segment.iter().any(|(_, t)| missing_library(t).is_some()) {
+                return hints;
+            }
             let missing = segment.iter().rev().find_map(|(_, t)| missing_command(t));
             hints.push(match missing {
                 Some(name) => format!(
@@ -233,9 +237,43 @@ fn told(segment: &[(usize, String)], planned: &PlannedJob, step: usize) -> Vec<S
     if !matches!(planned.actions.get(step - 1), Some(Action::Run { .. })) {
         return hints;
     }
+    let library = (segment.iter().rev()).find_map(|(_, text)| missing_library(text));
     let says = |words: &[&str]| {
-        (segment.iter()).any(|(_, text)| words.iter().any(|word| text.contains(word)))
+        (segment.iter())
+            .filter(|(_, text)| missing_library(text).is_none())
+            .any(|(_, text)| words.iter().any(|word| text.contains(word)))
     };
+    // What a bare system lacks for what RUNIX, or the job, installs there.
+    let elsewhere =
+        "Install it on the machine that ran the job, or run the job in a `container:` that has it.";
+    if let Some(library) = library {
+        let package = match library {
+            "libatomic.so.1" => {
+                ", which the Node.js published for Linux needs: package `libatomic1` of Debian, Ubuntu and openSUSE, `libatomic` of Fedora and RHEL, `gcc-libs` of Arch"
+            }
+            _ => "",
+        };
+        hints.push(format!(
+            "The library `{library}` is missing{package}. {elsewhere}"
+        ));
+    }
+    if says(&["find a valid ICU package"]) {
+        hints.push(format!(
+            "The libraries of ICU are missing, which .NET needs: package `libicu…` of Debian and Ubuntu (`apt-cache search libicu`), `libicu` of Fedora and RHEL, `icu-libs` of Alpine. {elsewhere} Without them, a program that needs no language runs with `env: {{ DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: \"1\" }}`."
+        ));
+    }
+    if says(&["linker `cc` not found", "linker `link.exe` not found"]) {
+        hints.push(format!(
+            "Rust links its programs with the C compiler of the system: package `build-essential` of Debian and Ubuntu, `gcc` of Fedora, RHEL and Arch, `build-base` of Alpine, the build tools of Visual Studio on Windows. {elsewhere}"
+        ));
+    }
+    if (segment.iter())
+        .any(|(_, text)| text.contains("version `GLIBC_") && text.contains("not found"))
+    {
+        hints.push(
+            "The program was built for a newer Linux than the machine that ran it: build it on as old a system, or run the job in a `container:` or on a newer machine.".to_owned(),
+        );
+    }
     // The files of its project come with `checkout`, or by its own hand.
     let has_files = planned.actions[..step - 1]
         .iter()
@@ -299,6 +337,23 @@ fn told(segment: &[(usize, String)], planned: &PlannedJob, step: usize) -> Vec<S
         });
     }
     hints
+}
+
+/// The library the loader of Linux did not find, in a line such as `node: error while
+/// loading shared libraries: libatomic.so.1: cannot open shared object file: …` (`Error
+/// loading shared library libatomic.so.1: …`, says that of Alpine).
+fn missing_library(line: &str) -> Option<&str> {
+    let after = [
+        "error while loading shared libraries: ",
+        "Error loading shared library ",
+    ]
+    .into_iter()
+    .find_map(|said| line.split(said).nth(1))?;
+    let name = after.split(':').next()?.trim();
+    // A file that is there, but broken or of another processor, is not missing.
+    let missing = after.contains("cannot open shared object file: No such file")
+        || after.contains(": No such file or directory (needed by ");
+    (missing && !name.is_empty() && !name.contains(' ')).then_some(name)
 }
 
 /// The command a shell did not find, in a line such as `sh: 1: cargo: not found`,
@@ -384,6 +439,70 @@ mod tests {
                 number: 6,
                 text: "sh: 1: cargo: not found".into()
             }]
+        );
+    }
+
+    /// What real tools say on a system that has little: that of a slim image.
+    #[test]
+    fn what_the_machine_lacks_is_named() {
+        let hints = |text: &str, code: i32| {
+            let planned = job("jobs:\n  t:\n    runner: linux\n    steps:\n      - run: ./build\n");
+            let log = [
+                line(Stream::Runix, "$ ./build"),
+                line(Stream::Stderr, text),
+                line(Stream::Runix, &format!("exit code {code}")),
+            ];
+            let failed = JobState::Done(Status::Failed {
+                step: 1,
+                code: Some(code),
+            });
+            diagnose(&planned, &failed, &log, None).unwrap().hints
+        };
+        for (said, code, named) in [
+            (
+                "node: error while loading shared libraries: libatomic.so.1: cannot open shared object file: No such file or directory",
+                127,
+                "The library `libatomic.so.1` is missing, which the Node.js",
+            ),
+            (
+                "Error loading shared library libfoo.so.2: No such file or directory (needed by /usr/bin/foo)",
+                127,
+                "The library `libfoo.so.2` is missing. Install it",
+            ),
+            (
+                "Couldn't find a valid ICU package installed on the system. Please install libicu (or icu-libs) using your package manager and try again.",
+                134,
+                "The libraries of ICU are missing",
+            ),
+            (
+                "error: linker `cc` not found",
+                1,
+                "`build-essential` of Debian",
+            ),
+            (
+                "./tool: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.38' not found (required by ./tool)",
+                1,
+                "built for a newer Linux",
+            ),
+        ] {
+            let got = hints(said, code);
+            let got: Vec<_> = got
+                .iter()
+                .filter(|h| !h.starts_with("Stopped by"))
+                .collect();
+            assert!(
+                matches!(&got[..], [h] if h.contains(named)),
+                "{said}: {got:?}"
+            );
+        }
+        // There, but not one it can load: nothing to install.
+        assert!(
+            !hints(
+                "a: error while loading shared libraries: libb.so: file too short",
+                127
+            )
+            .iter()
+            .any(|h| h.contains("missing"))
         );
     }
 

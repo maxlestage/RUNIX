@@ -1232,6 +1232,10 @@ enum KubernetesCommand {
         /// The image of RUNIX with its tag (built from its Dockerfile).
         #[arg(long, default_value = concat!("runix:", env!("CARGO_PKG_VERSION")))]
         image: String,
+        /// The image of the agents, when it is not the same: one whose jobs find a C
+        /// compiler (`docker build --target agent`), or what else they need.
+        #[arg(long, value_name = "IMAGE")]
+        agent_image: Option<String>,
         /// The secret whose key `token` is the token of the server.
         #[arg(long, default_value = "runix")]
         secret: String,
@@ -6328,6 +6332,7 @@ fn main() -> ExitCode {
                 KubernetesCommand::Manifests {
                     namespace,
                     image,
+                    agent_image,
                     secret,
                     database_secret,
                     storage,
@@ -6339,6 +6344,7 @@ fn main() -> ExitCode {
         } => match kubernetes::manifests(&kubernetes::Options {
             namespace,
             image,
+            agent_image,
             secret,
             database_secret,
             storage,

@@ -3223,7 +3223,7 @@ impl Inner {
                         pipeline.jobs.waits(i, Some(why));
                         continue;
                     }
-                    let need = Need::of(planned);
+                    let need = Need::cloned(planned);
                     let task = Task {
                         pipeline: pipeline.id,
                         job: i,
@@ -4009,7 +4009,7 @@ async fn hand_out(
             // A job this machine cannot run is not for it: no placement among all the
             // machines to find that out. And a need already placed in this request is
             // placed once: a thousand jobs alike cost one placement.
-            let need = Need::of(planned);
+            let need = Need::cloned(planned);
             if runix_scheduler::fits(&need, slots[0].profile).is_err() {
                 continue;
             }

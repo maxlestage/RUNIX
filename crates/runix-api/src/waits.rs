@@ -384,7 +384,7 @@ impl Inner {
                     Some((slots, agents, _)) => (slots, agents),
                     None => (&machines.slots, &machines.agents),
                 };
-                let need = Need::of(planned);
+                let need = Need::cloned(planned);
                 let picked = crate::rebuild::chosen(pipeline, i, &need, slots, agents);
                 let (slots, agents): (&[Slot], &[&Agent]) = match &picked {
                     Some((slots, agents, _)) => (slots, agents),

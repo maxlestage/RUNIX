@@ -379,7 +379,10 @@ docker run --detach --env RUNIX_TOKEN runix agent run --server http://ci.example
 
 The `Dockerfile` of the repository builds `runix` from its sources (`--build-arg
 BINARY=prebuilt` takes a `runix` built already, alone in the context) into an image of
-Debian with Git and the certificates, run as a user of its own (`runix`, 10001). By
+Debian with Git, the certificates and what the toolchains of [`toolchains:`](workflow.md#toolchains)
+need (all but Rust), run as a user of its own (`runix`, 10001). For agents whose jobs compile,
+Rust included, `docker build --target agent --tag runix-agent .` is the same with a C and C++
+compiler, `make` and `pkg-config`; an image `FROM` it holds what else yours need. By
 default it runs the server on `0.0.0.0:7878` with its folder in `/var/lib/runix`, a
 volume: keep it (it holds the keys of the secrets and of the signatures). Any command
 of `runix` runs in it, `agent run` among others. The secrets come from the environment
@@ -395,7 +398,8 @@ kubectl create secret generic runix --namespace runix --from-literal=token="$RUN
 
 `runix kubernetes manifests` writes the manifests of a server and its agents, in the
 namespace `runix` (`--namespace`), with the image built from the `Dockerfile` (with its
-tag: an image without one, or `latest`, is refused):
+tag: an image without one, or `latest`, is refused; `--agent-image` for that of the agents,
+when their jobs need a compiler or another tool):
 
 - the server: one replica, replaced by stopping it first (never two on one data
   folder), its folder on a `PersistentVolumeClaim` of `--storage` (10Gi), ready and
@@ -649,7 +653,9 @@ which agent.
   two jobs. What changed goes to the server with the next heartbeat, and is in the log of
   the agent (`docker: gone: Docker does not answer here`): the jobs in a container then go
   to other machines, or wait and say so, and come back with Docker. A tool is said to be
-  gone at its second miss in a row. `runix agent show` lists the tools. The tags, the
+  gone at its second miss in a row. A machine without Git is given no job (`box: git is not
+  installed: it cannot clone the repository`): the agent says so when it starts, and it is seen
+  within 30 seconds once installed. `runix agent show` lists the tools. The tags, the
   reservations and the system of a machine are only taken from its registration.
 - **Its disk.** A machine with less than 500 MB free on the disk of its working folder
   takes no new job, and the jobs waiting say so (`mac-mini: its disk is nearly full (80 MB
@@ -1000,7 +1006,8 @@ On Windows, in PowerShell opened as administrator:
 $env:RUNIX_TOKEN = 'rnxi_…'; irm https://ci.example.org/install.ps1 | iex
 ```
 
-The script (`sh`, on Linux and macOS; it needs `curl` or `wget`) takes the `runix` of the
+The machine needs Git, to clone what its jobs build (without it, none comes there). The
+script (`sh`, on Linux and macOS; it needs `curl` or `wget`) takes the `runix` of the
 server for the system and the processor of the machine, checks it against the SHA-256 the
 server gave, runs it once, puts it in `~/.local/bin` (`/usr/local/bin` for root; elsewhere
 with `RUNIX_INSTALL_DIR`), then does `runix agent install --start`, described below
@@ -1021,7 +1028,25 @@ theirs in the folder `programs` of its data (`--data`), named as the system and 
 processor are: `runix-linux-aarch64`, `runix-macos-aarch64`, `runix-macos-x86_64`,
 `runix-windows-x86_64.exe`, `runix-windows-aarch64.exe`. The script says which there are
 when it has none for the machine; a Windows on ARM takes that of x86-64 when there is no
-other, and its jobs are then given the toolchains of x86-64. No token is asked for these
+other, and its jobs are then given the toolchains of x86-64.
+
+A program built on a Linux needs at least the glibc of that Linux (that of the image, built
+on Debian 13, does not start on Debian 11, Ubuntu 22.04 or RHEL 9), and Alpine has none. One
+built so runs on every Linux of its processor, Alpine included (`musl-tools` is the package
+of Debian and Ubuntu that has `musl-gcc`):
+
+```text
+rustup target add x86_64-unknown-linux-musl
+cargo build --release -p runix-cli --target x86_64-unknown-linux-musl
+cp target/x86_64-unknown-linux-musl/release/runix DATA/programs/runix-linux-x86_64
+```
+
+What is in `programs` for the system of the server is given rather than its own program:
+build it again when the server is upgraded. On an Alpine, the toolchains RUNIX installs that need
+glibc (all but Go and Rythme) are refused, which the job says: such a job has an image with
+`container:`.
+
+No token is asked for these
 addresses: a machine that joins has none, and what is given is the program, nothing the
 server holds.
 

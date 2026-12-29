@@ -110,7 +110,7 @@ pub(crate) async fn simulate(
         };
         let runs = planned.skip.is_none();
         let (slots, agents, others) = if sim { &simulated } else { &real };
-        let need = Need::of(planned);
+        let need = Need::cloned(planned);
         let compatible: Vec<usize> = (0..slots.len())
             .filter(|&i| runix_scheduler::fits(&need, slots[i].profile).is_ok())
             .collect();

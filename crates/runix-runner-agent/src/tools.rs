@@ -208,6 +208,19 @@ pub const SIMULATED: [(&str, &str, &str); 3] = [
 /// The capability of a machine whose Docker answers.
 pub const DOCKER: &str = "docker";
 
+/// The capability of a machine that can clone a repository: no job is given to one that
+/// cannot.
+pub const GIT: &str = "git";
+
+/// Whether Git is there now, and its version.
+pub fn git() -> Capability {
+    tool(
+        GIT,
+        version("git", &["--version"], PATIENCE),
+        "git is not installed",
+    )
+}
+
 /// Whether Docker answers now, and its version.
 pub fn docker() -> Capability {
     capability(
@@ -225,8 +238,7 @@ pub fn docker() -> Capability {
 
 /// Every capability of the machine, and its iOS simulators.
 pub fn detect(platform: &str) -> (Vec<Capability>, Vec<String>) {
-    const TOOLS: [(&str, &str, &[&str], &str); 9] = [
-        ("git", "git", &["--version"], "git is not installed"),
+    const TOOLS: [(&str, &str, &[&str], &str); 8] = [
         ("cargo", "cargo", &["--version"], "cargo is not installed"),
         ("node", "node", &["--version"], "node is not installed"),
         (
@@ -254,20 +266,15 @@ pub fn detect(platform: &str) -> (Vec<Capability>, Vec<String>) {
     // All at once: on a machine that just started, each is read from a cold disk, and the
     // agent registers when the slowest answered, not after all of them one by one.
     let mut found: Vec<Capability> = std::thread::scope(|scope| {
-        let docker = scope.spawn(docker);
+        let first = [scope.spawn(git), scope.spawn(docker)];
         let tools = TOOLS.map(|(name, program, args, missing)| {
             let looked = scope.spawn(move || version(program, args, PATIENCE));
             (name, looked, missing)
         });
-        let mut found: Vec<Capability> = tools
-            .into_iter()
-            .map(|(name, looked, missing)| {
-                tool(name, looked.join().unwrap_or(Err(Silent::Failed)), missing)
-            })
-            .collect();
-        if let Ok(docker) = docker.join() {
-            found.insert(1, docker);
-        }
+        let mut found: Vec<Capability> = first.into_iter().filter_map(|c| c.join().ok()).collect();
+        found.extend(tools.into_iter().map(|(name, looked, missing)| {
+            tool(name, looked.join().unwrap_or(Err(Silent::Failed)), missing)
+        }));
         found
     });
     let mut simulators = Vec::new();

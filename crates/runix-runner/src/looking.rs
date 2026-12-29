@@ -98,7 +98,13 @@ impl Looking {
         }
         if now >= self.docker_at && self.looking_at_docker.is_none() {
             self.docker_at = now + self.docker_every;
-            self.looking_at_docker = Some(Aside::start(bell, || (vec![tools::docker()], None)));
+            // Without Git, it is given no job: seen as soon as it is installed.
+            let git = self.lacks(tools::GIT);
+            self.looking_at_docker = Some(Aside::start(bell, move || {
+                let mut found = vec![tools::docker()];
+                found.extend(git.then(tools::git));
+                (found, None)
+            }));
         }
     }
 
@@ -137,10 +143,11 @@ impl Looking {
 
     /// Docker does not answer any more: a job in a container cannot start.
     pub(crate) fn no_docker(&self) -> bool {
-        self.now
-            .capabilities
-            .iter()
-            .any(|c| c.name == tools::DOCKER && !c.available)
+        self.lacks(tools::DOCKER)
+    }
+
+    fn lacks(&self, name: &str) -> bool {
+        (self.now.capabilities.iter()).any(|c| c.name == name && !c.available)
     }
 
     /// What the server is to be told with the next heartbeat, if anything.

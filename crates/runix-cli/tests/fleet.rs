@@ -289,3 +289,56 @@ fn a_docker_that_stops_takes_the_jobs_in_containers_with_it_and_no_other() {
         "{log}"
     );
 }
+
+/// Every job starts by cloning its repository: a machine without Git would fail them all,
+/// at once, before another could take them.
+#[test]
+fn a_machine_without_git_is_given_no_job_until_it_has_it() {
+    let dir = Folder::new("git");
+    // A `git` that is there once a file is.
+    let (bin, up) = (dir.0.join("bin"), dir.0.join("up"));
+    std::fs::create_dir_all(&bin).unwrap();
+    let git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_file())
+        .expect("git");
+    let own = bin.join("git");
+    std::fs::write(
+        &own,
+        format!(
+            "#!/bin/sh\n[ -e '{}' ] || exit 127\nexec '{}' \"$@\"\n",
+            up.display(),
+            git.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (_server, address) = dir.server(&[]);
+    let _agent = dir.agent(&address, &bin);
+    let limit = Duration::from_secs(20);
+    within(limit, "the agent is there", || {
+        get(&address, "/api/v1/agents")[0]["name"]
+            .is_string()
+            .then_some(())
+    });
+    let id = dir.submit(
+        &address,
+        "jobs:\n  plain:\n    runner: linux\n    steps: [{ run: 'true' }]\n",
+    );
+    let job = || get(&address, &format!("/api/v1/pipelines/{id}"))["jobs"][0].clone();
+    let why = within(limit, "why it waits", || {
+        let why = job()["waiting"].to_string();
+        why.contains("git").then_some(why)
+    });
+    assert!(
+        why.contains("box: git fails when asked for its version: it cannot clone the repository"),
+        "{why}"
+    );
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(job()["attempts"].as_u64().unwrap_or(0), 0, "{}", job());
+    // Installed: seen soon, and the job is given to it.
+    std::fs::write(&up, "").unwrap();
+    within(limit, "the job passes", || {
+        job().to_string().contains("Passed").then_some(())
+    });
+}

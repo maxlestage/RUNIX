@@ -940,6 +940,12 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
             )
         }
     );
+    if let Some(git) = (profile.capabilities.iter()).find(|c| c.name == "git" && !c.available) {
+        println!(
+            "! {}: every job starts by cloning its repository, none comes here until Git does",
+            git.detail
+        );
+    }
     let stop = AtomicBool::new(false);
     let say = |text: &str| {
         use std::io::Write;

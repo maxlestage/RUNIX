@@ -23,6 +23,9 @@ pub struct Options {
     pub namespace: String,
     /// The image of RUNIX, with its tag (built from the `Dockerfile` of the repository).
     pub image: String,
+    /// That of the agents, when it is not the same: one with a compiler (the target
+    /// `agent` of the `Dockerfile`), or what else their jobs need.
+    pub agent_image: Option<String>,
     /// The secret whose `token` is the token of the server.
     pub secret: String,
     /// The secret whose `url` is the address of the PostgreSQL database, if any.
@@ -61,6 +64,19 @@ fn label(what: &str, name: &str) -> Result<(), String> {
     }
 }
 
+/// An image with its tag.
+fn image(name: &str) -> Result<(), String> {
+    let tag = (name.rsplit('/').next()).and_then(|last| last.split_once(':'));
+    if name.contains(char::is_whitespace)
+        || !matches!(tag, Some((_, t)) if !t.is_empty() && t != "latest")
+    {
+        return Err(format!(
+            "image `{name}`: with its tag (runix:0.1.0), not `latest`: what runs would change with it"
+        ));
+    }
+    Ok(())
+}
+
 /// A quantity of Kubernetes: digits, then a unit (`2`, `500m`, `4Gi`).
 fn quantity(what: &str, text: &str) -> Result<(), String> {
     let digits = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
@@ -85,19 +101,9 @@ pub fn manifests(o: &Options) -> Result<String, String> {
     if let Some(database) = &o.database_secret {
         label("database secret", database)?;
     }
-    let tag = o
-        .image
-        .rsplit('/')
-        .next()
-        .and_then(|last| last.split_once(':'));
-    if o.image.contains(char::is_whitespace)
-        || !matches!(tag, Some((_, t)) if !t.is_empty() && t != "latest")
-    {
-        return Err(format!(
-            "image `{}`: with its tag (runix:0.1.0), not `latest`: what runs would change with it",
-            o.image
-        ));
-    }
+    let agent_image = o.agent_image.as_ref().unwrap_or(&o.image);
+    image(&o.image)?;
+    image(agent_image)?;
     quantity("storage", &o.storage)?;
     quantity("agent cpu", &o.agent_cpu)?;
     quantity("agent memory", &o.agent_memory)?;
@@ -264,7 +270,7 @@ spec:
         fsGroup: {USER}
       containers:
         - name: agent
-          image: {image}
+          image: {agent_image}
           imagePullPolicy: IfNotPresent
           # Each agent is named after its pod.
           args: [agent, run, --server, \"http://runix.{ns}.svc:{PORT}\", --name, $(POD_NAME), --capacity, \"{capacity}\", --work, {HOME}/work]
@@ -324,6 +330,7 @@ mod tests {
         Options {
             namespace: "runix".into(),
             image: "runix:0.1.0".into(),
+            agent_image: None,
             secret: "runix".into(),
             database_secret: None,
             storage: "10Gi".into(),
@@ -420,6 +427,13 @@ mod tests {
             ),
             (
                 Options {
+                    agent_image: Some("runix-agent".into()),
+                    ..options()
+                },
+                "image `runix-agent`: with its tag",
+            ),
+            (
+                Options {
                     namespace: "CI Runners".into(),
                     ..options()
                 },
@@ -443,6 +457,14 @@ mod tests {
             let e = manifests(&change).unwrap_err();
             assert!(e.contains(said), "{said}: {e}");
         }
+        // The agents may have an image of their own.
+        let own = manifests(&Options {
+            agent_image: Some("runix-agent:0.1.0".into()),
+            ..options()
+        })
+        .unwrap();
+        assert_eq!(own.matches("image: runix:0.1.0\n").count(), 1);
+        assert_eq!(own.matches("image: runix-agent:0.1.0\n").count(), 1);
         // A registry with a port is not a tag.
         assert!(
             manifests(&Options {
