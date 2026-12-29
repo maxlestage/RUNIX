@@ -1282,6 +1282,9 @@ fn stop_process_groups(groups: &[i32]) -> usize {
         let mut alive: Vec<i32> = left.iter().map(|m| m.group).collect();
         alive.sort_unstable();
         alive.dedup();
+        // Paused first: a group is not killed at once everywhere (macOS goes from one
+        // process to the next), and a shell whose commands are killed before it would go on.
+        signal_groups(&alive, Signal::Pause);
         for group in alive {
             // SAFETY: kill only sends a signal, here to a process group the job led.
             unsafe {
