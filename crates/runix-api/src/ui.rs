@@ -1253,6 +1253,43 @@ fn measured(body: &mut String, measures: &runix_tests::measures::Measures) {
     body.push_str("</div>");
 }
 
+/// The lines its tests ran, then the files where they missed the most, and which.
+fn covered(body: &mut String, coverage: &runix_tests::coverage::Coverage) {
+    const SHOWN: usize = 20;
+    if coverage.lines == 0 {
+        return;
+    }
+    let _ = write!(
+        body,
+        "<h2>Coverage</h2><div class=\"card\"><div class=\"row\"><span class=\"name\">{:.1}% of the lines ({} of {})</span></div><ul class=\"files\">",
+        coverage.percent(),
+        coverage.covered,
+        coverage.lines
+    );
+    let missed = coverage.missed();
+    for (path, count, lines, which) in missed.iter().take(SHOWN) {
+        let which = match which.is_empty() {
+            true => String::new(),
+            false => format!(": {which}"),
+        };
+        let _ = write!(
+            body,
+            "<li><span class=\"name\">{}</span><p class=\"meta\">{count} of {} not run{which}</p></li>",
+            esc(path),
+            plural(usize::try_from(*lines).unwrap_or(usize::MAX), "line"),
+        );
+    }
+    body.push_str("</ul>");
+    if missed.len() > SHOWN {
+        let _ = write!(
+            body,
+            "<p class=\"meta\">and {} more</p>",
+            plural(missed.len() - SHOWN, "file")
+        );
+    }
+    body.push_str("</div>");
+}
+
 /// What the tests of a job let through: the share of the mutants they noticed, then those
 /// they did not, each with its place.
 fn unnoticed(body: &mut String, mutants: &runix_tests::mutants::Mutants) {
@@ -1997,7 +2034,7 @@ pub(crate) async fn pipeline(
     inner.sweep(server.config.offline_after);
     inner.explain();
     server.persist_quietly(&mut inner).await;
-    let Some((v, plan, signed, rebuilt, left)) =
+    let Some((v, plan, signed, rebuilt, left, coverage)) =
         inner.pipelines.iter().find(|p| p.id == id).map(|p| {
             (
                 view(p),
@@ -2005,6 +2042,9 @@ pub(crate) async fn pipeline(
                 crate::provenance::signed(p),
                 crate::rebuild::of(&inner, p),
                 crate::advice::left(&inner, p),
+                runix_tests::coverage::Coverage::together(
+                    p.jobs.iter().filter_map(|j| j.coverage.as_ref()),
+                ),
             )
         })
     else {
@@ -2124,6 +2164,10 @@ pub(crate) async fn pipeline(
         body.push_str("</a></li>");
     }
     body.push_str("</ul>");
+    // What its jobs covered, together.
+    if let Some(coverage) = &coverage {
+        covered(&mut body, coverage);
+    }
     // The logs of its jobs together, as they were written.
     if v.jobs.iter().any(|j| j.started_at.is_some()) {
         let _ = write!(
@@ -3018,6 +3062,9 @@ pub(crate) async fn job(
             body.push_str("</li>");
         }
         body.push_str("</ul></div>");
+    }
+    if let Some(coverage) = &job.coverage {
+        covered(&mut body, coverage);
     }
     if let Some(found) = &job.findings {
         analysis(&mut body, found);
@@ -4224,6 +4271,20 @@ mod tests {
         for raw in ["<script", "<b>", "<i>"] {
             assert!(!body.contains(raw), "{raw}: {body}");
         }
+    }
+
+    #[test]
+    fn the_lines_no_test_ran_are_shown_the_most_first() {
+        let report = "SF:a.rs\nDA:1,1\nDA:2,0\nend_of_record\nSF:<b>.rs\nDA:1,0\nDA:2,0\nDA:5,3\nDA:9,0\nend_of_record\nSF:all.rs\nDA:1,1\nend_of_record\n";
+        let coverage = runix_tests::coverage::parse(report).unwrap();
+        let mut body = String::new();
+        super::covered(&mut body, &coverage);
+        let at = |text: &str| body.find(text).unwrap_or_else(|| panic!("{text}: {body}"));
+        at("42.9% of the lines (3 of 7)");
+        at("3 of 4 lines not run: 1–2, 9<");
+        at("1 of 2 lines not run: 2<");
+        assert!(at("&lt;b&gt;.rs") < at("a.rs</span>"), "{body}");
+        assert!(!body.contains("<b>") && !body.contains("all.rs"), "{body}");
     }
 
     #[test]

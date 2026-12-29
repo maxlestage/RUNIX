@@ -901,6 +901,19 @@ pub(crate) fn comment_of(forge: &Forge, pipeline: &Pipeline, base: Option<&Pipel
                 .map(|c| (planned.id.clone(), c)),
         );
     }
+    // Of several jobs, the parts of one perhaps: none of them says what they cover.
+    let reports = || pipeline.jobs.iter().filter_map(|j| j.coverage.as_ref());
+    if reports().count() > 1
+        && let Some(all) = Coverage::together(reports())
+    {
+        let _ = writeln!(
+            out,
+            "\n**Coverage**, the jobs together: {:.1} % ({}/{} lines)",
+            all.percent(),
+            all.covered,
+            all.lines
+        );
+    }
     if !failed_tests.is_empty() {
         out.push_str("\n**Failed tests**\n\n");
         for (job, case) in failed_tests.iter().take(10) {

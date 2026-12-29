@@ -202,6 +202,8 @@ fn hook(server: &str, event: &str, body: &[u8]) -> u64 {
 }
 
 const REPORT: &str = r#"<testsuite name="app"><testcase classname="app" name="login" time="0.1"/><testcase classname="app" name="logout" time="0.2"><failure message="expected 200, got 500"/></testcase></testsuite>"#;
+/// The line the other job misses, alone.
+const THE_LAST_LINE: &str = "SF:src/lib.rs\nDA:1,0\nDA:2,0\nDA:3,1\nend_of_record\n";
 const GREEN: &str = r#"<testsuite name="app"><testcase classname="app" name="login" time="0.1"/><testcase classname="app" name="logout" time="0.2"/></testsuite>"#;
 
 #[test]
@@ -524,6 +526,25 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
     assert_eq!(
         (coverage.covered, coverage.lines, coverage.files.len()),
         (4, 5, 2)
+    );
+    assert!(!body.contains("the jobs together"), "{body}");
+
+    // A second job covers what the first does not: together, all of it.
+    std::fs::write(repo.join("last.info"), THE_LAST_LINE).unwrap();
+    let workflow = repo.join(".runix/pipeline.yml");
+    let more = format!(
+        "    more:\n      runner: {os}\n      steps:\n        - checkout\n        - coverage: last.info\n"
+    );
+    let text = std::fs::read_to_string(&workflow).unwrap() + &more;
+    std::fs::write(&workflow, text).unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "--quiet", "-m", "more"]);
+    let more = git(&repo, &["rev-parse", "HEAD"]);
+    let fourth = pull_request(&server, &forge, &repo, "synchronize", &more);
+    let body = wait_for(&format!("pipeline #{fourth}"));
+    assert!(
+        body.contains("\n**Coverage**, the jobs together: 100.0 % (5/5 lines)\n"),
+        "{body}"
     );
 
     stop.store(true, Ordering::Relaxed);
