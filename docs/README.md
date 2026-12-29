@@ -32,7 +32,7 @@ runix pipeline run
 ```
 
 `runix init` writes the workflow of the kind of project its files say: Rust
-(`Cargo.toml`), Node.js (`package.json`, with npm, pnpm or yarn after its lockfile, and
+(`Cargo.toml`), Node.js (`package.json`, with npm, pnpm, yarn or bun after its lockfile, and
 its `lint`, `test` and `build` scripts), Go (`go.mod`), Python (`pyproject.toml`,
 `requirements.txt`, `setup.py`: in a virtual environment, with pytest when the project
 names it, else unittest), Java (`pom.xml`, `build.gradle`), Rythme (`rythme.toml`), or
@@ -40,7 +40,7 @@ steps to fill in when nothing says. The version of its language the project pins
 `.nvmrc` or `.node-version`, the `go` line of `go.mod`, `.python-version`, the release
 of a `pom.xml`, the oldest Rythme that a `rythme.toml` asks for) becomes the
 `toolchains:` of its jobs; nothing pinned, the tools of the
-machine. `--template` chooses another kind, as `runix init` says when it finds several.
+machine. What its tool downloads is kept from one run to the next (`cache:`). `--template` chooses another kind, as `runix init` says when it finds several.
 
 Each job runs in its own working directory; the runs are kept in `.runix/runs/`:
 

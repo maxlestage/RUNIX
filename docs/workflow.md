@@ -655,17 +655,22 @@ jobs:
 | `npm` | its cache | `package-lock.json`, `npm-shrinkwrap.json` | `npm_config_cache` |
 | `pnpm` | its store and its cache; the pnpm that Corepack downloads | `pnpm-lock.yaml` | `npm_config_store_dir`, `npm_config_cache_dir`, the same two as `pnpm_config_…` (pnpm 11 and later), `COREPACK_HOME` |
 | `yarn` | its cache (for Yarn 2 and 3, `.yarn/cache` next to each `yarn.lock`, unless the repository holds it); the Yarn that Corepack downloads | `yarn.lock` | `YARN_CACHE_FOLDER` (Yarn 1) or `YARN_GLOBAL_FOLDER` (later ones), `COREPACK_HOME` |
-| `python` | the caches of pip, uv (and of the Pythons it downloads) and Poetry | `requirements*.txt`, `requirements/*.txt`, `uv.lock`, `poetry.lock` | `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `UV_PYTHON_CACHE_DIR`, `POETRY_CACHE_DIR` |
+| `python` | the caches of pip, uv (and of the Pythons it downloads), Poetry, pdm and Pipenv | `requirements*.txt`, `requirements/*.txt`, `uv.lock`, `poetry.lock`, `pdm.lock`, `Pipfile.lock`, `pylock.toml`, `pylock.*.toml` | `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `UV_PYTHON_CACHE_DIR`, `POETRY_CACHE_DIR`, `PDM_CACHE_DIR`, `PIPENV_CACHE_DIR` |
 | `maven` | the local repository, and the Maven that `mvnw` downloads | `pom.xml`, `.mvn/extensions.xml`, `maven-wrapper.properties` | `MAVEN_OPTS` (`-Dmaven.repo.local=…`), `MAVEN_USER_HOME` |
 | `gradle` | its caches, the Gradle that `gradlew` downloads, and the JDKs it downloads for a toolchain | `*.gradle`, `*.gradle.kts`, `gradle.lockfile`, `gradle/*.versions.toml`, `gradle-wrapper.properties` | `GRADLE_USER_HOME`, `GRADLE_OPTS` (`-Dorg.gradle.daemon=false`) |
 | `swift` | the `.build` of SwiftPM next to each `Package.resolved` of a package, or `Package.swift` that is under none (not what Xcode keeps for a project of its own): the dependencies it cloned, and what it built | `Package.resolved` | none |
 | `rythme` | the packages `rythme install` downloads (from the registry or from Git) | `rythme.lock` | `RYTHME_HOME` |
+| `go` | the modules it downloads (and the Go of a `toolchain` line), and what it built | `go.sum`, `go.work.sum`, `go.mod` | `GOMODCACHE`, `GOCACHE` |
+| `bundler` | the gems it installed, with what they compiled | `Gemfile.lock`, `gems.locked` | `BUNDLE_PATH` |
+| `composer` | the packages it downloads | `composer.lock` | `COMPOSER_CACHE_DIR` |
+| `nuget` | the packages `dotnet restore` downloads | `packages.lock.json`, `packages.*.lock.json`, `*.csproj`, `*.fsproj`, `*.vbproj`, `Directory.Packages.props`, `global.json` | `NUGET_PACKAGES` |
+| `bun` | its cache | `bun.lock`, `bun.lockb` | `BUN_INSTALL_CACHE_DIR` |
 
 - **Key.** It is made of all these files in the project, those of its sub-folders too (a
   monorepo), but not those under `vendor` or `node_modules`; the files under `key:` are
   added to them. They are read, as those of `key:`, in the commit the job runs for,
   before its first step: a lockfile that a step writes does not count. The lockfiles of
-  npm, pnpm, Yarn and Rythme say all there is in what is kept: it is kept once for each
+  npm, pnpm, Yarn, Bun, Bundler, Composer and Rythme say all there is in what is kept: it is kept once for each
   key, and again only when a job downloaded more files than were put back. What the other tools
   keep changes without them (`target`, a plugin of Maven) and is kept again after each
   run that changed it, only the pieces that changed being added.

@@ -3,7 +3,7 @@
 //! a `pom.xml` or a `build.gradle`, a `rythme.toml`), with the commands of that language,
 //! and the version of the language the project pins (`rust-toolchain.toml`, `.nvmrc`,
 //! `go.mod`, `.python-version`, the release of a `pom.xml`) as its `toolchains:`. Nothing
-//! pinned: the tools of the machine.
+//! pinned: the tools of the machine. What that tool downloads is kept (`cache:`).
 
 use std::path::Path;
 
@@ -221,6 +221,32 @@ fn toolchains(language: &str, version: Option<&str>) -> String {
     })
 }
 
+/// The package manager of a project of Node.js: that of its lockfile.
+fn manager(dir: &Path) -> &'static str {
+    let locks = [
+        ("pnpm", "pnpm-lock.yaml"),
+        ("yarn", "yarn.lock"),
+        ("bun", "bun.lock"),
+        ("bun", "bun.lockb"),
+    ];
+    let found = locks.iter().find(|(_, lock)| dir.join(lock).is_file());
+    found.map_or("npm", |(manager, _)| manager)
+}
+
+/// The tool whose downloads its jobs keep (`cache:`).
+fn cached(template: Template, dir: &Path) -> Option<&'static str> {
+    Some(match template {
+        Template::Rust => "cargo",
+        Template::Node => manager(dir),
+        Template::Go => "go",
+        Template::Python => "python",
+        Template::Java if dir.join("pom.xml").is_file() => "maven",
+        Template::Java => "gradle",
+        Template::Rythme => "rythme",
+        Template::Generic => return None,
+    })
+}
+
 /// A step of a job.
 fn run(command: &str) -> String {
     format!("        - run: {command}\n")
@@ -231,6 +257,7 @@ pub fn workflow(template: Template, dir: &Path) -> String {
     let name = project_name(dir);
     let pin = pinned(template, dir);
     let pin = pin.as_deref();
+    let cache = cached(template, dir);
     let exists = |f: &str| dir.join(f).is_file();
     let head = format!(
         "version: 1\nproject: {name}\npipeline:\n  name: main\n  trigger:\n    push:\n      branches: [main]\n    pull_request: true\n  concurrency:\n    group: main\n    limit: 4\n  jobs:\n"
@@ -248,6 +275,10 @@ pub fn workflow(template: Template, dir: &Path) -> String {
             out += &format!("      if: {condition}\n");
         }
         out += &toolchains(language, pin);
+        // What it downloads is kept from one run to the next.
+        if let Some(cache) = cache {
+            out += &format!("      cache: {cache}\n");
+        }
         out += "      steps:\n        - checkout\n";
         for step in steps {
             out += step;
@@ -293,21 +324,21 @@ pub fn workflow(template: Template, dir: &Path) -> String {
                 .and_then(|t| serde_json::from_str(&t).ok())
                 .unwrap_or_default();
             let script = |s: &str| package["scripts"][s].is_string();
-            let (install, runner) = if exists("pnpm-lock.yaml") {
-                ("pnpm install --frozen-lockfile", "pnpm")
-            } else if exists("yarn.lock") {
-                ("yarn install --frozen-lockfile", "yarn")
-            } else if exists("package-lock.json") {
-                ("npm ci", "npm")
-            } else {
-                ("npm install", "npm")
+            let runner = manager(dir);
+            let install = match runner {
+                "npm" if exists("package-lock.json") => "npm ci".to_owned(),
+                "npm" => "npm install".to_owned(),
+                other => format!("{other} install --frozen-lockfile"),
             };
+            let install = install.as_str();
+            // `bun test` is its own test runner, not the script of the project.
+            let test = if runner == "bun" { "run test" } else { "test" };
             let mut steps = vec![run(install)];
             if script("lint") {
                 steps.push(run(&format!("{runner} run lint")));
             }
             steps.push(if script("test") {
-                run(&format!("{runner} test"))
+                run(&format!("{runner} {test}"))
             } else {
                 run("echo \"no test script in package.json yet\"")
             });
@@ -457,6 +488,14 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{}: {e}\n{text}", template.name()));
             assert_eq!(parsed.project.as_deref(), Some("all-of-them"), "{text}");
             assert!(!text.contains("toolchains"), "{text}");
+            let kept = text.matches("      cache: ").count();
+            let jobs = parsed.jobs.len();
+            let wanted = if template == Template::Generic {
+                0
+            } else {
+                jobs
+            };
+            assert_eq!(kept, wanted, "{text}");
         }
     }
 
@@ -497,6 +536,14 @@ mod tests {
         assert!(text.contains("- run: npm run build"), "{text}");
         assert!(!text.contains("run lint"), "{text}");
         assert_eq!(runix_workflow::parse(&text).unwrap().jobs.len(), 2);
+        assert!(text.contains("      cache: npm\n"), "{text}");
+        std::fs::write(dir.join("bun.lock"), "{}").unwrap();
+        let text = workflow(Template::Node, &dir);
+        assert!(
+            text.contains("- run: bun install --frozen-lockfile\n        - run: bun run test\n"),
+            "{text}"
+        );
+        assert!(text.contains("      cache: bun\n"), "{text}");
 
         let dir = project(
             "both",
