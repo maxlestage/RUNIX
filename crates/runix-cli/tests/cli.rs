@@ -5836,6 +5836,42 @@ fn an_agent_shows_the_jobs_it_ran_and_what_they_add_up_to() {
 }
 
 #[test]
+fn an_agent_whose_user_has_no_home_keeps_its_toolchains_in_its_folder() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    let dir = folder("homeless");
+    // Not a folder: nobody makes one in it, root included.
+    let nowhere = dir.join("nowhere");
+    std::fs::write(&nowhere, "").unwrap();
+    let mut agent = Child(
+        bin()
+            .args(["agent", "run", "--server", "http://127.0.0.1:9", "--work"])
+            .arg(dir.join("work"))
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", "cli-homeless-token-0123456789")
+            .env("HOME", &nowhere)
+            .env("LOCALAPPDATA", &nowhere)
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("RUNIX_TOOLCHAINS")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut said = String::new();
+    std::io::BufReader::new(agent.0.stderr.take().unwrap())
+        .read_line(&mut said)
+        .unwrap();
+    let kept = dir.join("work").join("toolchains");
+    assert!(
+        said.contains("cannot be written to: the toolchains of the jobs are kept in")
+            && said.trim_end().ends_with(kept.to_str().unwrap()),
+        "{said}"
+    );
+}
+
+#[test]
 fn an_agent_reserved_to_a_project_says_so() {
     use std::io::BufRead;
     use std::process::Stdio;

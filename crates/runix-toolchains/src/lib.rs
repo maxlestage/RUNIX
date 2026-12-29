@@ -69,11 +69,29 @@ pub fn known(language: &str) -> bool {
     LANGUAGES.iter().any(|(l, _)| *l == language)
 }
 
+/// Where they are kept when the cache folder of the user cannot be written to.
+static INSTEAD: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Keeps the toolchains in `dir` from now on when nobody said where and there is no
+/// making the cache folder of the user: one without a home, as a container run under any
+/// number has, or on a disk that is read-only. The folder that is not used, if so.
+pub fn or_in(dir: PathBuf) -> Option<PathBuf> {
+    let usual = home();
+    let named = std::env::var_os("RUNIX_TOOLCHAINS").is_some_and(|d| !d.is_empty());
+    if named || std::fs::create_dir_all(&usual).is_ok() {
+        return None;
+    }
+    INSTEAD.set(dir).is_ok().then_some(usual)
+}
+
 /// Where the toolchains of this machine are kept: `RUNIX_TOOLCHAINS`, or the cache folder
-/// of the user.
+/// of the user (see [`or_in`]).
 pub fn home() -> PathBuf {
     if let Some(dir) = std::env::var_os("RUNIX_TOOLCHAINS").filter(|d| !d.is_empty()) {
         return PathBuf::from(dir);
+    }
+    if let Some(dir) = INSTEAD.get() {
+        return dir.clone();
     }
     let cache = std::env::var_os("XDG_CACHE_HOME")
         .filter(|d| !d.is_empty())
@@ -1462,7 +1480,12 @@ fn install(
     release: &Release,
     named: Option<&str>,
 ) -> Result<(String, String, u64), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    std::fs::create_dir_all(dir).map_err(|e| {
+        format!(
+            "{}: {e} (RUNIX_TOOLCHAINS names another folder for the toolchains)",
+            dir.display()
+        )
+    })?;
     let unique = format!(
         "{}.partial-{}-{}",
         release.version,

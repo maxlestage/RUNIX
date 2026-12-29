@@ -56,7 +56,15 @@ pub fn load() -> Result<Config, String> {
     };
     match std::fs::read_to_string(&path) {
         Ok(text) => toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+        // No folder either: the home of a user that has none may be a file (`/dev/null`).
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(Config::default())
+        }
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }

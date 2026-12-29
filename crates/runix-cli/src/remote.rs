@@ -758,6 +758,18 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let shared = work.clone();
+    // A user without a home has this folder at least.
+    let toolchains = std::path::absolute(&shared)
+        .unwrap_or_else(|_| shared.clone())
+        .join("toolchains");
+    if let Some(usual) = runix_toolchains::or_in(toolchains.clone()) {
+        eprintln!(
+            "{} {} cannot be written to: the toolchains of the jobs are kept in {}",
+            paint.wrap("33", "!"),
+            usual.display(),
+            toolchains.display()
+        );
+    }
     // Ephemeral: a folder of its own, removed once it leaves; registered with the token.
     let (work, mine) = if options.ephemeral {
         let mine = work.join(format!("ephemeral-{}", std::process::id()));
