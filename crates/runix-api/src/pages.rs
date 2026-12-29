@@ -41,7 +41,7 @@ pub(crate) struct Listed {
     since: Option<u64>,
     /// The name of an artifact (`GET /api/v1/artifacts`).
     artifact: Option<String>,
-    /// Without what the reports of the jobs hold.
+    /// Without what the reports of the jobs hold, nor the files of their artifacts.
     #[serde(default)]
     pub(crate) brief: bool,
     /// From 1.

@@ -7,7 +7,7 @@ use crate::StoredFile;
 
 /// The files of an artifact: many, and never changed once it is kept. A copy of the list
 /// is the same list, whatever its length: those who read it do not keep the server busy.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Files(Arc<[StoredFile]>);
 
 impl Deref for Files {

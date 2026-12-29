@@ -689,7 +689,7 @@ struct Job {
     /// The system and the tools of the machine that ran it ([`once`]).
     tools: Arc<Vec<protocol::Tool>>,
     /// The tests of its reports.
-    tests: Vec<runix_tests::TestCase>,
+    tests: Arc<[runix_tests::TestCase]>,
     /// Its code coverage, from its reports.
     coverage: Option<runix_tests::coverage::Coverage>,
     /// What the analysis of its code found.
@@ -781,7 +781,7 @@ impl Job {
             waiting: None,
             artifacts: self.artifacts.clone(),
             tools: self.tools.to_vec(),
-            tests: self.tests.clone(),
+            tests: self.tests.to_vec(),
             coverage: self.coverage.clone(),
             findings: self.findings.clone(),
             mutants: self.mutants.clone(),
@@ -1632,7 +1632,7 @@ async fn open_with(
                     waiting: row.waiting,
                     masks,
                     artifacts: row.artifacts,
-                    tests: row.tests,
+                    tests: row.tests.into(),
                     coverage: row.coverage,
                     findings: row.findings,
                     mutants: row.mutants,
@@ -4729,7 +4729,7 @@ async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish)
         }
         // The tests of a job that really ran, failed or not.
         if !simulated {
-            p.jobs[job].tests = result.tests;
+            p.jobs[job].tests = result.tests.into();
             p.jobs[job].coverage = result.coverage;
             p.jobs[job].findings = result.findings;
             p.jobs[job].mutants = result.mutants;
@@ -5241,7 +5241,8 @@ fn view(p: &Pipeline) -> PipelineView {
     viewed(p, false)
 }
 
-/// The same; `brief`: without what the reports hold, that is not even copied.
+/// The same; `brief`: without what the reports hold nor the files of the artifacts, that
+/// are not even copied.
 fn viewed(p: &Pipeline, brief: bool) -> PipelineView {
     PipelineView {
         id: p.id,
@@ -5280,11 +5281,16 @@ fn viewed(p: &Pipeline, brief: bool) -> PipelineView {
                 agent: job.agent.clone(),
                 attempts: job.attempts,
                 waiting: job.waiting.clone(),
-                artifacts: job.artifacts.clone(),
+                artifacts: match brief {
+                    true => (job.artifacts.iter())
+                        .map(runix_artifacts::StoredArtifact::brief)
+                        .collect(),
+                    false => job.artifacts.clone(),
+                },
                 tools: job.tools.to_vec(),
                 tests: match brief {
                     true => Vec::new(),
-                    false => job.tests.clone(),
+                    false => job.tests.to_vec(),
                 },
                 coverage: (job.coverage.as_ref().filter(|_| !brief)).map(|c| c.counts()),
                 findings: job.findings.clone().filter(|_| !brief),
@@ -5676,7 +5682,8 @@ async fn pipeline(
     }
 }
 
-/// `?brief=true`: a pipeline without what the reports of its jobs hold.
+/// `?brief=true`: a pipeline without what the reports of its jobs hold, nor the files of
+/// their artifacts.
 #[derive(serde::Deserialize, Default)]
 struct Brief {
     #[serde(default)]

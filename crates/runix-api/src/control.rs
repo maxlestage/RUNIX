@@ -186,7 +186,7 @@ fn requeue(pipeline: &mut Pipeline, job: usize, first: String, others: &str) {
         j.no_room_since = None;
         // What the attempt before kept is not this one's.
         j.artifacts.clear();
-        j.tests.clear();
+        j.tests = Default::default();
         j.coverage = None;
         j.findings = None;
         j.mutants = None;

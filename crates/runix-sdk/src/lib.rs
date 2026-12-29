@@ -343,7 +343,8 @@ impl Client {
     }
 
     /// The same, each view of the pipeline shown to `seen` on the way; what the reports of
-    /// its jobs hold (`tests`, `coverage`…) is in the last one only.
+    /// its jobs hold (`tests`, `coverage`…) and the files of their artifacts are in the last
+    /// one only.
     pub fn watch(
         &self,
         id: u64,

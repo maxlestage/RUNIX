@@ -1287,6 +1287,21 @@ fn covered(body: &mut String, coverage: &runix_tests::coverage::Coverage) {
     body.push_str("</div>");
 }
 
+/// The most files of an artifact, or failed tests, that the page of a job lists: a browser
+/// is slow with tens of thousands.
+const LISTED: usize = 500;
+
+/// Said at the end of a list of `all` things cut to [`LISTED`].
+fn more(body: &mut String, all: usize, what: &str) {
+    if all > LISTED {
+        let _ = write!(
+            body,
+            "<li class=\"meta\">and {} more</li>",
+            plural(all - LISTED, what)
+        );
+    }
+}
+
 /// What the tests of a job let through: the share of the mutants they noticed, then those
 /// they did not, each with its place.
 fn unnoticed(body: &mut String, mutants: &runix_tests::mutants::Mutants) {
@@ -1398,6 +1413,7 @@ pub(crate) async fn tests(
                 esc(path)
             );
         }
+        more(&mut body, s.failed as usize, "failed test");
         body.push_str("</ul></div>");
     }
     let tenths = |d: std::time::Duration| format!("{:.1}s", d.as_secs_f64());
@@ -3051,6 +3067,7 @@ pub(crate) async fn job(
             .tests
             .iter()
             .filter(|c| c.outcome == runix_tests::Outcome::Failed)
+            .take(LISTED)
         {
             let _ = write!(body, "<li><span class=\"name\">{}</span>", esc(&case.key()));
             if let Some(m) = &case.message {
@@ -3148,7 +3165,7 @@ pub(crate) async fn job(
                 esc(&artifact.name),
                 size(artifact.size())
             );
-            for file in &artifact.files {
+            for file in artifact.files.iter().take(LISTED) {
                 let task = runix_runner::protocol::Task {
                     pipeline: id,
                     job: index,
@@ -3164,6 +3181,7 @@ pub(crate) async fn job(
                     esc(&file.sha256[..12.min(file.sha256.len())])
                 );
             }
+            more(&mut body, artifact.files.len(), "file");
             body.push_str("</ul></li>");
         }
         body.push_str("</ul><h2>Log</h2>");
@@ -4268,6 +4286,17 @@ mod tests {
         for raw in ["<script", "<b>", "<i>"] {
             assert!(!body.contains(raw), "{raw}: {body}");
         }
+    }
+
+    #[test]
+    fn a_list_cut_says_how_many_more() {
+        let mut body = String::new();
+        more(&mut body, LISTED, "file");
+        assert_eq!(body, "");
+        more(&mut body, LISTED + 1, "file");
+        more(&mut body, 40_000, "failed test");
+        let said = |what| format!("<li class=\"meta\">and {what} more</li>");
+        assert_eq!(body, said("1 file") + &said("39500 failed tests"));
     }
 
     #[test]

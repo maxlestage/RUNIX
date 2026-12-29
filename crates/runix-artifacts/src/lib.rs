@@ -76,6 +76,18 @@ impl StoredArtifact {
         self.files.iter().map(|f| f.size).sum()
     }
 
+    /// The same, without its files: there may be tens of thousands.
+    pub fn brief(&self) -> StoredArtifact {
+        StoredArtifact {
+            name: self.name.clone(),
+            files: Files::default(),
+            kept_at: self.kept_at,
+            expires_at: self.expires_at,
+            leaks: self.leaks.clone(),
+            signature: self.signature.clone(),
+        }
+    }
+
     /// What the server signs of an artifact: where it comes from (repository, commit,
     /// pipeline, job), its name, when it was received, and each of its files with its
     /// SHA-256 and size.

@@ -344,8 +344,9 @@ pub fn pipeline(id: u64) -> String {
 }
 
 /// `GET`: the same, without what the reports of its jobs hold (`tests`, `coverage`,
-/// `findings`, `mutants`, `measures`), which can be tens of megabytes: for who asks again
-/// and again, or only where the jobs are. A server that does not know it gives the whole.
+/// `findings`, `mutants`, `measures`) nor the `files` of their artifacts, which can be tens
+/// of megabytes: for who asks again and again, or only where the jobs are. A server that
+/// does not know it gives the whole.
 pub fn brief(id: u64) -> String {
     format!("{}?brief=true", pipeline(id))
 }

@@ -6239,7 +6239,8 @@ pub fn verify_artifact(
         return ExitCode::FAILURE;
     };
     let result = (|| -> Result<(), String> {
-        let view: protocol::PipelineView = calls.get(&protocol::brief(pipeline)).and_then(parse)?;
+        let view: protocol::PipelineView =
+            calls.get(&protocol::pipeline(pipeline)).and_then(parse)?;
         let artifact = view
             .jobs
             .iter()
@@ -8631,7 +8632,8 @@ pub fn download_artifacts(
                 _ => return Err("--pipeline and --job, or --latest --artifact".into()),
             },
         };
-        let view: protocol::PipelineView = calls.get(&protocol::brief(pipeline)).and_then(parse)?;
+        let view: protocol::PipelineView =
+            calls.get(&protocol::pipeline(pipeline)).and_then(parse)?;
         let (index, kept) = view
             .jobs
             .iter()
