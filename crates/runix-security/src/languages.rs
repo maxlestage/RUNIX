@@ -149,7 +149,7 @@ fn composer_packages(file: &str) -> Result<Vec<Value>, String> {
     Ok(all)
 }
 
-fn composer_purl(package: &Value) -> Option<(String, String, String)> {
+pub(crate) fn composer_purl(package: &Value) -> Option<(String, String, String)> {
     let name = package["name"].as_str()?.to_lowercase();
     let version = text(&package["version"])?;
     // A branch is no version: nothing is known of it by its name.

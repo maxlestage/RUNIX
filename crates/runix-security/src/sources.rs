@@ -16,7 +16,7 @@ use crate::licenses::Sites;
 use crate::named::{self, Metadata};
 
 /// A licence and where it was read; or why there is none.
-pub(crate) type Found = Result<(String, String), String>;
+pub type Found = Result<(String, String), String>;
 
 /// The most of a licence file that is read.
 const MOST_TEXT: u64 = 1024 * 1024;

@@ -95,6 +95,7 @@ runix doctor --server http://127.0.0.1:7878 --database postgres://runix@localhos
 runix sbom
 runix sbom --format spdx --output sbom.spdx.json
 runix sbom --licenses --output sbom.cdx.json
+runix sbom --image registry.example.org/app:1.2 --output image.cdx.json
 runix vulns
 runix vulns --fail-on high --json
 runix vulns --except GHSA-xvch-5gv4-984h=2027-01-31
@@ -104,6 +105,7 @@ runix vulns --sbom bom.cdx.json --fail-on high
 runix licenses
 runix licenses --deny GPL-3.0-only,AGPL-3.0-only
 runix licenses --allow MIT,Apache-2.0,ISC --json
+runix licenses --image app.tar --deny AGPL-3.0-only,AGPL-3.0-or-later
 runix licenses --allow MIT --known "pkg:pypi/packaging@24.0=Apache-2.0 OR BSD-2-Clause"
 runix outdated
 runix outdated --fail-on breaking --json
@@ -187,10 +189,32 @@ document describes), by their package URLs, so of any ecosystem OSV knows (npm, 
 PyPI, Maven, Go…). With `--image`, it reads the packages
 installed in a container image instead: an archive of `docker image save` (or an image
 of the local Docker, which it saves first), its layers laid one over the other with
-their whiteouts, then the package database of its distribution, Alpine (`apk`), Debian
-or Ubuntu (`dpkg`, and the `status.d` of distroless images); each source package is
-asked of OSV in the advisories of its release (`Alpine:v3.19`, `Debian:13`,
-`Ubuntu:24.04:LTS`), with the versions of that release that fix it.
+their whiteouts (compressed with gzip, zstd or not), then the package database of its
+distribution: Alpine, Wolfi and Chainguard (`apk`), Debian or Ubuntu (`dpkg`, and the
+`status.d` of distroless images), Red Hat (UBI), CentOS, Rocky, Alma, SUSE, openSUSE,
+Azure Linux, openEuler, Mageia, Fedora and Amazon Linux (the three databases of RPM, or the
+manifest of the distroless images of Azure Linux). They are asked of OSV in the
+advisories of the release (`Alpine:v3.19`, `Debian:13`, `Rocky Linux:9`…), by the name
+of their source, by their own or by both, as each distribution writes them, with the
+versions of that release that fix them; an advisory about another stream of a module of
+Red Hat (`nodejs:20` for `nodejs:18`) is left out. When it does not say how serious it
+is, the CVE it is about does. OSV has no advisories for Fedora, Amazon Linux and
+CentOS Stream: their packages are counted as not covered. An image of another
+distribution is said not to be read, and fails unless `--allow-unread` is given.
+What else was installed there is read too, and each flaw tells in which file: the packages
+of npm (`node_modules`, and the application itself unless it is `private`), of Python
+(`dist-info`, `egg-info`), of RubyGems, of Composer (`vendor/composer/installed.json`) and
+of NuGet (`*.deps.json`, the runtime of .NET included), the modules a program of Go was
+built from, with the version of Go itself, the crates of a program of Rust built with
+`cargo auditable` (another says nothing of them), and the packages of Maven in the jars,
+the wars and the jars these carry. A jar that does not say which one it is is looked for
+by its SHA-1, and by nothing else, in deps.dev (`RUNIX_DEPS_DEV_URL`); one it does not know
+is counted as not covered. What the distribution installed itself (its
+`python3-requests`) is told by its own advisories only. An image that holds a program and
+no distribution is read as well.
+`runix sbom --image` writes the SBOM of all this, with the licences if `--licenses` is
+given. The SBOM that Syft or Trivy wrote of an
+image can be given to `--sbom`: the source they tell of each package is what is asked.
 `runix licenses` gives the licence of every package of the lockfiles, as an SPDX
 expression (`MIT OR Apache-2.0`, `(MIT OR Apache-2.0) AND Unicode-3.0`; the old
 `MIT/Apache-2.0` of Cargo reads as an `OR`). It is read first on this machine, else in
@@ -233,6 +257,15 @@ code is 1. `GPL-2.0` and `GPL-2.0+`, the old names, are taken as `GPL-2.0-only` 
 `--known`, once somebody read it: a package URL, with its version or for all of them, and
 an SPDX expression. `runix sbom --licenses` takes the same options.
 
+With `--image`, `runix licenses` gives those of the packages of a container image, as each
+says it there: the package of Alpine, Red Hat, SUSE…, the `copyright` file of Debian and
+Ubuntu (the licences of every part of its sources: all of them apply), `package.json`,
+`METADATA`, the gemspec, `installed.json`; the modules of Go, the crates, the jars and the
+packages of NuGet are asked as those of a lockfile are. The words of a distribution are put
+in those of SPDX when they are the same for sure (`GPLv2+`, `ASL 2.0`, `Expat`); what SPDX
+has no id for, or what could be two licences, keeps its name: `LicenseRef-Debian-public-domain`,
+`LicenseRef-RPM-LGPLv2-or-later`, `LicenseRef-RPM-BSD`. `--deny` and `--allow` take these too.
+A `copyright` of Debian written for people only gives none.
 `runix licenses`, `vulns`, `outdated` and `risky` honour `SSL_CERT_FILE`, as curl does:
 behind a proxy that inspects TLS, they trust the authorities of that bundle.
 

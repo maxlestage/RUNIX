@@ -204,11 +204,13 @@ impl Policy {
 
 /// The id SPDX gives today to a licence of the GNU family: `GPL-2.0` was `GPL-2.0-only`,
 /// and `GPL-2.0+` `GPL-2.0-or-later`. A policy that names one holds for the other.
-fn today(id: &str) -> String {
+pub(crate) fn today(id: &str) -> String {
     let lower = id.to_ascii_lowercase();
     let gnu = ["gpl-", "lgpl-", "agpl-", "gfdl-"]
         .iter()
         .any(|family| lower.starts_with(family));
+    // `GPL-2.0-with-GCC-exception`, of before the exceptions had ids.
+    let gnu = gnu && !lower.contains("-with-");
     match id.strip_suffix('+') {
         Some(id) if gnu => format!("{id}-or-later"),
         None if gnu && !lower.ends_with("-only") && !lower.ends_with("-or-later") => {
@@ -266,7 +268,10 @@ pub fn npm_licenses(text: &str) -> BTreeMap<String, String> {
         ) else {
             continue;
         };
-        out.insert(crate::purl_npm(name, version), license.to_owned());
+        out.insert(
+            crate::purl_npm(name, version),
+            crate::named::expression(license),
+        );
     }
     out
 }
@@ -494,17 +499,7 @@ pub fn licenses(
     }
     let home = cargo_home();
     let installed = Installed::of(project);
-    // What this machine says: none when it does not know the package, and why it does not
-    // know the licence of one it has.
-    let here = |c: &Component| -> Option<Found> {
-        let whole = |purl: &str| purl.rfind('@').map(|at| purl[..at].to_owned());
-        let read = sites
-            .known
-            .get(&c.purl)
-            .or_else(|| sites.known.get(&whole(&c.purl)?));
-        if let Some(license) = read {
-            return Some(Ok((license.clone(), "given".to_owned())));
-        }
+    look_up(components, sites, &["golang"], |c| {
         if c.ecosystem == "cargo" {
             let home = home.as_deref()?;
             let source = c.source.as_deref().unwrap_or_default();
@@ -522,8 +517,38 @@ pub fn licenses(
             Some(said) => Some(Ok(said.clone())),
             None => installed.licence(c),
         }
+    })
+}
+
+/// The licences of the packages of a container image: what they say in it, else what
+/// their registry does; that of a distribution is not asked.
+pub fn of_image(
+    image: &BTreeMap<String, Found>,
+    components: &[Component],
+    sites: &Sites,
+) -> Result<Vec<Licensed>, String> {
+    // The files beside the metadata of a package of Python are not read in it.
+    let better = ["golang", "pypi"];
+    look_up(components, sites, &better, |c| image.get(&c.purl).cloned())
+}
+
+/// Those `here` tells, else those that are asked. It says none when it does not know the
+/// package, and why it does not know the licence of one it has: one of the ecosystems
+/// `better` known elsewhere is then asked too.
+fn look_up(
+    components: &[Component],
+    sites: &Sites,
+    better: &[&str],
+    here: impl Fn(&Component) -> Option<Found>,
+) -> Result<Vec<Licensed>, String> {
+    let given = |c: &Component| {
+        let whole = |purl: &str| purl.rfind('@').map(|at| purl[..at].to_owned());
+        let read = (sites.known.get(&c.purl)).or_else(|| sites.known.get(&whole(&c.purl)?))?;
+        Some(Ok((read.clone(), "given".to_owned())))
     };
-    let mut found: Vec<Option<Found>> = components.iter().map(here).collect();
+    let mut found: Vec<Option<Found>> = (components.iter())
+        .map(|c| given(c).or_else(|| here(c)))
+        .collect();
 
     let agent: ureq::Agent = crate::again::config()
         .timeout_global(Some(Duration::from_secs(60)))
@@ -536,7 +561,7 @@ pub fn licenses(
         .filter(|&i| match &found[i] {
             None => true,
             Some(Ok(_)) => false,
-            Some(Err(_)) => components[i].ecosystem == "golang",
+            Some(Err(_)) => better.contains(&components[i].ecosystem),
         })
         .partition(|&i| components[i].ecosystem == "cargo");
     let stopped = AtomicBool::new(false);

@@ -7,14 +7,16 @@
 //! ([`outdated`]); and the dynamic analysis of a running
 //! application ([`dast`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod again;
 mod charts;
 pub mod dast;
+mod distributions;
 pub mod formats;
+pub mod holds;
 pub mod iac;
 pub mod image;
 pub mod languages;
@@ -26,11 +28,15 @@ pub mod others;
 pub mod outdated;
 mod published;
 mod registries;
+mod rpm;
 pub mod scripts;
 mod sources;
 pub mod terraform;
 mod texts;
 pub mod vulns;
+mod worded;
+
+use worded::REFERENCE;
 
 use base64::Engine;
 use serde_json::{Value, json};
@@ -575,6 +581,8 @@ pub fn spdx(inventory: &Inventory) -> Value {
         .enumerate()
         .map(|(n, c)| (c.purl.as_str(), spdx_id(n + 1, c)))
         .collect();
+    // What has no id of SPDX is to be described in the document that names it.
+    let mut own: BTreeSet<String> = BTreeSet::new();
     let mut packages = vec![json!({
         "SPDXID": "SPDXRef-Package-0-root",
         "name": inventory.name,
@@ -606,13 +614,16 @@ pub fn spdx(inventory: &Inventory) -> Value {
         }
         // Declared when looked up: an SPDX expression, or no assertion.
         if !inventory.licenses.is_empty() {
-            package["licenseDeclared"] = json!(
-                inventory
-                    .licenses
-                    .get(&c.purl)
-                    .filter(|l| licenses::parse(l).is_ok())
-                    .map_or("NOASSERTION", String::as_str)
+            let said = inventory.licenses.get(&c.purl);
+            let declared = said.and_then(|l| worded::declared(l));
+            let declared = declared.unwrap_or_else(|| "NOASSERTION".to_owned());
+            let named = declared.split([' ', '(', ')']);
+            own.extend(
+                named
+                    .filter(|id| id.starts_with(REFERENCE))
+                    .map(str::to_owned),
             );
+            package["licenseDeclared"] = json!(declared);
         }
         packages.push(package);
         relationships.push(json!({
@@ -630,7 +641,7 @@ pub fn spdx(inventory: &Inventory) -> Value {
             }
         }
     }
-    json!({
+    let mut document = json!({
         "spdxVersion": "SPDX-2.3",
         "dataLicense": "CC0-1.0",
         "SPDXID": "SPDXRef-DOCUMENT",
@@ -648,7 +659,18 @@ pub fn spdx(inventory: &Inventory) -> Value {
         },
         "packages": packages,
         "relationships": relationships,
-    })
+    });
+    if !own.is_empty() {
+        let own = own.iter().map(|id| {
+            json!({
+                "licenseId": id,
+                "name": id.trim_start_matches(REFERENCE),
+                "extractedText": "Named so by the packages under it, whose files give its text.",
+            })
+        });
+        document["hasExtractedLicensingInfos"] = own.collect();
+    }
+    document
 }
 
 #[cfg(test)]
@@ -943,12 +965,61 @@ impl Sbom {
     }
 }
 
+/// The package URL of a package of a distribution, with the source it was made of, that
+/// Trivy writes beside it: the advisories of many distributions name no other.
+fn source_beside(purl: &str, listed: &Value) -> Option<String> {
+    let kind = purl.strip_prefix("pkg:")?.split('/').next()?;
+    if !["apk", "deb", "rpm"].contains(&kind) || purl.contains("upstream=") {
+        return None;
+    }
+    let said = |key: &str| {
+        (listed["properties"].as_array()?.iter())
+            .find(|p| p["name"].as_str() == Some(&format!("aquasecurity:trivy:Src{key}")))?["value"]
+            .as_str()
+    };
+    let (name, version) = match said("Name") {
+        Some(name) => {
+            let release = said("Release").map(|r| format!("-{r}")).unwrap_or_default();
+            let epoch = said("Epoch").map(|e| format!("{e}:")).unwrap_or_default();
+            (name, format!("{epoch}{}{release}", said("Version")?))
+        }
+        // In SPDX: `built package from: openssl 1:3.0.7-24.el9`.
+        None => {
+            let from = listed["sourceInfo"].as_str()?;
+            let (name, version) = from.strip_prefix("built package from: ")?.split_once(' ')?;
+            (name, version.to_owned())
+        }
+    };
+    let source = match kind {
+        // The epoch is that of the package.
+        "rpm" => {
+            let version = version.split_once(':').map_or(version.as_str(), |v| v.1);
+            format!("{name}-{version}.src.rpm")
+        }
+        "deb" => format!("{name}@{version}"),
+        _ => name.to_owned(),
+    };
+    let (purl, rest) = match purl.split_once('#') {
+        Some((purl, rest)) => (purl, format!("#{rest}")),
+        None => (purl, String::new()),
+    };
+    let mark = if purl.contains('?') { '&' } else { '?' };
+    Some(format!(
+        "{purl}{mark}upstream={}{rest}",
+        image::encode(&source)
+    ))
+}
+
 /// An SBOM in JSON; `None` when the text is neither a CycloneDX nor an SPDX document.
 pub fn read_sbom(text: &str) -> Option<Sbom> {
     let document: Value = serde_json::from_str(text).ok()?;
     let mut unidentified: Vec<String> = Vec::new();
     let mut identified = |purl: Option<&str>, listed: &Value| {
-        let found = purl.and_then(from_purl).filter(|c| !c.version.is_empty());
+        let found = purl.and_then(|purl| {
+            let source = source_beside(purl, listed);
+            from_purl(source.as_deref().unwrap_or(purl))
+        });
+        let found = found.filter(|c| !c.version.is_empty());
         if found.is_none() {
             let name = purl.or_else(|| listed["name"].as_str()).unwrap_or("?");
             unidentified.push(name.to_owned());

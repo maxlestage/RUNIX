@@ -6,13 +6,15 @@
 //! versions that fix it. A package published to do harm is not one with a flaw, whose
 //! severity would be weighed: it is told apart, and always refused.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use crate::Component;
 use crate::again::patiently;
+use crate::distributions::Distributed;
 
 /// How serious a vulnerability is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -40,7 +42,7 @@ impl Severity {
             "unknown" => Severity::Unknown,
             "low" => Severity::Low,
             "medium" | "moderate" => Severity::Medium,
-            "high" => Severity::High,
+            "high" | "important" => Severity::High,
             "critical" => Severity::Critical,
             _ => return None,
         })
@@ -301,13 +303,17 @@ fn severity(record: &Value) -> (Severity, Option<f64>) {
                 .iter()
                 .find_map(|a| a["ecosystem_specific"]["severity"].as_str())
         })
+        .or_else(|| {
+            // `Important: openssl security update`, of Alma.
+            Some(record["summary"].as_str()?.split_once(": ")?.0)
+        })
         .and_then(Severity::parse)
         .unwrap_or(Severity::Unknown);
     (named, None)
 }
 
 /// The part of a package URL between `@` and `?`, or after `/`, decoded.
-fn decode(text: &str) -> String {
+pub(crate) fn decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -331,68 +337,82 @@ fn decode(text: &str) -> String {
 /// package URL (`pkg:apk/alpine/busybox@1.37.0-r18?distro=alpine-3.22.2` is `busybox`
 /// at `1.37.0-r18` in `Alpine:v3.22`): OSV knows these by ecosystem, not by URL.
 pub fn distro_package(purl: &str) -> Option<(String, String, String)> {
-    let rest = purl
-        .strip_prefix("pkg:apk/")
-        .or_else(|| purl.strip_prefix("pkg:deb/"))?;
-    let (path, qualifiers) = rest.split_once('?')?;
-    let (namespace, rest) = path.split_once('/')?;
-    let (name, version) = rest.split_once('@')?;
-    let distro = qualifiers
-        .split('&')
-        .find_map(|q| q.strip_prefix("distro="))?;
-    let release = distro.strip_prefix(&format!("{namespace}-"))?;
-    let ecosystem = match namespace {
-        // Alpine by its branch: 3.22.2 is in v3.22.
-        "alpine" => {
-            let mut parts = release.split('.');
-            format!("Alpine:v{}.{}", parts.next()?, parts.next()?)
-        }
-        // Debian by its major version: 12.11 is in 12.
-        "debian" => format!("Debian:{}", release.split('.').next()?),
-        // Ubuntu by its release, those of April of the even years being LTS.
-        "ubuntu" => {
-            let (year, month) = release.split_once('.')?;
-            let lts = month == "04" && year.parse::<u32>().ok()? % 2 == 0;
-            format!("Ubuntu:{year}.{month}{}", if lts { ":LTS" } else { "" })
-        }
-        _ => return None,
-    };
-    Some((ecosystem, decode(name), decode(version)))
+    Distributed::of(purl).map(|package| package.named())
 }
 
-/// What OSV is asked about a package.
-fn query(purl: &str) -> Value {
-    match distro_package(purl) {
-        Some((ecosystem, name, version)) => {
-            json!({ "package": { "name": name, "ecosystem": ecosystem }, "version": version })
+/// What is asked about at once: a package, or all those of one source in a distribution,
+/// whose advisories are about the whole of it.
+struct Subject {
+    purl: String,
+    distributed: Option<Distributed>,
+}
+
+impl Subject {
+    fn of(purl: &str) -> Subject {
+        Subject {
+            purl: purl.to_owned(),
+            distributed: Distributed::of(purl),
         }
-        None => json!({ "package": { "purl": purl } }),
     }
-}
 
-/// The versions that fix a record, for the package of that package URL: by its URL
-/// without version, or by ecosystem and name for a package of a distribution.
-fn fixed(record: &Value, purl: &str) -> Vec<String> {
-    let base = purl.split('@').next().unwrap_or(purl);
-    let distro = distro_package(purl);
-    let mut out: Vec<String> = record["affected"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|a| match &distro {
-            Some((ecosystem, name, _)) => {
-                a["package"]["ecosystem"].as_str() == Some(ecosystem.as_str())
-                    && a["package"]["name"].as_str() == Some(name.as_str())
+    fn all(purls: &[&str]) -> Vec<Subject> {
+        let mut out: Vec<Subject> = Vec::new();
+        let mut by_source: HashMap<String, usize> = HashMap::new();
+        for purl in purls {
+            let subject = Subject::of(purl);
+            let Some(package) = &subject.distributed else {
+                out.push(subject);
+                continue;
+            };
+            match by_source.entry(package.source.clone()) {
+                Entry::Vacant(free) => {
+                    free.insert(out.len());
+                    out.push(subject);
+                }
+                Entry::Occupied(at) => {
+                    let known = &mut out[*at.get()];
+                    // Told by the package with the shortest name.
+                    if (subject.purl.len(), &subject.purl) < (known.purl.len(), &known.purl) {
+                        known.purl = subject.purl;
+                    }
+                    if let (Some(known), Some(other)) =
+                        (&mut known.distributed, subject.distributed)
+                    {
+                        known.with(other);
+                    }
+                }
             }
-            None => a["package"]["purl"].as_str() == Some(base),
-        })
-        .flat_map(|a| a["ranges"].as_array().cloned().unwrap_or_default())
-        .flat_map(|r| r["events"].as_array().cloned().unwrap_or_default())
-        .filter_map(|e| e["fixed"].as_str().map(str::to_owned))
-        .collect();
-    out.sort();
-    out.dedup();
-    out
+        }
+        out
+    }
+
+    fn questions(&self) -> Vec<Value> {
+        match &self.distributed {
+            Some(package) => package.questions(),
+            None => vec![json!({ "package": { "purl": self.purl } })],
+        }
+    }
+
+    /// The versions that fix a record, for this package; nothing when the record is not
+    /// about it after all.
+    fn fixed(&self, record: &Value) -> Option<Vec<String>> {
+        if let Some(package) = &self.distributed {
+            return package.fixed(record);
+        }
+        let base = self.purl.split('@').next().unwrap_or(&self.purl);
+        let mut out: Vec<String> = record["affected"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|a| a["package"]["purl"].as_str() == Some(base))
+            .flat_map(|a| a["ranges"].as_array().cloned().unwrap_or_default())
+            .flat_map(|r| r["events"].as_array().cloned().unwrap_or_default())
+            .filter_map(|e| e["fixed"].as_str().map(str::to_owned))
+            .collect();
+        out.sort();
+        out.dedup();
+        Some(out)
+    }
 }
 
 /// What OSV knows of some packages.
@@ -420,14 +440,8 @@ fn covered(purl: &str) -> bool {
             "cargo" | "npm" | "pypi" | "maven" | "golang" | "gem" | "nuget" | "composer"
             | "pub" | "hex" | "hackage" | "cran" | "swift" | "bitnami" => true,
             // By the release of their distribution, or those it knows by their address.
-            "apk" => {
-                distro_package(purl).is_some()
-                    || ["wolfi/", "chainguard/"]
-                        .iter()
-                        .any(|d| path.starts_with(d))
-            }
-            "deb" => distro_package(purl).is_some(),
-            "rpm" => path.starts_with("redhat/"),
+            "apk" | "deb" => distro_package(purl).is_some(),
+            "rpm" => distro_package(purl).is_some() || path.starts_with("redhat/"),
             _ => false,
         }
 }
@@ -435,11 +449,12 @@ fn covered(purl: &str) -> bool {
 /// A server that always says there is more is not followed for ever.
 const PAGES: usize = 100;
 
-/// The ids of the vulnerabilities of packages, asked together (1000 at most).
-fn ask(agent: &ureq::Agent, base: &str, purls: &[&str]) -> Result<Vec<Vec<String>>, String> {
-    let mut ids: Vec<Vec<String>> = vec![Vec::new(); purls.len()];
-    // Which package, and where its answer goes on.
-    let mut left: Vec<(usize, Value)> = (0..purls.len()).map(|i| (i, query(purls[i]))).collect();
+/// The ids of the vulnerabilities each question is answered with, asked together (1000 at
+/// most).
+fn ask(agent: &ureq::Agent, base: &str, asked: &[Value]) -> Result<Vec<Vec<String>>, String> {
+    let mut ids: Vec<Vec<String>> = vec![Vec::new(); asked.len()];
+    // Which question, and where its answer goes on.
+    let mut left: Vec<(usize, Value)> = asked.iter().cloned().enumerate().collect();
     for _ in 0..PAGES {
         let queries: Vec<&Value> = left.iter().map(|(_, q)| q).collect();
         let answer: Value = patiently(|| {
@@ -481,6 +496,53 @@ fn ask(agent: &ureq::Agent, base: &str, purls: &[&str]) -> Result<Vec<Vec<String
     Err(format!("OSV: an answer of more than {PAGES} pages"))
 }
 
+/// The records of these ids, a few at a time; nothing for one it does not have.
+fn read(
+    agent: &ureq::Agent,
+    base: &str,
+    ids: &BTreeSet<&str>,
+) -> Result<Vec<(String, Option<Value>)>, String> {
+    let one = |id: &str| -> Result<(String, Option<Value>), String> {
+        let answer = patiently(|| {
+            agent
+                .get(format!("{base}/v1/vulns/{id}"))
+                .call()?
+                .body_mut()
+                .read_json()
+        });
+        match answer {
+            Ok(record) => Ok((id.to_owned(), Some(record))),
+            Err(ureq::Error::StatusCode(404)) => Ok((id.to_owned(), None)),
+            Err(e) => Err(format!("OSV {id}: {e}")),
+        }
+    };
+    let ids: Vec<&str> = ids.iter().copied().collect();
+    let each = ids.len().div_ceil(READERS).max(1);
+    std::thread::scope(|scope| {
+        let readers: Vec<_> = (ids.chunks(each))
+            .map(|ids| scope.spawn(|| ids.iter().map(|id| one(id)).collect::<Vec<_>>()))
+            .collect();
+        (readers.into_iter())
+            .flat_map(|reader| match reader.join() {
+                Ok(records) => records,
+                Err(_) => vec![Err("OSV: its answer could not be read".into())],
+            })
+            .collect()
+    })
+}
+
+/// How many records are asked for at once.
+const READERS: usize = 8;
+
+/// The CVE that a record is about.
+fn cves(record: &Value) -> impl Iterator<Item = &str> {
+    (record["upstream"].as_array().into_iter())
+        .chain(record["aliases"].as_array())
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|id| id.starts_with("CVE-"))
+}
+
 /// Asks OSV about the components: `base` is its API (`https://api.osv.dev`).
 pub fn scan(base: &str, components: &[Component]) -> Result<Scan, String> {
     let agent: ureq::Agent = crate::again::config()
@@ -490,30 +552,59 @@ pub fn scan(base: &str, components: &[Component]) -> Result<Scan, String> {
     let base = base.trim_end_matches('/');
     let (components, others): (Vec<&Component>, Vec<&Component>) =
         components.iter().partition(|c| covered(&c.purl));
+    let purls: Vec<&str> = components.iter().map(|c| c.purl.as_str()).collect();
+    let subjects = Subject::all(&purls);
     // Which vulnerabilities, package by package.
-    let mut ids_of: Vec<Vec<String>> = Vec::new();
-    for chunk in components.chunks(1000) {
-        let purls: Vec<&str> = chunk.iter().map(|c| c.purl.as_str()).collect();
-        ids_of.extend(ask(&agent, base, &purls)?);
+    let mut questions: Vec<(usize, Value)> = Vec::new();
+    for (i, subject) in subjects.iter().enumerate() {
+        questions.extend(subject.questions().into_iter().map(|q| (i, q)));
+    }
+    let mut ids_of: Vec<Vec<String>> = vec![Vec::new(); subjects.len()];
+    for chunk in questions.chunks(1000) {
+        let asked: Vec<Value> = chunk.iter().map(|(_, q)| q.clone()).collect();
+        for ((i, _), ids) in chunk.iter().zip(ask(&agent, base, &asked)?) {
+            for id in ids {
+                if !ids_of[*i].contains(&id) {
+                    ids_of[*i].push(id);
+                }
+            }
+        }
     }
     // Each record once.
+    let wanted: BTreeSet<&str> = ids_of.iter().flatten().map(String::as_str).collect();
     let mut records: BTreeMap<String, Value> = BTreeMap::new();
-    for id in ids_of.iter().flatten() {
-        if records.contains_key(id) {
-            continue;
-        }
-        let record: Value = patiently(|| {
-            agent
-                .get(format!("{base}/v1/vulns/{id}"))
-                .call()?
-                .body_mut()
-                .read_json()
-        })
-        .map_err(|e| format!("OSV {id}: {e}"))?;
-        records.insert(id.clone(), record);
+    for (id, record) in read(&agent, base, &wanted)? {
+        let record = record.ok_or_else(|| format!("OSV {id}: it has no such record"))?;
+        records.insert(id, record);
     }
+    // What was asked about with another release of the same distribution.
+    for (subject, ids) in subjects.iter().zip(&mut ids_of) {
+        ids.retain(|id| subject.fixed(&records[id]).is_some());
+    }
+    // An advisory of a distribution may not say how serious it is: the CVE it is about does.
+    let unrated: BTreeSet<&str> = (ids_of.iter().flatten())
+        .map(|id| &records[id])
+        .filter(|record| severity(record).0 == Severity::Unknown && !informational(record))
+        .flat_map(cves)
+        .filter(|cve| !records.contains_key(*cve))
+        .collect();
+    let rated: BTreeMap<String, (Severity, Option<f64>)> = (read(&agent, base, &unrated)?)
+        .into_iter()
+        .filter_map(|(id, record)| Some((id, severity(&record?))))
+        .collect();
+    let severity_of = |record: &Value| {
+        let said = severity(record);
+        if said.0 != Severity::Unknown {
+            return said;
+        }
+        cves(record)
+            .filter_map(|cve| rated.get(cve).copied())
+            .fold(said, |(level, score), (l, s)| {
+                (level.max(l), if s > score { s } else { score })
+            })
+    };
     let mut findings = Vec::new();
-    for (component, ids) in components.iter().zip(&ids_of) {
+    for (subject, ids) in subjects.iter().zip(&ids_of) {
         // The same flaw under several ids (RUSTSEC and GHSA, with one CVE) is one.
         let mut seen: BTreeSet<String> = BTreeSet::new();
         for id in ids {
@@ -533,11 +624,19 @@ pub fn scan(base: &str, components: &[Component]) -> Result<Scan, String> {
                     all.push(a.to_owned());
                 }
             }
-            // Aliases among the other ids found for this package.
+            // Aliases among the other ids found for this package; or, of a distribution,
+            // what it says of the same CVE in several records.
+            let about: BTreeSet<&str> = cves(record).collect();
+            let same = |other: &str| {
+                subject.distributed.is_some()
+                    && !about.is_empty()
+                    && cves(&records[other]).collect::<BTreeSet<_>>() == about
+            };
             let group: Vec<&String> = ids
                 .iter()
                 .filter(|other| {
                     all.contains(other)
+                        || same(other)
                         || records[*other]["aliases"]
                             .as_array()
                             .into_iter()
@@ -545,21 +644,21 @@ pub fn scan(base: &str, components: &[Component]) -> Result<Scan, String> {
                             .any(|a| a.as_str() == Some(id.as_str()))
                 })
                 .collect();
-            let (mut level, mut score) = severity(record);
-            let mut fixes = fixed(record, &component.purl);
+            let (mut level, mut score) = severity_of(record);
+            let mut fixes = subject.fixed(record).unwrap_or_default();
             let mut no_flaw = informational(record);
             for other in &group {
                 seen.insert((*other).clone());
-                let (l, s) = severity(&records[*other]);
+                let (l, s) = severity_of(&records[*other]);
                 if l > level {
                     level = l;
                 }
                 if s > score {
                     score = s;
                 }
-                fixes.extend(fixed(&records[*other], &component.purl));
+                fixes.extend(subject.fixed(&records[*other]).unwrap_or_default());
                 no_flaw &= informational(&records[*other]);
-                if !all.contains(other) {
+                if !all.contains(other) && !same(other) {
                     all.push((*other).clone());
                 }
             }
@@ -570,6 +669,7 @@ pub fn scan(base: &str, components: &[Component]) -> Result<Scan, String> {
             // One it was made to do harm with, before all.
             all.sort_by_key(|i| match i.split('-').next() {
                 Some("MAL") => -1,
+                _ if subject.distributed.is_some() && i == id => 0,
                 Some("RUSTSEC" | "ALPINE" | "DEBIAN" | "UBUNTU") => 0,
                 Some("GHSA") => 1,
                 Some("CVE") => 2,
@@ -578,7 +678,7 @@ pub fn scan(base: &str, components: &[Component]) -> Result<Scan, String> {
             all.dedup();
             let all_malicious = all.iter().any(|i| i.starts_with(MALICIOUS));
             findings.push(Finding {
-                purl: component.purl.clone(),
+                purl: subject.purl.clone(),
                 ids: all,
                 summary: record["summary"]
                     .as_str()
@@ -802,11 +902,8 @@ mod tests {
               "ranges": [{ "events": [{ "introduced": "0" }, { "fixed": "1.37.0-r20" }] }] },
         ]});
         assert_eq!(
-            fixed(
-                &record,
-                "pkg:apk/alpine/busybox@1.37.0-r18?distro=alpine-3.22.2"
-            ),
-            ["1.37.0-r20"]
+            Subject::of("pkg:apk/alpine/busybox@1.37.0-r18?distro=alpine-3.22.2").fixed(&record),
+            Some(vec!["1.37.0-r20".to_owned()])
         );
     }
 }

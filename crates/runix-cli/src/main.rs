@@ -178,12 +178,17 @@ enum Command {
         command: ArtifactsCommand,
     },
     /// The software bill of materials of the project, from its lockfiles (Cargo.lock,
-    /// package-lock.json): every third-party package, its exact version, package URL,
-    /// checksum and dependencies, as CycloneDX 1.6 or SPDX 2.3 (JSON).
+    /// package-lock.json, go.sum, uv.lock…): every third-party package, its exact version, package URL,
+    /// checksum and dependencies, as CycloneDX 1.6 or SPDX 2.3 (JSON). With --image,
+    /// that of the packages of a container image.
     Sbom {
         /// The project.
         #[arg(default_value = ".")]
         project: PathBuf,
+        /// A container image instead: an archive of `docker image save`, or an image
+        /// of the local Docker (saved first).
+        #[arg(long, conflicts_with = "project")]
+        image: Option<String>,
         /// cyclonedx or spdx.
         #[arg(long, default_value = "cyclonedx")]
         format: String,
@@ -204,8 +209,9 @@ enum Command {
     /// malicious fails at every level but never, and a vulnerability nobody rated at low.
     /// The lockfiles of its sub-folders are read too; one that RUNIX does not read
     /// (Cartfile.resolved, the binary bun.lockb…) is named, and fails as well: nothing is known of its packages.
-    /// With --image, those of the packages installed in a container image (Alpine, Debian,
-    /// Ubuntu); with --sbom, those an SBOM lists.
+    /// With --image, those of the packages installed in a container image (Alpine, Wolfi,
+    /// Debian, Ubuntu, Red Hat, Rocky, Alma, SUSE, Azure Linux…), and of those of npm,
+    /// Python, Ruby, PHP, .NET, Java, Go and Rust it holds; with --sbom, those an SBOM lists.
     Vulns {
         /// The project.
         #[arg(default_value = ".")]
@@ -319,11 +325,16 @@ enum Command {
     /// package-lock.json), else from its registry; a package that only holds the text of
     /// its licence is known by it. With --deny or --allow, a policy:
     /// a package is refused when no way its expression allows avoids the refused
-    /// licences, and the exit code is then 1.
+    /// licences, and the exit code is then 1. With --image, those of the packages of a
+    /// container image, of its distribution and of languages, as they say them in it.
     Licenses {
         /// The project.
         #[arg(default_value = ".")]
         project: PathBuf,
+        /// A container image instead: an archive of `docker image save`, or an image
+        /// of the local Docker (saved first).
+        #[arg(long, conflicts_with = "project")]
+        image: Option<String>,
         /// Licences refused, separated by commas (`GPL-3.0-only,AGPL-3.0-only`).
         #[arg(long, value_delimiter = ',')]
         deny: Vec<String>,
@@ -3994,7 +4005,9 @@ fn findings(
 fn image_packages(image: &str) -> Result<runix_security::image::Image, String> {
     let path = Path::new(image);
     if path.is_file() {
-        return runix_security::image::read_archive(path);
+        let mut read = runix_security::image::read_archive(path)?;
+        name_jars(&mut read);
+        return Ok(read);
     }
     let archive = std::env::temp_dir().join(format!("runix-image-{}.tar", std::process::id()));
     let saved = std::process::Command::new("docker")
@@ -4011,7 +4024,18 @@ fn image_packages(image: &str) -> Result<runix_security::image::Image, String> {
     }
     let read = runix_security::image::read_archive(&archive);
     let _ = std::fs::remove_file(&archive);
-    read
+    let mut read = read?;
+    name_jars(&mut read);
+    Ok(read)
+}
+
+/// The jars of an image that do not say which one they are, looked for by their content.
+fn name_jars(image: &mut runix_security::image::Image) {
+    let site = std::env::var("RUNIX_DEPS_DEV_URL").ok();
+    let site = site.unwrap_or_else(|| runix_security::outdated::Registries::default().deps_dev);
+    if let Err(e) = image.name_jars(&site) {
+        eprintln!("the jars without a name were not looked for: {e}");
+    }
 }
 
 /// `runix dast`.
@@ -4379,9 +4403,47 @@ fn outdated(
     }
 }
 
+/// The licences the packages of an image say they have in it.
+type Told = std::collections::BTreeMap<String, Result<(String, String), String>>;
+
+/// The packages of the project, or those of an image and what they say of their licences;
+/// what is not read of it is told.
+fn inventory_of(
+    project: &Path,
+    image: Option<&str>,
+    paint: &Paint,
+) -> Result<(runix_security::Inventory, Option<Told>), String> {
+    let Some(name) = image else {
+        return Ok((runix_security::inventory(project)?, None));
+    };
+    let mut found = image_packages(name)?;
+    for what in &found.unread {
+        eprintln!("{}", paint.err(&format!("not read: {what}")));
+    }
+    for jar in &found.nameless {
+        eprintln!("no known package: {}", jar.path);
+    }
+    let told = std::mem::take(&mut found.licences);
+    Ok((found.inventory(name), Some(told)))
+}
+
+fn licences_of(
+    project: &Path,
+    inventory: &runix_security::Inventory,
+    told: Option<Told>,
+    sites: LicenceSites,
+) -> Result<Vec<runix_security::licenses::Licensed>, String> {
+    let (packages, sites) = (&inventory.components, sites.read());
+    match told {
+        Some(told) => runix_security::licenses::of_image(&told, packages, &sites),
+        None => runix_security::licenses::licenses(project, packages, &sites),
+    }
+}
+
 /// `runix licenses`.
 fn licenses(
     project: &Path,
+    image: Option<&str>,
     deny: Vec<String>,
     allow: Vec<String>,
     sites: LicenceSites,
@@ -4390,16 +4452,14 @@ fn licenses(
 ) -> ExitCode {
     use runix_security::licenses::{Policy, refused};
     let policy = Policy { allow, deny };
-    let inventory = match runix_security::inventory(project) {
-        Ok(i) => i,
+    let (inventory, told) = match inventory_of(project, image, paint) {
+        Ok(found) => found,
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
             return ExitCode::FAILURE;
         }
     };
-    let sites = sites.read();
-    let packages = match runix_security::licenses::licenses(project, &inventory.components, &sites)
-    {
+    let packages = match licences_of(project, &inventory, told, sites) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
@@ -4487,6 +4547,8 @@ fn vulns(
     let Some(threshold) = threshold_of(fail_on, paint) else {
         return ExitCode::FAILURE;
     };
+    // Where the packages of languages of an image are.
+    let mut places = std::collections::BTreeMap::new();
     // The packages, what they were read from, those nothing can be asked about, and the
     // lockfiles that were not read.
     let read = match (image, sbom) {
@@ -4514,15 +4576,19 @@ fn vulns(
                 )
             }),
         (Some(image), None) => image_packages(image).map(|i| {
-            let mut name = format!("{} {}", i.distro.id, i.distro.version);
+            places = i.places;
+            let mut name = match &i.distro {
+                Some(distro) => format!("{} {}", distro.id, distro.version),
+                None => "no distribution".into(),
+            };
             if let Some(tag) = i.tags.first().filter(|t| t.as_str() != image) {
                 name = format!("{tag}, {name}");
             }
             (
                 i.components,
                 format!("{image}: {name}"),
-                Vec::new(),
-                Vec::new(),
+                i.nameless.into_iter().map(|jar| jar.path).collect(),
+                i.unread,
             )
         }),
         (None, None) => runix_security::everything(project).and_then(|(components, found)| {
@@ -4602,7 +4668,7 @@ fn vulns(
         let list: Vec<serde_json::Value> = findings
             .iter()
             .map(|f| {
-                serde_json::json!({
+                let mut one = serde_json::json!({
                     "package": f.purl,
                     "ids": f.ids,
                     "summary": f.summary,
@@ -4611,7 +4677,11 @@ fn vulns(
                     "fixed": f.fixed,
                     "malicious": f.malicious,
                     "accepted": accepted(f),
-                })
+                });
+                if let Some(paths) = places.get(&f.purl) {
+                    one["paths"] = serde_json::json!(paths);
+                }
+                one
             })
             .collect();
         println!("{}", serde_json::Value::Array(list));
@@ -4634,6 +4704,10 @@ fn vulns(
                 .find(|c| c.purl == f.purl)
                 .and_then(|c| c.from_elsewhere())
                 .map(|from| paint.dim(&format!(" · from {from}")))
+                .or_else(|| {
+                    let paths = places.get(&f.purl)?;
+                    Some(paint.dim(&format!(" · in {}", first_of(paths, 2))))
+                })
                 .unwrap_or_default();
             println!(
                 "{mark} {} {} {}{}{elsewhere}{}",
@@ -4792,12 +4866,13 @@ impl LicenceSites {
 /// `runix sbom`. `licenses`: looked up, from these sites, and written in the SBOM.
 fn sbom(
     project: &Path,
+    image: Option<&str>,
     format: &str,
     output: Option<&Path>,
     licenses: Option<LicenceSites>,
     paint: &Paint,
 ) -> ExitCode {
-    let mut inventory = match runix_security::inventory(project) {
+    let (mut inventory, told) = match inventory_of(project, image, paint) {
         Ok(i) => i,
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
@@ -4806,7 +4881,7 @@ fn sbom(
     };
     let looked = licenses.is_some();
     if let Some(sites) = licenses {
-        match runix_security::licenses::licenses(project, &inventory.components, &sites.read()) {
+        match licences_of(project, &inventory, told, sites) {
             Ok(found) => {
                 inventory.licenses = found
                     .into_iter()
@@ -4851,6 +4926,9 @@ fn sbom(
             );
         }
         None => print!("{text}"),
+    }
+    if image.is_some() {
+        return ExitCode::SUCCESS;
     }
     // It describes the project at its root: the lockfiles it does not hold are said.
     match runix_security::lockfiles::find(project) {
@@ -6297,12 +6375,14 @@ fn main() -> ExitCode {
         }
         Command::Sbom {
             project,
+            image,
             format,
             output,
             licenses,
             sites,
         } => sbom(
             &project,
+            image.as_deref(),
             &format,
             output.as_deref(),
             licenses.then_some(sites),
@@ -6384,11 +6464,12 @@ fn main() -> ExitCode {
         } => outdated(&project, &fail_on, sites, json, &paint),
         Command::Licenses {
             project,
+            image,
             deny,
             allow,
             sites,
             json,
-        } => licenses(&project, deny, allow, sites, json, &paint),
+        } => licenses(&project, image.as_deref(), deny, allow, sites, json, &paint),
         Command::Leaks {
             project,
             history,
