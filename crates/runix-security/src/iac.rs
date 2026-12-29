@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use regex::Regex;
 use serde_json::Value;
 
-use crate::terraform;
 use crate::vulns::Severity;
+use crate::{charts, terraform};
 
 /// A setting found wrong.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +38,10 @@ pub struct Scan {
     pub compose: usize,
     /// The files of Terraform or OpenTofu.
     pub terraform: usize,
+    /// The charts of Helm, their objects being among the manifests.
+    pub charts: usize,
+    /// The charts that could not be written, by their folder, and why.
+    pub unread: Vec<(String, String)>,
 }
 
 /// The files of a project that are Dockerfiles, Kubernetes manifests, Compose files or
@@ -45,15 +49,43 @@ pub struct Scan {
 pub fn scan(root: &Path) -> Scan {
     let mut out = Scan::default();
     // The files of each module, together: one declares the variables of the others.
-    let mut modules: BTreeMap<PathBuf, Vec<(String, String)>> = BTreeMap::new();
-    for relative in crate::leaks::files(root) {
-        let path = root.join(&relative);
+    // With, for one in JSON, the line of each of those it was made into.
+    #[allow(clippy::type_complexity)]
+    let mut modules: BTreeMap<PathBuf, Vec<(String, String, Vec<usize>)>> = BTreeMap::new();
+    let files = crate::leaks::files(root);
+    let names: Vec<String> = (files.iter())
+        .map(|f| f.display().to_string().replace('\\', "/"))
+        .collect();
+    let mut written = Vec::new();
+    for folder in charts::of(&names) {
+        match charts::findings(root, &folder) {
+            Ok((findings, manifests)) => {
+                out.charts += 1;
+                out.manifests += manifests;
+                out.findings.extend(findings);
+                written.push(folder);
+            }
+            Err(why) => out.unread.push((folder, why)),
+        }
+    }
+    // Looked at as Helm writes them, and not once more as they are.
+    let of_chart = |name: &str| {
+        (written.iter()).any(|folder| {
+            (name.strip_prefix(folder.as_str())).is_some_and(|rest| {
+                ["templates/", "charts/"]
+                    .iter()
+                    .any(|d| rest.starts_with(d))
+            })
+        })
+    };
+    for (relative, whole) in files.iter().zip(&names) {
+        let path = root.join(relative);
         let name = relative
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let dockerfile = is_dockerfile(&name);
-        let yaml = name.ends_with(".yml") || name.ends_with(".yaml");
+        let yaml = (name.ends_with(".yml") || name.ends_with(".yaml")) && !of_chart(whole);
         let terraform = terraform::is_terraform(&name);
         // The modules and the providers it downloaded are not of the project.
         let brought = |c: std::path::Component<'_>| c.as_os_str() == ".terraform";
@@ -76,7 +108,11 @@ pub fn scan(root: &Path) -> Scan {
             out.findings.extend(dockerfile_findings(&file, &text));
         } else if terraform {
             let folder = relative.parent().unwrap_or(Path::new("")).to_owned();
-            modules.entry(folder).or_default().push((name, text));
+            let (text, lines) = match name.ends_with(".json") {
+                true => terraform::of_json(&name, &text),
+                false => (text, Vec::new()),
+            };
+            modules.entry(folder).or_default().push((name, text, lines));
         } else {
             let (findings, manifests, compose) = yaml_findings(&file, &text);
             out.manifests += manifests;
@@ -86,10 +122,20 @@ pub fn scan(root: &Path) -> Scan {
     }
     for (folder, files) in &modules {
         out.terraform += files.len();
-        let scope = terraform::Scope::of(files.iter().map(|(n, t)| (n.as_str(), t.as_str())));
-        for (name, text) in files {
+        let scope = terraform::Scope::of(
+            files
+                .iter()
+                .map(|(n, t, _)| (n.trim_end_matches(".json"), t.as_str())),
+        );
+        for (name, text, lines) in files {
             let file = folder.join(name).display().to_string();
-            let found = terraform::findings_in(&file, text, &scope);
+            let kind = file.trim_end_matches(".json");
+            let mut found = terraform::findings_in(kind, text, &scope);
+            for finding in found.iter_mut().filter(|_| !lines.is_empty()) {
+                let from = lines.get(finding.line.saturating_sub(1));
+                finding.line = from.copied().unwrap_or(1);
+                finding.file.clone_from(&file);
+            }
             out.findings.extend(found);
         }
     }
@@ -348,7 +394,7 @@ pub fn dockerfile_findings(file: &str, text: &str) -> Vec<Finding> {
 }
 
 /// The documents of a YAML file, each with its first line.
-fn documents(text: &str) -> Vec<(usize, String)> {
+pub(crate) fn documents(text: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let mut start = 1;
     let mut current = String::new();

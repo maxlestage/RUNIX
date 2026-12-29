@@ -295,7 +295,7 @@ capabilities (`ALL`, `SYS_ADMIN`, `NET_ADMIN`…), a secret written in `ENV`, `A
 tag or `latest`, `ADD` of a URL without `--checksum`, `sudo`, `chmod 777`, privilege
 escalation allowed, nothing that keeps a pod from root; low: no limits of memory or CPU,
 a writable root filesystem. And its Terraform and OpenTofu files (`*.tf`, `*.tofu`,
-`*.tfvars`). High: a port that administers a machine or holds data (SSH, RDP, Docker,
+`*.tfvars`, and the same in JSON, `*.tf.json`). High: a port that administers a machine or holds data (SSH, RDP, Docker,
 PostgreSQL, Redis…), or every port, open to the whole Internet (AWS, Google Cloud,
 Azure), a storage or a database anyone reaches, a role anyone has, a policy of every
 action on every resource, a secret written there (the default of a variable, `*.tfvars`,
@@ -303,9 +303,12 @@ what a store of secrets is given), a script from the network piped to a shell, a
 (`terraform.tfstate`) among the files of the project; medium: data kept or sent in clear,
 an old TLS, a module of no version, a file that cannot be read. A variable, or a local,
 is taken for its default, and for what `terraform.tfvars` gives; nothing is said of what is
-only known once applied, nor of the modules it downloaded (`.terraform`) and of
-`*.tf.json`. A file ignores a rule with a comment that names it
-(`# runix:allow k8s-privileged`); a template (Helm) is not read. Exit code 1 when a
+only known once applied, nor of the modules it downloaded (`.terraform`). The
+charts of Helm (a folder with a `Chart.yaml`) are looked at as `helm template` writes them
+with their own `values.yaml`, by the `helm` of the machine: each finding is at its
+template, and at the document of it; a chart that cannot be written (no `helm`, a
+dependency to fetch with `helm dependency build`, a value it requires) is said, and why. A file ignores a rule with a comment that names it
+(`# runix:allow k8s-privileged`). Exit code 1 when a
 finding is at least as serious as `--fail-on` (`high` by default).
 `runix scripts` checks the scripts of the project: its shell scripts (`*.sh`, `*.bash`,
 or a `#!` of `sh`, `bash`, `dash`, `zsh`, `ksh`) and the `run:` steps of its workflows

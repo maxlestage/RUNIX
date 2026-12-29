@@ -12,6 +12,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod again;
+mod charts;
 pub mod dast;
 pub mod formats;
 pub mod iac;

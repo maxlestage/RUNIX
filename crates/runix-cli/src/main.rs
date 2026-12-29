@@ -381,8 +381,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// The infrastructure as code of the project: its Dockerfiles, Kubernetes manifests
-    /// and Compose files, checked for privileged containers, the Docker socket, the
+    /// The infrastructure as code of the project: its Dockerfiles, Kubernetes manifests,
+    /// charts of Helm (written by the `helm` of the machine) and Compose files, checked for privileged containers, the Docker socket, the
     /// namespaces of the host, root, added capabilities, secrets written in them,
     /// scripts piped from the network and `latest` images; and its Terraform or OpenTofu
     /// files, for ports, storage and databases open to everyone, every right given, data
@@ -3840,8 +3840,19 @@ fn iac(project: &Path, fail_on: &str, sarif: Option<&Path>, json: bool, paint: &
     }
     let scan = runix_security::iac::scan(project);
     let plural = |n: usize| if n == 1 { "" } else { "s" };
+    for (chart, why) in &scan.unread {
+        let chart = match chart.trim_end_matches('/') {
+            "" => ".",
+            chart => chart,
+        };
+        eprintln!("{} chart {chart} not looked at: {why}", paint.err("–"));
+    }
+    let charts = match scan.charts {
+        0 => String::new(),
+        n => format!(" (those of {n} chart{} of Helm too)", plural(n)),
+    };
     let looked = format!(
-        "{} Dockerfile{}, {} Kubernetes object{}, {} Compose file{}, {} Terraform file{}",
+        "{} Dockerfile{}, {} Kubernetes object{}{charts}, {} Compose file{}, {} Terraform file{}",
         scan.dockerfiles,
         plural(scan.dockerfiles),
         scan.manifests,
