@@ -326,7 +326,7 @@ async fn put_manifest(
         && let Err(e) = crate::keep_registry_file(server, &blob_path(&digest), bytes.to_vec()).await
     {
         return error(
-            StatusCode::INTERNAL_SERVER_ERROR,
+            crate::arriving::status(&e),
             "UNKNOWN",
             format!("the manifest cannot be kept: {e}"),
         );
@@ -490,21 +490,45 @@ fn upload_id() -> Result<String, String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Appends a body to an upload; its size afterwards.
-async fn append(path: &std::path::Path, mut body: Body) -> Result<u64, String> {
-    let mut file = tokio::fs::OpenOptions::new()
-        .append(true)
-        .open(path)
-        .await
-        .map_err(|e| e.to_string())?;
-    while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|e| format!("the upload was cut: {e}"))?;
-        if let Ok(data) = frame.into_data() {
-            file.write_all(&data).await.map_err(|e| e.to_string())?;
+/// Appends a body to an upload; its size afterwards. Cut, the upload may go on; when the
+/// disk is full, what came of it is removed.
+async fn append(path: &std::path::Path, mut body: Body) -> Result<u64, (StatusCode, String)> {
+    let written = async {
+        let mut file = tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .await
+            .map_err(|e| crate::arriving::unkept(&e))?;
+        while let Some(frame) = body.frame().await {
+            let frame =
+                frame.map_err(|e| (StatusCode::BAD_REQUEST, format!("the upload was cut: {e}")))?;
+            if let Ok(data) = frame.into_data() {
+                let written = file.write_all(&data).await;
+                written.map_err(|e| crate::arriving::unkept(&e))?;
+            }
         }
+        let size = async {
+            file.flush().await?;
+            Ok(file.metadata().await?.len())
+        };
+        size.await.map_err(|e| crate::arriving::unkept(&e))
     }
-    file.flush().await.map_err(|e| e.to_string())?;
-    Ok(file.metadata().await.map_err(|e| e.to_string())?.len())
+    .await;
+    if let Err((status, _)) = &written
+        && *status != StatusCode::BAD_REQUEST
+    {
+        let _ = tokio::fs::remove_file(path).await;
+        crate::arriving::rest(body).await;
+    }
+    written
+}
+
+/// What the protocol of the registries calls it.
+fn upload_code(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::BAD_REQUEST => "BLOB_UPLOAD_INVALID",
+        _ => "UNKNOWN",
+    }
 }
 
 /// The digest of a file, read through.
@@ -585,7 +609,9 @@ async fn start_upload(server: &Shared, name: &str, params: &Params, body: Body) 
         tokio::fs::write(&path, b"").await
     };
     if let Err(e) = created.await {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", e.to_string());
+        let e: std::io::Error = e;
+        let (status, why) = crate::arriving::unkept(&e);
+        return error(status, "UNKNOWN", why);
     }
     match &params.digest {
         // In one piece: the blob is in this request.
@@ -605,7 +631,7 @@ async fn patch_upload(server: &Shared, name: &str, id: &str, body: Body) -> Resp
     }
     match append(&path, body).await {
         Ok(size) => uploading(name, id, size),
-        Err(e) => error(StatusCode::BAD_REQUEST, "BLOB_UPLOAD_INVALID", e),
+        Err((status, why)) => error(status, upload_code(status), why),
     }
 }
 
@@ -646,9 +672,9 @@ async fn finish_upload(
             "the upload ends with ?digest=sha256:…",
         );
     };
-    if let Err(e) = append(&path, body).await {
+    if let Err((status, why)) = append(&path, body).await {
         let _ = tokio::fs::remove_file(&path).await;
-        return error(StatusCode::BAD_REQUEST, "BLOB_UPLOAD_INVALID", e);
+        return error(status, upload_code(status), why);
     }
     let actual = match digest_of(&path).await {
         Ok(d) => d,

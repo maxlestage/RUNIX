@@ -12,11 +12,9 @@ use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use http_body_util::BodyExt;
 use runix_registry::generic::{self, Route, Stored};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
 
 use crate::Shared;
 
@@ -196,37 +194,11 @@ fn taken(package: &str, version: &str, file: &str) -> Response {
 /// Writes the body to `part` as it arrives; its SHA-256 and its size, or why not.
 async fn receive(
     part: &std::path::Path,
-    mut body: Body,
+    body: Body,
 ) -> Result<(String, u64), (StatusCode, String)> {
-    let failed = |e: std::io::Error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("the file cannot be kept: {e}"),
-        )
-    };
-    if let Some(dir) = part.parent() {
-        tokio::fs::create_dir_all(dir).await.map_err(failed)?;
-    }
-    let mut out = tokio::fs::File::create(part).await.map_err(failed)?;
     let mut hasher = Sha256::new();
-    let mut size = 0u64;
-    while let Some(frame) = body.frame().await {
-        let frame =
-            frame.map_err(|e| (StatusCode::BAD_REQUEST, format!("the upload was cut: {e}")))?;
-        if let Ok(data) = frame.into_data() {
-            size += data.len() as u64;
-            if size > generic::MAX_FILE {
-                return Err((
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    format!("a file is at most {} bytes", generic::MAX_FILE),
-                ));
-            }
-            hasher.update(&data);
-            out.write_all(&data).await.map_err(failed)?;
-        }
-    }
-    out.flush().await.map_err(failed)?;
-    out.sync_all().await.map_err(failed)?;
+    let size =
+        crate::arriving::keep(part, body, generic::MAX_FILE, |data| hasher.update(data)).await?;
     let hex = hasher
         .finalize()
         .iter()
@@ -265,10 +237,7 @@ async fn upload(
     ));
     let (sha256, size) = match receive(&part, body).await {
         Ok(r) => r,
-        Err((status, why)) => {
-            let _ = tokio::fs::remove_file(&part).await;
-            return error(status, why);
-        }
+        Err((status, why)) => return error(status, why),
     };
     if let Some(claimed) = headers
         .get("x-checksum-sha256")
@@ -298,7 +267,7 @@ async fn upload(
     if let Err(e) = placed {
         let _ = tokio::fs::remove_file(&part).await;
         return error(
-            StatusCode::INTERNAL_SERVER_ERROR,
+            crate::arriving::status(&e),
             format!("the file cannot be kept: {e}"),
         );
     }

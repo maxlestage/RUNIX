@@ -170,17 +170,27 @@ pub struct Store {
 pub struct Incoming {
     store: Store,
     announced: String,
-    partial: PathBuf,
+    /// Closed before its name goes: Windows removes no open file.
     file: File,
+    partial: Partial,
     hasher: Sha256,
     size: u64,
+}
+
+/// A file half received, removed when it is dropped: its sender went away, or the disk is
+/// full, and it would keep it so. Nothing is left to remove once it has its final name.
+struct Partial(PathBuf);
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 impl Incoming {
     pub fn write(&mut self, bytes: &[u8]) -> Result<(), PutError> {
         self.size += bytes.len() as u64;
         if self.size > self.store.max_size {
-            let _ = fs::remove_file(&self.partial);
             return Err(PutError::TooLarge(self.store.max_size));
         }
         self.hasher.update(bytes);
@@ -210,7 +220,6 @@ impl Incoming {
         } = self;
         let actual = hex(&hasher.finalize());
         if actual != announced {
-            let _ = fs::remove_file(&partial);
             return Err(PutError::Mismatch { announced, actual });
         }
         file.flush()?;
@@ -220,7 +229,7 @@ impl Incoming {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::rename(&partial, &target)?;
+        fs::rename(&partial.0, &target)?;
         Ok(size)
     }
 }
@@ -294,7 +303,9 @@ impl Store {
         let mut seen = std::collections::HashSet::new();
         let mut away: Vec<&String> = Vec::new();
         for sha in wanted {
-            if self.cached(sha) && !self.is_lost(sha) {
+            // In this order: one that is removed for being lost is not cached any more by
+            // the time it is lost no more.
+            if !self.is_lost(sha) && self.cached(sha) {
                 let _ = File::options()
                     .append(true)
                     .open(self.path(sha))
@@ -457,11 +468,11 @@ impl Store {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         nonce.copy_from_slice(&Sha256::digest(format!("{seed}{sha256}{:p}", &tmp))[..8]);
-        let partial = tmp.join(format!("{sha256}.{}", hex(&nonce)));
+        let partial = Partial(tmp.join(format!("{sha256}.{}", hex(&nonce))));
         Ok(Incoming {
             store: self.clone(),
             announced: sha256.to_owned(),
-            file: File::create(&partial)?,
+            file: File::create(&partial.0)?,
             partial,
             hasher: Sha256::new(),
             size: 0,
@@ -610,6 +621,16 @@ mod tests {
         // Lost and not sent again: removed.
         damage();
         assert!(store.remove_lost(&id) && !store.has(&id) && !store.is_lost(&id));
+        // At any moment of its removal, it is missing.
+        for _ in 0..200 {
+            damage();
+            std::thread::scope(|scope| {
+                let removal = scope.spawn(|| store.remove_lost(&id));
+                while !removal.is_finished() {
+                    assert_eq!(store.missing([&id]), std::slice::from_ref(&id));
+                }
+            });
+        }
         store.put(&id, body).unwrap();
         // Listed as old, then used.
         let listed = std::time::SystemTime::now();

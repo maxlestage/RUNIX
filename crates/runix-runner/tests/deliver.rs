@@ -359,7 +359,7 @@ fn a_result_that_never_passes_stops_neither_the_others_nor_the_agent() {
 }
 
 #[test]
-fn a_job_whose_files_never_pass_ends_all_the_same_and_says_so() {
+fn a_job_whose_files_never_pass_fails_and_says_so() {
     let dir = folder("cut");
     let jobs = Mutex::new(vec!["large"]);
     let server = serve(Arc::new(move |path: &str, body: &[u8]| {
@@ -388,6 +388,10 @@ fn a_job_whose_files_never_pass_ends_all_the_same_and_says_so() {
         lines.contains("artifacts not sent, tried 10 times"),
         "{lines}"
     );
+    let told = requests.iter().find(|(_, p, _)| *p == finished("large"));
+    let told: serde_json::Value = serde_json::from_slice(&told.unwrap().2).unwrap();
+    let status = told["result"]["status"].to_string();
+    assert!(status.to_lowercase().contains("failed"), "{status}");
     drop(requests);
     let _ = std::fs::remove_dir_all(&dir);
 }

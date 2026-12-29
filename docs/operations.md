@@ -69,8 +69,9 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   them again): a node whose machine died does not keep a small result from the next one.
   When the delivery of a result fails while the server answers everything else, it is
   tried ten times, less and less often (over some minutes); the others do not wait for
-  it. Then a job whose files do not pass ends as it did, without its artifacts, and its
-  log says so (`artifacts not sent, tried 10 times: …`); a result the server never takes
+  it. Then a job whose files do not pass has no artifacts, and fails if it had passed; its
+  log says why (`artifacts not sent, tried 10 times: …`), at once when the disk of the
+  server is full, of which nothing half received stays there; a result the server never takes
   is set aside in the `queue`
   folder of an agent that keeps its identity, delivered at its next start, and the
   server gives the job back as an orphan. A result the server refuses as it is (4xx) is

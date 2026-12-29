@@ -159,7 +159,7 @@ async fn receive(
     }
     let incoming = match server.store.receive(sha256) {
         Ok(i) => i,
-        Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => return refused(e, body).await,
     };
     enum Into {
         Plain(Box<runix_artifacts::Incoming>),
@@ -182,7 +182,9 @@ async fn receive(
                 Into::Gzip(i) => i.write(&data),
             };
             if let Err(e) = written {
-                return put_error(e);
+                // What came of it goes first: it may be what fills the disk.
+                drop(into);
+                return refused(e, body).await;
             }
         }
     }
@@ -198,6 +200,12 @@ async fn receive(
         Ok(Err(e)) => put_error(e),
         Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
+}
+
+/// The refusal of a file that still comes ([`crate::arriving::rest`]).
+async fn refused(e: PutError, body: Body) -> Response {
+    crate::arriving::rest(body).await;
+    put_error(e)
 }
 
 /// Whether a body comes as gzip (`Content-Encoding`), or as it is; another encoding is
@@ -221,7 +229,10 @@ fn put_error(e: PutError) -> Response {
         PutError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
         // A body that is not the gzip it says.
         PutError::Io(io) if io.kind() == std::io::ErrorKind::InvalidData => StatusCode::BAD_REQUEST,
-        PutError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        PutError::Io(io) => {
+            let (code, why) = crate::arriving::unkept(io);
+            return refuse(code, why).into_response();
+        }
     };
     refuse(code, e.to_string()).into_response()
 }

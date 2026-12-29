@@ -174,7 +174,7 @@ pub(crate) async fn publish(
             .and_then(|r| r);
         if let Err(e) = written {
             return error(
-                StatusCode::INTERNAL_SERVER_ERROR,
+                crate::arriving::status(&e),
                 format!("the crate file cannot be kept: {e}"),
             );
         }

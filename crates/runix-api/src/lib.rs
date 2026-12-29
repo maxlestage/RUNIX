@@ -17,6 +17,7 @@
 mod access;
 mod advice;
 mod alerts;
+mod arriving;
 mod artifacts;
 mod assistant;
 pub mod backups;
@@ -4638,7 +4639,8 @@ async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish)
             }
             None => (status, artifacts),
         };
-        let (status, outputs) = gave(&p.plan.jobs[job], &mut p.jobs[job], status, result.outputs);
+        let (mut status, outputs) =
+            gave(&p.plan.jobs[job], &mut p.jobs[job], status, result.outputs);
         // A job that failed or ran out of time keeps what tells why: only the
         // artifacts its plan keeps after a failure (`when: failure` or `always`),
         // whatever the agent sends.
@@ -4688,7 +4690,15 @@ async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish)
             artifacts
         };
         if status == Status::Passed || failed {
+            let sent = artifacts.len();
             let mut kept = artifacts::accept(&server, artifacts, &looked, &mut p.jobs[job].log);
+            // It would be green without what it was to give.
+            if status == Status::Passed && kept.len() < sent {
+                status = Status::Failed {
+                    step: 0,
+                    code: None,
+                };
+            }
             let at = retention::now();
             for artifact in &mut kept {
                 artifact.kept_at = Some(at);

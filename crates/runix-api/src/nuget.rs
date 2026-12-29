@@ -213,7 +213,7 @@ pub(crate) async fn push(
         let kept = file_path(&package.file_name());
         if let Err(e) = crate::keep_registry_file(&server, &kept, bytes.to_vec()).await {
             error(
-                StatusCode::INTERNAL_SERVER_ERROR,
+                crate::arriving::status(&e),
                 format!("the package cannot be kept: {e}"),
             )
         } else if let Some(db) = &server.db

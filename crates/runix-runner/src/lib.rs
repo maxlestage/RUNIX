@@ -1000,9 +1000,22 @@ fn deliver(client: &Client, job: &mut Ended, say: &dyn Fn(&str)) -> Result<(), E
                 Err(e @ (Error::Unreachable(_) | Error::Refused(500, _))) if !last => {
                     return Err(e);
                 }
-                // The job ended as it did, all the same.
-                Err(e) if last => format!("artifacts not sent, tried {TRIES} times: {e}"),
-                Err(e) => format!("artifacts not sent: {e}"),
+                Err(e) => {
+                    let tried = match last {
+                        true => format!(", tried {TRIES} times"),
+                        false => String::new(),
+                    };
+                    let mut note = format!("artifacts not sent{tried}: {e}");
+                    // It would be green without what it was to give.
+                    if job.result.status == Status::Passed {
+                        note.push_str(" (the job fails for it)");
+                        job.result.status = Status::Failed {
+                            step: 0,
+                            code: None,
+                        };
+                    }
+                    note
+                }
             };
             if let Ok(mut lines) = job.lines.lock() {
                 lines.push(Line::now(Stream::Runix, note));
