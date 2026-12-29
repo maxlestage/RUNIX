@@ -2114,8 +2114,9 @@ Every published release is served at addresses that do not move:
 instead of a version is the newest published. A
 release made from a pipeline of a Git tag (a tag pushed, through the webhook) carries the
 tag, and it is signed with it. Files are attached to a draft only (`release`
-permission), never replaced; a published release never changes, an unpublished one is
-no longer served. The files are kept with the artifacts, as long as their release.
+permission), never replaced; one that is a program is said so with `X-Executable: true`,
+and a deployment given the files of its release may run it. A published release never
+changes, an unpublished one is no longer served. The files are kept with the artifacts, as long as their release.
 
 ```sh
 curl --fail -H "Authorization: Bearer $RUNIX_TOKEN" --upload-file NOTES.pdf \

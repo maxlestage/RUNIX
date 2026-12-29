@@ -229,6 +229,8 @@ fn the_deliverables_of_a_tagged_release_are_attached_signed_and_served() {
         &auth,
         "-H",
         &format!("X-Checksum-Sha256: {notes_sha}"),
+        "-H",
+        "X-Executable: true",
         "--upload-file",
         notes.to_str().unwrap(),
         &url("2.0.0/NOTES.txt"),
@@ -238,6 +240,7 @@ fn the_deliverables_of_a_tagged_release_are_attached_signed_and_served() {
     assert_eq!(attached.assets.len(), 2);
     assert_eq!(attached.assets[1].name(), "attached/NOTES.txt");
     assert_eq!(attached.assets[1].sha256, notes_sha);
+    assert_eq!(attached.assets[1].executable, Some(true));
 
     // Refused: twice, a wrong checksum, a viewer, a name that is not one, no token, a
     // release that is not there.
@@ -249,6 +252,9 @@ fn the_deliverables_of_a_tagged_release_are_attached_signed_and_served() {
         args.extend(["--upload-file", notes.to_str().unwrap(), target.as_str()]);
         curl(&args)
     };
+    let (ok, said) = put(TOKEN, &["-H", "X-Executable: 1"], "2.0.0/OTHER.txt");
+    assert!(!ok);
+    assert!(said.contains("`true` or `false`, not `1`"), "{said}");
     let (ok, said) = put(TOKEN, &[], "2.0.0/NOTES.txt");
     assert!(!ok);
     assert!(said.contains("never replaced"), "{said}");

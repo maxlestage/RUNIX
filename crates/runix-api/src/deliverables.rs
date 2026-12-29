@@ -264,6 +264,21 @@ async fn attach(
             format!("`{file}` is not a name of a file: letters, digits, `.`, `_`, `-`, `+`, `~`"),
         ));
     }
+    // Whether it is a program: what a deployment that is given it may run.
+    let executable = match headers.get("x-executable").map(|v| v.as_bytes()) {
+        None | Some(b"") => None,
+        Some(b"true") => Some(true),
+        Some(b"false") => Some(false),
+        Some(other) => {
+            return Err(refuse(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "X-Executable is `true` or `false`, not `{}`",
+                    String::from_utf8_lossy(other)
+                ),
+            ));
+        }
+    };
     attachable(&server.inner.lock().await.releases, version, file)?;
     // Written beside the store (the same disk), then moved into it.
     let failed = |e: std::io::Error| {
@@ -350,7 +365,7 @@ async fn attach(
             by: by.to_owned(),
             at: now(),
         }),
-        executable: None,
+        executable,
     });
     let changed = release.clone();
     if let Some(db) = &server.db
