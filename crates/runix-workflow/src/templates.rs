@@ -50,6 +50,7 @@ pub(crate) fn extend(
             ("defaults", defaults.defaults.is_some()),
             ("depends_on", !defaults.depends_on.is_empty()),
             ("steps", !defaults.steps.is_empty()),
+            ("outputs", !defaults.outputs.is_empty()),
         ] {
             if said {
                 problems.push(format!(
@@ -181,6 +182,7 @@ fn under(job: &mut Job, template: &Job, copied: &mut size::Copied) -> Result<(),
         cache,
         secrets,
         env,
+        outputs,
         toolchains,
         shell,
         packages,
@@ -220,6 +222,7 @@ fn under(job: &mut Job, template: &Job, copied: &mut size::Copied) -> Result<(),
     option(&mut job.cache, cache);
     list(&mut job.secrets, secrets);
     map(&mut job.env, env);
+    list(&mut job.outputs, outputs);
     map(&mut job.toolchains, toolchains);
     option(&mut job.shell, shell);
     list(&mut job.packages, packages);

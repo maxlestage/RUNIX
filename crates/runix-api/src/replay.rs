@@ -402,7 +402,16 @@ pub(crate) fn again(original: &Pipeline, asked: Rebuild) -> Pipeline {
         job.folders = None;
     }
     if let Some(job) = asked.job {
+        let given = runix_workflow::outputs::given(&plan.jobs, job, |n| {
+            original.jobs.get(n).map(|j| &j.outputs)
+        });
+        let given: Vec<(String, String)> = given
+            .into_iter()
+            .map(|(_, name, value)| (name.to_owned(), value.to_owned()))
+            .collect();
         let mut alone = plan.jobs.swap_remove(job);
+        // Those before it do not run again: what they gave then.
+        alone.env.extend(given);
         alone.needs.clear();
         crate::received::apart(&mut alone, original.id);
         alone.stage = 0;
@@ -629,6 +638,7 @@ mod tests {
             coverage: None,
             findings: None,
             mutants: None,
+            outputs: Default::default(),
             measures: None,
             runner: None,
             queued_at: None,

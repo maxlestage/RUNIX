@@ -152,6 +152,7 @@ fn pass(agent: &Client, task: protocol::Task) {
         coverage: None,
         findings: None,
         mutants: None,
+        outputs: Default::default(),
         measures: None,
         cache: None,
         usage: None,

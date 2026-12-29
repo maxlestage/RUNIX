@@ -769,6 +769,9 @@ pub struct JobView {
     /// What its tests let through, from the reports of its `mutants:` steps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mutants: Option<runix_tests::mutants::Mutants>,
+    /// What it gave to the jobs that depend on it (`outputs:`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub outputs: BTreeMap<String, String>,
     /// What it measured, from the reports of its `measures:` steps, beside what each measure
     /// usually is.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -396,3 +396,56 @@ fn an_agent_is_given_the_files_its_job_downloads_and_no_others() {
     let (code, body) = get(&first, &public);
     assert!((400..500).contains(&code), "{code} {body}");
 }
+
+/// `outputs:`: what a job gives goes with those after it to their machines; run again
+/// alone, one of them has it still; an agent that gives none of it fails its job.
+#[test]
+fn a_job_on_another_machine_is_given_the_variables_of_an_earlier_one() {
+    const CHAIN: &str = "jobs:\n  version:\n    runner: here\n    cache: { inputs: [input.txt] }\n    outputs: [VERSION, NOTE]\n    steps:\n      - checkout\n      - run: |\n          echo \"VERSION=1.2 $(cat input.txt)\" >> \"$RUNIX_ENV\"\n          echo 'NOTE=<b>$HOME</b>' >> \"$RUNIX_ENV\"\n  build:\n    runner: here\n    depends_on: version\n    steps:\n      - run: echo \"built $VERSION\"\n  ship:\n    runner: here\n    depends_on: build\n    steps:\n      - run: echo \"shipped $VERSION $NOTE\"\n";
+    let lab = Lab::start("outputs", 2);
+    // The second time, its result is reused, on this machine or the other.
+    for _ in 0..2 {
+        let id = lab.submit(CHAIN);
+        let view = lab.ended(id);
+        let log = lab.log(id, 2);
+        assert_eq!(view.outcome, Some(Outcome::Passed), "{log}");
+        assert!(log.contains("shipped 1.2 hello <b>$HOME</b>"), "{log}");
+        assert!(log.contains("given: VERSION, from version"), "{log}");
+        assert!(lab.log(id, 1).contains("built 1.2 hello"));
+        assert_eq!(view.jobs[0].outputs["VERSION"], "1.2 hello");
+        assert!(view.jobs[1].outputs.is_empty());
+    }
+    let view = lab.view(2);
+    assert!(
+        matches!(view.jobs[0].state, JobState::Done(Status::Reused(_))),
+        "{:?}",
+        view.jobs[0].state
+    );
+    for (path, body) in [
+        (protocol::replay(2), json!({ "job": "ship" })),
+        (protocol::replay(2), json!({})),
+    ] {
+        let (_, body) = lab.send("POST", &path, &body);
+        let again = serde_json::from_str::<Submitted>(&body).unwrap().pipeline;
+        let view = lab.ended(again);
+        let log = lab.log(again, view.jobs.len() - 1);
+        assert_eq!(view.outcome, Some(Outcome::Passed), "{log}");
+        assert!(log.contains("shipped 1.2 hello <b>$HOME</b>"), "{log}");
+    }
+    drop(lab);
+
+    let lab = Lab::start("outputs-older", 0);
+    let id = lab.submit(&CHAIN.replace("    cache: { inputs: [input.txt] }\n", ""));
+    let (one, _) = agent(&lab, "one");
+    let given = next(&one);
+    assert_eq!(given.job.outputs, ["VERSION", "NOTE"]);
+    passed(&one, &given, "none", "nothing\n");
+    let view = lab.ended(id);
+    assert_eq!(view.outcome, Some(Outcome::Failed));
+    let log = lab.log(id, 0);
+    assert!(log.contains("its agent gave no VERSION, NOTE"), "{log}");
+    assert!(matches!(
+        view.jobs[1].state,
+        JobState::Done(Status::Skipped(_))
+    ));
+}

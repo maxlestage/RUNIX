@@ -328,6 +328,7 @@ fn texts(job: &mut Job) -> Vec<&mut String> {
         texts.push(container.image_mut());
     }
     texts.extend(of(&mut job.env));
+    texts.extend(job.outputs.iter_mut());
     texts.extend(of(&mut job.toolchains));
     for service in job.services.values_mut() {
         texts.push(&mut service.image);

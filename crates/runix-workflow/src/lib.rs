@@ -24,6 +24,7 @@ mod downloads;
 mod filled;
 pub mod include;
 pub mod model;
+pub mod outputs;
 pub mod parameters;
 mod plan;
 mod size;
@@ -222,8 +223,12 @@ pub fn parse(source: &str) -> Result<Workflow, Error> {
     }
     // The artifacts its jobs download are told apart once its matrices are laid out.
     let downloads = |job: &Job| job.steps.iter().any(|s| matches!(s, Step::Download(_)));
-    if problems.is_empty() && workflow.jobs.values().any(downloads) {
-        problems = downloads::check(&plan::plan(&workflow, &Context::default()).jobs);
+    // And so are the names of what they give one another.
+    let gives = |job: &Job| !job.outputs.is_empty();
+    if problems.is_empty() && workflow.jobs.values().any(|j| downloads(j) || gives(j)) {
+        let jobs = plan::plan(&workflow, &Context::default()).jobs;
+        problems = downloads::check(&jobs);
+        problems.extend(outputs::check(&jobs));
     }
     if problems.is_empty() {
         Ok(workflow)
@@ -298,6 +303,22 @@ pub(crate) fn references(text: &str, prefix: &str) -> Vec<String> {
     found
 }
 
+/// Why a variable cannot have that name.
+pub(crate) fn named(name: &str) -> Result<(), &'static str> {
+    let mut chars = name.chars();
+    let ok = matches!(chars.next(), Some('A'..='Z' | 'a'..='z' | '_'))
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !ok {
+        Err("a name of letters, digits and `_`, not starting with a digit")
+    } else if name.to_ascii_uppercase().starts_with("RUNIX") {
+        Err("the names starting with RUNIX are those RUNIX gives")
+    } else if name == "PATH" {
+        Err("RUNIX sets it (its `toolchains:` come first in it)")
+    } else {
+        Ok(())
+    }
+}
+
 /// The texts of a job where `${{ matrix.* }}` and `${{ parameters.* }}` may appear.
 pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
     let mut texts = Vec::new();
@@ -317,6 +338,7 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
         model::Scalar::Text(t) => Some(t.as_str()),
         _ => None,
     }));
+    texts.extend(job.outputs.iter().map(String::as_str));
     texts.extend(job.toolchains.values().filter_map(|v| match v {
         model::Scalar::Text(t) => Some(t.as_str()),
         _ => None,
@@ -512,19 +534,8 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
             }
         }
         for name in job.env.keys() {
-            let mut chars = name.chars();
-            let ok = matches!(chars.next(), Some('A'..='Z' | 'a'..='z' | '_'))
-                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-            if !ok {
-                say(format!(
-                    "variable `{name}`: a name of letters, digits and `_`, not starting with a digit"
-                ));
-            } else if name.to_ascii_uppercase().starts_with("RUNIX") {
-                say(format!(
-                    "variable `{name}`: the names starting with RUNIX are those RUNIX gives"
-                ));
-            } else if name == "PATH" {
-                say("variable `PATH`: RUNIX sets it (its `toolchains:` come first in it)".into());
+            if let Err(why) = named(name) {
+                say(format!("variable `{name}`: {why}"));
             } else if job.secrets.contains(name) {
                 say(format!("`{name}` is both a variable and a secret"));
             }

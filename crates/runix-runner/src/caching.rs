@@ -251,6 +251,7 @@ mod tests {
             coverage: None,
             findings: None,
             mutants: None,
+            outputs: Default::default(),
             measures: None,
             cache: note,
             runner: Some("macos".into()),

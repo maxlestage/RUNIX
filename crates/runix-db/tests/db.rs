@@ -55,6 +55,7 @@ fn job(state: JobState) -> JobRow {
         coverage: None,
         findings: None,
         mutants: None,
+        outputs: Default::default(),
         measures: None,
         received: 0,
         queued_at: None,
@@ -188,6 +189,7 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
                 line: Some(4),
             }],
         }),
+        outputs: [("VERSION".to_owned(), "1.2\n3".to_owned())].into(),
         mutants: Some(runix_tests::mutants::Mutants {
             tools: ["PIT".to_owned()].into(),
             killed: 4,

@@ -3016,6 +3016,7 @@ pub(crate) async fn job(
         measured(&mut body, measures);
     }
     // What its steps are given: its variables, then its secrets (their values kept back).
+    let planned = &crate::given_to(&p.plan, index, &p.jobs);
     if !planned.env.is_empty() || !planned.secrets.is_empty() {
         body.push_str("<h2>Environment</h2><div class=\"card\"><dl class=\"env\">");
         for (name, value) in &planned.env {
@@ -3027,6 +3028,13 @@ pub(crate) async fn job(
                 "<dt>{}</dt><dd class=\"meta\">secret, masked in the log</dd>",
                 esc(name)
             );
+        }
+        body.push_str("</dl></div>");
+    }
+    if !job.outputs.is_empty() {
+        body.push_str("<h2>Given to the jobs after it</h2><div class=\"card\"><dl class=\"env\">");
+        for (name, value) in &job.outputs {
+            let _ = write!(body, "<dt>{}</dt><dd>{}</dd>", esc(name), esc(value));
         }
         body.push_str("</dl></div>");
     }

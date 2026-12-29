@@ -35,6 +35,7 @@ mod services;
 mod sources;
 pub mod tools;
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -128,6 +129,9 @@ pub struct JobResult {
     /// What its tests let through (`mutants:` steps).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mutants: Option<runix_tests::mutants::Mutants>,
+    /// What it gives to the jobs that depend on it (`outputs:`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub outputs: BTreeMap<String, String>,
     /// What it measured (`measures:` steps), beside what each measure usually is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measures: Option<runix_tests::measures::Measures>,
@@ -492,6 +496,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                         coverage: None,
                         findings: None,
                         mutants: None,
+                        outputs: before.map(|j| j.outputs.clone()).unwrap_or_default(),
                         measures: None,
                         cache: None,
                         usage: None,
@@ -534,6 +539,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                         coverage: None,
                         findings: None,
                         mutants: None,
+                        outputs: Default::default(),
                         measures: None,
                         cache: None,
                         usage: None,
@@ -556,7 +562,10 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
             }
             handed[i] = true;
             running += 1;
-            let job = job.clone();
+            let mut job = job.clone();
+            runix_workflow::outputs::give(&mut job, &plan.jobs, i, |n| {
+                results[n].as_ref().map(|r| &r.outputs)
+            });
             let context = RunContext {
                 cancel: stops[i].clone(),
                 received: received_from(&job, &results),
@@ -602,6 +611,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                 coverage: None,
                 findings: None,
                 mutants: None,
+                outputs: Default::default(),
                 measures: None,
                 cache: None,
                 usage: None,
@@ -1026,6 +1036,8 @@ struct Output {
     /// What its analyses found, in its last attempt.
     findings: Mutex<Option<runix_tests::sarif::Findings>>,
     mutants: Mutex<Option<runix_tests::mutants::Mutants>>,
+    /// What it gives to the jobs that depend on it, in its last attempt.
+    outputs: Mutex<BTreeMap<String, String>>,
     measures: Mutex<Option<runix_tests::measures::Measures>>,
     /// Set when the job is cancelled.
     cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -1117,6 +1129,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             coverage: Mutex::new(None),
             findings: Mutex::new(None),
             mutants: Mutex::new(None),
+            outputs: Mutex::default(),
             measures: Mutex::new(None),
             cancel: context.cancel.clone(),
             usage: Mutex::new(None),
@@ -1144,6 +1157,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                 coverage: None,
                 findings: None,
                 mutants: None,
+                outputs: Default::default(),
                 measures: None,
                 cache: None,
                 usage: None,
@@ -1172,6 +1186,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                 coverage: None,
                 findings: None,
                 mutants: None,
+                outputs: Default::default(),
                 measures: None,
                 cache: None,
                 usage: None,
@@ -1205,9 +1220,10 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                 output.line(Stream::Runix, &decision.explain());
                 match verdict {
                     Ok((run, saved)) => {
-                        let artifacts = entry
-                            .and_then(|e| serde_json::from_value(e.artifacts).ok())
+                        let (artifacts, outputs) = entry
+                            .map(|e| (serde_json::from_value(e.artifacts).ok(), e.outputs))
                             .unwrap_or_default();
+                        let artifacts = artifacts.unwrap_or_default();
                         return JobResult {
                             id: job.id.clone(),
                             status: Status::Reused(run),
@@ -1219,6 +1235,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                             coverage: None,
                             findings: None,
                             mutants: None,
+                            outputs,
                             measures: None,
                             cache: Some(runix_cache::Note::hit(run, saved)),
                             usage: None,
@@ -1254,6 +1271,14 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
         }
         let mut diagnostics = Vec::new();
         let result = run_attempt(job, &given, context, &output, attempt, &mut diagnostics);
+        let result = match result {
+            // Those after it would work without what they are told they have.
+            Attempt::Passed(_) if !gave_all(job, &output) => Attempt::Failed {
+                step: job.actions.len(),
+                code: None,
+            },
+            other => other,
+        };
         let reason = match &result {
             Attempt::Passed(artifacts) => {
                 break (Status::Passed, artifacts.clone());
@@ -1286,6 +1311,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
         let mut entry =
             runix_cache::entry(&job.id, &signature, inputs, context.run, started.elapsed());
         entry.artifacts = serde_json::to_value(&status.1).unwrap_or_default();
+        entry.outputs = output.outputs.lock().map(|o| o.clone()).unwrap_or_default();
         match runix_cache::Cache::in_dir(context.cache.clone()).store(&key, &entry) {
             Ok(()) => output.line(Stream::Runix, "cache: result recorded"),
             Err(e) => output.line(Stream::Runix, &format!("cache: not recorded: {e}")),
@@ -1306,6 +1332,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
         coverage: output.coverage.lock().ok().and_then(|mut c| c.take()),
         findings: output.findings.lock().ok().and_then(|mut f| f.take()),
         mutants: output.mutants.lock().ok().and_then(|mut m| m.take()),
+        outputs: gave(&output),
         measures: output.measures.lock().ok().and_then(|mut m| m.take()),
         cache: note,
         usage: output.usage.lock().ok().and_then(|u| *u),
@@ -1490,6 +1517,9 @@ fn look_up(
         serde_json::to_string(&(does, &job.env))
     }
     .map_err(|e| e.to_string())?;
+    if !job.outputs.is_empty() {
+        said += &format!("\noutputs {}", job.outputs.join(" "));
+    }
     if !job.volumes.is_empty() {
         let volumes = serde_json::to_string(&job.volumes).map_err(|e| e.to_string())?;
         said += &format!("\nvolumes {volumes}");
@@ -1722,6 +1752,9 @@ fn run_attempt(
     if let Ok(mut mutants) = output.mutants.lock() {
         *mutants = None;
     }
+    if let Ok(mut outputs) = output.outputs.lock() {
+        outputs.clear();
+    }
     if let Ok(mut measures) = output.measures.lock() {
         *measures = None;
     }
@@ -1771,6 +1804,9 @@ fn run_attempt(
             };
         }
     };
+    for variable in &job.given {
+        output.line(Stream::Runix, &format!("given: {variable}"));
+    }
     // What the server changed in it, by its policy.
     for note in &job.policy {
         output.line(Stream::Runix, &format!("policy: {note}"));
@@ -3025,7 +3061,8 @@ fn take_handed(
         end,
         Some(Attempt::TimedOut { .. } | Attempt::Cancelled { .. })
     );
-    if step >= job.actions.len() || over {
+    let last = step >= job.actions.len();
+    if (last && job.outputs.is_empty()) || over {
         return end;
     }
     let read = match container {
@@ -3036,7 +3073,11 @@ fn take_handed(
     if read.is_err() && end.is_some() {
         return end;
     }
-    let read = read.and_then(|bytes| handed::read(&bytes, &job.secrets));
+    let read = read.and_then(|bytes| {
+        let variables = handed::read(&bytes, &job.secrets)?;
+        give(job, &variables, on.output)?;
+        Ok(variables)
+    });
     match read {
         Ok(variables) if variables.is_empty() => end,
         Ok(variables) => {
@@ -3048,10 +3089,12 @@ fn take_handed(
                 }
                 env.push((name, value));
             }
-            on.output.line(
-                Stream::Runix,
-                &format!("for the next steps: {}", names.join(", ")),
-            );
+            if !last {
+                on.output.line(
+                    Stream::Runix,
+                    &format!("for the next steps: {}", names.join(", ")),
+                );
+            }
             end
         }
         Err(e) => {
@@ -3059,6 +3102,64 @@ fn take_handed(
             Some(end.unwrap_or(Attempt::Failed { step, code: None }))
         }
     }
+}
+
+/// Keeps, out of the variables a step wrote, those its job gives to the jobs that depend on
+/// it: a secret is never one of them, whatever its name there.
+fn give(job: &PlannedJob, variables: &[(String, String)], output: &Output) -> Result<(), String> {
+    let given = variables.iter().filter(|(n, _)| job.outputs.contains(n));
+    let Ok(mut outputs) = output.outputs.lock() else {
+        return Ok(());
+    };
+    for (name, value) in given {
+        if runix_secrets::mask(value, &output.masks) != *value {
+            return Err(format!(
+                "`{name}` holds a secret, and the job gives it to others (`outputs:`)"
+            ));
+        }
+        outputs.insert(name.clone(), value.clone());
+    }
+    let size: usize = outputs.iter().map(|(n, v)| n.len() + v.len()).sum();
+    if size > handed::MOST {
+        return Err(format!(
+            "the job gives more than {} KB to others (`outputs:`)",
+            handed::MOST / 1024
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a job that passed gave all it says it gives: said in its log, or why not.
+fn gave_all(job: &PlannedJob, output: &Output) -> bool {
+    if job.outputs.is_empty() {
+        return true;
+    }
+    let missing: Vec<&str> = {
+        let outputs = output.outputs.lock().unwrap_or_else(|e| e.into_inner());
+        let missing = job.outputs.iter().filter(|o| !outputs.contains_key(*o));
+        missing.map(String::as_str).collect()
+    };
+    if missing.is_empty() {
+        output.line(
+            Stream::Runix,
+            &format!("for the jobs after this one: {}", job.outputs.join(", ")),
+        );
+        return true;
+    }
+    output.line(
+        Stream::Runix,
+        &format!(
+            "outputs: no step wrote {} in $RUNIX_ENV (NAME=VALUE): the job fails",
+            missing.join(", ")
+        ),
+    );
+    false
+}
+
+/// What it gives, as its last attempt left it.
+fn gave(output: &Output) -> BTreeMap<String, String> {
+    let mut outputs = output.outputs.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *outputs)
 }
 
 /// `destination` → `DESTINATION`, `dry-run` → `DRY_RUN`.
@@ -3279,6 +3380,7 @@ mod tests {
             coverage: Mutex::default(),
             findings: Mutex::default(),
             mutants: Mutex::default(),
+            outputs: Mutex::default(),
             measures: Mutex::default(),
             cancel: Arc::default(),
             usage: Mutex::default(),

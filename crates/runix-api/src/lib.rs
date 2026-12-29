@@ -695,6 +695,8 @@ struct Job {
     findings: Option<runix_tests::sarif::Findings>,
     /// What its tests let through.
     mutants: Option<runix_tests::mutants::Mutants>,
+    /// What it gave to the jobs that depend on it.
+    outputs: std::collections::BTreeMap<String, String>,
     /// What it measured.
     measures: Option<runix_tests::measures::Measures>,
     /// What its cache decided, when it keeps one.
@@ -782,6 +784,7 @@ impl Job {
             coverage: self.coverage.clone(),
             findings: self.findings.clone(),
             mutants: self.mutants.clone(),
+            outputs: self.outputs.clone(),
             measures: self.measures.clone(),
             cache: self.cache.clone(),
             usage: self.usage,
@@ -1632,6 +1635,7 @@ async fn open_with(
                     coverage: row.coverage,
                     findings: row.findings,
                     mutants: row.mutants,
+                    outputs: row.outputs,
                     measures: row.measures,
                     cache: row.cache,
                     usage: row.usage,
@@ -4039,6 +4043,7 @@ async fn hand_out(
                     let moved = runix_scheduler::moved(&need, slots, &known, names, 0);
                     let agent = &mut inner.agents[me];
                     let variables = pipeline.variables();
+                    let given_it = given_to(&pipeline.plan, i, &pipeline.jobs);
                     let job = &mut pipeline.jobs[i];
                     job.state = JobState::Running;
                     job.agent = Some(agent.name.clone());
@@ -4128,7 +4133,7 @@ async fn hand_out(
                         pipeline: pipeline.plan.name.clone(),
                         variables,
                         source: pipeline.source.clone(),
-                        job: lab::faulted(&faults, planned.clone()),
+                        job: lab::faulted(&faults, given_it),
                         attempt: job.attempts,
                         secrets: given,
                         peers,
@@ -4459,6 +4464,51 @@ async fn finish(
     })
 }
 
+/// Job `i` of `plan`, with what the jobs it depends on gave it.
+fn given_to(plan: &Plan, i: usize, jobs: &Jobs) -> runix_workflow::PlannedJob {
+    let mut planned = plan.jobs[i].clone();
+    runix_workflow::outputs::give(&mut planned, &plan.jobs, i, |n| {
+        jobs.get(n).map(|j| &j.outputs)
+    });
+    planned
+}
+
+/// What a job gives to those that depend on it, out of what its agent says: one that passed
+/// without all of it fails, those after it would work without what they are told they have.
+fn gave(
+    planned: &runix_workflow::PlannedJob,
+    job: &mut Job,
+    status: Status,
+    mut said: std::collections::BTreeMap<String, String>,
+) -> (Status, std::collections::BTreeMap<String, String>) {
+    const MOST: usize = 64 * 1024;
+    said.retain(|name, value| {
+        planned.outputs.contains(name) && runix_secrets::mask(value, &job.masks) == *value
+    });
+    if said.iter().map(|(n, v)| n.len() + v.len()).sum::<usize>() > MOST {
+        said.clear();
+    }
+    let missing: Vec<&str> = (planned.outputs.iter())
+        .filter(|name| !said.contains_key(*name))
+        .map(String::as_str)
+        .collect();
+    if missing.is_empty() || !matches!(status, Status::Passed | Status::Reused(_)) {
+        return (status, said);
+    }
+    job.log.push(Line::now(
+        Stream::Runix,
+        format!(
+            "outputs: its agent gave no {} (one of an earlier version gives none): the job fails",
+            missing.join(", ")
+        ),
+    ));
+    let failed = Status::Failed {
+        step: planned.actions.len(),
+        code: None,
+    };
+    (failed, said)
+}
+
 async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish) -> Response {
     let Task { pipeline, job } = task;
     let Finish {
@@ -4564,6 +4614,7 @@ async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish)
             }
             None => (status, artifacts),
         };
+        let (status, outputs) = gave(&p.plan.jobs[job], &mut p.jobs[job], status, result.outputs);
         // A job that failed or ran out of time keeps what tells why: only the
         // artifacts its plan keeps after a failure (`when: failure` or `always`),
         // whatever the agent sends.
@@ -4648,6 +4699,7 @@ async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish)
             p.jobs[job].coverage = result.coverage;
             p.jobs[job].findings = result.findings;
             p.jobs[job].mutants = result.mutants;
+            p.jobs[job].outputs = outputs;
             p.jobs[job].measures = result.measures;
             p.jobs[job].cache = result.cache.clone();
             p.jobs[job].usage = result.usage;
@@ -5191,6 +5243,7 @@ fn view(p: &Pipeline) -> PipelineView {
                 coverage: job.coverage.clone(),
                 findings: job.findings.clone(),
                 mutants: job.mutants.clone(),
+                outputs: job.outputs.clone(),
                 measures: job.measures.clone(),
                 cache: job.cache.clone(),
                 usage: job.usage,

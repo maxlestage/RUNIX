@@ -231,6 +231,7 @@ fn work(agent: &Client, status: Status) -> Vec<u64> {
             coverage: None,
             findings: None,
             mutants: None,
+            outputs: Default::default(),
             measures: None,
             cache: None,
             usage: None,

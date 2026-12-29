@@ -191,6 +191,8 @@ pub struct JobRow {
     pub findings: Option<runix_tests::sarif::Findings>,
     /// What its tests let through.
     pub mutants: Option<runix_tests::mutants::Mutants>,
+    /// What it gave to the jobs that depend on it.
+    pub outputs: std::collections::BTreeMap<String, String>,
     /// What it measured.
     pub measures: Option<runix_tests::measures::Measures>,
     /// What its cache decided, when it keeps one.
@@ -2322,7 +2324,7 @@ impl Db {
         };
         Ok(Parts {
             jobs: ask(
-                "SELECT pipeline, index, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage, findings, mutants, measures,
+                "SELECT pipeline, index, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage, findings, mutants, measures, outputs,
                         cache, usage, toolchains, images, clean, queued_at, started_at, ended_at
                  FROM jobs WHERE pipeline BETWEEN $1 AND $2 ORDER BY pipeline, index",
             )
@@ -2452,6 +2454,11 @@ impl Db {
                             .try_get::<Option<serde_json::Value>, _>("mutants")?
                             .map(|v| decode("mutants", v))
                             .transpose()?,
+                        outputs: job
+                            .try_get::<Option<serde_json::Value>, _>("outputs")?
+                            .map(|v| decode("outputs", v))
+                            .transpose()?
+                            .unwrap_or_default(),
                         measures: job
                             .try_get::<Option<serde_json::Value>, _>("measures")?
                             .map(|v| decode("measures", v))
@@ -2704,12 +2711,12 @@ async fn upsert_jobs<'e, E: Executor<'e, Database = sqlx::Postgres>>(
         return Ok(());
     }
     sqlx::query(
-        "INSERT INTO jobs (pipeline, index, job_id, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage, queued_at, started_at, ended_at, cache, usage, toolchains, images, clean, findings, mutants, measures)
+        "INSERT INTO jobs (pipeline, index, job_id, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage, queued_at, started_at, ended_at, cache, usage, toolchains, images, clean, findings, mutants, measures, outputs)
          SELECT $1, * FROM unnest(
            $2::integer[], $3::text[], $4::jsonb[], $5::text[], $6::text[], $7::integer[], $8::text[],
            $9::jsonb[], $10::jsonb[], $11::jsonb[], $12::bigint[], $13::jsonb[], $14::bigint[],
            $15::bigint[], $16::bigint[], $17::jsonb[], $18::jsonb[], $19::jsonb[], $20::jsonb[],
-           $21::boolean[], $22::jsonb[], $23::jsonb[], $24::jsonb[])
+           $21::boolean[], $22::jsonb[], $23::jsonb[], $24::jsonb[], $25::jsonb[])
          ON CONFLICT (pipeline, index) DO UPDATE SET
            state = excluded.state, agent_id = excluded.agent_id, agent_name = excluded.agent_name,
            attempts = excluded.attempts, waiting = excluded.waiting, artifacts = excluded.artifacts,
@@ -2718,7 +2725,7 @@ async fn upsert_jobs<'e, E: Executor<'e, Database = sqlx::Postgres>>(
            started_at = excluded.started_at, ended_at = excluded.ended_at, cache = excluded.cache,
            usage = excluded.usage, toolchains = excluded.toolchains, images = excluded.images,
            clean = excluded.clean, findings = excluded.findings, mutants = excluded.mutants,
-           measures = excluded.measures, updated_at = now()",
+           measures = excluded.measures, outputs = excluded.outputs, updated_at = now()",
     )
     .bind(int(pipeline))
     .bind(jobs.iter().map(|(index, _, _)| int32(*index)).collect::<Vec<_>>())
@@ -2744,6 +2751,7 @@ async fn upsert_jobs<'e, E: Executor<'e, Database = sqlx::Postgres>>(
     .bind(jobs.iter().map(|(_, _, j)| j.findings.as_ref().map(Json)).collect::<Vec<_>>())
     .bind(jobs.iter().map(|(_, _, j)| j.mutants.as_ref().map(Json)).collect::<Vec<_>>())
     .bind(jobs.iter().map(|(_, _, j)| j.measures.as_ref().map(Json)).collect::<Vec<_>>())
+    .bind(jobs.iter().map(|(_, _, j)| (!j.outputs.is_empty()).then_some(Json(&j.outputs))).collect::<Vec<_>>())
     .execute(executor)
     .await?;
     Ok(())

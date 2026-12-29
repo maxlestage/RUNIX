@@ -1760,3 +1760,102 @@ fn a_retry_and_the_cache_know_what_a_job_downloads() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// What a job gives to those after it (`outputs:`): out of what its steps wrote, the last
+/// one too, all of it or it fails, never a secret; the same when its result is reused.
+#[test]
+fn a_job_gives_variables_to_the_jobs_after_it() {
+    let dir = project("outputs");
+    std::fs::write(dir.join("number"), "1\n").unwrap();
+    let os = std::env::consts::OS;
+    let workflow = format!(
+        r#"env: {{ VERSION: none }}
+jobs:
+  version:
+    runner: {os}
+    cache: {{ inputs: [number] }}
+    outputs: [VERSION, NOTES]
+    steps:
+      - checkout
+      - run: |
+          echo "VERSION=1.$(cat number)" >> "$RUNIX_ENV"
+          echo "MINE=1" >> "$RUNIX_ENV"
+      - run: printf 'NOTES<<END\nit is "new"\n$HOME\nEND\n' >> "$RUNIX_ENV"
+  build:
+    runner: {os}
+    depends_on: version
+    cache: {{ inputs: [none] }}
+    steps:
+      - run: echo "$VERSION [$MINE]"
+  ship:
+    runner: {os}
+    depends_on: build
+    steps:
+      - run: echo "$VERSION $NOTES"
+  apart:
+    runner: {os}
+    steps:
+      - run: echo "$VERSION"
+"#
+    );
+    let of = |lines: &[(String, String)], job: &str| -> Vec<String> {
+        let of = lines.iter().filter(|(j, _)| j == job);
+        of.map(|(_, l)| l.clone()).collect()
+    };
+    let (first, lines) = go(&dir, &workflow, |_| {});
+    assert_eq!(first.outcome, Outcome::Passed, "{lines:#?}");
+    assert_eq!(of(&lines, "build"), ["1.1 []"]);
+    assert_eq!(of(&lines, "ship"), ["1.1 it is \"new\"", "$HOME"]);
+    assert_eq!(of(&lines, "apart"), ["none"]);
+    let log = notes(&first, "version");
+    assert!(
+        log.contains("for the jobs after this one: VERSION, NOTES"),
+        "{log}"
+    );
+    let log = notes(&first, "ship");
+    assert!(log.contains("given: VERSION, from version"), "{log}");
+
+    // Reused, it gives what it gave; what is given is a part of what the next one reads.
+    let (second, lines) = go(&dir, &workflow, |_| {});
+    assert_eq!(status(&second, "version"), &Status::Reused(first.run));
+    assert_eq!(status(&second, "build"), &Status::Reused(first.run));
+    assert_eq!(of(&lines, "ship"), ["1.1 it is \"new\"", "$HOME"]);
+    std::fs::write(dir.join("number"), "2\n").unwrap();
+    let (_, lines) = go(&dir, &workflow, |_| {});
+    assert_eq!(of(&lines, "build"), ["1.2 []"]);
+    assert_eq!(of(&lines, "ship"), ["1.2 it is \"new\"", "$HOME"]);
+
+    // Nothing is given that is not there, nor a secret.
+    let with_token = |o: &mut Options| {
+        o.secrets = vec![("TOKEN".into(), runix_secrets::Value("hunter2secret".into()))];
+    };
+    for (line, why) in [
+        ("true", "outputs: no step wrote KEY in $RUNIX_ENV"),
+        (
+            "echo \"KEY=a-$TOKEN\" >> \"$RUNIX_ENV\"",
+            "`KEY` holds a secret, and the job gives it to others",
+        ),
+        (
+            "echo \"KEY=$(head -c 65530 /dev/zero | tr '\\0' x)\" >> \"$RUNIX_ENV\" && echo \"MORE=xxxx\" >> \"$RUNIX_ENV\"",
+            "it holds more than 64 KB",
+        ),
+    ] {
+        let line = serde_json::to_string(line).unwrap();
+        let text = format!(
+            "jobs:\n  a:\n    runner: {os}\n    outputs: [KEY]\n    secrets: [TOKEN]\n    steps: [run: {line}]\n  b:\n    runner: {os}\n    depends_on: a\n    steps: [run: echo went on]\n"
+        );
+        let (report, lines) = go(&dir, &text, with_token);
+        assert_eq!(
+            status(&report, "a"),
+            &Status::Failed {
+                step: 1,
+                code: None
+            }
+        );
+        let log = notes(&report, "a");
+        assert!(log.contains(why), "{log}");
+        assert!(!log.contains("hunter2secret"), "{log}");
+        assert!(of(&lines, "b").is_empty(), "{lines:#?}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

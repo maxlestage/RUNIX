@@ -318,6 +318,7 @@ project that includes it starts from, and each says what is its own.
 | `cache` | `true`, or `{ inputs: [...] }`: its earlier result is reused when its steps and inputs are unchanged; on a server, the job goes first to the agent that holds its cache, and its result is shared with the other agents of the same system and architecture. `cargo`, or `[cargo, npm]`: what these tools download, and build, is kept from one run to the next. `{ tools: [...], directories: [...], key: [...], inputs: [...] }`: the same tools, other folders of its workspace, and the files their key is made of (below) |
 | `secrets` | The secrets it is given as environment variables, by name; their values are masked in its log |
 | `env` | Variables given to its steps, over those of the workflow (see [Variables](#variables)) |
+| `outputs` | The variables it gives to the jobs that depend on it, out of those its steps write in `$RUNIX_ENV` (see [From one job to another](#from-one-job-to-another)) |
 | `packages` | The packages of the monorepo it builds or tests: it runs only when a change touches one of them, or what they depend on |
 | `services` | Containers started before its steps and removed after them (a database, a queue, a search engine, any OCI image), by name: `image`, `env`, `ports`, `ready` (a command run in it until it succeeds), `timeout` (`60s` by default), `volumes` (shared with the job, or among them; see [below](#services)); the machine needs Docker |
 
@@ -735,12 +736,48 @@ the same name, those that run after a failure too; the log says their names, nev
 values. The file is read, then removed, when each step ends. A line that is no variable
 fails the step, as do a name starting with `RUNIX`, one of the job's `secrets`, and more
 than 64 KB at once. A value made from a secret is not hidden in the log as the secret is.
-The other jobs have none of them: give them an [artifact](#from-one-job-to-another).
+The other jobs have none of them, but those the job names in its
+[`outputs:`](#from-one-job-to-another).
 
 ### From one job to another
 
-Each job starts from nothing, on any machine: what one makes and another needs is an
-artifact. What is tested, then deployed, is the very file that was built:
+A job gives variables to those that depend on it, directly or through another, on any
+machine: its steps write them in `$RUNIX_ENV`, and its `outputs:` names them:
+
+```yaml
+jobs:
+  version:
+    runner: linux
+    outputs: [VERSION]
+    steps:
+      - checkout
+      - run: echo "VERSION=$(git describe --tags --always)" >> "$RUNIX_ENV"
+  build:
+    runner: linux
+    depends_on: version
+    steps:
+      - checkout
+      - run: make VERSION="$VERSION"
+  publish:
+    runner: linux
+    depends_on: build
+    steps:
+      - run: echo "published $VERSION"      # given by version, through build
+```
+
+They are there instead of the variables of the workflow of the same name, and the log says
+which job each comes from. The page of a job shows what it was given and what it gives: never
+put there what nobody should read. A job that passes without one of its `outputs` fails, and
+so does a step that writes one of the secrets of its job in one of them. Two jobs cannot give
+the same name to a third; the jobs of a matrix name each its own
+(`outputs: ["DIGEST_${{ matrix.arch }}"]`). A job allowed to fail gives, when it does, what it
+wrote until then. They hold 64 KB in all for a job, and are a part of what the cache of the
+jobs after it compares; a result reused gives them again, and a job replayed or debugged alone
+has those of its pipeline. An agent of an earlier version gives none: its job fails, and says
+so.
+
+Each job starts from nothing, on any machine: the files one makes and another needs are
+an artifact. What is tested, then deployed, is the very file that was built:
 
 ```yaml
 jobs:

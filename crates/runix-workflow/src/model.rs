@@ -267,6 +267,10 @@ pub struct Job {
     /// `${{ matrix.NAME }}` is filled in.
     #[serde(default)]
     pub env: IndexMap<String, Scalar>,
+    /// The variables it gives to the jobs that depend on it, near or far, out of those its
+    /// steps write in `$RUNIX_ENV`; `${{ matrix.NAME }}` is filled in.
+    #[serde(default)]
+    pub outputs: Vec<String>,
     /// The toolchains its steps use, by language (`node: 22`, `go: "1.23"`): installed
     /// on its machine from their official site, kept there, first in its `PATH`.
     #[serde(default)]

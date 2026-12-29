@@ -260,6 +260,7 @@ fn passed(id: &str) -> JobResult {
         coverage: None,
         findings: None,
         mutants: None,
+        outputs: Default::default(),
         measures: None,
         cache: None,
         usage: None,

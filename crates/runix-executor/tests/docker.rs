@@ -356,8 +356,9 @@ fn the_variables_of_a_job_reach_its_container() {
     let (report, lines) = go(
         &dir,
         &format!(
-            "env:\n  GREETING: hello\njobs:\n  vars:\n    runner: linux\n    container: {IMAGE}\n    env:\n      PLACE: 'a container'\n    steps:\n      - run: echo \"$GREETING from $PLACE\"\n      - run: |\n          mkdir bin && printf '#!/bin/sh\\necho \"ours, $PLACE\"\\n' > bin/ours && chmod +x bin/ours\n          echo \"PATH=$PWD/bin:$PATH\" >> \"$RUNIX_ENV\"\n          printf 'PLACE<<END\\nthe same\\ncontainer\\nEND\\n' >> \"$RUNIX_ENV\"\n      - run: ours && test ! -e \"$RUNIX_ENV\"\n"
-        ),
+            "env:\n  GREETING: hello\njobs:\n  vars:\n    runner: linux\n    container: {IMAGE}\n    env:\n      PLACE: 'a container'\n    steps:\n      - run: echo \"$GREETING from $PLACE\"\n      - run: |\n          mkdir bin && printf '#!/bin/sh\\necho \"ours, $PLACE\"\\n' > bin/ours && chmod +x bin/ours\n          echo \"PATH=$PWD/bin:$PATH\" >> \"$RUNIX_ENV\"\n          printf 'PLACE<<END\\nthe same\\ncontainer\\nEND\\n' >> \"$RUNIX_ENV\"\n      - run: ours && test ! -e \"$RUNIX_ENV\"\n      - run: echo \"BUILT=$PLACE\" >> \"$RUNIX_ENV\"\n  after:\n    runner: linux\n    container: {IMAGE}\n    depends_on: vars\n    steps:\n      - run: echo \"given $BUILT\"\n"
+        )
+        .replace("    env:\n      PLACE: 'a c", "    outputs: [BUILT]\n    env:\n      PLACE: 'a c"),
     );
     assert_eq!(report.outcome, Outcome::Passed, "{lines:#?}");
     assert!(
@@ -370,6 +371,7 @@ fn the_variables_of_a_job_reach_its_container() {
             && lines.join("\n").contains("ours, the same\ncontainer"),
         "{lines:#?}"
     );
+    assert!(lines.contains(&"given the same".to_owned()), "{lines:#?}");
     assert_eq!(leftover_containers("vars"), "");
 }
 

@@ -265,6 +265,13 @@ pub struct PlannedJob {
     /// The variables given to its steps, the matrix values filled in.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub env: IndexMap<String, String>,
+    /// The variables it gives to the jobs that depend on it ([`crate::outputs`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<String>,
+    /// Those of `env` that jobs it depends on gave it, and which, once it is to run: said at
+    /// the start of its log.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub given: Vec<String>,
     /// The toolchains its steps use, by language, their versions as asked (`22`).
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub toolchains: IndexMap<String, String>,
@@ -792,6 +799,8 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                 }),
                 resources: job.resources.clone(),
                 secrets: job.secrets.clone(),
+                outputs: job.outputs.iter().map(|o| fill(o, &values)).collect(),
+                given: Vec::new(),
                 env: job
                     .env
                     .iter()
@@ -933,6 +942,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
         stages[job.stage].push(i);
     }
     crate::downloads::resolve(&mut jobs, &stages);
+    crate::outputs::resolve(&mut jobs, &stages);
     Plan {
         context: context.clone(),
         name: workflow.name.clone(),

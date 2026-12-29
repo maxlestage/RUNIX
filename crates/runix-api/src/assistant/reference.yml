@@ -38,6 +38,7 @@ pipeline:
     package:
       runner: linux
       depends_on: [test]
+      outputs: [VERSION]    # out of $RUNIX_ENV, for the jobs that depend on it
       if: branch == "main" && event == "push"
       steps:
         - checkout
@@ -54,4 +55,4 @@ pipeline:
       steps:
         - checkout
         - artifact: { download: app, to: bin }   # what a job it depends on kept: bin/app
-        - run: ./deploy.sh bin/app
+        - run: ./deploy.sh bin/app "$VERSION"      # given by package
