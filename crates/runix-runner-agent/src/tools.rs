@@ -45,6 +45,7 @@ impl Scratch {
         let next = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = format!("runix-asks-{}-{next}", std::process::id());
         let folder = std::env::temp_dir().join(name);
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
