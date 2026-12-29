@@ -11,6 +11,7 @@
     "DELETE /api/v1/tokens/{name}": "token",
     "GET /api/v1/advice": "token",
     "GET /api/v1/agents": "token",
+    "GET /api/v1/agents/blobs/{sha256}": "agent",
     "GET /api/v1/agents/jobs/{pipeline}/{job}/artifacts": "agent",
     "GET /api/v1/agents/jobs/{pipeline}/{job}/artifacts/{sha256}": "agent",
     "GET /api/v1/agents/jobs/{pipeline}/{job}/folders": "agent",
