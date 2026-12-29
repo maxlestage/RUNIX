@@ -57,7 +57,12 @@ fn a_job_without_network_runs_in_an_appcontainer_of_its_own() {
           Get-Content made.txt
           Set-Content -Path (Join-Path $env:TEMP made.txt) -Value made-in-temp
           Get-Content (Join-Path $env:TEMP made.txt)
-      - run: curl.exe -s -m 10 http://{address}/
+          "HANDED=given-to-the-next-step" >> $env:RUNIX_ENV
+          Write-Output "probe handed $env:RUNIX_ENV"
+      - run: |
+          Write-Output "probe $env:HANDED"
+          curl.exe -s -m 10 http://{address}/
+          exit $LASTEXITCODE
   offline-cmd:
     runner: windows
     shell: cmd
@@ -98,6 +103,7 @@ fn a_job_without_network_runs_in_an_appcontainer_of_its_own() {
         "made-in-workspace",
         "made-in-temp",
         "cmd-in-its-appcontainer",
+        "probe given-to-the-next-step",
     ] {
         assert!(stdout.contains(written), "{written}: {stdout}");
     }

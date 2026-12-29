@@ -418,6 +418,7 @@ fn pipeline(size: &Size, name: &str) -> Report {
                                     tests: Vec::new(),
                                     coverage: None,
                                     findings: None,
+                                    mutants: None,
                                     cache: None,
                                     usage: None,
                                     toolchains: Vec::new(),

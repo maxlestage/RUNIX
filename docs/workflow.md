@@ -51,6 +51,9 @@ pipeline:
         - run: cargo build --release
 ```
 
+`version: 1` is the format of the file, and `project:` says to who reads it what it is
+about: a RUNIX server names a project by its repository (`acme/api`).
+
 Triggers: `push` (branches, tags, paths), `branch_created`, `branch_deleted`,
 `pull_request` and `merge_request` (`true` or a filter on the target branch and the paths),
 `tag`, `release`, `manual`, `webhook`, `cron`. A push or a pull request received by the server's Git webhook (see
@@ -666,6 +669,7 @@ Those RUNIX gives to every step:
 | `RUNIX_PIPELINE`, `RUNIX_RUN` | the name of the pipeline, and its number |
 | `RUNIX_JOB`, `RUNIX_MATRIX_*` | the job, and the values of its matrix |
 | `RUNIX_WORKSPACE` | the folder it works in |
+| `RUNIX_ENV` | the file where a step gives [variables to the next ones](#from-one-step-to-the-next) |
 | `RUNIX_COMMIT` | the commit it runs at |
 | `RUNIX_BRANCH`, `RUNIX_TAG` | the branch, or the tag, it runs for: not set when there is none (a tag has no branch) |
 | `RUNIX_EVENT` | what started it, as an `if:` sees it: `push`, `pull_request`, `tag`, `cron`… |
@@ -687,6 +691,81 @@ Who opens a pull request chooses the name of its branch: quote it (`"$RUNIX_BRAN
 any variable. A replay has those of the pipeline it replays. A change of the commit, the
 branch, the tag or the event is not a change of the job for its cache: one whose
 result depends on them should not have `cache:`.
+
+### From one step to the next
+
+Each step is a process of its own: what it `export`s ends with it. What the steps after it
+need, it writes in the file `$RUNIX_ENV`, `NAME=VALUE` a line:
+
+```yaml
+jobs:
+  build:
+    runner: linux
+    steps:
+      - checkout
+      - run: |
+          echo "VERSION=$(git describe --tags)" >> "$RUNIX_ENV"
+          echo "PATH=$PWD/tools/bin:$PATH" >> "$RUNIX_ENV"
+      - run: echo "building $VERSION" && make
+```
+
+A value is taken as it is, up to the end of its line, quotes included. One of several
+lines goes between `NAME<<WORD` and a line that holds `WORD` alone. In PowerShell it is
+`"VERSION=1.2" >> $env:RUNIX_ENV`, in `cmd` `>>"%RUNIX_ENV%" echo VERSION=1.2`.
+
+The steps after it (`run:` and `plugin:`) have them, instead of those of the workflow of
+the same name, those that run after a failure too; the log says their names, never their
+values. The file is read, then removed, when each step ends. A line that is no variable
+fails the step, as do a name starting with `RUNIX`, one of the job's `secrets`, and more
+than 64 KB at once. A value made from a secret is not hidden in the log as the secret is.
+The other jobs have none of them: give them an [artifact](#from-one-job-to-another).
+
+### From one job to another
+
+Each job starts from nothing, on any machine: what one makes and another needs is an
+artifact. What is tested, then deployed, is the very file that was built:
+
+```yaml
+jobs:
+  build:
+    runner: linux
+    steps:
+      - checkout
+      - run: cargo build --release
+      - artifact: { upload: target/release/app, name: app }
+  test:
+    runner: linux
+    depends_on: [build]
+    steps:
+      - artifact: { download: app }           # app/app
+      - run: app/app --version
+  deploy:
+    runner: linux
+    depends_on: [test]
+    manual: true
+    steps:
+      - artifact: { download: app, to: bin }  # bin/app
+      - run: ./deploy.sh bin/app
+```
+
+The artifact is that of a job this one depends on, directly or through another; the
+workflow is refused when there is none, with the job to add to `depends_on`. The jobs of a
+matrix each keep their own under a name of theirs (`name: "app-${{ matrix.os }}"`,
+`download: "app-${{ matrix.os }}"`), or `from: "build (alpine)"` says which one. The reports
+of a `tests:` step kept with `artifact: NAME` are downloaded the same way.
+
+The files are where they were in the artifact, programs still run, and those already in the
+folder stay, but the ones of the same name. Each is checked against the SHA-256 it had when
+it was kept: the step fails if it changed, as it does if the job kept nothing (it failed and
+is `allow_failure`). On a server, the agent asks for them before the steps of the job and is
+given nothing else; with `require_signed_artifacts`, only an artifact whose signature holds.
+
+An artifact does not expire while a job of a running pipeline is still to download it. One
+that waits for an approval finds it as long as its `expire_in`, or the retention of the
+server, lets it. A `cache:` compares the files downloaded as it does the inputs of the job; a
+job run again alone (`runix pipeline replay 12 --job test`), or opened in a shell, works on those of its first
+pipeline. A job that downloads what a [simulated job](#machines-that-are-not-there) would have
+made is simulated too.
 
 ### Parameters
 
@@ -1107,11 +1186,13 @@ on Windows.
 | Step | What it does |
 |---|---|
 | `checkout` | The built-in action: the source of the pipeline, at its commit, with its [submodules and its files of Git LFS](operations.md#submodules-and-git-lfs) |
-| `run: COMMAND` | A shell command (with optional `name:` and `with:` parameters, given as `RUNIX_WITH_*` variables); a failure stops the job with its exit code. `when:` says after which steps it runs: `success` (while every step before it passed: by default), `failure` (only once one failed, as Travis CI's `after_failure`) or `always` (`after_script`); see below |
+| `run: COMMAND` | A shell command, with optional `with:` parameters (given as `RUNIX_WITH_*` variables) and an optional `name:` (one line, `Install the tools`), said in its log and wherever the job is told to have failed (`failed at step 2 "Install the tools"`: its page, `runix job diagnose`, the notifications, the summary on the pull request); a failure stops the job with its exit code. `when:` says after which steps it runs: `success` (while every step before it passed: by default), `failure` (only once one failed, as Travis CI's `after_failure`) or `always` (`after_script`); see below |
 | `artifact: { upload: PATH, name: NAME, expire_in: 7d }` | Keeps files of the job; on a server, they are sent to it (by SHA-256, each file once) and can be downloaded until they expire: after `expire_in` (`d`, `h`, `m`, `s`), or the retention of the server. `when:` as for `run`: with `failure` or `always`, kept from a job that failed too (its diagnostics); see below |
+| `artifact: { download: NAME }` | Brings into the workspace the files a job it depends on kept, in the folder `NAME`, or `to: FOLDER` (`.`: the workspace itself); `from: JOB` when several keep an artifact of this name. See [From one job to another](#from-one-job-to-another) |
 | `tests: PATH` | A JUnit XML report, or that of `rythme test` or `rythme verify` with `--format json` (or a folder of them), read even when a step before it failed: the tests, the failed ones, the slowest, the flaky ones and how each evolved over the commits (and, with `coverage:`, whether the coverage dropped since the run before, and where), which tests to run first and which may be useless, how long the tests would take on the next run, and how many shards they would split into with a real gain. With `artifact: NAME` beside it, the reports are kept too, as an artifact of that name, whether the job passes or fails |
 | `coverage: PATH` | A coverage report, LCOV (cargo-llvm-cov, grcov, Istanbul/Jest, c8) or Cobertura XML (coverage.py, cargo-llvm-cov, Istanbul), read even when a step before it failed: the lines that ran, file by file; several reports of a job add up |
 | `sarif: PATH` | What an analysis of the code found, in SARIF, the format most tools write (Semgrep, CodeQL, Bandit, Ruff, gosec, ESLint, Clippy through `clippy-sarif`…), read even when a step before it failed; `fail_on: high` (or `critical`, `medium`, `low`) fails the job on a finding that serious, or more (see [Analysis of the code](#analysis-of-the-code)) |
+| `mutants: PATH` | What the tests let through, from the report of a tool that changes the code to try them (cargo-mutants, Stryker, PIT), read even when a step before it failed; `at_least: 80` fails the job when fewer than 80 % of the mutants are noticed (see [Mutants](#mutants)) |
 | `plugin: NAME` | A plugin (below), `NAME` or `NAME@1.2` for the versions it takes, with its inputs under `with:` |
 | `federate: { peer: NAME }` | A pipeline run by another RUNIX, a peer (below), at the same commit: the step waits for it and passes when it passes; with `artifacts: [NAME]`, its artifacts come into the workspace |
 
@@ -1208,10 +1289,49 @@ The comment of a pull request says those the branch it targets does not have (th
 file and message at another line is the same finding). A server can refuse to publish a
 release whose code has too serious a finding ([`--block-findings`](operations.md#release-policies)).
 
+### Mutants
+
+A covered line is not a tested one. A mutation tool makes a small change to the code (a
+mutant: `>` made `>=`, a function made to answer 0), runs the tests, and starts again with
+another: a mutant that no test notices is a bug that none would. RUNIX does not make them,
+the tool of your choice does, and `mutants:` reads its report:
+
+```yaml
+jobs:
+  mutants:
+    runner: linux
+    steps:
+      - checkout
+      - run: cargo mutants || test $? -eq 2    # 2: some were not noticed
+      - mutants: mutants.out/outcomes.json
+        at_least: 80
+```
+
+| Tool | Its report |
+|---|---|
+| cargo-mutants (Rust) | `mutants.out/outcomes.json` |
+| StrykerJS, Stryker.NET, Stryker4s | the `json` reporter: `reports/mutation/mutation.json` |
+| PIT (Java, Kotlin) | the `XML` output format: `target/pit-reports/mutations.xml` |
+
+A mutant that makes the tests time out is noticed. One in code that no test runs is not, and
+it is said. Those that do not compile, or that the code asks to ignore, are counted apart
+and change nothing to the share. Without any mutant (a change of the documentation),
+`at_least` fails nothing; a report that cannot be read fails the step, as does one whose
+tests failed before any mutant.
+
+The log of the job has the first 20 that were not noticed, each with its file, its line and
+what was changed. The job keeps 500 of them, and how many there were: on its page in the web
+interface, in `GET /api/v1/pipelines/{id}` (`mutants`), in the comment of a pull request
+(those that the branch it targets does not have), and with
+
+```sh
+runix pipeline mutants 42 --server http://127.0.0.1:7878
+```
+
 ### After a failure
 
 A failed step stops its job: the steps after it do not run, except the reports of
-the tests, of the coverage and of the analysis (`tests:`, `coverage:`, `sarif:`), and the `run` steps whose `when:` says so. `when: failure` runs only once
+the tests, of the coverage, of the analysis and of the mutants (`tests:`, `coverage:`, `sarif:`, `mutants:`), and the `run` steps whose `when:` says so. `when: failure` runs only once
 a step failed (to print a log, keep what explains the failure), `when: always` whether
 they passed or not (to clean up, stop what was started). The job still fails at its
 first failure, with its exit code, whatever fails after it; a job out of time runs

@@ -115,6 +115,19 @@ pub(crate) fn analysed(pipeline: &Pipeline) -> Option<runix_tests::sarif::Findin
     all
 }
 
+/// What the tests of a pipeline let through, all its jobs together; none when none of them
+/// tried them with mutants.
+pub(crate) fn mutants(pipeline: &Pipeline) -> Option<runix_tests::mutants::Mutants> {
+    let mut all: Option<runix_tests::mutants::Mutants> = None;
+    for mutants in pipeline.jobs.iter().filter_map(|j| j.mutants.as_ref()) {
+        match all.as_mut() {
+            Some(all) => all.merge(mutants.clone()),
+            None => all = Some(mutants.clone()),
+        }
+    }
+    all
+}
+
 /// The findings nobody accepted.
 pub(crate) fn left(rules: &Rules, mut findings: Vec<Finding>) -> Vec<Finding> {
     findings.retain(|f| !crate::policies::accepted(&rules.exceptions, &f.ids, f.malicious));

@@ -129,6 +129,43 @@ fn powershell_by_default_on_windows() {
     assert!(!printed(&lines).contains(&"after"), "{lines:?}");
 }
 
+/// `>>` of Windows PowerShell writes UTF-16, that of PowerShell 7 and of cmd bytes.
+#[cfg(windows)]
+#[test]
+fn a_step_gives_variables_to_the_next_ones_on_windows() {
+    let (status, lines) = job(
+        "handed",
+        r#"jobs:
+  a:
+    runner: windows
+    steps:
+      - run: |
+          "PLACE=there" >> $env:RUNIX_ENV
+          "PATH=$env:RUNIX_WORKSPACE\bin;$env:PATH" >> $env:RUNIX_ENV
+          New-Item -ItemType Directory bin | Out-Null
+          Set-Content bin\of-ours.cmd "@echo of ours, %PLACE%"
+      - run: of-ours
+"#,
+    );
+    assert_eq!(status, Status::Passed, "{lines:?}");
+    assert!(says(&lines, "for the next steps: PLACE, PATH"), "{lines:?}");
+    assert_eq!(printed(&lines), ["of ours, there"], "{lines:?}");
+
+    let (status, lines) = job(
+        "handed-cmd",
+        r#"jobs:
+  a:
+    runner: windows
+    shell: cmd
+    steps:
+      - run: '>>"%RUNIX_ENV%" echo PLACE=there'
+      - run: echo to %PLACE%
+"#,
+    );
+    assert_eq!(status, Status::Passed, "{lines:?}");
+    assert_eq!(printed(&lines), ["to there"], "{lines:?}");
+}
+
 /// Windows PowerShell has its own modules, though PowerShell 7 started this test (as it
 /// does in the CI): `Get-FileHash` is of one of them.
 #[cfg(windows)]

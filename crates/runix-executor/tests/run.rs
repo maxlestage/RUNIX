@@ -494,6 +494,12 @@ fn the_cache_reuses_a_result_and_says_why() {
     // A job without `cache:` always runs.
     assert_eq!(status(&second, "plain"), &Status::Passed);
 
+    // A step called otherwise does the same: reused.
+    let named = build.replace("- run: cat", "- name: Build it\n        run: cat");
+    assert_ne!(named, build);
+    let (renamed, _) = go(&dir, &named, |_| {});
+    assert_eq!(status(&renamed, "build"), &Status::Reused(first.run));
+
     // An input changed: it runs, and says which.
     std::fs::write(dir.join("src/a.txt"), "two\n").unwrap();
     let (third, _) = go(&dir, &build, |_| {});
@@ -1381,4 +1387,312 @@ fn the_findings_of_an_analysis_are_read_and_may_fail_the_job() {
         assert!(said.contains(line), "{line}: {said}");
     }
     assert!(!said.contains("refused: not this"), "{said}");
+}
+
+/// `mutants:` reads what the tests let through, after a failure too; `at_least` fails the job
+/// when too few are noticed, and a report that cannot be read always does.
+#[test]
+fn the_mutants_no_test_noticed_are_read_and_may_fail_the_job() {
+    let dir = project("mutants");
+    let mutant = |summary: &str| {
+        format!(
+            r#"{{"summary":"{summary}","scenario":{{"Mutant":{{"file":"src/a.rs","name":"src/a.rs:4:2: replace hush-hush with 0","span":{{"start":{{"line":4}}}}}}}}}}"#
+        )
+    };
+    let half = format!(
+        r#"{{"outcomes":[{},{}]}}"#,
+        mutant("CaughtMutant"),
+        mutant("MissedMutant")
+    );
+    std::fs::write(dir.join("half.json"), half).unwrap();
+    std::fs::write(dir.join("none.json"), r#"{"outcomes":[]}"#).unwrap();
+    std::fs::write(dir.join("bad.json"), "{}").unwrap();
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let sink = said.clone();
+    let (report, _) = go(
+        &dir,
+        r#"jobs:
+  told: { runner: linux, secrets: [WORD], steps: [checkout, { mutants: half.json, at_least: 50 }, { mutants: half.json }] }
+  refused: { runner: linux, steps: [checkout, { mutants: half.json, at_least: 51 }, { run: echo not this }] }
+  failed: { runner: linux, steps: [checkout, { run: exit 3 }, { mutants: half.json, at_least: 100 }] }
+  none: { runner: linux, steps: [checkout, { mutants: none.json, at_least: 100 }] }
+  unread: { runner: linux, steps: [checkout, { mutants: bad.json }] }
+  absent: { runner: linux, steps: [checkout, { mutants: absent.json }] }
+"#,
+        |options| {
+            options.secrets = vec![(
+                "WORD".to_owned(),
+                runix_secrets::Value("hush-hush".to_owned()),
+            )];
+            options.on_event = Arc::new(move |event| {
+                if let Event::Line { job, text, .. } = event {
+                    sink.lock().unwrap().push(format!("{job}: {text}"));
+                }
+            });
+        },
+    );
+    let said = said.lock().unwrap().join("\n");
+    assert_eq!(status(&report, "told"), &Status::Passed, "{said}");
+    assert_eq!(status(&report, "none"), &Status::Passed, "{said}");
+    for (job, step, code) in [
+        ("refused", 2, None),
+        ("failed", 2, Some(3)),
+        ("unread", 2, None),
+        ("absent", 2, None),
+    ] {
+        assert_eq!(
+            status(&report, job),
+            &Status::Failed { step, code },
+            "{said}"
+        );
+    }
+    let of = |id: &str| {
+        let job = report.jobs.iter().find(|j| j.id == id).unwrap();
+        job.mutants.clone()
+    };
+    let told = of("told").unwrap();
+    assert_eq!((told.killed, told.survived), (2, 2));
+    assert_eq!(told.list[0].place(), "src/a.rs:4");
+    assert_eq!(told.list[0].change, "replace *** with 0");
+    assert_eq!(of("failed").unwrap().survived, 1);
+    assert_eq!(of("unread"), None);
+    for line in [
+        "told: mutants: 1 of 2 mutants noticed by the tests (50.0 %), 1 not",
+        "told: not noticed: src/a.rs:4: replace *** with 0",
+        "refused: mutants: fewer than 51 % noticed: the job fails (at_least)",
+        "none: mutants: no mutant",
+        "unread: mutants: not a report of cargo-mutants, of Stryker or of PIT",
+    ] {
+        assert!(said.contains(line), "{line}: {said}");
+    }
+    assert!(!said.contains("refused: not this"), "{said}");
+}
+
+/// Each step is a process of its own: what it writes in `$RUNIX_ENV` is given to those
+/// after it, of the same job, whether it passed or not.
+#[test]
+fn a_step_gives_variables_to_those_after_it() {
+    let dir = project("handed");
+    let os = std::env::consts::OS;
+    let (report, lines) = go(
+        &dir,
+        &format!(
+            r#"jobs:
+  build:
+    runner: {os}
+    env: {{ LEVEL: low }}
+    steps:
+      - run: |
+          mkdir bin
+          printf '#!/bin/sh\necho "ours $VERSION $LEVEL"\n' > bin/ours
+          chmod +x bin/ours
+          echo "VERSION=1.2.3" >> "$RUNIX_ENV"
+          echo "PATH=$PWD/bin:$PATH" >> "$RUNIX_ENV"
+          export LOST=1
+      - run: ours && echo "lost [$LOST]" && test ! -e "$RUNIX_ENV"
+      - run: |
+          echo "LEVEL=high" >> "$RUNIX_ENV"
+          exit 3
+      - run: ours
+        when: always
+  other:
+    runner: {os}
+    depends_on: [build]
+    allow_failure: true
+    steps:
+      - run: echo unreached
+  wrong:
+    runner: {os}
+    steps:
+      - run: echo "a password" >> "$RUNIX_ENV"
+      - run: echo unreached
+"#
+        ),
+        |_| {},
+    );
+    let of = |job: &str| -> Vec<&str> {
+        let of = lines.iter().filter(|(j, _)| j == job);
+        of.map(|(_, l)| l.as_str()).collect()
+    };
+    assert_eq!(
+        of("build"),
+        ["ours 1.2.3 low", "lost []", "ours 1.2.3 high"],
+        "{lines:#?}"
+    );
+    assert_eq!(
+        status(&report, "build"),
+        &Status::Failed {
+            step: 3,
+            code: Some(3)
+        }
+    );
+    let log = notes(&report, "build");
+    assert!(log.contains("for the next steps: VERSION, PATH"), "{log}");
+    assert!(log.contains("for the next steps: LEVEL"), "{log}");
+    // What cannot be read fails the step that wrote it, and is not said again.
+    assert_eq!(
+        status(&report, "wrong"),
+        &Status::Failed {
+            step: 1,
+            code: None
+        }
+    );
+    let log = notes(&report, "wrong");
+    assert!(
+        log.contains("$RUNIX_ENV: line 1 is not NAME=VALUE"),
+        "{log}"
+    );
+    assert!(!lines.iter().any(|(_, l)| l == "unreached"), "{lines:#?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `build` keeps a program and a text in `out`; what the other jobs do.
+fn chain(build: &str, rest: &str) -> String {
+    format!(
+        "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: {build}\n      - artifact: {{ upload: out, name: app }}\n{rest}"
+    )
+}
+
+const BUILD: &str = "mkdir -p out/bin && printf '#!/bin/sh\\necho it runs\\n' > out/bin/app && chmod +x out/bin/app && echo one > out/text";
+
+#[cfg(unix)]
+#[test]
+fn a_job_works_on_what_an_earlier_one_built() {
+    let dir = project("downloads");
+    let workflow = chain(
+        BUILD,
+        "  test:\n    runner: linux\n    depends_on: [build]\n    steps:\n      - artifact: { download: app }\n      - run: app/bin/app && cat app/text\n  deploy:\n    runner: linux\n    depends_on: [test]\n    steps:\n      - run: mkdir -p bin && echo old > text && echo mine > bin/other\n      - artifact: { download: app, from: build, to: . }\n      - run: bin/app && cat text bin/other\n",
+    );
+    let (report, lines) = go(&dir, &workflow, |_| {});
+    let of = |id: &str| -> Vec<&str> {
+        let mine = lines.iter().filter(|(job, _)| job == id);
+        mine.map(|(_, line)| line.as_str()).collect()
+    };
+    assert_eq!(report.outcome, Outcome::Passed, "{lines:?}");
+    assert_eq!(of("test"), ["it runs", "one"]);
+    // Among what is there: only the files of the same name are replaced.
+    assert_eq!(of("deploy"), ["it runs", "one", "mine"]);
+    let log = notes(&report, "test");
+    assert!(log.contains("$ artifact download app into app"), "{log}");
+    assert!(
+        log.contains("2 files of job build, 27 bytes, in app/"),
+        "{log}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn what_is_downloaded_is_what_was_kept_or_the_job_fails() {
+    let dir = project("downloads-refused");
+    let elsewhere = project("downloads-elsewhere");
+    let kept = dir.join(".runix/artifacts/1/build/app/text");
+    let after = |steps: &str| {
+        format!(
+            "  meddle:\n    runner: linux\n    depends_on: [build]\n    steps:\n      - run: 'true'\n{steps}      - run: echo went on\n"
+        )
+    };
+    // The files of an earlier job, changed since.
+    let changed = chain(
+        BUILD,
+        &after(&format!(
+            "      - run: echo two > {}\n      - artifact: {{ download: app }}\n",
+            kept.display()
+        )),
+    );
+    let (report, lines) = go(&dir, &changed, |_| {});
+    assert!(matches!(
+        status(&report, "meddle"),
+        Status::Failed { step: 3, .. }
+    ));
+    let log = notes(&report, "meddle");
+    assert!(
+        log.contains("artifact failed: text is not what job build kept (SHA-256 "),
+        "{log}"
+    );
+    assert!(!lines.iter().any(|(_, l)| l == "went on"), "{lines:?}");
+
+    // Through a link to a folder out of the workspace: nothing is written there.
+    let link = chain(
+        BUILD,
+        &after(&format!(
+            "      - run: ln -s {} app\n      - artifact: {{ download: app }}\n",
+            elsewhere.display()
+        )),
+    );
+    let (report, _) = go(&dir, &link, |_| {});
+    let log = notes(&report, "meddle");
+    assert!(log.contains("is a link in the workspace"), "{log}");
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+
+    // A job allowed to fail, that failed before it kept anything.
+    let none = chain("exit 3", &after("      - artifact: { download: app }\n")).replacen(
+        "    steps:",
+        "    allow_failure: true\n    steps:",
+        1,
+    );
+    let (report, _) = go(&dir, &none, |_| {});
+    let log = notes(&report, "meddle");
+    assert!(
+        log.contains("artifact failed: job build kept no artifact `app`"),
+        "{log}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(elsewhere);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_retry_and_the_cache_know_what_a_job_downloads() {
+    let dir = project("downloads-again");
+    let (fixed, text) = (dir.join("fixed"), dir.join("text"));
+    std::fs::write(&text, "one\n").unwrap();
+    let workflow = chain(
+        &format!("mkdir out && cp {} out/text", text.display()),
+        &format!(
+            "  test:\n    runner: linux\n    depends_on: [build]\n    cache: {{ inputs: ['src/**'] }}\n    steps:\n      - artifact: {{ download: app }}\n      - run: test -f {} && cat app/text\n",
+            fixed.display()
+        ),
+    );
+    let (first, _) = go(&dir, &workflow, |_| {});
+    assert_eq!(first.outcome, Outcome::Failed);
+    std::fs::write(&fixed, "").unwrap();
+    // The job that passed does not run again: what it kept is still given.
+    let (retry, lines) = go(&dir, &workflow, |o| o.retry = Some(first.clone()));
+    assert_eq!(*status(&retry, "build"), Status::Reused(1));
+    assert_eq!(*status(&retry, "test"), Status::Passed);
+    assert_eq!(lines, [("test".into(), "one".into())]);
+    // Nor again after that.
+    std::fs::remove_file(&fixed).unwrap();
+    let mut failed = retry.clone();
+    failed.jobs[1].status = Status::Failed {
+        step: 2,
+        code: Some(1),
+    };
+    std::fs::write(&fixed, "").unwrap();
+    let (again, _) = go(&dir, &workflow, |o| o.retry = Some(failed));
+    assert_eq!(*status(&again, "build"), Status::Reused(1));
+    // The same files: its result is reused.
+    assert_eq!(*status(&again, "test"), Status::Reused(2));
+
+    // Built again, the same: reused. Built again, another: it runs, and says why.
+    let (same, _) = go(&dir, &workflow, |_| {});
+    assert_eq!(*status(&same, "test"), Status::Reused(2));
+    std::fs::write(&text, "two\n").unwrap();
+    let (other, lines) = go(&dir, &workflow, |_| {});
+    assert_eq!(*status(&other, "test"), Status::Passed);
+    assert_eq!(lines, [("test".into(), "two".into())]);
+    let log = notes(&other, "test");
+    assert!(
+        log.contains("cache miss: artifact app of build: text changed"),
+        "{log}"
+    );
+    // Without running: it cannot be known.
+    let plan = plan(&parse(&workflow).unwrap(), &Context::default());
+    let said = runix_executor::cache_verdict(&plan.jobs[1], &dir).unwrap();
+    assert_eq!(
+        said.unwrap_err(),
+        "it works on the artifact app of job build: known once that job ran"
+    );
+    let _ = std::fs::remove_dir_all(dir);
 }

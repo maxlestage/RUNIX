@@ -1,6 +1,7 @@
 //! `runix server`, `runix agent run` and `runix pipeline submit`: a RUNIX server, the
 //! agents of the machines, and the pipelines sent to it.
 
+use crate::plural;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
@@ -1389,10 +1390,10 @@ fn send(
         }
     };
     println!(
-        "{} pipeline #{} {done} · {} jobs",
+        "{} pipeline #{} {done} · {}",
         paint.ok("✓"),
         submitted.pipeline,
-        submitted.jobs
+        plural(submitted.jobs, "job")
     );
     if !wait {
         return ExitCode::SUCCESS;
@@ -1439,17 +1440,19 @@ fn follow(server: &str, token: &str, id: u64, paint: &Paint) -> ExitCode {
                 JobState::Done(status) => match status {
                     Status::Passed => format!("{} {} passed{on}", paint.ok("✓"), job.id),
                     Status::Failed { step, code } => format!(
-                        "{} {} failed at step {step}{}{on}",
+                        "{} {} failed at {}{}{on}",
                         paint.err("✗"),
                         job.id,
+                        job.step(*step),
                         code.map(|c| format!(" (exit code {c})"))
                             .unwrap_or_default()
                     ),
                     Status::TimedOut { step } => {
                         format!(
-                            "{} {} ran out of time at step {step}{on}",
+                            "{} {} ran out of time at {}{on}",
                             paint.err("✗"),
-                            job.id
+                            job.id,
+                            job.step(*step)
                         )
                     }
                     Status::Simulated => format!("{} {} simulated", paint.wrap("35", "◇"), job.id),
@@ -1806,10 +1809,10 @@ pub fn replay(
         }
     };
     println!(
-        "{} pipeline #{} replays #{id} · {} jobs",
+        "{} pipeline #{} replays #{id} · {}",
         paint.ok("✓"),
         submitted.pipeline,
-        submitted.jobs
+        plural(submitted.jobs, "job")
     );
     if !wait {
         return ExitCode::SUCCESS;
@@ -2092,10 +2095,10 @@ pub fn explain(
     match result {
         Ok(answer) => {
             println!(
-                "{} {job} of pipeline #{pipeline}, as {} explains it from {} lines of its log:\n",
+                "{} {job} of pipeline #{pipeline}, as {} explains it from {} of its log:\n",
                 paint.ok("✓"),
                 answer.model,
-                answer.lines
+                plural(answer.lines, "line")
             );
             println!("{}", answer.explanation);
             ExitCode::SUCCESS
@@ -2402,7 +2405,7 @@ pub fn history(
         );
         return ExitCode::SUCCESS;
     }
-    println!("{job}: {} runs", runs.len());
+    println!("{job}: {}", plural(runs.len(), "run"));
     for run in &runs {
         let mut line = format!("  #{:<6} {:<10}", run.pipeline, state_word(&run.state));
         if let (Some(started), Some(ended)) = (run.started_at, run.ended_at) {
@@ -2929,6 +2932,60 @@ pub fn approve(
     queue_again(pipeline, job, server, token, paint, ("approve", "approved"))
 }
 
+/// `runix pipeline mutants PIPELINE`.
+pub fn mutants(
+    pipeline: u64,
+    json: bool,
+    server: &str,
+    token: Option<String>,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let view: protocol::PipelineView =
+        match calls.get(&protocol::pipeline(pipeline)).and_then(parse) {
+            Ok(view) => view,
+            Err(e) => return done(Err(e), paint),
+        };
+    let jobs: Vec<(String, runix_tests::mutants::Mutants)> = (view.jobs.into_iter())
+        .filter_map(|job| Some((job.id, job.mutants?)))
+        .collect();
+    if json {
+        let all: Vec<_> = (jobs.iter())
+            .map(|(job, mutants)| serde_json::json!({ "job": job, "mutants": mutants }))
+            .collect();
+        return done(print_json(serde_json::json!(all).to_string()), paint);
+    }
+    if jobs.is_empty() {
+        println!(
+            "pipeline #{pipeline}: its tests were not tried with mutants (a `mutants: REPORT` step reads the report of a tool)"
+        );
+        return ExitCode::SUCCESS;
+    }
+    for (job, mutants) in &jobs {
+        let tools: Vec<&str> = mutants.tools.iter().map(String::as_str).collect();
+        println!("{job} · {} · {}", tools.join(", "), mutants.summary());
+        for survivor in &mutants.list {
+            println!(
+                "  {}  {}{}",
+                paint.wrap("33", &survivor.place()),
+                survivor.change,
+                if survivor.unseen {
+                    paint.dim(" (no test runs it)")
+                } else {
+                    String::new()
+                }
+            );
+        }
+        let left = mutants.survived - mutants.list.len() as u64;
+        if left > 0 {
+            println!("  and {left} more, not kept");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 /// `runix pipeline findings PIPELINE`.
 pub fn findings(
     pipeline: u64,
@@ -3310,7 +3367,6 @@ pub fn check_store(
 }
 
 fn say_store(checked: &protocol::StoreCheck, paint: &Paint) {
-    use crate::plural;
     let copies = |n: usize| match n {
         1 => "1 copy".to_owned(),
         n => format!("{n} copies"),
@@ -3925,11 +3981,11 @@ fn simulate(server: &str, token: &str, request: &Submit, json: bool, paint: &Pai
         println!("{}", serde_json::to_string(&s).unwrap_or_default());
     } else {
         println!(
-            "{} {} · {} · {} stages · nothing runs",
+            "{} {} · {} · {} · nothing runs",
             paint.wrap("35", "◇"),
             paint.wrap("1", &format!("simulation of {}", s.name)),
-            crate::plural(s.jobs.len(), "job"),
-            s.stages
+            plural(s.jobs.len(), "job"),
+            plural(s.stages, "stage")
         );
         let width = s
             .jobs
@@ -4415,11 +4471,11 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
             );
             match &release.sbom {
                 Some(sbom) => println!(
-                    "{} SBOM {} ({}, {} packages), signed with it",
+                    "{} SBOM {} ({}, {}), signed with it",
                     paint.ok("✓"),
                     sbom.file,
                     sbom.format,
-                    sbom.packages
+                    plural(sbom.packages, "package")
                 ),
                 None => println!("{} no SBOM", paint.dim("·")),
             }
@@ -6278,6 +6334,7 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
             plugin,
             inputs,
             secrets,
+            files,
             verify,
             docker,
             publish,
@@ -6427,6 +6484,7 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                 after,
                 window,
                 secrets,
+                files,
             };
             let waves = if strategy == runix_deploy::Strategy::Progressive {
                 format!(
@@ -6595,6 +6653,9 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                         ssh.hosts.join(", "),
                         trust.join(" · ")
                     );
+                }
+                if let Some(files) = &e.files {
+                    println!("  the files of the release, in {files}/");
                 }
                 if let Some(verify) = &e.verify {
                     println!("  verified first by `{verify}`");

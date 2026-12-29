@@ -20,6 +20,7 @@
 
 pub mod condition;
 pub mod cron;
+mod downloads;
 mod filled;
 pub mod include;
 pub mod model;
@@ -40,7 +41,7 @@ pub use model::{Execution, Job, Step};
 pub use model::{Priority, RetryReason};
 pub use plan::{
     Action, CacheRule, FEDERATED_WORKFLOW, Folders, Mount, Plan, PlannedJob, PlannedService,
-    RetryPolicy, Skip, When, normalize_arch, plan,
+    RetryPolicy, Skip, When, normalize_arch, plan, step_told,
 };
 pub use trigger::{GitEvent, starts};
 
@@ -219,6 +220,11 @@ pub fn parse(source: &str) -> Result<Workflow, Error> {
     if let Some(trigger) = &workflow.trigger {
         trigger::check(trigger, &mut problems);
     }
+    // The artifacts its jobs download are told apart once its matrices are laid out.
+    let downloads = |job: &Job| job.steps.iter().any(|s| matches!(s, Step::Download(_)));
+    if problems.is_empty() && workflow.jobs.values().any(downloads) {
+        problems = downloads::check(&plan::plan(&workflow, &Context::default()).jobs);
+    }
     if problems.is_empty() {
         Ok(workflow)
     } else {
@@ -333,6 +339,7 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
             Step::Action(action) => texts.push(action),
             Step::Run(run) => {
                 texts.push(&run.run);
+                texts.extend(run.name.as_deref());
                 texts.extend(run.with.values().filter_map(|v| match v {
                     model::Scalar::Text(t) => Some(t.as_str()),
                     _ => None,
@@ -342,12 +349,18 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
                 texts.push(&a.artifact.upload);
                 texts.push(&a.artifact.name);
             }
+            Step::Download(d) => {
+                texts.push(&d.artifact.download);
+                texts.extend(d.artifact.from.as_deref());
+                texts.extend(d.artifact.to.as_deref());
+            }
             Step::Tests(t) => {
                 texts.push(&t.tests);
                 texts.extend(t.artifact.as_deref());
             }
             Step::Coverage(c) => texts.push(&c.coverage),
             Step::Sarif(s) => texts.push(&s.sarif),
+            Step::Mutants(m) => texts.push(&m.mutants),
             Step::Federate(f) => {
                 texts.push(&f.federate.peer);
                 texts.extend(f.federate.workflow.as_deref());
@@ -370,14 +383,14 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
 
 /// How each step that is not an action is written: what to say of one that has a key too
 /// many, or lacks one.
-const WRITTEN: [(&str, &str); 7] = [
+const WRITTEN: [(&str, &str); 8] = [
     (
         "run",
         "`run: COMMAND`, with `name`, `with` and `when` when needed",
     ),
     (
         "artifact",
-        "`artifact: { upload: FILE_OR_FOLDER, name: NAME }`, with `expire_in` and `when` when needed",
+        "`artifact: { upload: FILE_OR_FOLDER, name: NAME }`, with `expire_in` and `when` when needed, or `artifact: { download: NAME }`, with `from` and `to` when needed",
     ),
     (
         "tests",
@@ -385,6 +398,7 @@ const WRITTEN: [(&str, &str); 7] = [
     ),
     ("coverage", "`coverage: REPORT`"),
     ("sarif", "`sarif: REPORT`, with `fail_on` when needed"),
+    ("mutants", "`mutants: REPORT`, with `at_least` when needed"),
     (
         "plugin",
         "`plugin: NAME@VERSION`, with `name` and `with` when needed",
@@ -749,6 +763,14 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                 }
                 Step::Run(run)
                     if run
+                        .name
+                        .as_deref()
+                        .is_some_and(|t| t.trim().is_empty() || t.contains(char::is_control)) =>
+                {
+                    say(format!("step {n}: `name` is a text of one line"));
+                }
+                Step::Run(run)
+                    if run
                         .when
                         .as_deref()
                         .is_some_and(|w| plan::When::named(w).is_none()) =>
@@ -777,6 +799,27 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                         Err(e) => say(format!("step {n}: expire_in: {e}")),
                         Ok(0) => say(format!("step {n}: expire_in: `{text}` is no time at all")),
                         Ok(_) => {}
+                    }
+                }
+                Step::Download(d) => {
+                    let d = &d.artifact;
+                    if d.download.trim().is_empty() {
+                        say(format!("step {n}: download: the name of an artifact"));
+                    }
+                    let to = d.to.as_deref().unwrap_or(&d.download);
+                    if to.trim().is_empty()
+                        || to.starts_with(['/', '\\'])
+                        || to.contains(char::is_control)
+                        || to.split(['/', '\\']).any(|p| p == ".." || p.ends_with(':'))
+                    {
+                        say(match &d.to {
+                            Some(_) => format!(
+                                "step {n}: to: a folder inside the working directory, not `{to}`"
+                            ),
+                            None => format!(
+                                "step {n}: download: `{to}` cannot be the name of a folder: say where its files go with `to:`"
+                            ),
+                        });
                     }
                 }
                 Step::Tests(t) if t.artifact.as_deref().is_some_and(|a| a.trim().is_empty()) => {
@@ -821,6 +864,21 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                         "step {n}: `fail_on` is one of {}, not `{}`",
                         SEVERITIES.join(", "),
                         s.fail_on.as_deref().unwrap_or_default()
+                    ));
+                }
+                Step::Mutants(m)
+                    if m.mutants.trim().is_empty()
+                        || m.mutants.starts_with('/')
+                        || m.mutants.split('/').any(|p| p == "..") =>
+                {
+                    say(format!(
+                        "step {n}: `mutants` is a path inside the working directory, not `{}`",
+                        m.mutants
+                    ));
+                }
+                Step::Mutants(m) if m.at_least.is_some_and(|percent| percent > 100) => {
+                    say(format!(
+                        "step {n}: `at_least` is a share of the mutants, from 0 to 100"
                     ));
                 }
                 // A plugin of a matrix is checked once filled in, when it runs.
@@ -1424,5 +1482,31 @@ mod gpus {
             problems.contains("resources: gpu must be at least 1"),
             "{problems}"
         );
+    }
+
+    #[test]
+    fn the_report_and_the_share_of_mutants_are_checked() {
+        let problems = |step: &str| {
+            let text = format!(
+                "jobs:\n  t:\n    runner: linux\n    steps:\n      - checkout\n      - {step}\n"
+            );
+            super::parse(&text).map_or_else(|e| e.to_string(), |_| String::new())
+        };
+        assert_eq!(problems("{ mutants: out/m.json, at_least: 100 }"), "");
+        for (step, why) in [
+            ("{ mutants: /m.json }", "path inside the working directory"),
+            (
+                "{ mutants: ../m.json }",
+                "path inside the working directory",
+            ),
+            ("{ mutants: m.json, at_least: 101 }", "from 0 to 100"),
+            (
+                "{ mutants: m.json, atleast: 80 }",
+                "`mutants: REPORT`, with `at_least`",
+            ),
+        ] {
+            let said = problems(step);
+            assert!(said.contains(why), "{step}: {said}");
+        }
     }
 }

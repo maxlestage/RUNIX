@@ -285,6 +285,7 @@ esac
         plugin: None,
         inputs: Default::default(),
         secrets: Vec::new(),
+        files: None,
     };
     let (code, body) = api.put(&protocol::environment("production"), &production);
     assert_eq!(code, 201, "{body}");
@@ -971,6 +972,7 @@ fn an_environment_gives_its_secrets_to_its_deployments_only() {
         plugin: None,
         inputs: Default::default(),
         secrets: secrets.iter().map(|s| s.to_string()).collect(),
+        files: None,
     };
     for (name, secrets) in [
         ("production", &["DEPLOY_TOKEN", "DB_PASSWORD"][..]),
@@ -1252,6 +1254,7 @@ fn a_docker_environment_runs_one_container_per_instance() {
         plugin: None,
         inputs: Default::default(),
         secrets: Vec::new(),
+        files: None,
     };
     let (code, body) = api.put(&protocol::environment(&name), &env);
     assert_eq!(code, 201, "{body}");
@@ -1506,7 +1509,7 @@ fn servers_are_deployed_through_ssh() {
         protocol::PIPELINES,
         &Submit {
             workflow: format!(
-                "jobs:\n  build:\n    runner: {}\n    steps:\n      - run: 'true'\n",
+                "jobs:\n  build:\n    runner: {}\n    steps:\n      - run: 'mkdir -p out/bin && echo echo it runs > out/bin/app && chmod +x out/bin/app && date +%s%N > out/when'\n      - artifact: {{ upload: out, name: app }}\n",
                 std::env::consts::OS
             ),
             source,
@@ -1583,6 +1586,7 @@ fn servers_are_deployed_through_ssh() {
         plugin: None,
         inputs: Default::default(),
         secrets: Vec::new(),
+        files: None,
     };
     let (code, body) = api.put(&protocol::environment("servers"), &env);
     assert_eq!(code, 201, "{body}");
@@ -1641,6 +1645,47 @@ fn servers_are_deployed_through_ssh() {
         .map(|l| l.parse().unwrap())
         .collect();
     assert_eq!(stops, ports);
+
+    // The files of the release are sent to each server, for the time of its command.
+    env.strategy = Strategy::Rolling;
+    env.files = Some("dist".into());
+    let command = env.deploy.clone();
+    env.deploy = format!(
+        "{command} && sh -c \"$RUNIX_WITH_FILES/app/bin/app\" && cat \"$RUNIX_WITH_FILES/app/when\" > {s}/when-$RUNIX_WITH_INSTANCE && echo \"$RUNIX_WITH_FILES\" >> {s}/where",
+        s = served.display()
+    );
+    assert_eq!(api.put(&protocol::environment("servers"), &env).0, 200);
+    let done = deployed("1.1.0");
+    let log = logs(done.pipeline.unwrap());
+    assert_eq!(done.state, DeploymentState::Succeeded, "{done:?}\n{log}");
+    assert_eq!(log.matches("it runs").count(), 2, "{log}");
+    let when = read(&served, "when-1");
+    assert!(when.len() > 10 && when == read(&served, "when-2"), "{when}");
+    for at in read(&served, "where").lines() {
+        assert!(
+            at.starts_with('/') && !Path::new(at).parent().unwrap().exists(),
+            "{at}"
+        );
+    }
+    // A command that fails leaves nothing there either, and fails.
+    env.deploy = format!(
+        "echo \"$RUNIX_WITH_FILES\" > {}/left; exit 3",
+        served.display()
+    );
+    assert_eq!(api.put(&protocol::environment("servers"), &env).0, 200);
+    let done = deployed("1.1.0");
+    assert_eq!(done.state, DeploymentState::Failed, "{done:?}");
+    assert_eq!(
+        done.reason.as_deref(),
+        Some("instance-1 failed at step 3 (exit code 3)")
+    );
+    let left = read(&served, "left");
+    assert!(
+        left.starts_with('/') && !Path::new(&left).parent().unwrap().exists(),
+        "{left}"
+    );
+    env.files = None;
+    env.deploy = command;
 
     // A server whose key is not the one known: nothing goes there.
     set("KNOWN_HOSTS", &known("other_host_key"));
@@ -1850,6 +1895,7 @@ fn a_kubernetes_deployment_is_rolled_out_and_back() {
         plugin: None,
         inputs: Default::default(),
         secrets: Vec::new(),
+        files: None,
     };
     let (code, body) = api.put(&protocol::environment("cluster"), &env);
     assert_eq!(code, 201, "{body}");
@@ -2064,6 +2110,7 @@ fn a_service_of_systemd_is_deployed_restarted_and_rolled_back() {
         plugin: None,
         inputs: Default::default(),
         secrets: Vec::new(),
+        files: None,
     };
     let (code, body) = api.put(&protocol::environment("services"), &env);
     assert_eq!(code, 201, "{body}");
@@ -2121,6 +2168,207 @@ fn a_service_of_systemd_is_deployed_restarted_and_rolled_back() {
     let done = deployed("1.1.0");
     assert_eq!(done.state, DeploymentState::Succeeded, "{done:?}");
     running("1.1.0");
+
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
+}
+
+#[test]
+fn what_is_deployed_is_what_was_published() {
+    if cfg!(windows) {
+        return;
+    }
+    let server = start_in("files-data");
+    let api = Api(server.clone());
+    let repo = temp("files-repo");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    std::fs::write(repo.join("README.md"), "app\n").unwrap();
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "app"]);
+    let source = Source {
+        repository: repo.display().to_string(),
+        revision: git(&["rev-parse", "HEAD"]),
+    };
+    let work = temp("files-work");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "deployer".into(),
+            capacity: 2,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+            organisations: Vec::new(),
+            projects: Vec::new(),
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let os = std::env::consts::OS;
+    // Never built twice the same: a deployment that builds again would show.
+    let built = |steps: &str| {
+        let (_, body) = api.post(
+            protocol::PIPELINES,
+            &Submit {
+                workflow: format!("jobs:\n{steps}").replace("OS", os),
+                source: source.clone(),
+                branch: Some("main".into()),
+                tag: None,
+                event: None,
+                approve: Vec::new(),
+                parameters: Default::default(),
+            },
+        );
+        let pipeline = serde_json::from_str::<Submitted>(&body).unwrap().pipeline;
+        let started = Instant::now();
+        while api
+            .get::<PipelineView>(&protocol::pipeline(pipeline))
+            .outcome
+            .is_none()
+        {
+            assert!(started.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        pipeline
+    };
+    let release = |version: &str, pipeline: u64| {
+        let release = NewRelease {
+            version: version.into(),
+            pipeline,
+            notes: None,
+            simulated: false,
+        };
+        let (code, body) = api.post(protocol::RELEASES, &release);
+        assert_eq!(code, 201, "{body}");
+    };
+    let app = "    runner: OS
+    steps:
+      - run: 'mkdir -p out/bin && printf \"#!/bin/sh\\necho it runs\\n\" > out/bin/app && chmod +x out/bin/app && date +%s%N$$ > out/when'
+      - artifact: { upload: out, name: app }
+";
+    release("1.0.0", built(&format!("  build:\n{app}")));
+    release("1.1.0", built(&format!("  build:\n{app}")));
+    release(
+        "2.0.0",
+        built("  build:\n    runner: OS\n    steps:\n      - run: 'true'\n"),
+    );
+    release("3.0.0", built(&format!("  one:\n{app}  two:\n{app}")));
+
+    let there = temp("files-there");
+    let at = there.display();
+    let mut env = Environment {
+        name: "production".into(),
+        strategy: Strategy::Recreate,
+        instances: 2,
+        waves: Vec::new(),
+        after: Vec::new(),
+        window: None,
+        deploy: format!(
+            "\"$RUNIX_WITH_FILES/app/bin/app\" && test -f README.md && cp \"$RUNIX_WITH_FILES/app/when\" {at}/$RUNIX_WITH_INSTANCE"
+        ),
+        verify: Some(format!("cp dist/app/when {at}/verified")),
+        docker: None,
+        ssh: None,
+        kubernetes: None,
+        service: None,
+        check: None,
+        stop: Some(format!("ls > {at}/stopped")),
+        switch: None,
+        runner: os.into(),
+        approval: false,
+        locked: false,
+        published_only: false,
+        auto_rollback: false,
+        active: None,
+        slot: None,
+        preview: None,
+        plugin: None,
+        inputs: Default::default(),
+        secrets: Vec::new(),
+        files: Some("dist".into()),
+    };
+    let (code, body) = api.put(&protocol::environment("production"), &env);
+    assert_eq!(code, 201, "{body}");
+    let deployed = |version: &str| {
+        let (code, d) = api.deploy("production", version);
+        assert_eq!(code, 201);
+        api.finished(d.unwrap().deployment.id).deployment
+    };
+    let published = |version: &str| {
+        let release: protocol::Release = api.get(&protocol::release(version));
+        let when = release.assets.iter().find(|a| a.path == "when").unwrap();
+        when.sha256.clone()
+    };
+    let sha256 =
+        |file: &str| runix_artifacts::sha256_of_bytes(&std::fs::read(there.join(file)).unwrap());
+
+    // One after the other, then back to the first: each time the very files of the release.
+    for version in ["1.0.0", "1.1.0", "1.0.0"] {
+        let done = deployed(version);
+        assert_eq!(done.state, DeploymentState::Succeeded, "{done:?}");
+        for file in ["verified", "1", "2"] {
+            assert_eq!(sha256(file), published(version), "{version} {file}");
+        }
+        // Who only stops takes none of them.
+        assert_eq!(read(&there, "stopped"), "README.md");
+    }
+    assert_ne!(published("1.0.0"), published("1.1.0"));
+    let view: DeploymentView = {
+        let env: EnvironmentView = api.get(&protocol::environment("production"));
+        api.get(&protocol::deployment(env.journal[0].id))
+    };
+    let task = protocol::Task {
+        pipeline: view.deployment.pipeline.unwrap(),
+        job: 0,
+    };
+    let said = Api::http()
+        .get(format!("{server}{}", protocol::log(task)))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_to_string()
+        .unwrap();
+    assert!(
+        said.contains("$ files of release 1.0.0 into dist"),
+        "{said}"
+    );
+    assert!(said.contains("2 files of release 1.0.0, "), "{said}");
+
+    // Nothing to deploy, or two files for one name: refused, before anything starts.
+    let (code, why) = api.deploy_raw("production", "2.0.0");
+    assert!(
+        code == 409 && why.contains("release 2.0.0 has no file"),
+        "{code} {why}"
+    );
+    let (code, why) = api.deploy_raw("production", "3.0.0");
+    assert!(
+        code == 409 && why.contains("two files named app/when, of jobs one and two"),
+        "{code} {why}"
+    );
+
+    // Only a folder of the workspace.
+    for folder in ["/srv", "../out", ".git", "a//b", "a b", ""] {
+        env.files = Some(folder.into());
+        let (code, why) = api.put(&protocol::environment("production"), &env);
+        assert!(
+            code == 400 && why.contains("not a folder"),
+            "{folder}: {code} {why}"
+        );
+    }
 
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();

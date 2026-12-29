@@ -866,7 +866,7 @@ pub(crate) fn comment_of(forge: &Forge, pipeline: &Pipeline, base: Option<&Pipel
     let mut failed_tests = Vec::new();
     for (job, planned) in pipeline.jobs.iter().zip(&pipeline.plan.jobs) {
         let result = match &job.state {
-            runix_runner::protocol::JobState::Done(s) => crate::replay::describe(s),
+            runix_runner::protocol::JobState::Done(s) => crate::replay::ended(s, planned),
             other => format!("{other:?}").to_lowercase(),
         };
         let t = runix_tests::summary(&job.tests);
@@ -949,6 +949,9 @@ pub(crate) fn comment_of(forge: &Forge, pipeline: &Pipeline, base: Option<&Pipel
     if let Some(found) = crate::compliance::analysed(pipeline) {
         analysis(&mut out, &found, pipeline.base.as_deref(), base);
     }
+    if let Some(mutants) = crate::compliance::mutants(pipeline) {
+        unnoticed(&mut out, &mutants, pipeline.base.as_deref(), base);
+    }
     // The scans of the server: credentials in the logs and the artifacts.
     let in_logs: Vec<&str> = pipeline
         .jobs
@@ -978,6 +981,54 @@ pub(crate) fn comment_of(forge: &Forge, pipeline: &Pipeline, base: Option<&Pipel
         let _ = writeln!(out, "credentials found {}: to revoke.", said.join(" and "));
     }
     out
+}
+
+/// What the tests let through: the mutants none noticed that are not in the branch the
+/// pull request targets, when that is known; or else the first.
+fn unnoticed(
+    out: &mut String,
+    mutants: &runix_tests::mutants::Mutants,
+    branch: Option<&str>,
+    base: Option<&Pipeline>,
+) {
+    use std::fmt::Write;
+    let _ = write!(out, "\n**Mutants**: {}", mutants.summary());
+    let before = base.and_then(crate::compliance::mutants);
+    let new = before.as_ref().and_then(|b| mutants.new_since(b));
+    let shown: Vec<&runix_tests::mutants::Survivor> = match (new, branch) {
+        (Some(new), Some(branch)) => {
+            let _ = match new.len() {
+                0 => writeln!(out, "; none that `{branch}` does not have."),
+                n => writeln!(out, "; {n} not noticed that `{branch}` does not have:\n"),
+            };
+            new
+        }
+        _ if mutants.list.is_empty() => {
+            out.push_str(".\n");
+            Vec::new()
+        }
+        _ => {
+            out.push_str(":\n\n");
+            mutants.list.iter().collect()
+        }
+    };
+    let quoted = |text: &str| format!("`{}`", text.replace('`', "'"));
+    for survivor in shown.iter().take(10) {
+        let _ = writeln!(
+            out,
+            "- {} · {}{}",
+            quoted(&survivor.place()),
+            quoted(&survivor.change),
+            if survivor.unseen {
+                " · no test runs it"
+            } else {
+                ""
+            }
+        );
+    }
+    if shown.len() > 10 {
+        let _ = writeln!(out, "- … and {} more", shown.len() - 10);
+    }
 }
 
 /// What the analyses of the code found: those that are not in the branch the pull request

@@ -1,0 +1,214 @@
+{
+ "files": {
+  "src/shop.js": {
+   "language": "javascript",
+   "mutants": [
+    {
+     "id": "0",
+     "mutatorName": "BlockStatement",
+     "replacement": "{}",
+     "status": "Killed",
+     "testsCompleted": 1,
+     "duration": 233,
+     "killedBy": [
+      "0"
+     ],
+     "location": {
+      "end": {
+       "column": 2,
+       "line": 3
+      },
+      "start": {
+       "column": 37,
+       "line": 1
+      }
+     }
+    },
+    {
+     "id": "1",
+     "mutatorName": "ArithmeticOperator",
+     "replacement": "price / count",
+     "status": "Killed",
+     "testsCompleted": 1,
+     "duration": 238,
+     "killedBy": [
+      "0"
+     ],
+     "location": {
+      "end": {
+       "column": 23,
+       "line": 2
+      },
+      "start": {
+       "column": 10,
+       "line": 2
+      }
+     }
+    },
+    {
+     "id": "3",
+     "mutatorName": "ConditionalExpression",
+     "replacement": "true",
+     "status": "Killed",
+     "testsCompleted": 1,
+     "duration": 235,
+     "killedBy": [
+      "0"
+     ],
+     "location": {
+      "end": {
+       "column": 21,
+       "line": 5
+      },
+      "start": {
+       "column": 10,
+       "line": 5
+      }
+     }
+    },
+    {
+     "id": "2",
+     "mutatorName": "BlockStatement",
+     "replacement": "{}",
+     "status": "Killed",
+     "testsCompleted": 1,
+     "duration": 272,
+     "killedBy": [
+      "0"
+     ],
+     "location": {
+      "end": {
+       "column": 2,
+       "line": 6
+      },
+      "start": {
+       "column": 29,
+       "line": 4
+      }
+     }
+    },
+    {
+     "id": "4",
+     "mutatorName": "ConditionalExpression",
+     "replacement": "false",
+     "status": "Killed",
+     "testsCompleted": 1,
+     "duration": 200,
+     "killedBy": [
+      "0"
+     ],
+     "location": {
+      "end": {
+       "column": 21,
+       "line": 5
+      },
+      "start": {
+       "column": 10,
+       "line": 5
+      }
+     }
+    },
+    {
+     "id": "5",
+     "mutatorName": "EqualityOperator",
+     "replacement": "total >= 100",
+     "status": "Survived",
+     "testsCompleted": 1,
+     "duration": 225,
+     "location": {
+      "end": {
+       "column": 21,
+       "line": 5
+      },
+      "start": {
+       "column": 10,
+       "line": 5
+      }
+     }
+    },
+    {
+     "id": "6",
+     "mutatorName": "EqualityOperator",
+     "replacement": "total <= 100",
+     "status": "Killed",
+     "testsCompleted": 1,
+     "duration": 265,
+     "killedBy": [
+      "0"
+     ],
+     "location": {
+      "end": {
+       "column": 21,
+       "line": 5
+      },
+      "start": {
+       "column": 10,
+       "line": 5
+      }
+     }
+    },
+    {
+     "id": "7",
+     "mutatorName": "BlockStatement",
+     "replacement": "{}",
+     "status": "Survived",
+     "testsCompleted": 1,
+     "duration": 265,
+     "location": {
+      "end": {
+       "column": 2,
+       "line": 9
+      },
+      "start": {
+       "column": 27,
+       "line": 7
+      }
+     }
+    },
+    {
+     "id": "8",
+     "mutatorName": "ArithmeticOperator",
+     "replacement": "a + 1",
+     "status": "Survived",
+     "testsCompleted": 1,
+     "duration": 181,
+     "location": {
+      "end": {
+       "column": 15,
+       "line": 8
+      },
+      "start": {
+       "column": 10,
+       "line": 8
+      }
+     }
+    }
+   ],
+   "source": "export function total(price, count) {\n  return price * count;\n}\nexport function free(total) {\n  return total > 100;\n}\nexport function unseen(a) {\n  return a - 1;\n}\n"
+  }
+ },
+ "schemaVersion": "1.0",
+ "thresholds": {
+  "high": 80,
+  "low": 60,
+  "break": null
+ },
+ "testFiles": {
+  "": {
+   "tests": [
+    {
+     "id": "0",
+     "name": "All tests"
+    }
+   ]
+  }
+ },
+ "projectRoot": "/tmp/project",
+ "framework": {
+  "name": "StrykerJS",
+  "version": "10.3.0",
+  "dependencies": {
+   "typescript": "6.0.2"
+  }
+ }
+}

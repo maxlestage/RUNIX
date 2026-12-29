@@ -185,11 +185,11 @@ pub(crate) fn question(
         Status::Failed { step, code } => (
             *step,
             match code {
-                Some(code) => format!("failed at step {step}, exit code {code}"),
-                None => format!("failed at step {step}, stopped"),
+                Some(code) => format!("failed at {}, exit code {code}", planned.step(*step)),
+                None => format!("failed at {}, stopped", planned.step(*step)),
             },
         ),
-        Status::TimedOut { step } => (*step, format!("ran out of time at step {step}")),
+        Status::TimedOut { step } => (*step, format!("ran out of time at {}", planned.step(*step))),
         other => (0, format!("{other:?}")),
     };
     let command = step
@@ -204,7 +204,7 @@ pub(crate) fn question(
         source.repository, source.revision, planned.id, planned.target
     );
     text.push_str(&if start == 0 {
-        format!("Its log ({} lines):\n", log.len())
+        format!("Its log ({}):\n", crate::plural(log.len(), "line"))
     } else {
         format!(
             "The last {} lines of its log (of {}):\n",
@@ -892,6 +892,7 @@ mod tests {
                 sha256: sha256.into(),
                 size: 2048,
                 attached: None,
+                executable: None,
             };
             r.assets = vec![asset("app", app), asset(version, "s"), asset("doc", "d")];
             r.dependencies = Some(Dependencies {

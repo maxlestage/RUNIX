@@ -72,6 +72,7 @@ mod projects;
 mod provenance;
 mod pypi;
 mod rebuild;
+mod received;
 mod recheck;
 mod registry;
 mod releases;
@@ -126,6 +127,11 @@ use runix_scheduler::{Need, Placement, Slot};
 use runix_workflow::{Context, Execution, Plan, RetryReason};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
+
+/// So many of them: `1 line`, `2 lines`.
+pub(crate) fn plural(n: usize, one: &str) -> String {
+    format!("{n} {one}{}", if n == 1 { "" } else { "s" })
+}
 
 /// How the server works.
 #[derive(Clone, Debug)]
@@ -686,6 +692,8 @@ struct Job {
     coverage: Option<runix_tests::coverage::Coverage>,
     /// What the analysis of its code found.
     findings: Option<runix_tests::sarif::Findings>,
+    /// What its tests let through.
+    mutants: Option<runix_tests::mutants::Mutants>,
     /// What its cache decided, when it keeps one.
     cache: Option<runix_cache::Note>,
     /// What its steps consumed on their machine, when it was measured.
@@ -770,6 +778,7 @@ impl Job {
             tests: self.tests.clone(),
             coverage: self.coverage.clone(),
             findings: self.findings.clone(),
+            mutants: self.mutants.clone(),
             cache: self.cache.clone(),
             usage: self.usage,
             toolchains: self.toolchains.clone(),
@@ -1618,6 +1627,7 @@ async fn open_with(
                     tests: row.tests,
                     coverage: row.coverage,
                     findings: row.findings,
+                    mutants: row.mutants,
                     cache: row.cache,
                     usage: row.usage,
                     toolchains: row.toolchains,
@@ -1839,6 +1849,18 @@ fn routes(server: Server) -> Router {
         .route(
             "/api/v1/agents/jobs/{pipeline}/{job}/folders/{sha256}",
             get(folders::file),
+        )
+        .route(
+            "/api/v1/agents/jobs/{pipeline}/{job}/artifacts",
+            get(received::list),
+        )
+        .route(
+            "/api/v1/agents/jobs/{pipeline}/{job}/artifacts/together",
+            post(received::together),
+        )
+        .route(
+            "/api/v1/agents/jobs/{pipeline}/{job}/artifacts/{sha256}",
+            get(received::file),
         )
         .route(
             "/api/v1/agents/jobs/{pipeline}/{job}/input",
@@ -4608,6 +4630,7 @@ async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish)
             p.jobs[job].tests = result.tests;
             p.jobs[job].coverage = result.coverage;
             p.jobs[job].findings = result.findings;
+            p.jobs[job].mutants = result.mutants;
             p.jobs[job].cache = result.cache.clone();
             p.jobs[job].usage = result.usage;
             p.jobs[job].toolchains = result.toolchains.clone();
@@ -5134,6 +5157,12 @@ fn view(p: &Pipeline) -> PipelineView {
                 queued_at: job.queued.map(epoch_millis),
                 started_at: job.started.map(epoch_millis),
                 ended_at: job.ended.map(epoch_millis),
+                step_name: match &job.state {
+                    JobState::Done(Status::Failed { step, .. } | Status::TimedOut { step }) => {
+                        planned.step_name(*step).map(str::to_owned)
+                    }
+                    _ => None,
+                },
                 state: job.state.clone(),
                 agent: job.agent.clone(),
                 attempts: job.attempts,
@@ -5143,6 +5172,7 @@ fn view(p: &Pipeline) -> PipelineView {
                 tests: job.tests.clone(),
                 coverage: job.coverage.clone(),
                 findings: job.findings.clone(),
+                mutants: job.mutants.clone(),
                 cache: job.cache.clone(),
                 usage: job.usage,
                 toolchains: job.toolchains.clone(),

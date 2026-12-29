@@ -255,6 +255,7 @@ fn a_release_is_traced_from_its_commit_to_where_it_runs() {
         plugin: None,
         inputs: Default::default(),
         secrets: Vec::new(),
+        files: None,
     };
     let (code, body) = api.send("PUT", &protocol::environment("staging"), &staging);
     assert_eq!(code, 201, "{body}");

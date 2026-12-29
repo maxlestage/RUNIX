@@ -184,6 +184,11 @@ pub struct Environment {
     /// preview.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<String>,
+    /// The folder of the workspace the files of the release are brought into, each checked,
+    /// before it is verified and before each instance is deployed: what was built and
+    /// published is what is deployed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<String>,
 }
 
 /// What is wrong in an image named without its tag, if anything.
@@ -553,8 +558,10 @@ impl Ssh {
     }
 
     /// The command that runs `command` on the server of instance `instance` (from 1):
-    /// it gets the values `RUNIX_WITH_*` of its step there. One line: a step is.
-    pub fn remote(&self, instance: u32, command: &str) -> String {
+    /// it gets the values `RUNIX_WITH_*` of its step there. With `files`, that folder is
+    /// sent first, to a folder of its own that `RUNIX_WITH_FILES` names there, removed once
+    /// the command ended. One line: a step is.
+    pub fn remote(&self, instance: u32, command: &str, files: Option<&str>) -> String {
         let host = self
             .hosts
             .get(instance.saturating_sub(1) as usize)
@@ -590,11 +597,25 @@ impl Ssh {
             }
             None => lines.push("set -- \"$@\" -o StrictHostKeyChecking=accept-new".to_owned()),
         }
+        if let Some(files) = files {
+            lines.push(format!(
+                r#"runix_at=$(COPYFILE_DISABLE=1 tar -C {} -cf - . | ssh "$@" {dest} 'at=$(mktemp -d) && mkdir "$at/files" && tar -C "$at/files" -xf - && printf %s "$at"')"#,
+                shell(files)
+            ));
+            lines.push(
+                r#"case "$runix_at" in /*) ;; *) echo "the files of the release were not sent" >&2; exit 1 ;; esac"#
+                    .to_owned(),
+            );
+            lines.push(format!(
+                r#"trap 'runix_code=$?; ssh "$@" {dest} "rm -rf $(runix_q "$runix_at")" || true; rm -rf "$runix_dir"; exit $runix_code' EXIT"#
+            ));
+            lines.push("RUNIX_WITH_FILES=$runix_at/files".to_owned());
+        }
         lines.push("runix_env=".to_owned());
-        lines.push(
-            r#"for runix_v in VERSION ENVIRONMENT INSTANCE SLOT; do eval "runix_x=\${RUNIX_WITH_$runix_v-}"; [ -z "$runix_x" ] || runix_env="$runix_env RUNIX_WITH_$runix_v=$(runix_q "$runix_x")"; done"#
-                .to_owned(),
-        );
+        lines.push(format!(
+            r#"for runix_v in VERSION ENVIRONMENT INSTANCE SLOT{}; do eval "runix_x=\${{RUNIX_WITH_$runix_v-}}"; [ -z "$runix_x" ] || runix_env="$runix_env RUNIX_WITH_$runix_v=$(runix_q "$runix_x")"; done"#,
+            if files.is_some() { " FILES" } else { "" }
+        ));
         lines.push(format!("runix_script={}", shell(command)));
         lines.push(format!("echo \"on {dest}\""));
         lines.push(format!(
@@ -976,6 +997,30 @@ impl Environment {
                 out.push(format!(
                     "secrets: {name} is not a secret name (capitals, digits and `_`)"
                 ));
+            }
+        }
+        if let Some(files) = &self.files {
+            let inside = !files.is_empty()
+                && files.split('/').all(|part| {
+                    !part.is_empty()
+                        && !part.starts_with(['.', '-'])
+                        && part
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+                });
+            if !inside {
+                out.push(format!(
+                    "files: `{files}` is not a folder of the workspace (`dist`, `out/release`)"
+                ));
+            }
+            if self.docker.is_some() || self.kubernetes.is_some() {
+                out.push(
+                    "files: with docker or kubernetes, what is deployed is the image at the version, not the files of the release"
+                        .into(),
+                );
+            }
+            if self.preview.is_some() {
+                out.push("files: a preview is of a commit, not of a release: it has none".into());
             }
         }
         if let Some(ssh) = &self.ssh {
@@ -1387,6 +1432,12 @@ fn step(env: &Environment, action: &str, command: &str, values: &[(&str, String)
     }
 }
 
+/// Whether a job of the workflow of a deployment takes the files of the release: the one
+/// that verifies, and those that deploy an instance.
+pub fn takes_files(job: &str) -> bool {
+    !matches!(job, "stop" | "switch")
+}
+
 /// The workflow of a deployment of `version` to `env`: its jobs follow the strategy.
 pub fn workflow(env: &Environment, version: &str, kind: Kind) -> String {
     let name = format!(
@@ -1435,8 +1486,12 @@ pub fn workflow(env: &Environment, version: &str, kind: Kind) -> String {
             out.push_str(s);
         }
     };
+    let with_files = |mut values: Vec<(&'static str, String)>| {
+        values.extend(env.files.iter().map(|files| ("files", files.clone())));
+        values
+    };
     let deploy_and_check = |i: u32, slot: Option<&str>| {
-        let values = values(version, &env.name, Some(i), slot);
+        let values = with_files(values(version, &env.name, Some(i), slot));
         let deploy = match (&env.docker, &env.kubernetes, &env.service) {
             (Some(docker), _, _) => docker.deploy(&env.name),
             (None, Some(k), _) => k.deploy(),
@@ -1444,15 +1499,15 @@ pub fn workflow(env: &Environment, version: &str, kind: Kind) -> String {
             (None, None, None) => env.deploy.clone(),
         };
         // On the server of the instance, with ssh; with the kubeconfig of the cluster.
-        let there = |command: &str| match (&env.ssh, &env.kubernetes) {
-            (Some(ssh), _) => ssh.remote(i, command),
+        let there = |command: &str, files: Option<&str>| match (&env.ssh, &env.kubernetes) {
+            (Some(ssh), _) => ssh.remote(i, command, files),
             (None, Some(k)) => k.with_config(command),
             (None, None) => command.to_owned(),
         };
         // The command of Kubernetes has its kubeconfig already.
         let deploy = match (&env.ssh, &env.kubernetes) {
             (None, Some(_)) => deploy,
-            _ => there(&deploy),
+            _ => there(&deploy, env.files.as_deref()),
         };
         let mut steps = vec![step(env, "deploy", &deploy, &values)];
         // A plugin is always asked to check what it deployed; a container, unless told
@@ -1460,16 +1515,16 @@ pub fn workflow(env: &Environment, version: &str, kind: Kind) -> String {
         if env.plugin.is_some() {
             steps.push(step(env, "check", "", &values));
         } else if let Some(check) = &env.check {
-            steps.push(step(env, "check", &there(check), &values));
+            steps.push(step(env, "check", &there(check, None), &values));
         } else if let Some(docker) = &env.docker {
-            steps.push(step(env, "check", &there(&docker.check()), &values));
+            steps.push(step(env, "check", &there(&docker.check(), None), &values));
         } else if let Some(service) = &env.service {
-            steps.push(step(env, "check", &there(&service.check()), &values));
+            steps.push(step(env, "check", &there(&service.check(), None), &values));
         }
         steps
     };
     if let Some(command) = verify {
-        let values = values(version, &env.name, None, None);
+        let values = with_files(values(version, &env.name, None, None));
         let with: Vec<String> = values
             .iter()
             .map(|(k, v)| format!("{k}: {}", quote(v)))
@@ -1513,7 +1568,7 @@ pub fn workflow(env: &Environment, version: &str, kind: Kind) -> String {
             // With ssh, on every server.
             let stops: Vec<String> = match &env.ssh {
                 Some(ssh) => (1..=ssh.hosts.len() as u32)
-                    .map(|i| step(env, "stop", &ssh.remote(i, &stop), &values))
+                    .map(|i| step(env, "stop", &ssh.remote(i, &stop, None), &values))
                     .collect(),
                 None => vec![step(env, "stop", &stop, &values)],
             };
@@ -1673,6 +1728,7 @@ mod tests {
             after: Vec::new(),
             window: None,
             secrets: Vec::new(),
+            files: None,
         }
     }
 

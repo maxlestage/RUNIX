@@ -19,8 +19,21 @@ use runix_executor::Status;
 use runix_runner::protocol::{
     Comparison, JobComparison, JobState, JobView, Rebuild, Replaying, Submitted, Verdict,
 };
+use runix_workflow::PlannedJob;
 
 use crate::{Job, Pipeline, Shared, refuse, settle, view};
+
+/// How a job ended, its step called as its workflow does.
+pub(crate) fn ended(status: &Status, planned: &PlannedJob) -> String {
+    match status {
+        Status::Failed { step, code } => match code {
+            Some(code) => format!("failed at {} (exit code {code})", planned.step(*step)),
+            None => format!("failed at {}", planned.step(*step)),
+        },
+        Status::TimedOut { step } => format!("out of time at {}", planned.step(*step)),
+        other => describe(other),
+    }
+}
 
 pub(crate) fn describe(status: &Status) -> String {
     match status {
@@ -35,6 +48,7 @@ pub(crate) fn describe(status: &Status) -> String {
         Status::Unavailable(why) => format!("unavailable ({why})"),
         Status::WaitingApproval => "waiting for approval".into(),
         Status::Reused(run) => format!("reused from #{run}"),
+        Status::Cancelled(why) if why == "cancelled" => why.clone(),
         Status::Cancelled(why) => format!("cancelled ({why})"),
     }
 }
@@ -390,6 +404,7 @@ pub(crate) fn again(original: &Pipeline, asked: Rebuild) -> Pipeline {
     if let Some(job) = asked.job {
         let mut alone = plan.jobs.swap_remove(job);
         alone.needs.clear();
+        crate::received::apart(&mut alone, original.id);
         alone.stage = 0;
         plan.jobs = vec![alone];
         plan.stages = vec![vec![0]];
@@ -580,6 +595,7 @@ mod tests {
     fn job(state: JobState, files: &[(&str, &str)], tools: &[(&str, &str)]) -> JobView {
         JobView {
             allow_failure: false,
+            step_name: None,
             id: "build".into(),
             state,
             agent: None,
@@ -612,6 +628,7 @@ mod tests {
             tests: Vec::new(),
             coverage: None,
             findings: None,
+            mutants: None,
             runner: None,
             queued_at: None,
             ready_at: None,

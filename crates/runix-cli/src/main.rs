@@ -1874,6 +1874,12 @@ pub(crate) enum EnvCommand {
         /// A failed deployment goes back to the version before by itself.
         #[arg(long)]
         auto_rollback: bool,
+        /// Bring the files of the release into this folder of the workspace, each checked
+        /// against its SHA-256, before the version is verified and before each instance is
+        /// deployed: `dist` has `dist/ARTIFACT/FILE`. The commands find the folder in
+        /// RUNIX_WITH_FILES; with --ssh it is sent to the server.
+        #[arg(long, value_name = "FOLDER", conflicts_with_all = ["docker", "kubernetes"])]
+        files: Option<String>,
         /// A secret its deployments are given, by name (again for each): the secret of
         /// this environment (`runix secret set NAME --environment ENV`), or else the one
         /// of the repository; never to a preview.
@@ -3412,6 +3418,18 @@ enum PipelineCommand {
         #[arg(long)]
         level: Option<String>,
         /// Each line as a JSON object, one a line (JSON Lines), with its job.
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// The mutants of the code the tests of a pipeline of a RUNIX server did not notice (its
+    /// `mutants:` steps): each with its place, what was changed and its job.
+    Mutants {
+        pipeline: u64,
+        /// As JSON, job by job.
         #[arg(long)]
         json: bool,
         #[arg(long, default_value = profile::server(), required = profile::required())]
@@ -5126,6 +5144,12 @@ fn run_pipeline(
         Arc::default();
     let rows: Arc<std::sync::Mutex<Vec<host::Row>>> = Arc::default();
     let (held_by_print, rows_by_print) = (held.clone(), rows.clone());
+    // A step as its workflow calls it.
+    let planned = plan.jobs.clone();
+    let told = move |id: &str, step: usize| {
+        (planned.iter().find(|j| j.id == id))
+            .map_or_else(|| format!("step {step}"), |j| j.step(step))
+    };
     let print = move |event: &Event| {
         let paint = Paint(colour);
         match event {
@@ -5165,13 +5189,18 @@ fn run_pipeline(
                         )
                     }
                     Status::Failed { step, code } => format!(
-                        "{} {id} failed at step {step}{}",
+                        "{} {id} failed at {}{}",
                         paint.err("✗"),
+                        told(id, *step),
                         code.map(|c| format!(" (exit code {c})"))
                             .unwrap_or_default()
                     ),
                     Status::TimedOut { step } => {
-                        format!("{} {id} ran out of time at step {step}", paint.err("✗"))
+                        format!(
+                            "{} {id} ran out of time at {}",
+                            paint.err("✗"),
+                            told(id, *step)
+                        )
                     }
                     Status::Simulated => format!(
                         "{} {id} simulated: not run, its result is marked as simulated",
@@ -6365,6 +6394,15 @@ fn main() -> ExitCode {
             token,
             &paint,
         ),
+        Command::Pipeline {
+            command:
+                PipelineCommand::Mutants {
+                    pipeline,
+                    json,
+                    server,
+                    token,
+                },
+        } => remote::mutants(pipeline, json, &server, token, &paint),
         Command::Pipeline {
             command:
                 PipelineCommand::Findings {

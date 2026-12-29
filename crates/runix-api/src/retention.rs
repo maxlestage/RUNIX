@@ -93,13 +93,16 @@ pub(crate) fn expiry(
         .map(|seconds| kept_at.saturating_add(seconds))
 }
 
-/// The artifacts of the releases, kept with them: pipeline, job, name.
+/// The artifacts of the releases, kept with them, and those a job is still to download:
+/// pipeline, job, name.
 fn held(inner: &crate::Inner) -> HashSet<(u64, usize, String)> {
     let assets = inner.releases.iter().flat_map(|r| {
         let own = r.assets.iter().filter(|a| a.attached.is_none());
         own.map(|a| (r.provenance.pipeline, a.job, a.artifact.clone()))
     });
-    assets.collect()
+    assets
+        .chain(crate::received::awaited(&inner.pipelines))
+        .collect()
 }
 
 /// The files of the releases, by their SHA-256.

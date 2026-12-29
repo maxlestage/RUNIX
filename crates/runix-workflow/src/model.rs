@@ -563,6 +563,10 @@ pub enum Step {
     /// `artifact: { upload: target/release, name: release-build }`.
     #[serde(deserialize_with = "keyed")]
     Artifact(ArtifactStep),
+    /// `artifact: { download: release-build }`: what an earlier job kept, brought into
+    /// the workspace.
+    #[serde(deserialize_with = "keyed")]
+    Download(DownloadStep),
     /// `tests: target/nextest/ci/junit.xml`: a test report (JUnit XML, or the JSON of
     /// `rythme test` or `rythme verify`), read even when a step before it failed.
     #[serde(deserialize_with = "keyed")]
@@ -575,6 +579,10 @@ pub enum Step {
     /// before it failed.
     #[serde(deserialize_with = "keyed")]
     Sarif(SarifStep),
+    /// `mutants: mutants.out/outcomes.json`: what the tests let through, read even when a
+    /// step before it failed.
+    #[serde(deserialize_with = "keyed")]
+    Mutants(MutantsStep),
     /// `plugin: greet@1.2`, with its inputs under `with:`.
     #[serde(deserialize_with = "keyed")]
     Plugin(PluginStep),
@@ -659,6 +667,17 @@ pub struct SarifStep {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
+pub struct MutantsStep {
+    /// A report file in the working directory.
+    pub mutants: String,
+    /// The job fails when fewer than this share of the mutants, in percent, is noticed by
+    /// the tests.
+    #[serde(default)]
+    pub at_least: Option<u8>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct TestsStep {
     /// A report file, or a folder of `.xml` reports, in the working directory.
     pub tests: String,
@@ -687,6 +706,26 @@ pub struct Artifact {
     /// one failed: what tells why, kept from a job that failed) or `always`.
     #[serde(default)]
     pub when: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DownloadStep {
+    #[serde(deserialize_with = "keyed")]
+    pub artifact: Download,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Download {
+    /// The name of an artifact a job it depends on keeps.
+    pub download: String,
+    /// That job, when several keep an artifact of this name.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// The folder of the workspace its files come into (that of its name by default).
+    #[serde(default)]
+    pub to: Option<String>,
 }
 
 /// The resources a job is given, enforced by the runner.

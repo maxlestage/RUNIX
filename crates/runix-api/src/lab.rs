@@ -69,6 +69,7 @@ pub(crate) fn faulted(faults: &[Fault], mut job: PlannedJob) -> PlannedJob {
                     job.actions.insert(
                         0,
                         Action::Run {
+                            name: None,
                             command: "echo 'RUNIX LAB: fault injected: this job runs out of time' && sleep 600".into(),
                             with: Default::default(),
                             when: Default::default(),
@@ -80,6 +81,7 @@ pub(crate) fn faulted(faults: &[Fault], mut job: PlannedJob) -> PlannedJob {
                     job.actions.insert(
                         0,
                         Action::Run {
+                            name: None,
                             command: format!(
                                 "echo 'RUNIX LAB: fault injected: this job fails with exit code {code}' >&2; exit {code}"
                             ),

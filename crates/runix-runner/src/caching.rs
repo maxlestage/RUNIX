@@ -234,6 +234,7 @@ mod tests {
     fn job(id: &str, note: Option<Note>, times: [u64; 2]) -> JobView {
         JobView {
             allow_failure: false,
+            step_name: None,
             id: id.into(),
             state: JobState::Done(match &note {
                 Some(Note {
@@ -249,6 +250,7 @@ mod tests {
             tests: Vec::new(),
             coverage: None,
             findings: None,
+            mutants: None,
             cache: note,
             runner: Some("macos".into()),
             queued_at: Some(times[0]),

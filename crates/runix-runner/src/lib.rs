@@ -16,6 +16,7 @@ mod folders;
 mod looking;
 pub mod phases;
 pub mod protocol;
+mod received;
 mod source;
 pub use source::same_host;
 pub mod tls;
@@ -1813,6 +1814,7 @@ fn serve_agent(
                     tests: Vec::new(),
                     coverage: None,
                     findings: None,
+                    mutants: None,
                     cache: None,
                     usage: None,
                     toolchains: Vec::new(),
@@ -2704,6 +2706,7 @@ fn execute(
             tests: Vec::new(),
             coverage: None,
             findings: None,
+            mutants: None,
             cache: None,
             usage: None,
             toolchains: Vec::new(),
@@ -2771,6 +2774,13 @@ fn execute(
         Some(Ok(view)) => Some(view),
         Some(Err(e)) => return lost(format!("its agent keeps its jobs apart (--isolate): {e}")),
     };
+    let received = received::before(
+        client,
+        assignment,
+        &dir.join("received"),
+        &cancel,
+        &|text| say(Stream::Runix, text),
+    );
     let single = Single {
         run: u32::try_from(task.pipeline).unwrap_or(u32::MAX),
         pipeline: assignment.pipeline.clone(),
@@ -2787,6 +2797,7 @@ fn execute(
             assignment.source.revision.clone(),
         )),
         peers: assignment.peers.clone(),
+        received,
         input,
         // What the agent lets its jobs reach inside, from its environment.
         internal: runix_executor::internal_networks(),
@@ -3079,6 +3090,7 @@ mod transfer_tests {
             tests: Vec::new(),
             coverage: None,
             findings: None,
+            mutants: None,
             cache: None,
             usage: None,
             toolchains: Vec::new(),

@@ -208,6 +208,7 @@ mod tests {
     fn job(id: &str, runner: &str, agent: &str, state: JobState, times: [u64; 3]) -> JobView {
         JobView {
             allow_failure: false,
+            step_name: None,
             id: id.into(),
             state,
             agent: Some(agent.into()),
@@ -218,6 +219,7 @@ mod tests {
             tests: Vec::new(),
             coverage: None,
             findings: None,
+            mutants: None,
             runner: Some(runner.into()),
             queued_at: Some(times[0]),
             ready_at: Some(times[0]),

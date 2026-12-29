@@ -356,7 +356,7 @@ fn the_variables_of_a_job_reach_its_container() {
     let (report, lines) = go(
         &dir,
         &format!(
-            "env:\n  GREETING: hello\njobs:\n  vars:\n    runner: linux\n    container: {IMAGE}\n    env:\n      PLACE: 'a container'\n    steps:\n      - run: echo \"$GREETING from $PLACE\"\n"
+            "env:\n  GREETING: hello\njobs:\n  vars:\n    runner: linux\n    container: {IMAGE}\n    env:\n      PLACE: 'a container'\n    steps:\n      - run: echo \"$GREETING from $PLACE\"\n      - run: |\n          mkdir bin && printf '#!/bin/sh\\necho \"ours, $PLACE\"\\n' > bin/ours && chmod +x bin/ours\n          echo \"PATH=$PWD/bin:$PATH\" >> \"$RUNIX_ENV\"\n          printf 'PLACE<<END\\nthe same\\ncontainer\\nEND\\n' >> \"$RUNIX_ENV\"\n      - run: ours && test ! -e \"$RUNIX_ENV\"\n"
         ),
     );
     assert_eq!(report.outcome, Outcome::Passed, "{lines:#?}");
@@ -364,9 +364,73 @@ fn the_variables_of_a_job_reach_its_container() {
         lines.contains(&"hello from a container".to_owned()),
         "{lines:#?}"
     );
+    // What a step gives to the next ones, its PATH with it.
+    assert!(
+        lines.contains(&"runix: for the next steps: PATH, PLACE".to_owned())
+            && lines.join("\n").contains("ours, the same\ncontainer"),
+        "{lines:#?}"
+    );
     // What runs in a container is not measured from the machine (its `docker exec`).
     assert_eq!(report.jobs[0].usage, None);
     assert_eq!(leftover_containers("vars"), "");
+}
+
+/// The `docker` command runs on the machine, as the agent: a variable of a workflow it
+/// reads (`DOCKER_HOST` sends it to another Docker, `LD_PRELOAD` runs a library in it) is
+/// for the container alone.
+#[test]
+fn the_variables_of_a_job_or_a_service_are_not_read_by_the_docker_command() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = project("not-ours");
+    let (report, lines) = go(
+        &dir,
+        r#"
+jobs:
+  build:
+    runner: linux
+    container: { image: "alpine:3", volumes: { shared: /shared } }
+    env:
+      DOCKER_HOST: tcp://127.0.0.1:1
+      LD_PRELOAD: /not/there.so
+      HOME: /not/there
+      UID: "1234"
+      SEVERAL: "one\n'two' \"three\" $HOME `id`\n"
+      EMPTY: ""
+    services:
+      db:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: secret
+          DOCKER_HOST: tcp://127.0.0.1:2
+          SEVERAL: "one\ntwo"
+          SPACED: "  # a = b  "
+          EMPTY: ""
+        volumes: { shared: /shared }
+        ready: env > /shared/said
+    steps:
+      - run: echo "[$DOCKER_HOST] [$LD_PRELOAD] [$HOME] [$UID] [$EMPTY] [$SEVERAL]"
+      - run: grep -A1 -E '^(DOCKER_HOST|SEVERAL|SPACED|EMPTY)=' /shared/said | sed 's/$/|/'
+      - run: env | grep -c GIVEN || true
+"#,
+    );
+    assert_eq!(report.outcome, Outcome::Passed, "{lines:#?}");
+    let said = lines.join("\n");
+    // Those of a job, quotes and lines as they are.
+    let job = "[tcp://127.0.0.1:1] [/not/there.so] [/not/there] [1234] [] [one\n'two' \"three\" $HOME `id`\n]";
+    assert!(said.contains(job), "{said}");
+    for own in [
+        "DOCKER_HOST=tcp://127.0.0.1:2|",
+        "SEVERAL=one|\ntwo|",
+        "SPACED=  # a = b  |",
+        "EMPTY=|",
+    ] {
+        assert!(said.contains(own), "{own}: {said}");
+    }
+    // Under their own names only.
+    assert!(lines.iter().any(|l| l == "0"), "{said}");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -569,6 +633,7 @@ fn an_image_that_never_comes_ends_with_the_job() {
         cache: None,
         source: None,
         peers: Vec::new(),
+        received: Vec::new(),
         input: None,
         internal: Vec::new(),
         private: None,
@@ -624,6 +689,7 @@ fn go_apart(name: &str, apart: docker::Apart, workflow: &str) -> (Status, Vec<St
         cache: None,
         source: None,
         peers: Vec::new(),
+        received: Vec::new(),
         input: None,
         internal: Vec::new(),
         private: None,
@@ -797,4 +863,50 @@ fn a_job_runs_under_gvisor() {
         said.contains("nameserver ") && !said.contains("127.0.0.11"),
         "{said}"
     );
+}
+
+#[test]
+fn what_a_container_built_is_downloaded_in_another() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = project("downloads");
+    // From a container to another, then to the machine itself.
+    let (report, lines) = go(
+        &dir,
+        &format!(
+            r##"jobs:
+  build:
+    runner: linux
+    container: {IMAGE}
+    steps:
+      - run: 'mkdir -p out/bin && printf "#!/bin/sh\necho it runs\n" > out/bin/app && chmod +x out/bin/app && echo one > out/text'
+      - artifact: {{ upload: out, name: app }}
+  inside:
+    runner: linux
+    container: {IMAGE}
+    depends_on: [build]
+    steps:
+      - run: 'mkdir -p dist && echo mine > dist/other && echo old > dist/text'
+      - artifact: {{ download: app, to: dist }}
+      - run: 'dist/bin/app && cat dist/text dist/other && echo more >> dist/text && ls -a'
+      - artifact: {{ upload: dist/text, name: text }}
+  outside:
+    runner: linux
+    depends_on: [inside]
+    steps:
+      - artifact: {{ download: app }}
+      - artifact: {{ download: text, to: . }}
+      - run: 'app/bin/app && cat text'
+"##
+        ),
+    );
+    assert_eq!(report.outcome, Outcome::Passed, "{lines:#?}");
+    let count = |what: &str| lines.iter().filter(|l| *l == what).count();
+    assert_eq!(count("it runs"), 2, "{lines:#?}");
+    assert_eq!(count("one"), 2, "{lines:#?}");
+    assert_eq!((count("mine"), count("more"), count("old")), (1, 1, 0));
+    // Nothing of what RUNIX copies through is left there.
+    assert_eq!(count(".runix-in"), 0, "{lines:#?}");
+    assert_eq!(count("runix: 2 files of job build, 27 bytes, in dist/"), 1);
 }

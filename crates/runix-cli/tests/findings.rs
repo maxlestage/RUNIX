@@ -1,5 +1,6 @@
-//! `runix pipeline findings`, with the real server and a real agent: what an analysis found
-//! is told as its tool wrote it.
+//! `runix pipeline findings` and `runix pipeline mutants`, with the real server and a real
+//! agent: what an analysis found, and what the tests let through, is told as its tool wrote
+//! it.
 #![cfg(unix)]
 
 use std::io::BufRead;
@@ -8,6 +9,7 @@ use std::process::{Child, Command, Output, Stdio};
 
 const TOKEN: &str = "cli-findings-token-0123456789";
 const BANDIT: &str = include_str!("../../runix-tests/tests/sarif/bandit.sarif");
+const PIT: &str = include_str!("../../runix-tests/tests/mutants/pit.xml");
 
 /// Stopped when the test ends, whatever its end.
 struct Running(Child);
@@ -60,11 +62,12 @@ fn the_findings_of_a_pipeline_are_told() {
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(app.join(".runix")).unwrap();
     std::fs::write(app.join("bandit.sarif"), BANDIT).unwrap();
+    std::fs::write(app.join("mutations.xml"), PIT).unwrap();
     let os = std::env::consts::OS;
     std::fs::write(
         app.join(".runix/pipeline.yml"),
         format!(
-            "name: analysed\njobs:\n  bandit:\n    runner: {os}\n    steps: [checkout, {{ sarif: bandit.sarif }}]\n  plain:\n    runner: {os}\n    steps: [{{ run: 'true' }}]\n"
+            "name: analysed\njobs:\n  bandit:\n    runner: {os}\n    steps: [checkout, {{ sarif: bandit.sarif }}, {{ mutants: mutations.xml, at_least: 50 }}]\n  plain:\n    runner: {os}\n    steps: [{{ run: 'true' }}]\n"
         ),
     )
     .unwrap();
@@ -125,6 +128,22 @@ fn the_findings_of_a_pipeline_are_told() {
          medium  src/run me.py:4  Use of possibly insecure function - consider using safer ast.literal_eval. (B307)\n  \
          low  src/run me.py:1  Consider possible security implications associated with the subprocess module. (B404)\n"
     );
+    let mutants = |more: &[&str]| {
+        let mut command = runix(&home);
+        command
+            .args(["pipeline", "mutants", "1", "--server", &address])
+            .args(more);
+        done(&mut command)
+    };
+    assert_eq!(
+        mutants(&[]),
+        "bandit · PIT · 4 of 7 mutants noticed by the tests (57.1 %), 3 not, 2 of them in code no test runs\n  \
+         acme/Shop.java:9  changed conditional boundary in free\n  \
+         acme/Shop.java:13  Replaced integer subtraction with addition in unseen (no test runs it)\n  \
+         acme/Shop.java:13  replaced int return with 0 for acme/Shop::unseen in unseen (no test runs it)\n"
+    );
+    let json: serde_json::Value = serde_json::from_str(&mutants(&["--json"])).unwrap();
+    assert_eq!(json[0]["mutants"]["killed"], 4);
     let high = done(&mut findings(&["--severity", "high"]));
     assert!(high.contains("B602") && !high.contains("B307"), "{high}");
     assert!(!high.contains("more"), "{high}");

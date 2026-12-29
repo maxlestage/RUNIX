@@ -30,6 +30,9 @@ pub enum Action {
     Builtin { name: String },
     /// A command, run by the shell of the machine.
     Run {
+        /// What its workflow calls it (`name: Install the tools`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
         command: String,
         with: IndexMap<String, String>,
         /// After which steps it runs.
@@ -48,6 +51,23 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "When::is_success")]
         when: When,
     },
+    /// An artifact an earlier job of the pipeline kept, brought into the workspace.
+    Download {
+        name: String,
+        /// The job of the plan that keeps it (its `id`); as its workflow says it when
+        /// none does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        /// The folder its files come into.
+        to: String,
+        /// The pipeline of that job, for one that runs alone in another (built again, or
+        /// to be debugged).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pipeline: Option<u64>,
+        /// The files of this release instead, for a deployment: never from a workflow.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        release: Option<String>,
+    },
     /// A test report to read (JUnit XML, or the JSON of `rythme test` or
     /// `rythme verify`): a file, or a folder of them.
     Tests {
@@ -64,6 +84,14 @@ pub enum Action {
         /// The job fails on a finding this serious, or more.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fail_on: Option<String>,
+    },
+    /// The report of a tool that changes the code to try its tests (cargo-mutants, Stryker,
+    /// PIT).
+    Mutants {
+        report: String,
+        /// The job fails when fewer of the mutants, in percent, are noticed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_least: Option<u8>,
     },
     /// A plugin (`greet`, `greet@1.2`), found in the project or on the machine, with
     /// its inputs.
@@ -315,6 +343,29 @@ pub struct Plan {
     pub stages: Vec<Vec<usize>>,
 }
 
+/// A step as it is told, from 1, by what its workflow calls it.
+pub fn step_told(step: usize, name: Option<&str>) -> String {
+    match name {
+        Some(name) => format!("step {step} \"{name}\""),
+        None => format!("step {step}"),
+    }
+}
+
+impl PlannedJob {
+    /// What its workflow calls a step, from 1, when it names it.
+    pub fn step_name(&self, step: usize) -> Option<&str> {
+        match self.actions.get(step.checked_sub(1)?)? {
+            Action::Run { name, .. } => name.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// A step as it is told, from 1: `step 2`, or `step 2 "Install the tools"`.
+    pub fn step(&self, step: usize) -> String {
+        step_told(step, self.step_name(step))
+    }
+}
+
 impl Plan {
     /// The jobs, each after those it needs: what one decides is known by the next.
     pub fn in_order(&self) -> Vec<usize> {
@@ -480,6 +531,7 @@ fn action(step: &Step, values: &IndexMap<String, String>) -> Option<Action> {
     Some(match step {
         Step::Action(name) => Action::Builtin { name: name.clone() },
         Step::Run(run) => Action::Run {
+            name: run.name.as_ref().map(|n| fill(n.trim(), values)),
             command: fill(&run.run, values),
             with: run
                 .with
@@ -507,6 +559,19 @@ fn action(step: &Step, values: &IndexMap<String, String>) -> Option<Action> {
                 .and_then(When::named)
                 .unwrap_or_default(),
         },
+        Step::Download(d) => {
+            let name = fill(&d.artifact.download, values);
+            Action::Download {
+                from: d.artifact.from.as_ref().map(|f| fill(f, values)),
+                to: match &d.artifact.to {
+                    Some(to) => fill(to, values),
+                    None => name.clone(),
+                },
+                name,
+                pipeline: None,
+                release: None,
+            }
+        }
         Step::Tests(t) => Action::Tests {
             report: fill(&t.tests, values),
             artifact: t.artifact.as_ref().map(|a| fill(a, values)),
@@ -517,6 +582,10 @@ fn action(step: &Step, values: &IndexMap<String, String>) -> Option<Action> {
         Step::Sarif(s) => Action::Sarif {
             report: fill(&s.sarif, values),
             fail_on: s.fail_on.clone(),
+        },
+        Step::Mutants(m) => Action::Mutants {
+            report: fill(&m.mutants, values),
+            at_least: m.at_least,
         },
         Step::Plugin(p) => Action::Plugin {
             plugin: fill(&p.plugin, values),
@@ -609,6 +678,15 @@ fn step_text(step: &Step, values: &IndexMap<String, String>) -> String {
                 _ => String::new(),
             }
         ),
+        Step::Download(d) => {
+            let (d, fill) = (&d.artifact, |text: &str| fill(text, values));
+            format!(
+                "artifact download {}{} into {}",
+                fill(&d.download),
+                (d.from.as_deref()).map_or(String::new(), |from| format!(" of {}", fill(from))),
+                fill(d.to.as_deref().unwrap_or(&d.download)),
+            )
+        }
         Step::Tests(t) => match &t.artifact {
             Some(artifact) => format!(
                 "tests {}, kept as {}",
@@ -619,6 +697,7 @@ fn step_text(step: &Step, values: &IndexMap<String, String>) -> String {
         },
         Step::Coverage(c) => format!("coverage {}", fill(&c.coverage, values)),
         Step::Sarif(s) => format!("sarif {}", fill(&s.sarif, values)),
+        Step::Mutants(m) => format!("mutants {}", fill(&m.mutants, values)),
         Step::Plugin(p) => format!("plugin {}", fill(&p.plugin, values)),
         Step::Federate(f) => format!(
             "federate {} to {}",
@@ -836,6 +915,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
     for (i, job) in jobs.iter().enumerate() {
         stages[job.stage].push(i);
     }
+    crate::downloads::resolve(&mut jobs, &stages);
     Plan {
         context: context.clone(),
         name: workflow.name.clone(),
@@ -889,6 +969,45 @@ mod tests {
             let found = crate::parse(&source.replace("branch", wrong)).unwrap_err();
             let found = found.problems().join("\n");
             assert!(found.contains(told), "{found}");
+        }
+    }
+
+    #[test]
+    fn a_step_is_told_as_its_workflow_calls_it() {
+        let of = |name: &str| {
+            crate::parse(&format!(
+                "jobs:\n  a:\n    runner: linux\n    matrix:\n      rust: [stable]\n    steps:\n      - run: make\n      - name: {name}\n        run: make check\n"
+            ))
+        };
+        let planned = plan(
+            &of("'Check with ${{ matrix.rust }} '").unwrap(),
+            &crate::Context::default(),
+        );
+        let job = &planned.jobs[0];
+        assert_eq!(job.step(1), "step 1");
+        assert_eq!(job.step(2), "step 2 \"Check with stable\"");
+        // Not a step of it.
+        assert_eq!(
+            (job.step(0), job.step(3)),
+            ("step 0".into(), "step 3".into())
+        );
+        // An agent of before reads it; one of now, a plan of before.
+        let json = serde_json::to_value(&job.actions).unwrap();
+        assert!(json[0].get("name").is_none(), "{json}");
+        assert_eq!(json[1]["name"], "Check with stable");
+        let back: Vec<Action> = serde_json::from_value(json).unwrap();
+        assert_eq!(back, job.actions);
+
+        for (name, why) in [
+            ("''", "step 2: `name` is a text of one line"),
+            ("\"a\\nb\"", "step 2: `name` is a text of one line"),
+            (
+                "Check ${{ github.ref }}",
+                "`${{ github.ref }}` is not filled in",
+            ),
+        ] {
+            let e = of(name).unwrap_err().to_string();
+            assert!(e.contains(why), "{name}: {e}");
         }
     }
 

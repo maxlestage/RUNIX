@@ -270,6 +270,7 @@ fn keep(
                 by: "runix".into(),
                 at: crate::retention::now(),
             }),
+            executable: None,
         }),
     })
 }

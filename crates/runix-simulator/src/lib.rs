@@ -270,6 +270,7 @@ pub fn play(
                 tests: Vec::new(),
                 coverage: None,
                 findings: None,
+                mutants: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
@@ -312,6 +313,7 @@ pub fn play(
                                 tests: Vec::new(),
                                 coverage: None,
                                 findings: None,
+                                mutants: None,
                                 cache: None,
                                 usage: None,
                                 toolchains: Vec::new(),
@@ -328,6 +330,9 @@ pub fn play(
             Action::Sarif { report, .. } => {
                 say(format!("$ sarif {report} (simulated: no report read)"));
             }
+            Action::Mutants { report, .. } => {
+                say(format!("$ mutants {report} (simulated: no report read)"));
+            }
             Action::Tests { report, .. } => {
                 say(format!("$ tests {report} (simulated: no report read)"));
             }
@@ -337,6 +342,11 @@ pub fn play(
             Action::Federate { peer, workflow, .. } => {
                 say(format!(
                     "$ federate {workflow} to {peer} (simulated: nothing submitted)"
+                ));
+            }
+            Action::Download { name, to, .. } => {
+                say(format!(
+                    "$ artifact download {name} into {to} (simulated: nothing brought)"
                 ));
             }
             Action::Artifact { upload, name, .. } => {
@@ -362,6 +372,7 @@ pub fn play(
                 tests: Vec::new(),
                 coverage: None,
                 findings: None,
+                mutants: None,
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
@@ -384,6 +395,7 @@ pub fn play(
         tests: Vec::new(),
         coverage: None,
         findings: None,
+        mutants: None,
         cache: None,
         usage: None,
         toolchains: Vec::new(),

@@ -286,6 +286,29 @@ pub fn folder_file(task: Task, sha256: &str) -> String {
     format!("{}/{sha256}", folders(task))
 }
 
+/// `GET`: the artifacts of earlier jobs the job of `task` downloads ([`ForJob`], one for
+/// each of its steps that does). Then their files: `GET` `/SHA256` for one, `POST` a list
+/// of SHA-256 to `/together` for several small ones in one answer.
+pub fn received(task: Task) -> String {
+    format!(
+        "/api/v1/agents/jobs/{}/{}/artifacts",
+        task.pipeline, task.job
+    )
+}
+
+/// An artifact of an earlier job, for the one that downloads it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForJob {
+    /// The job that kept it.
+    pub job: String,
+    pub name: String,
+    #[serde(default)]
+    pub files: Vec<StoredFile>,
+    /// Why it is not given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
 /// `POST`: lines of the log of a job the agent runs. Body: a list of [`Line`].
 pub fn lines(task: Task) -> String {
     format!("/api/v1/agents/jobs/{}/{}/lines", task.pipeline, task.job)
@@ -712,6 +735,9 @@ pub enum JobState {
 pub struct JobView {
     pub id: String,
     pub state: JobState,
+    /// What its workflow calls the step it stopped at, when it names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_name: Option<String>,
     /// The agent that runs it, or ran it.
     pub agent: Option<String>,
     pub attempts: u32,
@@ -732,6 +758,9 @@ pub struct JobView {
     /// What the analysis of its code found, from its reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub findings: Option<runix_tests::sarif::Findings>,
+    /// What its tests let through, from the reports of its `mutants:` steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutants: Option<runix_tests::mutants::Mutants>,
     /// What its cache decided, when it keeps one: reused (from this machine or
     /// another), or what invalidated it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -769,6 +798,13 @@ pub struct JobView {
     pub started_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<u64>,
+}
+
+impl JobView {
+    /// The step it stopped at, as it is told: `step 2 "Install the tools"`.
+    pub fn step(&self, step: usize) -> String {
+        runix_workflow::step_told(step, self.step_name.as_deref())
+    }
 }
 
 /// `GET` (a list of [`Release`]) or `POST` (a [`NewRelease`]): the releases.
@@ -817,6 +853,9 @@ pub struct Asset {
     /// Attached to the draft, not made by a job: by whom, when.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attached: Option<Attached>,
+    /// Whether it is a program that runs, as its agent said when it kept it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<bool>,
 }
 
 /// Where the files attached to a release are: `attached/FILE`.

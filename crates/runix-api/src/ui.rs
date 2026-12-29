@@ -6,6 +6,7 @@
 //! One signs in with a token of the server; the session is a random secret in an
 //! `HttpOnly`, `SameSite=Strict` cookie, of which the server keeps only the SHA-256.
 
+use crate::plural;
 use std::fmt::Write;
 use std::time::{Duration, Instant};
 
@@ -688,10 +689,10 @@ pub(crate) async fn releases(State(server): State<Shared>, headers: HeaderMap) -
             badge(&mut body, release_badge(r));
             let _ = write!(
                 body,
-                "</div><p class=\"meta\">pipeline #{} · commit {} · {} files</p></a></li>",
+                "</div><p class=\"meta\">pipeline #{} · commit {} · {}</p></a></li>",
                 r.provenance.pipeline,
                 esc(short(&r.provenance.commit)),
-                r.assets.len()
+                plural(r.assets.len(), "file")
             );
         }
         body.push_str("</ul>");
@@ -906,7 +907,6 @@ fn dependencies(r: &runix_runner::protocol::Release) -> String {
     let mut line = |text: &str| {
         let _ = write!(out, "<p class=\"sub\">{}</p>", esc(text));
     };
-    let plural = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
     if let Some(d) = &r.dependencies {
         match &d.failed {
             Some(why) => line(&format!("Not read: {why}.")),
@@ -1068,10 +1068,11 @@ pub(crate) async fn environments(State(server): State<Shared>, headers: HeaderMa
                 .as_ref()
                 .map(|s| format!(" · the service {}", esc(&s.unit)))
                 .unwrap_or_default(),
-            if env.verify.is_some() {
-                " · verified first"
-            } else {
-                ""
+            match (&env.verify, &env.files) {
+                (Some(_), Some(_)) => " · the files of the release · verified first",
+                (Some(_), None) => " · verified first",
+                (None, Some(_)) => " · the files of the release",
+                (None, None) => "",
             },
             if env.approval { " · approval" } else { "" },
             if env.auto_rollback {
@@ -1212,6 +1213,48 @@ fn analysis(body: &mut String, found: &runix_tests::sarif::Findings) {
     body.push_str("</div>");
 }
 
+/// What the tests of a job let through: the share of the mutants they noticed, then those
+/// they did not, each with its place.
+fn unnoticed(body: &mut String, mutants: &runix_tests::mutants::Mutants) {
+    const SHOWN: usize = 100;
+    let tools: Vec<&str> = mutants.tools.iter().map(String::as_str).collect();
+    let _ = write!(
+        body,
+        "<h2>Mutants</h2><div class=\"card\"><div class=\"row\"><span class=\"name\">{}</span>",
+        esc(&tools.join(", "))
+    );
+    badge(body, ("ok", &format!("{} noticed", mutants.killed)));
+    if mutants.survived > 0 {
+        badge(body, ("wait", &format!("{} not noticed", mutants.survived)));
+    }
+    let _ = write!(
+        body,
+        "</div><p class=\"meta\">{}</p><ul class=\"files\">",
+        esc(&mutants.summary())
+    );
+    for survivor in mutants.list.iter().take(SHOWN) {
+        let _ = write!(
+            body,
+            "<li><div class=\"row\"><span class=\"name\">{}</span>",
+            esc(&survivor.place())
+        );
+        if survivor.unseen {
+            badge(body, ("off", "no test runs it"));
+        }
+        let _ = write!(
+            body,
+            "</div><p class=\"why\">{}</p></li>",
+            esc(&survivor.change)
+        );
+    }
+    body.push_str("</ul>");
+    let more = mutants.survived - mutants.list.len().min(SHOWN) as u64;
+    if more > 0 {
+        let _ = write!(body, "<p class=\"meta\">And {more} more.</p>");
+    }
+    body.push_str("</div>");
+}
+
 /// The memory of the tests: failed, slowest, flaky, slower than before.
 pub(crate) async fn tests(
     State(server): State<Shared>,
@@ -1238,8 +1281,8 @@ pub(crate) async fn tests(
     let s = report.summary;
     let _ = write!(
         body,
-        "<h2>Latest · <a href=\"/pipelines/{run}\">#{run}</a></h2><div class=\"card\"><div class=\"row\"><span class=\"name\">{} tests</span>",
-        s.passed + s.failed + s.skipped
+        "<h2>Latest · <a href=\"/pipelines/{run}\">#{run}</a></h2><div class=\"card\"><div class=\"row\"><span class=\"name\">{}</span>",
+        plural((s.passed + s.failed + s.skipped) as usize, "test")
     );
     badge(&mut body, ("ok", &format!("{} passed", s.passed)));
     if s.failed > 0 {
@@ -1342,9 +1385,9 @@ pub(crate) async fn tests(
     if let Some(e) = &report.estimate {
         let _ = write!(
             body,
-            "<h2>Duration · next run</h2><div class=\"card\"><div class=\"row\"><span class=\"name\">About {} for {} tests</span>",
+            "<h2>Duration · next run</h2><div class=\"card\"><div class=\"row\"><span class=\"name\">About {} for {}</span>",
             tenths(e.total),
-            e.tests
+            plural(e.tests, "test")
         );
         badge(
             &mut body,
@@ -1438,8 +1481,6 @@ pub(crate) async fn tests(
     if !report.flakiness.is_empty() {
         body.push_str("<h2>Flaky over time</h2><ul class=\"list\">");
         for f in &report.flakiness {
-            let plural =
-                |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
             let (badge, since) = match f.passed_since {
                 0 => ("bad", "failed last".to_owned()),
                 n => ("wait", format!("passed {} since", plural(n, "run"))),
@@ -1677,8 +1718,8 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
             badge(&mut body, outcome_badge(*outcome));
             let _ = write!(
                 body,
-                "</div><p class=\"meta\">{done}/{} jobs done · {} @ {}</p></a></li>",
-                p.jobs.len(),
+                "</div><p class=\"meta\">{done}/{} done · {} @ {}</p></a></li>",
+                plural(p.jobs.len(), "job"),
                 esc(&p.source.repository),
                 esc(short(&p.source.revision))
             );
@@ -2013,11 +2054,11 @@ pub(crate) async fn pipeline(
         }
         let why = match &job.state {
             JobState::Done(Status::Failed { step, code }) => Some(match code {
-                Some(code) => format!("step {step}, exit code {code}"),
-                None => format!("step {step}"),
+                Some(code) => format!("{}, exit code {code}", job.step(*step)),
+                None => job.step(*step),
             }),
             JobState::Done(Status::TimedOut { step }) => {
-                Some(format!("out of time at step {step}"))
+                Some(format!("out of time at {}", job.step(*step)))
             }
             JobState::Done(Status::Skipped(why) | Status::Unavailable(why)) => Some(why.clone()),
             JobState::Done(Status::Reused(run)) => Some(format!("passed in run #{run}")),
@@ -2144,7 +2185,7 @@ pub(crate) async fn explain(
         (&format!("/pipelines/{id}/jobs/{index}"), "The job"),
         "Why it failed",
         said.map(|e| {
-            let sent = format!("It was sent {} lines of the log.", e.lines);
+            let sent = format!("It was sent {} of the log.", plural(e.lines, "line"));
             (e.explanation, e.model, sent)
         }),
     )
@@ -2713,8 +2754,8 @@ pub(crate) async fn agent(
     } else {
         let _ = write!(
             body,
-            "<p class=\"pages\"><span>{} lines (the last {} are kept) · the agent's own on <em>out</em>, the server's on <em>runix</em></span></p><pre class=\"log\">",
-            a.log.len(),
+            "<p class=\"pages\"><span>{} (the last {} are kept) · the agent's own on <em>out</em>, the server's on <em>runix</em></span></p><pre class=\"log\">",
+            plural(a.log.len(), "line"),
             crate::AGENT_LOG
         );
         let lines: Vec<_> = a.log.iter().cloned().collect();
@@ -2901,8 +2942,8 @@ pub(crate) async fn job(
         let s = runix_tests::summary(&job.tests);
         let _ = write!(
             body,
-            "<h2>Tests</h2><div class=\"card\"><div class=\"row\"><span class=\"name\">{} tests</span>",
-            job.tests.len()
+            "<h2>Tests</h2><div class=\"card\"><div class=\"row\"><span class=\"name\">{}</span>",
+            plural(job.tests.len(), "test")
         );
         badge(&mut body, ("ok", &format!("{} passed", s.passed)));
         if s.failed > 0 {
@@ -2927,6 +2968,9 @@ pub(crate) async fn job(
     }
     if let Some(found) = &job.findings {
         analysis(&mut body, found);
+    }
+    if let Some(mutants) = &job.mutants {
+        unnoticed(&mut body, mutants);
     }
     // What its steps are given: its variables, then its secrets (their values kept back).
     if !planned.env.is_empty() || !planned.secrets.is_empty() {
@@ -3125,9 +3169,9 @@ pub(crate) async fn job(
             "<p class=\"pages\"><span>{}</span><a href=\"/pipelines/{id}/jobs/{index}/log.txt\" download>Download the log</a><a href=\"/pipelines/{id}/jobs/{index}/log.txt?timestamps=true\" download>with timestamps</a></p>",
             {
                 let mut count = if kept.len() == log.len() {
-                    format!("{} lines", log.len())
+                    plural(log.len(), "line")
                 } else {
-                    format!("{} of {} lines", kept.len(), log.len())
+                    format!("{} of {}", kept.len(), plural(log.len(), "line"))
                 };
                 // How the database keeps it, once the job ended.
                 if let Some(p) = job.log.packed().filter(|p| p.raw > 0) {
@@ -3617,7 +3661,11 @@ pub(crate) async fn analytics(
                         label(i),
                         wait.map_or_else(
                             || "no job started".to_owned(),
-                            |w| format!("{} ({} jobs started)", waited(w), d.waited.len())
+                            |w| format!(
+                                "{} ({} started)",
+                                waited(w),
+                                plural(d.waited.len(), "job")
+                            )
                         )
                     ),
                     vec![("wait", wait.map_or(0.0, |w| w.as_secs_f64() / scale))],
@@ -3729,10 +3777,10 @@ pub(crate) async fn analytics(
                             format!("{}: no job measured", label(i))
                         } else {
                             format!(
-                                "{}: {} of CPU time, {} jobs measured",
+                                "{}: {} of CPU time, {} measured",
                                 label(i),
                                 cpu_time(d.cpu_ms),
-                                d.measured
+                                plural(d.measured, "job")
                             )
                         },
                         vec![("cpu", d.cpu_ms as f64 / most as f64)],
@@ -4112,6 +4160,26 @@ mod tests {
         for raw in ["<script", "<b>", "<i>"] {
             assert!(!body.contains(raw), "{raw}: {body}");
         }
+    }
+
+    #[test]
+    fn the_mutants_no_test_noticed_are_shown_and_never_run() {
+        let text = r#"{"outcomes":[
+            {"scenario":{"Mutant":{"name":"a.rs:3:5: replace <b> with <script>","file":"a.rs","span":{"start":{"line":3}}}},"summary":"MissedMutant"},
+            {"scenario":{"Mutant":{"name":"a.rs:9:1: x","file":"a.rs"}},"summary":"CaughtMutant"}]}"#;
+        let mutants = runix_tests::mutants::parse(text, &[]).unwrap();
+        let mut body = String::new();
+        super::unnoticed(&mut body, &mutants);
+        for told in [
+            "1 noticed",
+            "1 not noticed",
+            "a.rs:3</span>",
+            "(50.0 %)",
+            "&lt;b&gt;",
+        ] {
+            assert!(body.contains(told), "{told}: {body}");
+        }
+        assert!(!body.contains("<script") && !body.contains("<b>"), "{body}");
     }
 
     #[test]

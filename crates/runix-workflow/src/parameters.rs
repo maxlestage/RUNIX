@@ -344,11 +344,17 @@ fn texts(job: &mut Job) -> Vec<&mut String> {
             Step::Action(action) => texts.push(action),
             Step::Run(run) => {
                 texts.push(&mut run.run);
+                texts.extend(run.name.as_mut());
                 texts.extend(of(&mut run.with));
             }
             Step::Artifact(a) => {
                 texts.push(&mut a.artifact.upload);
                 texts.push(&mut a.artifact.name);
+            }
+            Step::Download(d) => {
+                texts.push(&mut d.artifact.download);
+                texts.extend(d.artifact.from.as_mut());
+                texts.extend(d.artifact.to.as_mut());
             }
             Step::Tests(t) => {
                 texts.push(&mut t.tests);
@@ -356,6 +362,7 @@ fn texts(job: &mut Job) -> Vec<&mut String> {
             }
             Step::Coverage(c) => texts.push(&mut c.coverage),
             Step::Sarif(s) => texts.push(&mut s.sarif),
+            Step::Mutants(m) => texts.push(&mut m.mutants),
             Step::Federate(f) => {
                 texts.push(&mut f.federate.peer);
                 texts.extend(f.federate.workflow.as_mut());
