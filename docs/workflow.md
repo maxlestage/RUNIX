@@ -307,7 +307,7 @@ project that includes it starts from, and each says what is its own.
 | `container` | An image (`rust:1`, or `{ image: rust:1 }`): the steps run in a new Linux container, destroyed afterwards; of the architecture the job names, if it names one; with `volumes`, those it shares with its [services](#services) |
 | `shell` | The shell its steps run in: `sh` (by default), `bash`, `pwsh`, `powershell` or `cmd` (below) |
 | `depends_on` (or `needs`) | The jobs that must pass first: a list, or the name of one; the jobs form a DAG, run in stages |
-| `if` | A condition on `branch`, `tag`, `event` and the [parameters](#parameters) (`parameters.NAME`), with `==`, `!=`, `&&`, `\|\|`, `!` and parentheses |
+| `if` | A condition on `branch`, `tag`, `event`, the [parameters](#parameters) (`parameters.NAME`) and what the jobs before it gave ([`outputs.NAME`](#from-one-job-to-another)), with `==`, `!=`, `&&`, `\|\|`, `!` and parentheses |
 | `manual` | Waits for an approval: given in advance (`--approve NAME` or `--approve all`), or, on a server, once it waits (`runix job approve PIPELINE JOB`, the button of its page in the web interface, or the API), with the `approve` permission; it then runs, and so do the jobs left out because it waited. Run again after it failed or was cancelled, it waits for an approval again, unless who asks may give it |
 | `matrix` | One job per combination of the values of its axes; `${{ matrix.NAME }}` in the steps; `exclude`, `include` and `allow_failures`: the combinations removed, added and allowed to fail (below) |
 | `allow_failure` | `true`: its failure does not fail the pipeline, nor stop the jobs that depend on it; it is shown as allowed to fail |
@@ -775,6 +775,28 @@ wrote until then. They hold 64 KB in all for a job, and are a part of what the c
 jobs after it compares; a result reused gives them again, and a job replayed or debugged alone
 has those of its pipeline. An agent of an earlier version gives none: its job fails, and says
 so.
+
+What a job gives may decide whether another runs, once the first ended:
+
+```yaml
+jobs:
+  look:
+    runner: linux
+    outputs: [DOCS]
+    steps:
+      - checkout
+      - run: echo "DOCS=$(test -d docs && echo yes || echo no)" >> "$RUNIX_ENV"
+  site:
+    runner: linux
+    depends_on: look
+    if: branch == "main" && outputs.DOCS == "yes"
+    steps:
+      - checkout
+      - run: make site
+```
+
+`outputs.DOCS` alone holds when it was given, neither empty nor `false`. A job left out so
+is skipped, with those that depend on it, and does not fail the pipeline.
 
 Each job starts from nothing, on any machine: the files one makes and another needs are
 an artifact. What is tested, then deployed, is the very file that was built:

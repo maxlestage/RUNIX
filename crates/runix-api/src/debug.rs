@@ -69,6 +69,7 @@ pub(crate) async fn start(
     planned.retry = None;
     planned.cache = None;
     planned.skip = None;
+    planned.condition = None;
     planned.allow_failure = false;
     let mut plan = runix_workflow::Plan::clone(&original.plan);
     plan.jobs = vec![planned];

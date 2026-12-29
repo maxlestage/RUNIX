@@ -317,7 +317,7 @@ fn a_manual_job_approved_afterwards_runs_and_so_does_what_waited_for_it() {
     );
     assert_eq!(
         v.jobs[3].state,
-        JobState::Done(Status::Skipped("smoke did not pass".into()))
+        JobState::Done(Status::Skipped("smoke did not run".into()))
     );
 
     // Only a job that waits for an approval is approved.

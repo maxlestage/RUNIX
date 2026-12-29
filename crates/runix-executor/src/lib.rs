@@ -675,7 +675,12 @@ pub fn history(project: &Path) -> Vec<Report> {
 }
 
 fn fate(plan: &Plan, i: usize, results: &[Option<JobResult>]) -> Fate {
-    rule::fate(plan, i, |n| results[n].as_ref().map(|r| &r.status))
+    rule::fate(
+        plan,
+        i,
+        |n| results[n].as_ref().map(|r| &r.status),
+        |n| results[n].as_ref().map(|r| &r.outputs),
+    )
 }
 
 /// The artifacts `job` downloads, as the jobs of this run kept them.

@@ -415,6 +415,15 @@ fn a_job_on_another_machine_is_given_the_variables_of_an_earlier_one() {
         assert_eq!(view.jobs[0].outputs["VERSION"], "1.2 hello");
         assert!(view.jobs[1].outputs.is_empty());
     }
+    // What it gave decides whether another runs.
+    let id = lab.submit(&CHAIN.replace(
+        "    depends_on: build\n",
+        "    depends_on: build\n    if: outputs.VERSION == 'other'\n",
+    ));
+    let view = lab.ended(id);
+    assert_eq!(view.outcome, Some(Outcome::Passed));
+    let left = Status::Skipped("if outputs.VERSION == 'other'".into());
+    assert_eq!(view.jobs[2].state, JobState::Done(left));
     let view = lab.view(2);
     assert!(
         matches!(view.jobs[0].state, JobState::Done(Status::Reused(_))),

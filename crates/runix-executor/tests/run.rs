@@ -1859,3 +1859,57 @@ jobs:
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// `if: outputs.NAME`: whether a job runs is what a job before it found out.
+#[test]
+fn a_job_runs_or_not_as_an_earlier_one_says() {
+    let dir = project("decided");
+    let os = std::env::consts::OS;
+    let run = |found: &str| {
+        let text = format!(
+            r#"jobs:
+  look:
+    runner: {os}
+    outputs: [CHANGED]
+    steps: [run: 'echo "CHANGED={found}" >> "$RUNIX_ENV"']
+  build:
+    runner: {os}
+    depends_on: look
+    if: outputs.CHANGED == "yes"
+    steps: [run: echo built]
+  ship:
+    runner: {os}
+    depends_on: build
+    steps: [run: echo shipped]
+  nothing:
+    runner: {os}
+    depends_on: look
+    if: "!(outputs.CHANGED == 'yes')"
+    steps: [run: echo nothing to do]
+  dev:
+    runner: {os}
+    depends_on: look
+    if: outputs.CHANGED && branch == "dev"
+    steps: [run: echo unreached]
+"#
+        );
+        let (report, lines) = go(&dir, &text, |_| {});
+        assert_eq!(report.outcome, Outcome::Passed, "{lines:#?}");
+        let left = Status::Skipped("if outputs.CHANGED && branch == \"dev\"".into());
+        assert_eq!(status(&report, "dev"), &left);
+        let mut lines: Vec<String> = lines.into_iter().map(|(_, l)| l).collect();
+        lines.sort();
+        (report, lines)
+    };
+    let (_, lines) = run("yes");
+    assert_eq!(lines, ["built", "shipped"]);
+    let (report, lines) = run("no");
+    assert_eq!(lines, ["nothing to do"]);
+    let left = |why: &str| Status::Skipped(why.into());
+    assert_eq!(
+        status(&report, "build"),
+        &left("if outputs.CHANGED == \"yes\"")
+    );
+    assert_eq!(status(&report, "ship"), &left("build did not run"));
+    let _ = std::fs::remove_dir_all(dir);
+}

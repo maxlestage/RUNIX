@@ -52,7 +52,7 @@ pub(crate) fn diagnose(
         // By somebody: there is no more to say than that.
         Status::Cancelled(why) if why == "cancelled" => (why.clone(), None, None),
         Status::Cancelled(why) => (format!("cancelled: {why}"), None, None),
-        Status::Skipped(why) if why.contains("did not pass") => {
+        Status::Skipped(why) if why.ends_with(" did not pass") || why.ends_with(" did not run") => {
             hints.push("It did not run: look at the job it waited for.".to_owned());
             (format!("skipped: {why}"), None, None)
         }

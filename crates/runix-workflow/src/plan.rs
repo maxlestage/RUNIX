@@ -2,6 +2,8 @@
 //! a job only starts once the jobs it depends on are done. Jobs of a stage may run in
 //! parallel.
 
+use std::collections::BTreeMap;
+
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
@@ -247,6 +249,9 @@ pub struct PlannedJob {
     pub retry: Option<RetryPolicy>,
     pub resources: Option<Resources>,
     pub skip: Option<Skip>,
+    /// Its condition, when what the jobs before it give decides it: read once they ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
     /// Its result may be reused when its steps and inputs are unchanged.
     #[serde(default)]
     pub cache: Option<CacheRule>,
@@ -381,6 +386,22 @@ impl PlannedJob {
 }
 
 impl Plan {
+    /// The condition that leaves out job `job`, once those before it ended and gave what
+    /// `of` says.
+    pub fn left_out<'a>(
+        &'a self,
+        job: usize,
+        of: impl Fn(usize) -> Option<&'a BTreeMap<String, String>>,
+    ) -> Option<&'a str> {
+        let text = self.jobs[job].condition.as_deref()?;
+        let given = crate::outputs::given(&self.jobs, job, of);
+        let given = given.into_iter().map(|(_, name, value)| (name, value));
+        let holds = condition::parse(text).is_ok_and(|condition| {
+            condition.eval_with(&self.context, &self.parameters, &given.collect())
+        });
+        (!holds).then_some(text)
+    }
+
     /// The jobs, each after those it needs: what one decides is known by the next.
     pub fn in_order(&self) -> Vec<usize> {
         let order: Vec<usize> = self.stages.iter().flatten().copied().collect();
@@ -758,10 +779,15 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                 format!("{name} ({})", list.join(", "))
             };
             let (target, execution) = target(job, &values);
-            let skip = job.condition.as_ref().and_then(|text| {
+            let holds = job.condition.as_ref().and_then(|text| {
                 let condition = condition::parse(text).ok()?;
-                (!condition.eval(context, &parameters)).then(|| Skip::Condition(text.clone()))
+                Some((text, condition.eval(context, &parameters)))
             });
+            let (skip, undecided) = match holds {
+                Some((text, Some(false))) => (Some(Skip::Condition(text.clone())), None),
+                Some((text, None)) => (None, Some(text.clone())),
+                _ => (None, None),
+            };
             mine.push(jobs.len());
             jobs.push(PlannedJob {
                 debug: false,
@@ -881,6 +907,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                 manual: job.manual == Some(true),
                 reproducible: job.reproducible == Some(true),
                 skip,
+                condition: undecided,
             });
         }
         instances.push(mine);

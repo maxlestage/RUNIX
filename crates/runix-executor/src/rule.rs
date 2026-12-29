@@ -2,6 +2,8 @@
 //! `runix run` on this machine as by the server for its agents. Its tests go through every
 //! pipeline of three jobs.
 
+use std::collections::BTreeMap;
+
 use runix_workflow::{Plan, Skip};
 
 use crate::Status;
@@ -18,8 +20,14 @@ pub enum Fate {
     Ready,
 }
 
-/// The fate of job `i` of the plan, given how each job ended (none while it has not).
-pub fn fate<'a>(plan: &Plan, i: usize, ended: impl Fn(usize) -> Option<&'a Status>) -> Fate {
+/// The fate of job `i` of the plan, given how each job ended (none while it has not), and
+/// what it gave to those after it.
+pub fn fate<'a>(
+    plan: &'a Plan,
+    i: usize,
+    ended: impl Fn(usize) -> Option<&'a Status>,
+    gave: impl Fn(usize) -> Option<&'a BTreeMap<String, String>>,
+) -> Fate {
     let job = &plan.jobs[i];
     if let Some(skip) = &job.skip {
         return Fate::Left(Status::Skipped(match skip {
@@ -35,12 +43,26 @@ pub fn fate<'a>(plan: &Plan, i: usize, ended: impl Fn(usize) -> Option<&'a Statu
             Some(status) if status.lets_through_as(plan.jobs[n].allow_failure) => {}
             Some(status) => {
                 let other = &plan.jobs[n].id;
+                if matches!(status, Status::Skipped(_)) {
+                    return Fate::Left(Status::Skipped(format!("{other} did not run")));
+                }
                 return Fate::Left(Status::Skipped(match status {
                     Status::WaitingApproval => format!("{other} waits for an approval"),
                     _ => format!("{other} did not pass"),
                 }));
             }
         }
+    }
+    // What a simulated job would give is not known: nor is what depends on it left out.
+    let simulated = || {
+        let mut before = runix_workflow::outputs::givers(&plan.jobs, i);
+        before.any(|n| ended(n) == Some(&Status::Simulated))
+    };
+    if fate == Fate::Ready
+        && let Some(condition) = plan.left_out(i, gave)
+        && !simulated()
+    {
+        return Fate::Left(Status::Skipped(format!("if {condition}")));
     }
     fate
 }
@@ -124,7 +146,7 @@ mod tests {
                 if ended[i].is_some() {
                     continue;
                 }
-                match fate(plan, i, |n| ended[n].as_ref()) {
+                match fate(plan, i, |n| ended[n].as_ref(), |_| None) {
                     Fate::Left(status) => {
                         ended[i] = Some(status);
                         told = true;

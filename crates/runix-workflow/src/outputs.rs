@@ -11,7 +11,7 @@ use crate::plan::PlannedJob;
 pub const MOST: usize = 64;
 
 /// The jobs `job` is given variables by, in the order of the plan.
-fn givers(jobs: &[PlannedJob], job: usize) -> impl Iterator<Item = usize> {
+pub fn givers(jobs: &[PlannedJob], job: usize) -> impl Iterator<Item = usize> {
     let before = before(jobs, job);
     before.into_iter().filter(|&n| !jobs[n].outputs.is_empty())
 }
@@ -97,6 +97,22 @@ pub(crate) fn check(jobs: &[PlannedJob]) -> Vec<String> {
         for giver in givers(jobs, i) {
             for name in &jobs[giver].outputs {
                 from.entry(name).or_default().push(&jobs[giver].id);
+            }
+        }
+        let tested = (job.condition.as_deref()).and_then(|c| crate::condition::parse(c).ok());
+        for name in tested.iter().flat_map(|c| c.outputs()) {
+            if !from.contains_key(name) {
+                say(
+                    name,
+                    format!(
+                        "if: no job it depends on gives `{name}` (its `outputs: [{name}]`){}",
+                        if from.is_empty() {
+                            String::new()
+                        } else {
+                            format!(", they give {}", list(from.keys().copied()))
+                        }
+                    ),
+                );
             }
         }
         for (name, givers) in from {
@@ -212,6 +228,22 @@ jobs:
             let e = parse(&text).unwrap_err().to_string();
             assert!(e.contains(why), "{job}: {e}");
         }
+        for (condition, why) in [
+            (
+                "outputs.B",
+                "if: no job it depends on gives `B` (its `outputs: [B]`), they give `A`",
+            ),
+            ("outputs.A == 'x' && nothing", "unknown variable `nothing`"),
+        ] {
+            let text = format!(
+                "jobs:\n  a: {{ runner: linux, outputs: [A], steps: [run: x] }}\n  b: {{ runner: linux, depends_on: a, if: \"{condition}\", steps: [run: x] }}\n"
+            );
+            let e = parse(&text).unwrap_err().to_string();
+            assert!(e.contains(why), "{e}");
+        }
+        let alone = "jobs:\n  b: { runner: linux, if: outputs.B, steps: [run: x] }\n";
+        let e = parse(alone).unwrap_err().to_string();
+        assert!(e.contains("if: no job it depends on gives `B`"), "{e}");
         let e =
             parse("defaults: { outputs: [A] }\njobs:\n  a: { runner: linux, steps: [run: x] }\n")
                 .unwrap_err()

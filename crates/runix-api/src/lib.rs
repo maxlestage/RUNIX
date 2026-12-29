@@ -3403,9 +3403,12 @@ fn settle(pipeline: &mut Pipeline) {
 
 /// What becomes of job `i`, from how the jobs it needs ended.
 fn fate(pipeline: &Pipeline, i: usize) -> Fate {
-    runix_executor::rule::fate(&pipeline.plan, i, |n| match &pipeline.jobs[n].state {
+    let ended = |n: usize| match &pipeline.jobs[n].state {
         JobState::Done(status) => Some(status),
         JobState::Queued | JobState::Running => None,
+    };
+    runix_executor::rule::fate(&pipeline.plan, i, ended, |n| {
+        Some(&pipeline.jobs[n].outputs)
     })
 }
 

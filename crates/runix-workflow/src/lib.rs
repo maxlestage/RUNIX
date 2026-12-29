@@ -224,7 +224,10 @@ pub fn parse(source: &str) -> Result<Workflow, Error> {
     // The artifacts its jobs download are told apart once its matrices are laid out.
     let downloads = |job: &Job| job.steps.iter().any(|s| matches!(s, Step::Download(_)));
     // And so are the names of what they give one another.
-    let gives = |job: &Job| !job.outputs.is_empty();
+    let gives = |job: &Job| {
+        let tests = |c: &String| c.contains("outputs.");
+        !job.outputs.is_empty() || job.condition.as_ref().is_some_and(tests)
+    };
     if problems.is_empty() && workflow.jobs.values().any(|j| downloads(j) || gives(j)) {
         let jobs = plan::plan(&workflow, &Context::default()).jobs;
         problems = downloads::check(&jobs);

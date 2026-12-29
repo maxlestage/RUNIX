@@ -1,7 +1,8 @@
-//! Conditions of jobs (`if:`): comparisons of `branch`, `tag`, `event` and `parameters.NAME` with text,
-//! combined with `&&`, `||`, `!` and parentheses. A condition is checked when the
+//! Conditions of jobs (`if:`): comparisons of `branch`, `tag`, `event`, `parameters.NAME` and
+//! `outputs.NAME` (what the jobs before gave) with text, combined with `&&`, `||`, `!` and parentheses. A condition is checked when the
 //! workflow is read, so a typo never waits for a pipeline to fail.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use indexmap::IndexMap;
@@ -14,7 +15,12 @@ pub enum Variable {
     Event,
     /// `parameters.NAME`.
     Parameter(String),
+    /// `outputs.NAME`: what a job it depends on gave.
+    Output(String),
 }
+
+/// What starts one that a job before gave.
+const OUTPUT: &str = "outputs.";
 
 impl Variable {
     fn parse(name: &str) -> Option<Variable> {
@@ -22,9 +28,12 @@ impl Variable {
             "branch" => Some(Variable::Branch),
             "tag" => Some(Variable::Tag),
             "event" => Some(Variable::Event),
-            _ => name
-                .strip_prefix(crate::parameters::PREFIX)
-                .map(|name| Variable::Parameter(name.to_owned())),
+            _ => match name.strip_prefix(OUTPUT) {
+                Some(name) => Some(Variable::Output(name.to_owned())),
+                None => name
+                    .strip_prefix(crate::parameters::PREFIX)
+                    .map(|name| Variable::Parameter(name.to_owned())),
+            },
         }
     }
 }
@@ -59,20 +68,24 @@ impl Context {
     }
 }
 
-/// What a condition is read in: what the pipeline was started for, and its parameters.
+/// What a condition is read in: what the pipeline was started for, its parameters, and what
+/// the jobs before gave, once they ended.
 struct Values<'a> {
     context: &'a Context,
     parameters: &'a IndexMap<String, String>,
+    outputs: Option<&'a BTreeMap<&'a str, &'a str>>,
 }
 
 impl Values<'_> {
-    fn get(&self, variable: &Variable) -> Option<&str> {
-        match variable {
+    /// Its value, if it has one; `None` when nobody knows yet.
+    fn get(&self, variable: &Variable) -> Option<Option<&str>> {
+        Some(match variable {
             Variable::Parameter(name) => self.parameters.get(name).map(String::as_str),
             Variable::Branch => self.context.branch.as_deref(),
             Variable::Tag => self.context.tag.as_deref(),
             Variable::Event => self.context.event.as_deref(),
-        }
+            Variable::Output(name) => self.outputs?.get(name.as_str()).copied(),
+        })
     }
 }
 
@@ -87,7 +100,7 @@ pub enum Operand {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Condition {
     Bool(bool),
-    /// True when the variable has a value; a parameter, neither empty nor `false`.
+    /// True when the variable has a value; a parameter or an output, neither empty nor `false`.
     Set(Variable),
     Equal(Operand, Operand),
     NotEqual(Operand, Operand),
@@ -97,57 +110,91 @@ pub enum Condition {
 }
 
 impl Condition {
-    pub fn eval(&self, context: &Context, parameters: &IndexMap<String, String>) -> bool {
+    /// Whether it holds, before any job ended; `None` when that depends on what one gives.
+    pub fn eval(&self, context: &Context, parameters: &IndexMap<String, String>) -> Option<bool> {
         self.holds(&Values {
             context,
             parameters,
+            outputs: None,
         })
+    }
+
+    /// Whether it holds, once the jobs before gave `outputs`.
+    pub fn eval_with(
+        &self,
+        context: &Context,
+        parameters: &IndexMap<String, String>,
+        outputs: &BTreeMap<&str, &str>,
+    ) -> bool {
+        self.holds(&Values {
+            context,
+            parameters,
+            outputs: Some(outputs),
+        }) == Some(true)
     }
 
     /// The parameters it tests.
     pub fn parameters(&self) -> Vec<&str> {
-        fn of(operand: &Operand) -> Option<&str> {
+        let named = self.variables().into_iter().filter_map(|v| match v {
+            Variable::Parameter(name) => Some(name.as_str()),
+            _ => None,
+        });
+        named.collect()
+    }
+
+    /// The outputs it tests.
+    pub fn outputs(&self) -> Vec<&str> {
+        let named = self.variables().into_iter().filter_map(|v| match v {
+            Variable::Output(name) => Some(name.as_str()),
+            _ => None,
+        });
+        named.collect()
+    }
+
+    fn variables(&self) -> Vec<&Variable> {
+        fn of(operand: &Operand) -> Option<&Variable> {
             match operand {
-                Operand::Variable(v) => name(v),
+                Operand::Variable(v) => Some(v),
                 Operand::Text(_) => None,
-            }
-        }
-        fn name(variable: &Variable) -> Option<&str> {
-            match variable {
-                Variable::Parameter(name) => Some(name),
-                _ => None,
             }
         }
         match self {
             Condition::Bool(_) => Vec::new(),
-            Condition::Set(v) => name(v).into_iter().collect(),
+            Condition::Set(v) => vec![v],
             Condition::Equal(a, b) | Condition::NotEqual(a, b) => {
                 [of(a), of(b)].into_iter().flatten().collect()
             }
-            Condition::Not(c) => c.parameters(),
-            Condition::And(a, b) | Condition::Or(a, b) => [a.parameters(), b.parameters()].concat(),
+            Condition::Not(c) => c.variables(),
+            Condition::And(a, b) | Condition::Or(a, b) => [a.variables(), b.variables()].concat(),
         }
     }
 
-    fn holds(&self, values: &Values<'_>) -> bool {
-        fn value<'a>(values: &'a Values<'_>, operand: &'a Operand) -> Option<&'a str> {
+    fn holds(&self, values: &Values<'_>) -> Option<bool> {
+        fn value<'a>(values: &'a Values<'_>, operand: &'a Operand) -> Option<Option<&'a str>> {
             match operand {
                 Operand::Variable(v) => values.get(v),
-                Operand::Text(t) => Some(t),
+                Operand::Text(t) => Some(Some(t)),
             }
         }
-        match self {
+        Some(match self {
             Condition::Bool(b) => *b,
-            Condition::Set(v @ Variable::Parameter(_)) => {
-                values.get(v).is_some_and(|v| !matches!(v, "" | "false"))
+            Condition::Set(v @ (Variable::Parameter(_) | Variable::Output(_))) => {
+                values.get(v)?.is_some_and(|v| !matches!(v, "" | "false"))
             }
-            Condition::Set(v) => values.get(v).is_some(),
-            Condition::Equal(a, b) => value(values, a) == value(values, b),
-            Condition::NotEqual(a, b) => value(values, a) != value(values, b),
-            Condition::Not(c) => !c.holds(values),
-            Condition::And(a, b) => a.holds(values) && b.holds(values),
-            Condition::Or(a, b) => a.holds(values) || b.holds(values),
-        }
+            Condition::Set(v) => values.get(v)?.is_some(),
+            Condition::Equal(a, b) => value(values, a)? == value(values, b)?,
+            Condition::NotEqual(a, b) => value(values, a)? != value(values, b)?,
+            Condition::Not(c) => !c.holds(values)?,
+            // One side may decide alone.
+            Condition::And(a, b) => match (a.holds(values), b.holds(values)) {
+                (Some(false), _) | (_, Some(false)) => false,
+                (a, b) => a? && b?,
+            },
+            Condition::Or(a, b) => match (a.holds(values), b.holds(values)) {
+                (Some(true), _) | (_, Some(true)) => true,
+                (a, b) => a? || b?,
+            },
+        })
     }
 }
 
@@ -314,7 +361,7 @@ impl Parser {
             Token::Ident(name) => Variable::parse(&name)
                 .map(Operand::Variable)
                 .ok_or_else(|| {
-                    format!("unknown variable `{name}`: use branch, tag, event or parameters.NAME")
+                    format!("unknown variable `{name}`: use branch, tag, event, parameters.NAME or outputs.NAME")
                 }),
             other => Err(format!("expected a variable or a text, found `{other}`")),
         }
@@ -395,40 +442,68 @@ mod tests {
         }
     }
 
+    fn holds(text: &str, context: &Context) -> bool {
+        let read = parse(text).unwrap();
+        read.eval(context, &IndexMap::new()).unwrap()
+    }
+
+    #[test]
+    fn what_a_job_before_gives_is_known_once_it_ended() {
+        let parameters = IndexMap::from([("fast".to_owned(), "false".to_owned())]);
+        let main = on("main", "push");
+        let before = |text: &str| parse(text).unwrap().eval(&main, &parameters);
+        for (text, known) in [
+            ("outputs.DEPLOY", None),
+            ("!outputs.DEPLOY", None),
+            ("outputs.DEPLOY == 'yes'", None),
+            ("branch == 'main' && outputs.DEPLOY != 'no'", None),
+            ("outputs.DEPLOY || parameters.fast", None),
+            // One side decides alone.
+            ("branch == 'dev' && outputs.DEPLOY", Some(false)),
+            ("outputs.DEPLOY && parameters.fast", Some(false)),
+            ("outputs.DEPLOY || branch == 'main'", Some(true)),
+        ] {
+            assert_eq!(before(text), known, "{text}");
+        }
+        let then = |text: &str, value: Option<&str>| {
+            let outputs = value.map(|v| ("DEPLOY", v)).into_iter().collect();
+            let read = parse(text).unwrap();
+            assert_eq!(read.outputs(), ["DEPLOY"]);
+            read.eval_with(&main, &parameters, &outputs)
+        };
+        let yes = "branch == 'main' && outputs.DEPLOY == 'yes'";
+        assert!(then(yes, Some("yes")));
+        assert!(!then(yes, Some("no")) && !then(yes, None));
+        assert!(then("outputs.DEPLOY != 'no'", None));
+        assert!(then("outputs.DEPLOY", Some("0")));
+        for nothing in [None, Some(""), Some("false")] {
+            assert!(!then("outputs.DEPLOY", nothing));
+            assert!(then("!outputs.DEPLOY", nothing));
+        }
+    }
+
     #[test]
     fn evaluates_comparisons_and_operators() {
-        let main = parse(r#"branch == "main""#).unwrap();
-        assert!(main.eval(&on("main", "push"), &IndexMap::new()));
-        assert!(!main.eval(&on("dev", "push"), &IndexMap::new()));
-        let c = parse(r#"branch == 'main' && !(event == "pull_request") || tag"#).unwrap();
-        assert!(c.eval(&on("main", "push"), &IndexMap::new()));
-        assert!(!c.eval(&on("main", "pull_request"), &IndexMap::new()));
+        let main = r#"branch == "main""#;
+        assert!(holds(main, &on("main", "push")));
+        assert!(!holds(main, &on("dev", "push")));
+        let c = r#"branch == 'main' && !(event == "pull_request") || tag"#;
+        assert!(holds(c, &on("main", "push")));
+        assert!(!holds(c, &on("main", "pull_request")));
         let tagged = Context {
             tag: Some("v1.0.0".into()),
             ..Context::default()
         };
-        assert!(c.eval(&tagged, &IndexMap::new()));
-        assert!(
-            parse("true")
-                .unwrap()
-                .eval(&Context::default(), &IndexMap::new())
-        );
-        assert!(
-            parse(r#"branch != "main""#)
-                .unwrap()
-                .eval(&on("dev", "push"), &IndexMap::new())
-        );
+        assert!(holds(c, &tagged));
+        assert!(holds("true", &Context::default()));
+        assert!(holds(r#"branch != "main""#, &on("dev", "push")));
     }
 
     #[test]
     fn takes_no_more_of_the_stack_than_a_thread_has() {
         let nots = |n: usize| format!("{}true", "!".repeat(n));
         let parentheses = |n: usize| format!("{}true{}", "(".repeat(n), ")".repeat(n));
-        assert!(
-            parse(&nots(MOST_NESTED))
-                .unwrap()
-                .eval(&Context::default(), &IndexMap::new())
-        );
+        assert!(holds(&nots(MOST_NESTED), &Context::default()));
         assert!(parse(&parentheses(MOST_NESTED)).is_ok());
         for deep in [
             nots(MOST_NESTED + 1),
@@ -440,11 +515,7 @@ mod tests {
         // Side by side, they are not one in another.
         assert!(parse(&vec!["!(true)"; 200].join(" || ")).is_ok());
         let words = |n: usize| vec!["true"; n].join(" && ");
-        assert!(
-            parse(&words(MOST_TOKENS / 2))
-                .unwrap()
-                .eval(&Context::default(), &IndexMap::new())
-        );
+        assert!(holds(&words(MOST_TOKENS / 2), &Context::default()));
         assert!(parse(&words(100_000)).unwrap_err().contains("more than"));
     }
 
