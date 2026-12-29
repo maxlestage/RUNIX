@@ -27,7 +27,7 @@ pub enum End {
 /// `signal 11 (SIGSEGV)`.
 pub fn signal(number: i32) -> String {
     #[cfg(unix)]
-    let name = [
+    let named = [
         (libc::SIGHUP, "SIGHUP"),
         (libc::SIGINT, "SIGINT"),
         (libc::SIGQUIT, "SIGQUIT"),
@@ -47,10 +47,12 @@ pub fn signal(number: i32) -> String {
     ]
     .iter()
     .find(|(n, _)| *n == number)
-    .map(|(_, name)| format!(" ({name})"));
+    .map(|(_, name)| format!(" ({name})"))
+    .unwrap_or_default();
+    // Windows has none.
     #[cfg(not(unix))]
-    let name: Option<String> = None;
-    format!("signal {number}{}", name.unwrap_or_default())
+    let named = String::new();
+    format!("signal {number}{named}")
 }
 
 /// The shell a step runs in (`shell:` of its job).
