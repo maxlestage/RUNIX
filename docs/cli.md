@@ -307,7 +307,9 @@ only known once applied, nor of the modules it downloaded (`.terraform`). The
 charts of Helm (a folder with a `Chart.yaml`) are looked at as `helm template` writes them
 with their own `values.yaml`, by the `helm` of the machine: each finding is at its
 template, and at the document of it; a chart that cannot be written (no `helm`, a
-dependency to fetch with `helm dependency build`, a value it requires) is said, and why. A file ignores a rule with a comment that names it
+dependency to fetch with `helm dependency build`, a value it requires) is said, and why.
+A patch of Kustomize, only a piece of an object, is not accused of what it leaves out, nor
+an image without a tag when a `kustomization.yaml` gives it one. A file ignores a rule with a comment that names it
 (`# runix:allow k8s-privileged`). Exit code 1 when a
 finding is at least as serious as `--fail-on` (`high` by default).
 `runix scripts` checks the scripts of the project: its shell scripts (`*.sh`, `*.bash`,

@@ -78,6 +78,7 @@ pub fn scan(root: &Path) -> Scan {
             })
         })
     };
+    let kustomize = Kustomize::of(root, &names);
     for (relative, whole) in files.iter().zip(&names) {
         let path = root.join(relative);
         let name = relative
@@ -114,7 +115,8 @@ pub fn scan(root: &Path) -> Scan {
             };
             modules.entry(folder).or_default().push((name, text, lines));
         } else {
-            let (findings, manifests, compose) = yaml_findings(&file, &text);
+            let (mut findings, manifests, compose) = yaml_findings(&file, &text);
+            findings.retain(|finding| kustomize.leaves(whole, &text, finding));
             out.manifests += manifests;
             out.compose += usize::from(compose);
             out.findings.extend(findings);
@@ -146,6 +148,81 @@ pub fn scan(root: &Path) -> Scan {
             .then(a.line.cmp(&b.line))
     });
     out
+}
+
+/// What Kustomize makes of the manifests of a project: some are only pieces of an object,
+/// laid over the whole one, and the tags of some images are set apart.
+#[derive(Default)]
+struct Kustomize {
+    patches: HashSet<String>,
+    /// The images it gives a tag or a digest, by their name.
+    images: HashSet<String>,
+}
+
+impl Kustomize {
+    fn of(root: &Path, names: &[String]) -> Kustomize {
+        let mut out = Kustomize::default();
+        for name in names {
+            let (folder, file) = name.rsplit_once('/').unwrap_or(("", name));
+            if !["kustomization.yaml", "kustomization.yml", "Kustomization"].contains(&file) {
+                continue;
+            }
+            let text = std::fs::read_to_string(root.join(name)).unwrap_or_default();
+            let Ok(said) = serde_saphyr::from_str::<Value>(&text) else {
+                continue;
+            };
+            let list = |key: &str| said[key].as_array().cloned().unwrap_or_default();
+            let patches = (list("patches").into_iter())
+                .chain(list("patchesJson6902"))
+                .map(|patch| patch["path"].clone())
+                .chain(list("patchesStrategicMerge"));
+            for patch in patches {
+                // Or the patch itself, written there.
+                let path = patch.as_str().filter(|p| !p.contains('\n'));
+                out.patches.extend(path.and_then(|p| joined(folder, p)));
+            }
+            for image in list("images") {
+                let tag = image["newTag"].as_str().is_some_and(|tag| tag != "latest");
+                if let Some(name) = image["name"].as_str()
+                    && (tag || image["digest"].is_string())
+                {
+                    out.images.insert(name.to_owned());
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether a finding stays: nothing is said of what a piece of an object does not write,
+    /// nor of a tag set apart.
+    fn leaves(&self, file: &str, text: &str, finding: &Finding) -> bool {
+        let unwritten = match finding.rule {
+            "k8s-no-limits" | "k8s-writable-root" => true,
+            "k8s-root" => finding.severity == Severity::Medium,
+            "k8s-privilege-escalation" => !text.contains("allowPrivilegeEscalation: true"),
+            _ => false,
+        };
+        let tagged = || {
+            let image = finding.message.strip_prefix("image ")?;
+            let image = image.split(": no tag").next()?;
+            let name = image.strip_suffix(":latest").unwrap_or(image);
+            Some(self.images.contains(name))
+        };
+        !(unwritten && self.patches.contains(file))
+            && !(finding.rule == "k8s-latest" && tagged().unwrap_or(false))
+    }
+}
+
+/// A path said from a folder of the project, from its root; none out of it.
+fn joined(folder: &str, path: &str) -> Option<String> {
+    let mut parts: Vec<&str> = folder.split('/').filter(|p| !p.is_empty()).collect();
+    for part in path.split('/').filter(|p| !p.is_empty() && *p != ".") {
+        match part {
+            ".." => drop(parts.pop()?),
+            part => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
 }
 
 fn is_dockerfile(name: &str) -> bool {

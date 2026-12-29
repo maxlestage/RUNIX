@@ -105,6 +105,56 @@ fn a_chart_is_looked_at_as_helm_writes_it() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// The pieces that Kustomize lays over an object are not accused of what they leave out,
+/// but of what they write.
+#[test]
+fn the_patches_of_kustomize() {
+    let deployment = |container: &str| {
+        format!(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata: {{ name: app }}\nspec:\n  template:\n    spec:\n      containers:\n        - name: app\n{container}"
+        )
+    };
+    let root = project(
+        "kustomize",
+        &[
+            (
+                "base/kustomization.yaml",
+                "resources: [app.yaml]\nimages:\n  - { name: example.org/app, newTag: \"1.4\" }\n",
+            ),
+            (
+                "base/app.yaml",
+                &deployment("          image: example.org/app:latest\n"),
+            ),
+            (
+                "prod/kustomization.yaml",
+                "resources: [../base]\npatches:\n  - path: ./more.yaml\n  - path: ../shared/open.yaml\npatchesStrategicMerge:\n  - |-\n    kind: Deployment\n",
+            ),
+            (
+                "prod/more.yaml",
+                &deployment("          env: [{ name: A, value: b }]\n"),
+            ),
+            (
+                "shared/open.yaml",
+                &deployment("          securityContext: { privileged: true, runAsUser: 0 }\n"),
+            ),
+        ],
+    );
+    let found = scan(&root).findings;
+    let of = |file: &str| {
+        let mut rules: Vec<&str> = (found.iter())
+            .filter(|f| f.file.replace('\\', "/") == file)
+            .map(|f| f.rule)
+            .collect();
+        rules.sort();
+        rules
+    };
+    assert_eq!(of("prod/more.yaml"), [""; 0]);
+    assert_eq!(of("shared/open.yaml"), ["k8s-privileged", "k8s-root"]);
+    let base = of("base/app.yaml");
+    assert!(base.contains(&"k8s-no-limits") && !base.contains(&"k8s-latest"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn terraform_in_json() {
     let root = project(
