@@ -151,6 +151,27 @@ pub enum Groups {
     Job(Arc<imp::JobObject>),
 }
 
+/// A command of a job that has no sandbox, and what it starts, in a Job Object that only
+/// counts what they consume: it limits nothing, and stops nothing when it is dropped.
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct Meter(Groups);
+
+#[cfg(windows)]
+impl Meter {
+    /// That of the process `pid`, just started.
+    pub fn of(pid: u32) -> Option<Meter> {
+        let groups = imp::meter().ok()?;
+        imp::join(&groups, pid);
+        Some(Meter(groups))
+    }
+
+    /// What they consumed until now, as [`Sandbox::consumed`] says it.
+    pub fn consumed(&self) -> Option<(u64, u64)> {
+        imp::consumed(&self.0)
+    }
+}
+
 /// The sandbox of one attempt of a job.
 #[derive(Debug)]
 pub struct Sandbox {
@@ -2101,6 +2122,11 @@ mod imp {
 
     pub(super) fn probe_groups() -> Result<&'static str, String> {
         JobObject::new(None).map(|_| "a Job Object")
+    }
+
+    /// A Job Object without a name nor a limit.
+    pub(super) fn meter() -> Result<Groups, String> {
+        JobObject::new(None).map(|job| Groups::Job(Arc::new(job)))
     }
 
     pub(super) fn groups(

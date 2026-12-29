@@ -599,6 +599,12 @@ fn follow(
     if let Some(sandbox) = sandbox {
         sandbox.track(child.id());
     }
+    // Windows says what a process consumed with all it started of a Job Object only: that
+    // of its sandbox, or one that does nothing else.
+    #[cfg(windows)]
+    let meter = (measured && sandbox.is_none_or(|s| s.groups().is_none()))
+        .then(|| runix_sandbox::Meter::of(child.id()))
+        .flatten();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let stdin = child.stdin.take();
@@ -646,6 +652,8 @@ fn follow(
             Ok(()) => end,
             Err(e) => End::Error(e),
         };
+        #[cfg(windows)]
+        let usage = usage.or_else(|| meter.as_ref()?.consumed());
         if measured && let Some((cpu_ms, memory)) = usage {
             output.consumed(cpu_ms, memory);
         }
@@ -744,7 +752,8 @@ fn reap(
 }
 
 /// The end of the command, once it ended (waiting for it when `block`): its exit code
-/// (none when a signal stopped it); what it consumed is not measured here.
+/// (none when a signal stopped it); what it consumed is not said here, but by the Job Object
+/// it is in ([`follow`]).
 #[cfg(not(unix))]
 fn reap(
     child: &mut std::process::Child,

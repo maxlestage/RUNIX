@@ -271,14 +271,20 @@ fn a_windows_job_is_held_in_a_job_object_and_what_it_leaves_is_stopped() {
     assert!(says(&lines, "left running, stopped"), "{lines:?}");
 }
 
-/// What the Job Object of a job says of all that ran in it, the programs its steps
-/// started included.
+/// What a Job Object says of all that ran in it, the programs its steps started included:
+/// that of the sandbox of the job, or that of each step when it has none.
 #[cfg(windows)]
 #[test]
 fn what_the_steps_of_a_job_consume_is_measured_on_windows() {
+    consumes("consumed", "");
+    consumes("consumed-held", "    resources: { memory: 2GB }\n");
+}
+
+#[cfg(windows)]
+fn consumes(name: &str, resources: &str) {
     let (result, lines) = result(
-        "consumed",
-        r#"jobs:
+        name,
+        &r#"jobs:
   heavy:
     runner: windows
     steps:
@@ -289,10 +295,11 @@ fn what_the_steps_of_a_job_consume_is_measured_on_windows() {
           for ($i = 0; $i -lt $held.Length; $i += 4096) { $held[$i] = 1 }
           Write-Output "held $($held.Length)"
       - run: '[IO.File]::WriteAllBytes("$PWD\big.bin", [byte[]]::new(3000000))'
-"#,
+"#
+        .replace("    steps:\n", &format!("{resources}    steps:\n")),
     );
     assert_eq!(result.status, Status::Passed, "{lines:?}");
-    let usage = result.usage.expect("measured");
+    let usage = result.usage.unwrap_or_else(|| panic!("{name}: {lines:?}"));
     assert!((1000..600_000).contains(&usage.cpu_ms), "{usage:?}");
     assert!(
         (200_000_000..2_000_000_000).contains(&usage.memory),
