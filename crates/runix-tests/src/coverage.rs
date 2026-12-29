@@ -171,6 +171,11 @@ impl Coverage {
         }
     }
 
+    /// Whether less than this share of the lines ran; not when there is none.
+    pub fn below(&self, percent: u8) -> bool {
+        u128::from(self.covered) * 100 < u128::from(self.lines) * u128::from(percent)
+    }
+
     /// Adds another report: of one job, or of another. A line of a file seen twice counts
     /// once, and ran when it did in one of them; when which lines ran is not known, the best
     /// of the two is that of the file.

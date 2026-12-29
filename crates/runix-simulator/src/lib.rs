@@ -328,7 +328,7 @@ pub fn play(
                     }
                 }
             }
-            Action::Coverage { report } => {
+            Action::Coverage { report, .. } => {
                 say(format!("$ coverage {report} (simulated: no report read)"));
             }
             Action::Sarif { report, .. } => {

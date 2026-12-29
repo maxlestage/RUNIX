@@ -442,7 +442,10 @@ const WRITTEN: [(&str, &str); 9] = [
         "tests",
         "`tests: REPORT`, with `artifact: NAME` when needed",
     ),
-    ("coverage", "`coverage: REPORT`"),
+    (
+        "coverage",
+        "`coverage: REPORT`, with `at_least` when needed",
+    ),
     ("sarif", "`sarif: REPORT`, with `fail_on` when needed"),
     ("mutants", "`mutants: REPORT`, with `at_least` when needed"),
     (
@@ -905,6 +908,16 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                     say(format!(
                         "step {n}: `coverage` is a path inside the working directory, not `{}`",
                         c.coverage
+                    ));
+                }
+                Step::Coverage(c) if c.at_least.is_some_and(|percent| percent > 100) => {
+                    say(format!(
+                        "step {n}: `at_least` is a share of the lines, from 0 to 100"
+                    ));
+                }
+                Step::Coverage(c) if c.at_least.is_some() && job.parallel.is_some() => {
+                    say(format!(
+                        "step {n}: `at_least` in a `parallel` job: each part covers only the lines its tests run (`runix policy set --min-coverage` is for the parts together)"
                     ));
                 }
                 Step::Sarif(s)
@@ -1604,6 +1617,10 @@ mod gpus {
         };
         assert_eq!(problems("{ mutants: out/m.json, at_least: 100 }"), "");
         assert_eq!(problems("{ measures: out/m.json, worse_by: 10 }"), "");
+        assert_eq!(problems("{ coverage: lcov.info, at_least: 80 }"), "");
+        let text = "jobs:\n  t:\n    runner: linux\n    parallel: 2\n    steps:\n      - { coverage: lcov.info, at_least: 80 }\n";
+        let said = super::parse(text).unwrap_err().to_string();
+        assert!(said.contains("each part covers only"), "{said}");
         for (step, why) in [
             ("{ mutants: /m.json }", "path inside the working directory"),
             (
@@ -1611,6 +1628,11 @@ mod gpus {
                 "path inside the working directory",
             ),
             ("{ mutants: m.json, at_least: 101 }", "from 0 to 100"),
+            ("{ coverage: c.xml, at_least: 101 }", "a share of the lines"),
+            (
+                "{ coverage: c.xml, below: 80 }",
+                "`coverage: REPORT`, with `at_least`",
+            ),
             (
                 "{ measures: a/../../m }",
                 "path inside the working directory",

@@ -2519,7 +2519,7 @@ fn run_attempt(
                     }
                 }
             }
-            Action::Coverage { report } => {
+            Action::Coverage { report, at_least } => {
                 output.line(Stream::Runix, &format!("$ coverage {report}"));
                 let here = workdir.display().to_string();
                 let read = safe_relative(report).and_then(|relative| {
@@ -2545,6 +2545,15 @@ fn run_attempt(
                             ),
                         };
                         output.line(Stream::Runix, &told);
+                        if let Some(percent) = at_least.filter(|p| coverage.below(*p)) {
+                            output.line(
+                                Stream::Runix,
+                                &format!("coverage: less than {percent} % of the lines: the job fails (at_least)"),
+                            );
+                            if result.is_none() {
+                                result = Some(Attempt::Failed { step, code: None });
+                            }
+                        }
                         if let Ok(mut c) = output.coverage.lock() {
                             match c.as_mut() {
                                 Some(c) => c.merge(coverage),

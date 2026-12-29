@@ -711,6 +711,9 @@ pub struct PluginStep {
 pub struct CoverageStep {
     /// A report file in the working directory.
     pub coverage: String,
+    /// The job fails when less than this share of the lines, in percent, ran.
+    #[serde(default)]
+    pub at_least: Option<u8>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]

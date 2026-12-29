@@ -1468,6 +1468,34 @@ fn the_mutants_no_test_noticed_are_read_and_may_fail_the_job() {
     assert!(!said.contains("refused: not this"), "{said}");
 }
 
+/// `coverage:` reads the lines that ran, and fails the job when they are fewer than its
+/// `at_least`: exactly that many are enough.
+#[test]
+fn a_job_that_covers_too_few_lines_fails() {
+    let dir = project("coverage-least");
+    let half = "SF:src/a.rs\nDA:1,1\nDA:2,0\nend_of_record\n";
+    std::fs::write(dir.join("half.info"), half).unwrap();
+    std::fs::write(dir.join("empty.out"), "mode: set\n").unwrap();
+    let (report, _) = go(
+        &dir,
+        r#"jobs:
+  enough: { runner: linux, steps: [checkout, { coverage: half.info, at_least: 50 }] }
+  few: { runner: linux, steps: [checkout, { coverage: half.info, at_least: 51 }, { run: exit 9 }] }
+  nothing: { runner: linux, steps: [checkout, { coverage: empty.out, at_least: 100 }] }
+"#,
+        |_| {},
+    );
+    assert_eq!(status(&report, "enough"), &Status::Passed);
+    assert_eq!(status(&report, "nothing"), &Status::Passed);
+    let few = Status::Failed {
+        step: 2,
+        code: None,
+    };
+    assert_eq!(status(&report, "few"), &few);
+    let job = report.jobs.iter().find(|j| j.id == "few").unwrap();
+    assert_eq!(job.coverage.as_ref().unwrap().covered, 1);
+}
+
 /// `measures:` reads what a job measured, after a failure too. A local run has nothing to
 /// compare it with: `worse_by` then fails nothing.
 #[test]

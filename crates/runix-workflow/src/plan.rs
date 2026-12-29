@@ -78,8 +78,13 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         artifact: Option<String>,
     },
-    /// A coverage report to read (LCOV or Cobertura XML).
-    Coverage { report: String },
+    /// A coverage report to read (LCOV, Cobertura, Clover, JaCoCo, or the profile of Go).
+    Coverage {
+        report: String,
+        /// The job fails when less of the lines, in percent, ran.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_least: Option<u8>,
+    },
     /// A report of an analysis of the code to read (SARIF).
     Sarif {
         report: String,
@@ -652,6 +657,7 @@ fn action(step: &Step, values: &IndexMap<String, String>) -> Option<Action> {
         },
         Step::Coverage(c) => Action::Coverage {
             report: fill(&c.coverage, values),
+            at_least: c.at_least,
         },
         Step::Sarif(s) => Action::Sarif {
             report: fill(&s.sarif, values),
