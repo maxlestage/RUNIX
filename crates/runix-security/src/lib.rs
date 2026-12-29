@@ -23,6 +23,7 @@ mod named;
 pub mod outdated;
 pub mod scripts;
 mod sources;
+pub mod terraform;
 mod texts;
 pub mod vulns;
 

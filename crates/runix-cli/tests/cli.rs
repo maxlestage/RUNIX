@@ -1318,6 +1318,21 @@ fn the_infrastructure_as_code_is_checked_and_can_stop_a_pipeline() {
             .success()
     );
 
+    // Terraform: a database on the Internet, and a state left there; not what it brought.
+    std::fs::create_dir_all(dir.join("infra/.terraform/modules/x")).unwrap();
+    let database = "resource \"aws_db_instance\" \"main\" {\n  storage_encrypted   = true\n  publicly_accessible = true\n}\n";
+    std::fs::write(dir.join("infra/main.tf"), database).unwrap();
+    std::fs::write(dir.join("infra/.terraform/modules/x/main.tf"), database).unwrap();
+    std::fs::write(dir.join("infra/terraform.tfstate"), "{}").unwrap();
+    let stdout = text(&runix(&dir, &["iac"]).stdout);
+    assert!(
+        stdout.contains("high infra/main.tf:3 terraform-public-database (aws_db_instance.main)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("high infra/terraform.tfstate:1 terraform-state"));
+    assert!(stdout.contains("✗ 4 findings in 1 Dockerfile"), "{stdout}");
+    assert!(stdout.contains("1 Terraform file\n"), "{stdout}");
+
     // A privileged pod, read from its manifest.
     std::fs::create_dir_all(dir.join("deploy")).unwrap();
     let manifest = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: agent\nspec:\n  containers:\n    - name: agent\n      image: example/agent:1.2\n      securityContext:\n        privileged: true\n";

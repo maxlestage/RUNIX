@@ -382,7 +382,9 @@ enum Command {
     /// The infrastructure as code of the project: its Dockerfiles, Kubernetes manifests
     /// and Compose files, checked for privileged containers, the Docker socket, the
     /// namespaces of the host, root, added capabilities, secrets written in them,
-    /// scripts piped from the network and `latest` images. A file ignores a rule with a
+    /// scripts piped from the network and `latest` images; and its Terraform or OpenTofu
+    /// files, for ports, storage and databases open to everyone, every right given, data
+    /// in clear, secrets, and modules of no version. A file ignores a rule with a
     /// comment `runix:allow RULE`. Exit code 1 when one is at least as serious as
     /// --fail-on.
     Iac {
@@ -3751,13 +3753,15 @@ fn iac(project: &Path, fail_on: &str, json: bool, paint: &Paint) -> ExitCode {
     let scan = runix_security::iac::scan(project);
     let plural = |n: usize| if n == 1 { "" } else { "s" };
     let looked = format!(
-        "{} Dockerfile{}, {} Kubernetes object{}, {} Compose file{}",
+        "{} Dockerfile{}, {} Kubernetes object{}, {} Compose file{}, {} Terraform file{}",
         scan.dockerfiles,
         plural(scan.dockerfiles),
         scan.manifests,
         plural(scan.manifests),
         scan.compose,
         plural(scan.compose),
+        scan.terraform,
+        plural(scan.terraform),
     );
     findings(&scan.findings, threshold, &looked, json, paint)
 }
