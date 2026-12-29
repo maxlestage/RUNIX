@@ -3389,7 +3389,7 @@ fn keep_artifact(
                 }
                 Some((
                     relative.join(inside),
-                    inside.to_string_lossy().replace('\\', "/"),
+                    checkout::slashes(&inside.to_string_lossy()),
                 ))
             })
             .collect()

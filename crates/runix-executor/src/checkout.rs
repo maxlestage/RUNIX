@@ -59,6 +59,16 @@ fn named(name: &[u8]) -> PathBuf {
     }
 }
 
+/// A path of this machine, its folders apart by `/`: on Windows a `\` is what separates
+/// them; anywhere else it is a letter of a name like the others.
+pub(crate) fn slashes(path: &str) -> String {
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_owned()
+    }
+}
+
 /// The files Git knows in `project`, if it is a Git repository.
 fn git_files(project: &Path) -> Option<Vec<PathBuf>> {
     let output = Command::new("git")

@@ -617,7 +617,7 @@ fn listed(project: &Path) -> Vec<String> {
     let mut files: Vec<String> = checkout::files(project)
         .iter()
         .filter_map(|f| f.strip_prefix(project).ok()?.to_str())
-        .map(|f| f.replace('\\', "/"))
+        .map(checkout::slashes)
         .filter(|f| !f.split('/').any(|part| COPIED.contains(&part)))
         .collect();
     files.sort();

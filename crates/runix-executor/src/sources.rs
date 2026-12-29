@@ -68,7 +68,7 @@ pub(crate) fn settle(
     let next = AtomicUsize::new(0);
     let one = |file: &PathBuf| {
         let sha256 = sum(inside::open(workdir, file, held).ok()?)?;
-        let name = file.to_str()?.replace('\\', "/");
+        let name = crate::checkout::slashes(file.to_str()?);
         let known = before.get(&name).filter(|s| s.sha256 == sha256);
         let handle = open(workdir, file, held)?;
         let known = known.is_some_and(|source| {

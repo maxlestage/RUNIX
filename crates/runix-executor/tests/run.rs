@@ -356,6 +356,35 @@ fn a_file_whose_name_is_no_text_is_not_kept_under_another() {
     }
 }
 
+/// A `\` is a letter of a name here: two files are never one, nor one a folder.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_artifact_keeps_a_backslash_in_a_name() {
+    let dir = project("artifact-backslash");
+    let (report, _) = go(
+        &dir,
+        r#"jobs:
+  a:
+    runner: linux
+    steps:
+      - run: mkdir -p out/a && echo one > 'out/a\b' && echo two > out/a/b
+      - artifact: { upload: out, name: out }
+  b:
+    needs: a
+    runner: linux
+    steps:
+      - artifact: { download: out }
+      - run: test one = "$(cat 'out/a\b')" && test two = "$(cat out/a/b)"
+"#,
+        |_| {},
+    );
+    assert_eq!(report.outcome, Outcome::Passed);
+    let files = &report.jobs[0].artifacts[0].files;
+    let mut names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["a/b", r"a\b"]);
+}
+
 #[test]
 fn an_artifact_outside_the_working_directory_is_refused() {
     let dir = project("escape");
