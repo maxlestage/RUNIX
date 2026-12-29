@@ -225,16 +225,13 @@ async fn received(
     reference: &str,
     it: Option<(&str, &str)>,
 ) -> Option<Response> {
-    let names: Vec<crate::idempotency::Name> = (delivery.filter(|d| d.again))
-        .map(|d| d.name(reference))
-        .into_iter()
-        .chain(it.map(|(place, hash)| Delivery::missed(place, hash).name(reference)))
-        .collect();
+    let sent = delivery.filter(|d| d.again).map(|d| d.name(reference));
+    let seen = it.map(|(place, hash)| Delivery::missed(place, hash).name(reference));
     let (id, jobs) = (server.inner.lock().await.pipelines.iter().rev())
         .find(|p| {
-            p.asked
-                .as_deref()
-                .is_some_and(|asked| names.contains(asked))
+            // A pull request closed since, then opened again, is another matter.
+            (p.asked.as_deref())
+                .is_some_and(|a| sent.as_ref() == Some(a) || (seen.as_ref() == Some(a) && !p.over))
         })
         .map(|p| (p.id, p.jobs.len()))?;
     tracing::info!("a delivery for {reference} received again: pipeline {id} is that of it");
@@ -884,6 +881,7 @@ pub(crate) async fn missed_proposal(server: &Shared, pr: Proposed) {
             && p.pull_request == Some(pr.number)
             && p.source.repository == pr.clone_url
             && p.source.revision.starts_with(&pr.head_sha)
+            && !p.over
     });
     if there {
         return;

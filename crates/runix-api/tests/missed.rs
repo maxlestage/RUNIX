@@ -428,9 +428,30 @@ fn a_pull_request_changed_while_no_server_ran_is_run_once() {
     // One the server did not have the time to note: its pipeline is there.
     sql("UPDATE proposals SET hash = 'before' WHERE number = 1;
          UPDATE pipelines SET asked_by = '(github)' WHERE asked_by = '(missed)'");
-    let (_server, running) = open();
+    let (server, running) = open();
     until(all, &format!("1 {},4 {}", short(&more), short(&four)));
     assert_eq!(pipelines(&postgres), made);
+
+    // Closed, then opened again at the same commit while no server ran: tested again.
+    let of = |name: &str| {
+        let made = pipelines(&postgres);
+        made.iter().filter(|p| p.1 == name).count()
+    };
+    let (code, answer) = webhook(&server, "p-1-closed", "closed", 1);
+    assert_eq!((code, &answer["closed"]), (200, &json!(1)), "{answer}");
+    drop(running);
+    std::thread::sleep(Duration::from_millis(1_300));
+    let before = of("a");
+    let (server, running) = open();
+    until(all, &format!("1 {},4 {}", short(&more), short(&four)));
+    assert_eq!(of("a"), before + 1);
+    // And as the server runs; the same delivery sent twice is one.
+    webhook(&server, "p-1-closed-again", "closed", 1);
+    for code in [201, 200] {
+        let (said, answer) = webhook(&server, "p-1-reopened", "reopened", 1);
+        assert_eq!(said, code, "{answer}");
+    }
+    assert_eq!(of("a"), before + 2);
     drop(running);
     let _ = std::fs::remove_dir_all(&root);
 }
