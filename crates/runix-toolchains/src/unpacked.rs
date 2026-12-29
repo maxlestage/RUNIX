@@ -7,8 +7,12 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 /// Where an entry of an archive goes, its first `skip` folders left out: none for these
-/// folders, an error for a path outside `to`.
+/// folders, an error for a path outside `to`, and once the job is over.
 fn place(path: &Path, skip: usize) -> Result<Option<PathBuf>, String> {
+    // Flutter has some twenty thousand entries, and takes a minute.
+    if crate::again::over() {
+        return Err("stopped, the job is over".into());
+    }
     // `./dotnet` is `dotnet`.
     let named = path.components().filter(|c| *c != Component::CurDir);
     let inner: PathBuf = named.skip(skip).collect();

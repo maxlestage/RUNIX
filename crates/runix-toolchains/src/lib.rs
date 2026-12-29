@@ -46,6 +46,7 @@ pub mod stored;
 mod unpacked;
 
 use again::{Fault, Haste, patiently};
+pub use again::{Until, until};
 use unpacked::{components, settle, unpack};
 
 /// The languages a job may declare, with where they come from.
@@ -606,19 +607,27 @@ fn installed(dir: &Path, version: &str) -> bool {
 /// Written last in the folder of a version: it is whole.
 const MARK: &str = ".runix-installed";
 
+/// How long a site may take to send nothing.
+const SILENT: Duration = Duration::from_secs(60);
+
+/// It waits so long for a whole answer, and no more than [`SILENT`] for a piece of it.
 fn agent(time: Duration) -> ureq::Agent {
+    // A job has what is left of its own time.
+    let time = again::left().map_or(time, |left| left.min(time).max(Duration::from_millis(1)));
     runix_trust::config()
         .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_per_read(Some(SILENT))
         .timeout_global(Some(time))
         .user_agent(concat!("runix/", env!("CARGO_PKG_VERSION")))
         .build()
         .into()
 }
 
-/// How long an answer may take: Flutter is an archive of two gigabytes.
-fn time(url: &str) -> Duration {
-    Duration::from_secs(if url.starts_with(FLUTTER) { 3600 } else { 600 })
-}
+/// How long the answer of an index may take.
+const INDEX: Duration = Duration::from_secs(600);
+/// How long an archive may: that of Flutter has two gigabytes, and a line may be slow. One
+/// that is cut has as long for the rest.
+const ARCHIVE: Duration = Duration::from_secs(3 * 3600);
 
 fn get_text(url: &str) -> Result<String, String> {
     if let Some(known) = ANSWERS.with_borrow(|a| a.as_ref()?.get(url).cloned()) {
@@ -635,7 +644,7 @@ fn get_text(url: &str) -> Result<String, String> {
 
 fn download(url: &str) -> Result<String, String> {
     patiently(|| {
-        let mut r = agent(time(url))
+        let mut r = agent(INDEX)
             .get(url)
             .call()
             .map_err(|e| Fault::asked(url, &e))?;
@@ -666,7 +675,7 @@ const REST: [u64; 3] = [1, 2, 5];
 /// of it does each time: an archive of gigabytes is not begun again for a second without
 /// network.
 fn download_to(url: &str, to: &Path) -> Result<Got, Fault> {
-    let agent = agent(time(url));
+    let agent = agent(ARCHIVE);
     let here = |e: std::io::Error| Fault::last(format!("{}: {e}", to.display()));
     let mut response = agent.get(url).call().map_err(|e| Fault::asked(url, &e))?;
     // The same file, for the rest of it: not another put there since.
@@ -689,6 +698,9 @@ fn download_to(url: &str, to: &Path) -> Result<Got, Fault> {
             sha512.update(&buffer[..n]);
             std::io::Write::write_all(&mut file, &buffer[..n]).map_err(here)?;
             bytes += n as u64;
+            if again::over() {
+                return Err(Fault::last(format!("{url}: stopped, the job is over")));
+            }
             if bytes > most {
                 (most, stuck) = (bytes, 0);
             }
@@ -701,7 +713,9 @@ fn download_to(url: &str, to: &Path) -> Result<Got, Fault> {
                 return Err(cut);
             };
             stuck += 1;
-            std::thread::sleep(Duration::from_secs(*wait));
+            if !again::pause(Duration::from_secs(*wait)) {
+                return Err(cut);
+            }
             let mut rest = agent.get(url).header("Range", format!("bytes={bytes}-"));
             if let Some(tag) = &tag {
                 rest = rest.header("If-Range", tag);

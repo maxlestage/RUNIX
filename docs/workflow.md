@@ -1026,7 +1026,8 @@ job resolves each version from the official index of the language, downloads it 
 system and processor (Linux, macOS or Windows, x86-64 or ARM64), and checks its SHA-256
 (its SHA-512, for .NET) against the one its source publishes: a mismatch fails the job and installs nothing. A site that
 fails is asked again for some forty seconds before the job fails, and an archive it cuts
-in its middle goes on from there, as long as more of it comes each time; when a version that matches is on the machine, the job uses it without waiting.
+in its middle, or stops sending, goes on from there, as long as more of it comes each
+time. A job cancelled or out of time meanwhile stops there. When a version that matches is on the machine, the job uses it without waiting.
 
 | Language | Versions | From |
 |---|---|---|

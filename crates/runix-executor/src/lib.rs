@@ -2120,6 +2120,7 @@ fn run_attempt(
     let mut in_use = Vec::new();
     if !job.toolchains.is_empty() {
         let home = runix_toolchains::home();
+        let _stopped = runix_toolchains::until(output.cancel.clone(), deadline);
         let mut bins = Vec::new();
         let mut used = Vec::new();
         let mut installed = false;

@@ -7086,12 +7086,16 @@ pub fn lab_fault(
     )
 }
 
-/// An agent for files: no limit on how long a transfer takes, only on connecting.
+/// An agent for files: no limit on how long a transfer takes, only on connecting and on the
+/// silence of the server.
 fn transfers() -> ureq::Agent {
+    let silent = Some(Duration::from_secs(120));
     ureq::Agent::config_builder()
         .tls_config(runix_runner::tls::config().unwrap_or_default())
         .user_agent(USER_AGENT)
         .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_per_read(silent)
+        .timeout_per_write(silent)
         .http_status_as_error(false)
         .build()
         .into()
@@ -8780,6 +8784,7 @@ pub fn download_artifacts(
             .tls_config(runix_runner::tls::config().unwrap_or_default())
             .timeout_connect(Some(Duration::from_secs(30)))
             .timeout_recv_response(Some(Duration::from_secs(60)))
+            .timeout_per_read(Some(Duration::from_secs(120)))
             .http_status_as_error(false)
             .build()
             .into();

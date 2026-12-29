@@ -48,6 +48,8 @@ enum Failing {
     No,
     Gateway,
     Cut,
+    /// A little at a time.
+    Slow,
     /// The rest is given, when that is asked for.
     Rest,
 }
@@ -156,7 +158,7 @@ impl Site {
         }
         let (status, sent) = match failing.unwrap_or(Failing::No) {
             Failing::Rest => ("206 Partial Content", &body[..]),
-            Failing::No => (status, &body[..]),
+            Failing::No | Failing::Slow => (status, &body[..]),
             Failing::Gateway => ("504 Gateway Time-out", &body[..0]),
             Failing::Cut => (status, &body[..body.len() / 2]),
         };
@@ -169,6 +171,15 @@ impl Site {
             stream,
             "HTTP/1.1 {status}\r\nContent-Length: {length}\r\n{part}Connection: close\r\n\r\n"
         );
+        if failing == Some(Failing::Slow) {
+            for byte in sent.chunks(1) {
+                if stream.write_all(byte).is_err() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            return;
+        }
         let _ = stream.write_all(sent);
         // Read to its end: the answer is not cut.
         let _ = stream.shutdown(std::net::Shutdown::Write);
@@ -467,6 +478,45 @@ fn a_site_that_fails_is_asked_again_unless_what_is_kept_will_do() {
     failing(&[]);
     assert!(get("4.0.1").unwrap_err().contains("not published"));
     assert_eq!(asked(), 1);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn a_download_stops_with_its_job() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let site = Site::default();
+    site.publish(&["v4.0.0"], &release("4.0.0", ""));
+    let releases = site.serve();
+    let home = temp("stopped");
+    let began = Instant::now();
+    // Its sums, then its program, that would take a minute.
+    let slow = || *site.failing.lock().unwrap() = [Failing::No, Failing::Slow].into();
+    slow();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let later = cancelled.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        later.store(true, Ordering::Relaxed);
+    });
+    let job = runix_toolchains::until(cancelled, None);
+    let e = ensure_rythme_from(&releases, &home, "4.0.0").unwrap_err();
+    assert!(e.contains("the job is over"), "{e}");
+    drop(job);
+    slow();
+    let soon = Instant::now() + Duration::from_millis(500);
+    let job = runix_toolchains::until(Arc::default(), Some(soon));
+    ensure_rythme_from(&releases, &home, "4.0.0").unwrap_err();
+    drop(job);
+    assert!(
+        began.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        began.elapsed()
+    );
+    assert!(kept(&home).is_empty(), "{:?}", kept(&home));
+    // Another job of the machine has it all the same.
+    let got = ensure_rythme_from(&releases, &home, "4.0.0").unwrap();
+    assert_eq!(says(&got), "rythme 4.0.0");
     let _ = std::fs::remove_dir_all(home);
 }
 
