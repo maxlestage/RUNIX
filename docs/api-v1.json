@@ -702,6 +702,7 @@
         "assets": [
           {
             "artifact": "string",
+            "executable": "boolean",
             "job": "number",
             "job_id": "string",
             "path": "string",
@@ -756,6 +757,7 @@
       "assets": [
         {
           "artifact": "string",
+          "executable": "boolean",
           "job": "number",
           "job_id": "string",
           "path": "string",

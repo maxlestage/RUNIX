@@ -850,6 +850,9 @@ pub struct Asset {
     /// Attached to the draft, not made by a job: by whom, when.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attached: Option<Attached>,
+    /// Whether it is a program that runs, as its agent said when it kept it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<bool>,
 }
 
 /// Where the files attached to a release are: `attached/FILE`.

@@ -2478,15 +2478,29 @@ fn run_attempt(
                     }
                 }
             }
-            Action::Download { name, from, to, .. } => {
-                output.line(
-                    Stream::Runix,
-                    &format!("$ artifact download {name} into {to}"),
-                );
+            Action::Download {
+                name,
+                from,
+                to,
+                release,
+                ..
+            } => {
                 let from = from.as_deref().unwrap_or_default();
+                let (said, whose) = match release {
+                    Some(v) => (
+                        format!("$ files of release {v} into {to}"),
+                        format!("release {v}"),
+                    ),
+                    None => (
+                        format!("$ artifact download {name} into {to}"),
+                        format!("job {from}"),
+                    ),
+                };
+                output.line(Stream::Runix, &said);
                 let brought = received::bring(
                     &context.received,
                     (from, name, to),
+                    &whose,
                     &workdir,
                     container.as_ref(),
                     (deadline, dated),

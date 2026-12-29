@@ -6280,6 +6280,7 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
             plugin,
             inputs,
             secrets,
+            files,
             verify,
             docker,
             publish,
@@ -6429,6 +6430,7 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                 after,
                 window,
                 secrets,
+                files,
             };
             let waves = if strategy == runix_deploy::Strategy::Progressive {
                 format!(
@@ -6597,6 +6599,9 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                         ssh.hosts.join(", "),
                         trust.join(" · ")
                     );
+                }
+                if let Some(files) = &e.files {
+                    println!("  the files of the release, in {files}/");
                 }
                 if let Some(verify) = &e.verify {
                     println!("  verified first by `{verify}`");

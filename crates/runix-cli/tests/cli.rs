@@ -2908,6 +2908,21 @@ fn analytics_of_pipelines_jobs_and_deliveries() {
     ok(&["release", "publish", "1.0.0"]);
     ok(&["env", "set", "staging", "--deploy", "true", "--runner", os]);
     ok(&["env", "set", "prod", "--deploy", "exit 1", "--runner", os]);
+    // The files of the release: said by the environment; this release has none.
+    let set = ["env", "set", "files", "--deploy", "true", "--files", "dist"];
+    ok(&set);
+    let shown = ok(&["env", "show", "files"]);
+    let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
+    assert!(
+        shown.contains("the files of the release, in dist/"),
+        "{shown}"
+    );
+    let out = run(&["deploy", "1.0.0", "--to", "files"]);
+    let why = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        !out.status.success() && why.contains("release 1.0.0 has no file"),
+        "{why}"
+    );
     ok(&["deploy", "1.0.0", "--to", "staging", "--wait"]);
     ok(&["deploy", "1.1.0", "--to", "staging", "--wait"]);
     let out = run(&["deploy", "1.0.0", "--to", "prod", "--wait"]);

@@ -198,6 +198,7 @@ mod tests {
                     from: Some(from.into()),
                     to: to.into(),
                     pipeline: None,
+                    release: None,
                 }
             );
         }

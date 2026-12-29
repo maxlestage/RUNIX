@@ -78,6 +78,10 @@ fn start(inner: &mut Inner, index: usize) -> Result<(), String> {
             .cloned()
             .ok_or("the release is gone")?;
         said = checked(inner, &env, &d, &release)?;
+        if env.files.is_some() {
+            crate::received::files_of(&release)
+                .map_err(|why| format!("{why}: nothing was deployed"))?;
+        }
         let harm = harmless(inner, &env, &d, &release)?;
         said = said
             .into_iter()
@@ -98,6 +102,12 @@ fn start(inner: &mut Inner, index: usize) -> Result<(), String> {
     };
     let workflow = runix_workflow::parse(&text).map_err(|e| e.to_string())?;
     let (pipeline, _) = inner.add_pipeline(&workflow, source, &context, Vec::new());
+    if !matches!(d.kind, Kind::Preview | Kind::Teardown)
+        && let Some(folder) = &env.files
+        && let Some(p) = inner.pipelines.last_mut().filter(|p| p.id == pipeline)
+    {
+        crate::received::give(p, &d.version, folder);
+    }
     let d = &mut inner.deployments[index];
     d.pipeline = Some(pipeline);
     d.state = DeploymentState::Running;
@@ -1096,6 +1106,11 @@ pub(crate) fn deploy(inner: &mut Inner, name: &str, version: &str) -> Result<Dep
             StatusCode::CONFLICT,
             format!("a deployment to {name} is already running"),
         ));
+    }
+    if env.files.is_some()
+        && let Err(why) = crate::received::files_of(release)
+    {
+        return Err(refuse(StatusCode::CONFLICT, why));
     }
     conditions(inner, &env, version)?;
     let index = record(inner, &env, version, Kind::Deploy, None);

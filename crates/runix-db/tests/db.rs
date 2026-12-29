@@ -758,6 +758,7 @@ async fn environments_and_the_journal_are_kept() {
         plugin: None,
         inputs: Default::default(),
         secrets: Vec::new(),
+        files: None,
     };
     db.save_environment(&env).await.unwrap();
     let d = runix_deploy::Deployment {

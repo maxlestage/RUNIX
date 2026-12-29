@@ -1,7 +1,8 @@
 //! The artifacts of earlier jobs a job downloads (`artifact: { download: NAME }`), given
 //! to the agent that runs it, while it does: those its plan names, and nothing else of
-//! the store.
+//! the store. A deployment is given the files of its release the same way.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use axum::Json;
@@ -10,7 +11,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use runix_artifacts::{StoredArtifact, transfer};
 use runix_executor::Status;
-use runix_runner::protocol::{ForJob, StoredFile, Task};
+use runix_runner::protocol::{Asset, ForJob, Release, StoredFile, Task};
 use runix_workflow::{Action, PlannedJob};
 
 use crate::{Inner, JobState, Pipeline, Refusal, Report, Shared, refuse, running_on};
@@ -18,6 +19,8 @@ use crate::{Inner, JobState, Pipeline, Refusal, Report, Shared, refuse, running_
 /// What a job downloads: the pipeline and the place of the job that keeps it, none when
 /// it is not known here, and its name.
 pub(crate) struct Wanted<'a> {
+    /// The release whose files it takes, for a deployment: their version, and them.
+    release: Option<(&'a str, Option<&'a Release>)>,
     of: Option<(&'a Pipeline, usize)>,
     pipeline: u64,
     job: &'a str,
@@ -29,6 +32,26 @@ impl<'a> Wanted<'a> {
         let (pipeline, job) = self.of?;
         let artifacts = &pipeline.jobs.get(job)?.artifacts;
         artifacts.iter().find(|a| a.name == self.name)
+    }
+
+    /// Its files, or why there is none. `signed`: under the policy, only what the
+    /// signature of an artifact still covers; that of a release is checked when its
+    /// deployment starts.
+    fn files(&self, server: &Shared, signed: bool) -> Result<Vec<StoredFile>, String> {
+        if let Some((version, release)) = self.release {
+            return release
+                .ok_or_else(|| format!("release {version} is no longer there"))
+                .and_then(files_of);
+        }
+        let artifact = self.artifact().ok_or_else(|| self.missing())?;
+        if signed
+            && let Some((of, _)) = self.of
+            && let Some(why) =
+                crate::artifacts::unsigned(server, &of.source, of.id, self.job, artifact)
+        {
+            return Err(format!("policy: {why}"));
+        }
+        Ok(artifact.files.to_vec())
     }
 
     /// Why it is not there.
@@ -56,9 +79,61 @@ impl<'a> Wanted<'a> {
     }
 }
 
+/// The files of a release, for its deployment: each at `ARTIFACT/PATH`, as `SHA256SUMS`
+/// names them.
+pub(crate) fn files_of(release: &Release) -> Result<Vec<StoredFile>, String> {
+    let mut files: BTreeMap<String, &Asset> = BTreeMap::new();
+    for asset in &release.assets {
+        if let Some(other) = files.insert(asset.name(), asset)
+            && other.sha256 != asset.sha256
+        {
+            return Err(format!(
+                "release {} has two files named {}, of jobs {} and {}: \
+                 give their artifacts names of their own",
+                release.version,
+                asset.name(),
+                other.job_id,
+                asset.job_id
+            ));
+        }
+    }
+    if files.is_empty() {
+        return Err(format!("release {} has no file", release.version));
+    }
+    let files = files.into_iter().map(|(path, asset)| StoredFile {
+        path,
+        sha256: asset.sha256.clone(),
+        size: asset.size,
+        hashes: BTreeMap::new(),
+        executable: asset.executable,
+    });
+    Ok(files.collect())
+}
+
+/// Has the jobs of a deployment take the files of release `version` into `folder`, once
+/// they have its sources.
+pub(crate) fn give(pipeline: &mut Pipeline, version: &str, folder: &str) {
+    for job in &mut std::sync::Arc::make_mut(&mut pipeline.plan).jobs {
+        if !runix_deploy::takes_files(&job.id) {
+            continue;
+        }
+        let action = Action::Download {
+            name: "files".into(),
+            from: Some(format!("release {version}")),
+            to: folder.to_owned(),
+            pipeline: None,
+            release: Some(version.to_owned()),
+        };
+        job.actions.insert(1, action);
+        job.steps
+            .insert(1, format!("files of release {version} into {folder}"));
+    }
+}
+
 /// What `job` of `pipeline` downloads.
 pub(crate) fn wanted<'a>(
     pipelines: &'a [Pipeline],
+    releases: &'a [Release],
     pipeline: &'a Pipeline,
     job: &'a PlannedJob,
 ) -> impl Iterator<Item = Wanted<'a>> {
@@ -67,6 +142,7 @@ pub(crate) fn wanted<'a>(
             name,
             from,
             pipeline: of,
+            release,
             ..
         } = action
         else {
@@ -85,6 +161,13 @@ pub(crate) fn wanted<'a>(
                 .filter(|p| p.source.repository == pipeline.source.repository)
         };
         Some(Wanted {
+            release: release.as_deref().map(|version| {
+                let mut found = releases.iter();
+                let found = found.find(|r| {
+                    r.version == version && r.provenance.repository == pipeline.source.repository
+                });
+                (version, found)
+            }),
             of: source.and_then(|p| {
                 let at = p.plan.jobs.iter().position(|j| j.id == from)?;
                 Some((p, at))
@@ -103,7 +186,7 @@ pub(crate) fn awaited(pipelines: &[Pipeline]) -> impl Iterator<Item = (u64, usiz
         let undone = (p.plan.jobs.iter().zip(p.jobs.iter()))
             .filter(|(_, job)| !matches!(job.state, JobState::Done(_)));
         undone.flat_map(move |(planned, _)| {
-            wanted(pipelines, p, planned)
+            wanted(pipelines, &[], p, planned)
                 .filter_map(|w| w.of.map(|(p, job)| (p.id, job, w.name.to_owned())))
         })
     })
@@ -112,18 +195,23 @@ pub(crate) fn awaited(pipelines: &[Pipeline]) -> impl Iterator<Item = (u64, usiz
 /// `job`, to run alone in another pipeline than `of`: what it downloads is there.
 pub(crate) fn apart(job: &mut PlannedJob, of: u64) {
     for action in &mut job.actions {
-        if let Action::Download { pipeline, .. } = action {
+        if let Action::Download {
+            pipeline,
+            release: None,
+            ..
+        } = action
+        {
             pipeline.get_or_insert(of);
         }
     }
 }
 
-/// The pipeline and the job an agent runs, for what it downloads.
+/// What the job an agent runs downloads.
 fn running<'a>(
     inner: &'a mut Inner,
     headers: &HeaderMap,
     task: Task,
-) -> Result<(&'a [Pipeline], &'a Pipeline, &'a PlannedJob), Refusal> {
+) -> Result<impl Iterator<Item = Wanted<'a>>, Refusal> {
     match running_on(inner, headers, task, None)? {
         Report::Running(_) => {}
         Report::Again => return Err(refuse(StatusCode::CONFLICT, "this job ended")),
@@ -134,7 +222,7 @@ fn running<'a>(
         .find(|p| p.id == task.pipeline)
         .ok_or_else(none)?;
     let job = pipeline.plan.jobs.get(task.job).ok_or_else(none)?;
-    Ok((pipelines, pipeline, job))
+    Ok(wanted(pipelines, &inner.releases, pipeline, job))
 }
 
 /// `GET /api/v1/agents/jobs/{pipeline}/{job}/artifacts`.
@@ -145,30 +233,21 @@ pub(crate) async fn list(
 ) -> Response {
     let signed = server.rules().require_signed_artifacts;
     let mut inner = server.inner.lock().await;
-    let (pipelines, pipeline, planned) = match running(&mut inner, &headers, Task { pipeline, job })
-    {
-        Ok(found) => found,
+    let wanted = match running(&mut inner, &headers, Task { pipeline, job }) {
+        Ok(wanted) => wanted,
         Err(refusal) => return refusal.into_response(),
     };
     let mut given: Vec<ForJob> = Vec::new();
-    for wanted in wanted(pipelines, pipeline, planned) {
+    for wanted in wanted {
         if (given.iter()).any(|g| g.job == wanted.job && g.name == wanted.name) {
             continue;
         }
-        let files = match (wanted.artifact(), wanted.of) {
-            (Some(artifact), Some((of, _))) if signed => {
-                // Under the policy, only what its signature still covers.
-                crate::artifacts::unsigned(&server, &of.source, of.id, wanted.job, artifact)
-                    .map_or(Ok(artifact), |why| Err(format!("policy: {why}")))
-            }
-            (Some(artifact), _) => Ok(artifact),
-            (None, _) => Err(wanted.missing()),
-        };
+        let files = wanted.files(&server, signed);
         given.push(ForJob {
             job: wanted.job.to_owned(),
             name: wanted.name.to_owned(),
             refused: files.as_ref().err().cloned(),
-            files: files.map_or_else(|_| Vec::new(), |a| a.files.to_vec()),
+            files: files.unwrap_or_default(),
         });
     }
     Json(given).into_response()
@@ -183,20 +262,12 @@ async fn allowed(
 ) -> Result<Vec<StoredFile>, Refusal> {
     let signed = server.rules().require_signed_artifacts;
     let mut inner = server.inner.lock().await;
-    let (pipelines, pipeline, planned) = running(&mut inner, headers, task)?;
-    let artifacts: Vec<&StoredArtifact> = wanted(pipelines, pipeline, planned)
-        .filter_map(|w| {
-            let (artifact, (of, _)) = w.artifact().zip(w.of)?;
-            let refused = signed
-                && crate::artifacts::unsigned(server, &of.source, of.id, w.job, artifact).is_some();
-            (!refused).then_some(artifact)
-        })
-        .collect();
+    let given = running(&mut inner, headers, task)?.filter_map(|w| w.files(server, signed).ok());
     let asked: std::collections::HashSet<&str> = asked.iter().map(String::as_str).collect();
-    let mut found: std::collections::BTreeMap<&str, &StoredFile> = Default::default();
-    for file in artifacts.iter().flat_map(|a| a.files.iter()) {
+    let mut found: BTreeMap<String, StoredFile> = BTreeMap::new();
+    for file in given.flatten() {
         if asked.contains(file.sha256.as_str()) {
-            found.entry(&file.sha256).or_insert(file);
+            found.entry(file.sha256.clone()).or_insert(file);
         }
     }
     if found.len() < asked.len() {
@@ -205,7 +276,7 @@ async fn allowed(
             "not a file of an artifact this job downloads",
         ));
     }
-    Ok(found.into_values().cloned().collect())
+    Ok(found.into_values().collect())
 }
 
 /// `GET /api/v1/agents/jobs/{pipeline}/{job}/artifacts/{sha256}`.

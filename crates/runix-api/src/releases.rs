@@ -135,6 +135,7 @@ pub(crate) fn make(request: &NewRelease, pipeline: &Pipeline) -> Result<Release,
                     sha256: file.sha256.clone(),
                     size: file.size,
                     attached: None,
+                    executable: file.executable,
                 });
             }
         }

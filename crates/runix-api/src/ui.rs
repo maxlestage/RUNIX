@@ -1068,10 +1068,11 @@ pub(crate) async fn environments(State(server): State<Shared>, headers: HeaderMa
                 .as_ref()
                 .map(|s| format!(" · the service {}", esc(&s.unit)))
                 .unwrap_or_default(),
-            if env.verify.is_some() {
-                " · verified first"
-            } else {
-                ""
+            match (&env.verify, &env.files) {
+                (Some(_), Some(_)) => " · the files of the release · verified first",
+                (Some(_), None) => " · verified first",
+                (None, Some(_)) => " · the files of the release",
+                (None, None) => "",
             },
             if env.approval { " · approval" } else { "" },
             if env.auto_rollback {

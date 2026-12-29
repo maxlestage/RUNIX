@@ -64,6 +64,9 @@ pub enum Action {
         /// to be debugged).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pipeline: Option<u64>,
+        /// The files of this release instead, for a deployment: never from a workflow.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        release: Option<String>,
     },
     /// A test report to read (JUnit XML, or the JSON of `rythme test` or
     /// `rythme verify`): a file, or a folder of them.
@@ -558,6 +561,7 @@ fn action(step: &Step, values: &IndexMap<String, String>) -> Option<Action> {
                 },
                 name,
                 pipeline: None,
+                release: None,
             }
         }
         Step::Tests(t) => Action::Tests {

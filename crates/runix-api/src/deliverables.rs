@@ -350,6 +350,7 @@ async fn attach(
             by: by.to_owned(),
             at: now(),
         }),
+        executable: None,
     });
     let changed = release.clone();
     if let Some(db) = &server.db

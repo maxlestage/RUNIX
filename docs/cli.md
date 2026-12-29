@@ -834,6 +834,7 @@ runix env resolve 3 --note "a bad configuration in 2.0.0, fixed in 2.0.1" --serv
 runix env set production --server http://127.0.0.1:7878 --deploy "./deploy.sh" --strategy blue-green --switch "./switch.sh" --approval --published-only --auto-rollback
 runix env set edge --server http://127.0.0.1:7878 --plugin deployer@1 --input region=eu-west --strategy blue-green --instances 2
 runix env set production --server http://127.0.0.1:7878 --deploy "./deploy.sh" --secret DEPLOY_TOKEN --secret DB_PASSWORD
+runix env set production --server http://127.0.0.1:7878 --files dist --deploy 'install -m 755 "$RUNIX_WITH_FILES/app/app" /srv/app/app' --published-only
 runix env list --server http://127.0.0.1:7878
 runix env show production --server http://127.0.0.1:7878
 runix deploy 1.2.0 --to staging --server http://127.0.0.1:7878 --wait
@@ -988,11 +989,25 @@ deployed and checked, so a version that fails its check stops at the first wave.
 blue/green, `RUNIX_WITH_SLOT`; and the secrets named by `--secret`, as environment
 variables, masked in its log (a secret missing, and the job does not run).
 
+With `--files FOLDER`, what is deployed is what was built and published, not a new build:
+the files of the release come into that folder of the workspace, each as `ARTIFACT/PATH`
+(`attached/FILE` for those attached to its draft), before the version is verified and
+before each instance is deployed. Each is checked against the SHA-256 the release has, the
+one its signature covers, and a program still runs. The commands find the folder in
+`RUNIX_WITH_FILES`. With `--ssh`, it is sent to the server of the instance, in a temporary
+folder that `RUNIX_WITH_FILES` names there, removed once the deploy command ended, whether
+it succeeded or not (`tar` is needed there): the command copies what it keeps. `--check`,
+`--stop` and `--switch` do not have them on the servers. A rollback takes the files of the
+version it goes back to. A release without a file, or with two different files of the same
+name (two jobs that keep the same artifact), is refused before anything starts. It is not
+for `--docker` and `--kubernetes`, which deploy an image, nor for previews, which have no
+release.
+
 With `--plugin` instead of the commands, a [plugin](workflow.md#plugins) (of the
 project, or of the machine that runs the deployment) does every step of the strategy:
 it is given the input `action` (`deploy`, `check` after each deploy, `stop` for
 `recreate`, `switch` for `blue-green`, `destroy` for a preview) and the values the
-commands get, as inputs: `version`, `environment`, `instance`, `slot`, and for a
+commands get, as inputs: `version`, `environment`, `instance`, `slot`, `files` with `--files`, and for a
 preview `pull_request` and `url`, with those of `--input KEY=VALUE`. It declares the
 inputs it is sent; it is refused beside a command.
 

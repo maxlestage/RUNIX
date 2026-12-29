@@ -892,6 +892,7 @@ mod tests {
                 sha256: sha256.into(),
                 size: 2048,
                 attached: None,
+                executable: None,
             };
             r.assets = vec![asset("app", app), asset(version, "s"), asset("doc", "d")];
             r.dependencies = Some(Dependencies {

@@ -1874,6 +1874,12 @@ pub(crate) enum EnvCommand {
         /// A failed deployment goes back to the version before by itself.
         #[arg(long)]
         auto_rollback: bool,
+        /// Bring the files of the release into this folder of the workspace, each checked
+        /// against its SHA-256, before the version is verified and before each instance is
+        /// deployed: `dist` has `dist/ARTIFACT/FILE`. The commands find the folder in
+        /// RUNIX_WITH_FILES; with --ssh it is sent to the server.
+        #[arg(long, value_name = "FOLDER", conflicts_with_all = ["docker", "kubernetes"])]
+        files: Option<String>,
         /// A secret its deployments are given, by name (again for each): the secret of
         /// this environment (`runix secret set NAME --environment ENV`), or else the one
         /// of the repository; never to a preview.

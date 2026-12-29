@@ -95,6 +95,7 @@ pub(crate) fn inputs(
 pub(crate) fn bring(
     received: &[Received],
     (from, name, to): (&str, &str, &str),
+    whose: &str,
     workdir: &Path,
     container: Option<&Container>,
     (deadline, dated): (Option<std::time::Instant>, Option<u64>),
@@ -115,7 +116,7 @@ pub(crate) fn bring(
     };
     let to = to.trim_end_matches('/');
     Ok(format!(
-        "{} file{} of job {from}, {bytes} bytes, in {}",
+        "{} file{} of {whose}, {bytes} bytes, in {}",
         files.len(),
         if files.len() == 1 { "" } else { "s" },
         if to == "." {
