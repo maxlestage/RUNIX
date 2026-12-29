@@ -35,6 +35,7 @@ mod deploys;
 mod diagnose;
 mod events;
 mod external;
+mod folded;
 mod forge;
 mod generic;
 mod groups;
@@ -696,9 +697,9 @@ struct Job {
     /// The system and the tools of the machine that ran it ([`once`]).
     tools: Arc<Vec<protocol::Tool>>,
     /// The tests of its reports.
-    tests: Arc<[runix_tests::TestCase]>,
+    tests: folded::Tests,
     /// Its code coverage, from its reports.
-    coverage: Option<runix_tests::coverage::Coverage>,
+    coverage: Option<folded::Folded<runix_tests::coverage::Coverage>>,
     /// What the analysis of its code found.
     findings: Option<runix_tests::sarif::Findings>,
     /// What its tests let through.
@@ -788,8 +789,8 @@ impl Job {
             waiting: None,
             artifacts: self.artifacts.clone(),
             tools: self.tools.to_vec(),
-            tests: self.tests.to_vec(),
-            coverage: self.coverage.clone(),
+            tests: self.tests.open().to_vec(),
+            coverage: self.coverage.as_ref().map(|c| (*c.open()).clone()),
             findings: self.findings.clone(),
             mutants: self.mutants.clone(),
             outputs: self.outputs.clone(),
@@ -1583,6 +1584,7 @@ async fn open_with(
     let vault = runix_secrets::Vault::open(&config.data.join("secrets.key"));
     let mut reading = db.read_pipelines().await?;
     while let Some(some) = reading.next().await? {
+        let from = inner.pipelines.len();
         for stored in some {
             let id = stored.pipeline.id;
             let mut jobs = Vec::with_capacity(stored.jobs.len());
@@ -1655,7 +1657,7 @@ async fn open_with(
                     masks,
                     artifacts: row.artifacts,
                     tests: row.tests.into(),
-                    coverage: row.coverage,
+                    coverage: row.coverage.map(Into::into),
                     findings: row.findings,
                     mutants: row.mutants,
                     outputs: row.outputs,
@@ -1729,8 +1731,8 @@ async fn open_with(
                 stored: true,
             });
         }
+        read_reports(&inner.pipelines[from..]);
     }
-    read_logs(&inner.pipelines);
     // Before what follows: an end decided there is news.
     let notified = notify::seed(&inner, &config.notify);
     // What a job that ended decides for those that need it, were the server killed before
@@ -1789,19 +1791,23 @@ async fn open_with(
 }
 
 /// Reads, once, what is asked of the logs of the jobs that ended, before anyone waits for
-/// it: on every processor, a server has those of years.
-fn read_logs(pipelines: &[Pipeline]) {
+/// it, and folds their reports: on every processor, a server has those of years.
+fn read_reports(pipelines: &[Pipeline]) {
     let over: Vec<&Job> = pipelines
         .iter()
         .flat_map(|p| p.jobs.iter())
-        .filter(|j| j.log.packed().is_some())
+        .filter(|j| matches!(j.state, JobState::Done(_)))
         .collect();
     let processors = std::thread::available_parallelism().map_or(1, usize::from);
     std::thread::scope(|scope| {
         for part in over.chunks(over.len().div_ceil(processors).max(1)) {
             scope.spawn(move || {
                 for job in part {
-                    job.log.read(job.ended.map(epoch_millis));
+                    if job.log.packed().is_some() {
+                        job.log.read(job.ended.map(epoch_millis));
+                    }
+                    job.tests.fold();
+                    job.coverage.iter().for_each(folded::Folded::fold);
                 }
             });
         }
@@ -1859,6 +1865,7 @@ fn routes(server: Server) -> Router {
     pulse(Arc::downgrade(&server));
     waits::schedule(Arc::downgrade(&server));
     packing::schedule(Arc::downgrade(&server));
+    folded::schedule(Arc::downgrade(&server));
     Router::new()
         .route(protocol::REGISTER, post(register))
         .route(protocol::RENEW, post(renew))
@@ -2601,7 +2608,9 @@ impl Server {
             self.waits.look();
         }
         notify::notify(self, inner);
-        let Some(db) = &self.db else { return };
+        let Some(db) = &self.db else {
+            return self.pack_ended(inner);
+        };
         let failed = self.write(db, inner).await;
         // Kept or not: they are told. (By the node that leads now, else.)
         if !self.retired() {
@@ -2611,6 +2620,25 @@ impl Server {
         inner.unwritten = failed.as_ref().is_some_and(runix_db::away) || self.retired();
         if let Some(e) = failed {
             tracing::error!("database write failed, retried at the next request: {e}");
+        }
+    }
+
+    /// Without a database: nothing is to be written, and the logs of the jobs that ended
+    /// are kept compressed all the same.
+    fn pack_ended(&self, inner: &mut Inner) {
+        for pipeline in &mut inner.pipelines {
+            if pipeline.jobs.touched == Touched::none() {
+                continue;
+            }
+            for index in pipeline.jobs.touched() {
+                let job = &mut pipeline.jobs.list[index];
+                job.saved_lines = job.log.len();
+                self.packing.ask(job.to_pack().then_some(Task {
+                    pipeline: pipeline.id,
+                    job: index,
+                }));
+            }
+            pipeline.jobs.touched = Touched::none();
         }
     }
 
@@ -4799,7 +4827,7 @@ async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish)
         // The tests of a job that really ran, failed or not.
         if !simulated {
             p.jobs[job].tests = result.tests.into();
-            p.jobs[job].coverage = result.coverage;
+            p.jobs[job].coverage = result.coverage.map(Into::into);
             p.jobs[job].findings = result.findings;
             p.jobs[job].mutants = result.mutants;
             p.jobs[job].outputs = outputs;
@@ -5362,9 +5390,9 @@ fn viewed(p: &Pipeline, brief: bool) -> PipelineView {
                 tools: job.tools.to_vec(),
                 tests: match brief {
                     true => Vec::new(),
-                    false => job.tests.to_vec(),
+                    false => job.tests.open().to_vec(),
                 },
-                coverage: (job.coverage.as_ref().filter(|_| !brief)).map(|c| c.counts()),
+                coverage: (job.coverage.as_ref().filter(|_| !brief)).map(|c| c.open().counts()),
                 findings: job.findings.clone().filter(|_| !brief),
                 mutants: job.mutants.clone().filter(|_| !brief),
                 outputs: job.outputs.clone(),
@@ -5945,13 +5973,14 @@ async fn pipeline_coverage(
     if let Err(refusal) = server.user(&headers) {
         return refusal.into_response();
     }
-    let all = {
+    let reports: Vec<_> = {
         let inner = server.inner.lock().await;
         let Some(p) = inner.pipelines.iter().find(|p| p.id == id) else {
             return refuse(StatusCode::NOT_FOUND, "no such pipeline").into_response();
         };
-        runix_tests::coverage::Coverage::together(p.jobs.iter().filter_map(|j| j.coverage.as_ref()))
+        p.jobs.iter().filter_map(|j| j.coverage.clone()).collect()
     };
+    let all = aside(move || folded::covered(reports.iter())).await;
     Json(all.map(|all| all.told()).unwrap_or_default()).into_response()
 }
 

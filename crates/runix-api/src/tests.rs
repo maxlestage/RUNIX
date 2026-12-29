@@ -11,8 +11,10 @@ use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
+use runix_tests::coverage::Coverage;
 use serde::Deserialize;
 
+use crate::folded::{Folded, Tests};
 use crate::measured::same_project;
 use crate::{Inner, Pipeline, Shared};
 
@@ -38,20 +40,20 @@ impl Filter {
 /// A pipeline that had tests: its number, its commit, and the tests of its jobs, by name.
 /// They are shared, not copied: there may be very many, and it is asked for under the lock
 /// of the server.
-pub(crate) struct Kept(u32, String, Vec<(String, Arc<[runix_tests::TestCase]>)>);
+pub(crate) struct Kept(u32, String, Vec<(String, Tests)>);
 
 impl Kept {
     /// As a run, each test after the job it is of.
     fn run(self) -> runix_tests::Run {
         let Kept(run, commit, jobs) = self;
-        let named = |(job, tests): &(String, Arc<[runix_tests::TestCase]>)| {
+        let named = |(job, tests): &(String, Tests)| {
             let case = |t: &runix_tests::TestCase| runix_tests::TestCase {
                 flaky: None,
                 tried_again: false,
                 suite: format!("{job} › {}", t.suite),
                 ..t.clone()
             };
-            tests.iter().map(case).collect::<Vec<_>>()
+            tests.glance().iter().map(case).collect::<Vec<_>>()
         };
         runix_tests::Run {
             run,
@@ -106,6 +108,25 @@ pub(crate) fn memory(inner: &Inner, filter: &Filter) -> Vec<Kept> {
     runs
 }
 
+/// The tests of these runs. They stay open for the next pipeline; those that were folded
+/// are opened at once, on every processor: the server waits for them.
+fn open(runs: &[Vec<Tests>]) -> Vec<Vec<runix_tests::TestCase>> {
+    let of = |run: &Vec<Tests>| {
+        let tests: Vec<Arc<Vec<_>>> = run.iter().map(Tests::open).collect();
+        tests.iter().flat_map(|t| t.iter().cloned()).collect()
+    };
+    let processors = std::thread::available_parallelism().map_or(1, usize::from);
+    let part = runs.len().div_ceil(processors).max(1);
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = (runs.chunks(part))
+            .map(|some| scope.spawn(move || some.iter().map(of).collect::<Vec<_>>()))
+            .collect();
+        (parts.into_iter())
+            .flat_map(|p| p.join().unwrap_or_default())
+            .collect()
+    })
+}
+
 /// How long the tests of the jobs of a new pipeline that share them out between their parts
 /// (`split:`) usually take, by the pipelines of the project before it.
 pub(crate) fn times(
@@ -116,12 +137,12 @@ pub(crate) fn times(
         let runs = before.iter().rev().filter(|p| same_project(p, new));
         let tests = |p: &Pipeline| {
             let jobs = p.jobs.iter().zip(&p.plan.jobs);
-            jobs.filter(|(_, planned)| planned.job == job)
-                .flat_map(|(ran, _)| ran.tests.iter().cloned())
-                .collect::<Vec<_>>()
+            jobs.filter(|(ran, planned)| planned.job == job && !ran.tests.is_empty())
+                .map(|(ran, _)| ran.tests.clone())
+                .collect::<Vec<Tests>>()
         };
         let runs = runs.map(tests).filter(|tests| !tests.is_empty());
-        runs.take(20).collect::<Vec<_>>()
+        open(&runs.take(20).collect::<Vec<_>>())
     };
     (runix_executor::split::sharing(&new.plan).into_iter())
         .map(|(job, names)| {
@@ -133,11 +154,8 @@ pub(crate) fn times(
 }
 
 /// The coverage of the last two pipelines the filter keeps that had a coverage report
-/// (the latest first): their jobs' reports added up, line by line.
-pub(crate) fn coverages(
-    inner: &Inner,
-    filter: &Filter,
-) -> Vec<(u32, runix_tests::coverage::Coverage)> {
+/// (the latest first): the reports of their jobs.
+pub(crate) fn coverages(inner: &Inner, filter: &Filter) -> Vec<(u32, Vec<Folded<Coverage>>)> {
     let mut found = Vec::new();
     for pipeline in inner.pipelines.iter().rev() {
         if let Some(branch) = Filter::set(&filter.branch)
@@ -149,7 +167,7 @@ pub(crate) fn coverages(
         if pipeline.alone() {
             continue;
         }
-        let mut total: Option<runix_tests::coverage::Coverage> = None;
+        let mut reports = Vec::new();
         for job in &pipeline.jobs {
             let Some(coverage) = &job.coverage else {
                 continue;
@@ -169,12 +187,10 @@ pub(crate) fn coverages(
                     continue;
                 }
             }
-            total
-                .get_or_insert_with(Default::default)
-                .merge(coverage.clone());
+            reports.push(coverage.clone());
         }
-        if let Some(total) = total {
-            found.push((u32::try_from(pipeline.id).unwrap_or(u32::MAX), total));
+        if !reports.is_empty() {
+            found.push((u32::try_from(pipeline.id).unwrap_or(u32::MAX), reports));
             if found.len() == 2 {
                 break;
             }
@@ -193,6 +209,15 @@ pub(crate) async fn report(server: &Shared, filter: &Filter, slow: usize) -> run
     crate::aside(move || {
         let runs: Vec<runix_tests::Run> = runs.into_iter().map(Kept::run).collect();
         let mut report = runix_tests::analyze(&runs, slow);
+        // Added up, line by line.
+        let whole = |(run, reports): (u32, Vec<Folded<Coverage>>)| {
+            let mut all = Coverage::default();
+            for report in reports {
+                all.merge((*report.glance()).clone());
+            }
+            (run, all)
+        };
+        let coverages: Vec<_> = coverages.into_iter().map(whole).collect();
         report.coverage = runix_tests::coverage_trend(&coverages);
         report
     })

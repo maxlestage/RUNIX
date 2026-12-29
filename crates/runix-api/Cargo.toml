@@ -8,6 +8,7 @@ description = "The RUNIX server: its HTTP API (Axum), the queue of the pipelines
 repository = "https://github.com/maxlestage/RUNIX"
 
 [dependencies]
+flate2 = "1.1"
 runix-trust = { path = "../runix-trust" }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "registry"] }
@@ -50,7 +51,6 @@ hyper-util = { version = "0.1.22", features = ["tokio"] }
 ureq = { version = "3", features = ["json"] }
 
 [dev-dependencies]
-flate2 = "1.1"
 tar = "0.4"
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
 serde = { version = "1", features = ["derive"] }

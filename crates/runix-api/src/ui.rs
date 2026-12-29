@@ -2070,9 +2070,7 @@ pub(crate) async fn pipeline(
                 crate::provenance::signed(p),
                 crate::rebuild::of(&inner, p),
                 crate::advice::left(&inner, p),
-                runix_tests::coverage::Coverage::together(
-                    p.jobs.iter().filter_map(|j| j.coverage.as_ref()),
-                ),
+                crate::folded::covered(p.jobs.iter().filter_map(|j| j.coverage.as_ref())),
             )
         })
     else {
@@ -3065,7 +3063,7 @@ pub(crate) async fn job(
     body.push_str(&built_with(job));
     body.push_str(&built_again(crate::rebuild::of(&inner, p)[index].as_ref()));
     if !job.tests.is_empty() {
-        let s = runix_tests::summary(&job.tests);
+        let s = job.tests.summary();
         let _ = write!(
             body,
             "<h2>Tests</h2><div class=\"card\"><div class=\"row\"><span class=\"name\">{}</span>",
@@ -3079,11 +3077,11 @@ pub(crate) async fn job(
             badge(&mut body, ("off", &format!("{} skipped", s.skipped)));
         }
         body.push_str("</div><ul class=\"files\">");
-        failures(&mut body, job.tests.iter());
+        failures(&mut body, job.tests.failed());
         body.push_str("</ul></div>");
     }
     if let Some(coverage) = &job.coverage {
-        covered(&mut body, coverage);
+        covered(&mut body, &coverage.open());
     }
     if let Some(found) = &job.findings {
         analysis(&mut body, found);
@@ -3304,7 +3302,7 @@ pub(crate) async fn job(
                 } else {
                     format!("{} of {}", kept.len(), plural(log.len(), "line"))
                 };
-                // How the database keeps it, once the job ended.
+                // How it is kept, once the job ended.
                 if let Some(p) = job.log.packed().filter(|p| p.raw > 0) {
                     let _ = write!(
                         count,

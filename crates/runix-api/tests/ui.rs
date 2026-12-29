@@ -515,6 +515,13 @@ fn the_log_of_a_job_is_searched_filtered_paged_coloured_and_downloaded() {
         html
     };
 
+    // The job ended: its log is kept compressed, without a database too.
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while !page("").contains("kept compressed in") {
+        assert!(std::time::Instant::now() < until, "{}", page(""));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
     // At first, the last page: the end of the log, its colours, how it ended.
     let html = page("");
     assert!(html.contains("exit code 2"), "{html}");

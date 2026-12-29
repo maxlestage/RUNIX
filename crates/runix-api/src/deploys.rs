@@ -510,10 +510,7 @@ fn e2e(p: &crate::Pipeline) -> Option<E2e> {
         passed,
         code,
         tests: job.tests.len() as u64,
-        failed: job
-            .tests
-            .iter()
-            .filter(|t| t.outcome == runix_tests::Outcome::Failed)
+        failed: (job.tests.failed().iter())
             .map(runix_tests::TestCase::key)
             .collect(),
     })

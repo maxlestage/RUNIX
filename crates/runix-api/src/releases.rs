@@ -21,7 +21,7 @@ use runix_security::vulns::Finding;
 use std::collections::HashSet;
 
 use crate::keys::Judged;
-use crate::{Pipeline, Refusal, Shared, refuse, view};
+use crate::{Pipeline, Refusal, Shared, refuse};
 
 /// `1.2.0`, `v1.2.0`, `2.0.0-beta.1`, `1.0.0+build.5`: a semantic version.
 pub(crate) fn valid_version(version: &str) -> bool {
@@ -82,7 +82,7 @@ pub(crate) fn make(request: &NewRelease, pipeline: &Pipeline) -> Result<Release,
             ),
         ));
     }
-    let v = view(pipeline);
+    let v = crate::viewed(pipeline, true);
     let simulated = match v.outcome {
         None => {
             return Err(refuse(
@@ -157,7 +157,7 @@ pub(crate) fn make(request: &NewRelease, pipeline: &Pipeline) -> Result<Release,
                 result: result(&job.state),
                 agent: job.agent.clone(),
                 tools: job.tools.to_vec(),
-                tests: runix_tests::summary(&job.tests),
+                tests: job.tests.summary(),
             })
             .collect(),
     };
@@ -398,14 +398,10 @@ async fn policies(server: &crate::Server, version: &str) -> Result<Option<Vec<Fi
         {
             findings = crate::compliance::analysed(p);
             for job in &p.jobs {
-                passed += job
-                    .tests
-                    .iter()
-                    .filter(|t| t.outcome == runix_tests::Outcome::Passed)
-                    .count() as u64;
+                passed += job.tests.summary().passed as u64;
             }
             let reports = p.jobs.iter().filter_map(|j| j.coverage.as_ref());
-            coverage = runix_tests::coverage::Coverage::together(reports);
+            coverage = crate::folded::percent(reports);
             let mut seen = std::collections::BTreeSet::new();
             for asset in &r.assets {
                 if !seen.insert((asset.job, asset.artifact.clone())) {

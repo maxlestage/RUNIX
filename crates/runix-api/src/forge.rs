@@ -10,7 +10,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use runix_executor::Outcome;
 
 use crate::Pipeline;
-use runix_tests::coverage::Coverage;
 use runix_workflow::PlannedJob;
 
 /// How to reach the forge, and the pipelines.
@@ -904,7 +903,7 @@ pub(crate) fn comment_of(forge: &Forge, pipeline: &Pipeline, base: Option<&Pipel
             runix_runner::protocol::JobState::Done(s) => crate::replay::ended(s, planned),
             other => format!("{other:?}").to_lowercase(),
         };
-        let t = runix_tests::summary(&job.tests);
+        let t = job.tests.summary();
         let tests = if t.passed + t.failed + t.skipped == 0 {
             "–".to_owned()
         } else {
@@ -918,6 +917,7 @@ pub(crate) fn comment_of(forge: &Forge, pipeline: &Pipeline, base: Option<&Pipel
             parts.join(", ")
         };
         let coverage = job.coverage.as_ref().map_or("–".to_owned(), |c| {
+            let c = c.brief();
             format!("{:.1} % ({}/{} lines)", c.percent(), c.covered, c.lines)
         });
         let duration = took(job).map_or("–".to_owned(), crate::ui::took);
@@ -927,17 +927,12 @@ pub(crate) fn comment_of(forge: &Forge, pipeline: &Pipeline, base: Option<&Pipel
             planned.id,
             result.replace('|', "/")
         );
-        failed_tests.extend(
-            job.tests
-                .iter()
-                .filter(|c| c.outcome == runix_tests::Outcome::Failed)
-                .map(|c| (planned.id.clone(), c)),
-        );
+        failed_tests.extend((job.tests.failed().iter()).map(|c| (planned.id.clone(), c)));
     }
     // Of several jobs, the parts of one perhaps: none of them says what they cover.
     let reports = || pipeline.jobs.iter().filter_map(|j| j.coverage.as_ref());
     if reports().count() > 1
-        && let Some(all) = Coverage::together(reports())
+        && let Some(all) = crate::folded::percent(reports())
     {
         let _ = writeln!(
             out,
@@ -1249,8 +1244,7 @@ fn compare(
     let failing = |p: &Pipeline| -> std::collections::BTreeSet<String> {
         p.jobs
             .iter()
-            .flat_map(|j| j.tests.iter())
-            .filter(|c| c.outcome == runix_tests::Outcome::Failed)
+            .flat_map(|j| j.tests.failed())
             .map(|c| format!("{}::{}", c.suite, c.name))
             .collect()
     };
@@ -1306,7 +1300,7 @@ fn compare(
             Some(_) => p.job == planned.job && p.shard.is_some(),
             None => p.id == planned.id,
         });
-        Coverage::together(same.filter_map(|(j, _)| j.coverage.as_ref()))
+        crate::folded::percent(same.filter_map(|(j, _)| j.coverage.as_ref()))
     };
     let mut told = std::collections::BTreeSet::new();
     for planned in &pipeline.plan.jobs {

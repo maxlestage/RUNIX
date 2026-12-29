@@ -203,11 +203,7 @@ pub(crate) fn gather(server: &crate::Server, pipeline: &Pipeline) -> Option<Chec
     let mut unsigned = Vec::new();
     let mut candidates = Vec::new();
     for (job, planned) in pipeline.jobs.iter().zip(&pipeline.plan.jobs) {
-        passed += job
-            .tests
-            .iter()
-            .filter(|t| t.outcome == runix_tests::Outcome::Passed)
-            .count() as u64;
+        passed += job.tests.summary().passed as u64;
         for artifact in &job.artifacts {
             leaked.extend(
                 artifact
@@ -240,7 +236,7 @@ pub(crate) fn gather(server: &crate::Server, pipeline: &Pipeline) -> Option<Chec
         store: server.store.clone(),
         rules,
         passed,
-        coverage: Coverage::together(pipeline.jobs.iter().filter_map(|j| j.coverage.as_ref())),
+        coverage: crate::folded::percent(pipeline.jobs.iter().filter_map(|j| j.coverage.as_ref())),
         findings: analysed(pipeline),
         leaked,
         unsigned,
