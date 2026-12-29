@@ -166,6 +166,21 @@ fn flaky_tests_are_found_across_pipelines_of_the_same_commit() {
     // The failed pipeline kept the tests of its report.
     let second: PipelineView = get_json(&server, &protocol::pipeline(2));
     assert_eq!(second.jobs[0].tests.len(), 3);
+    // Asked without what the reports hold: the same, and nothing of them.
+    let mut whole = second.clone();
+    whole.left_ms = None;
+    let job = &mut whole.jobs[0];
+    assert!(job.coverage.take().is_some());
+    job.tests.clear();
+    let whole = serde_json::to_value(&whole).unwrap();
+    let brief = |path: &str| {
+        let answer: serde_json::Value = get_json(&server, path);
+        answer
+    };
+    assert_eq!(brief(&protocol::brief(2)), whole);
+    let list = brief(&format!("{}?brief=true", protocol::PIPELINES));
+    assert_eq!(list[1]["jobs"][0]["tests"], serde_json::json!([]));
+    assert!(list[1]["jobs"][0].get("coverage").is_none());
 
     let report: runix_tests::Report = get_json(&server, protocol::TESTS);
     assert_eq!(report.runs, 3);

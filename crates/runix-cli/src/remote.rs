@@ -1413,12 +1413,12 @@ fn follow(server: &str, token: &str, id: u64, paint: &Paint) -> ExitCode {
     let mut seen: Vec<Option<(JobState, Option<String>)>> = Vec::new();
     let mut waiting = Waiting::on(server, format!("Bearer {token}"), paint);
     loop {
-        let view: PipelineView =
-            match waiting.ask(&protocol::pipeline(id), &format!("pipeline #{id}")) {
-                Ok(Some(view)) => view,
-                Ok(None) => continue,
-                Err(code) => return code,
-            };
+        let view: PipelineView = match waiting.ask(&protocol::brief(id), &format!("pipeline #{id}"))
+        {
+            Ok(Some(view)) => view,
+            Ok(None) => continue,
+            Err(code) => return code,
+        };
         seen.resize(view.jobs.len(), None);
         for (i, job) in view.jobs.iter().enumerate() {
             let now = Some((job.state.clone(), job.waiting.clone()));
@@ -2030,8 +2030,7 @@ pub fn control(
         let path = match &job {
             None => format!("{}/{action}", protocol::pipeline(pipeline)),
             Some(name) => {
-                let view: protocol::PipelineView =
-                    parse(calls.get(&protocol::pipeline(pipeline))?)?;
+                let view: protocol::PipelineView = parse(calls.get(&protocol::brief(pipeline))?)?;
                 let index = view
                     .jobs
                     .iter()
@@ -2081,7 +2080,7 @@ pub fn explain(
         return ExitCode::FAILURE;
     };
     let result = (|| -> Result<protocol::Explanation, String> {
-        let view: protocol::PipelineView = parse(calls.get(&protocol::pipeline(pipeline))?)?;
+        let view: protocol::PipelineView = parse(calls.get(&protocol::brief(pipeline))?)?;
         let index = view
             .jobs
             .iter()
@@ -2200,7 +2199,7 @@ pub fn diagnose(
         return ExitCode::FAILURE;
     };
     let result = (|| -> Result<protocol::Diagnosis, String> {
-        let view: protocol::PipelineView = parse(calls.get(&protocol::pipeline(pipeline))?)?;
+        let view: protocol::PipelineView = parse(calls.get(&protocol::brief(pipeline))?)?;
         let index = view
             .jobs
             .iter()
@@ -2272,7 +2271,7 @@ pub fn follow_log(
         return ExitCode::FAILURE;
     };
     let index = match calls
-        .get(&protocol::pipeline(pipeline))
+        .get(&protocol::brief(pipeline))
         .and_then(parse::<protocol::PipelineView>)
         .and_then(|view| {
             view.jobs
@@ -2348,7 +2347,7 @@ pub fn follow_log(
     }
     drop(out);
     let state = match calls
-        .get(&protocol::pipeline(pipeline))
+        .get(&protocol::brief(pipeline))
         .and_then(parse::<protocol::PipelineView>)
     {
         Ok(view) => view.jobs.get(index).map(|j| j.state.clone()),
@@ -2383,7 +2382,7 @@ pub fn history(
         return ExitCode::FAILURE;
     };
     let result = (|| -> Result<Vec<protocol::JobRun>, String> {
-        let view: protocol::PipelineView = parse(calls.get(&protocol::pipeline(pipeline))?)?;
+        let view: protocol::PipelineView = parse(calls.get(&protocol::brief(pipeline))?)?;
         let index = view
             .jobs
             .iter()
@@ -2685,7 +2684,7 @@ pub fn pipelines(
     paint: &Paint,
 ) -> ExitCode {
     let Some(Listed { text, total, page }) =
-        listed(server, token, protocol::PIPELINES, &filters, paint)
+        listed(server, token, (protocol::PIPELINES, !json), &filters, paint)
     else {
         return ExitCode::FAILURE;
     };
@@ -2749,7 +2748,7 @@ pub fn artifacts(
     paint: &Paint,
 ) -> ExitCode {
     let Some(Listed { text, total, page }) =
-        listed(server, token, protocol::ARTIFACTS, &filters, paint)
+        listed(server, token, (protocol::ARTIFACTS, false), &filters, paint)
     else {
         return ExitCode::FAILURE;
     };
@@ -2828,7 +2827,8 @@ struct Listed {
 fn listed(
     server: &str,
     token: Option<String>,
-    path: &str,
+    // And whether it is asked without what the reports of the jobs hold.
+    (path, brief): (&str, bool),
     filters: &Filters,
     paint: &Paint,
 ) -> Option<Listed> {
@@ -2845,6 +2845,9 @@ fn listed(
         if let Some(v) = value {
             query.push(format!("{key}={}", query_value(v)));
         }
+    }
+    if brief {
+        query.push("brief=true".to_owned());
     }
     let paged = filters.page.is_some() || filters.per_page.is_some();
     let per_page = filters.per_page.unwrap_or(30) as usize;
@@ -3257,7 +3260,7 @@ fn queue_again(
         return ExitCode::FAILURE;
     };
     let result = (|| -> Result<Vec<String>, String> {
-        let before: protocol::PipelineView = parse(calls.get(&protocol::pipeline(pipeline))?)?;
+        let before: protocol::PipelineView = parse(calls.get(&protocol::brief(pipeline))?)?;
         let index = before
             .jobs
             .iter()
@@ -3314,7 +3317,7 @@ pub fn debug(
         return ExitCode::FAILURE;
     };
     let started = (|| -> Result<(Task, String), String> {
-        let view: PipelineView = parse(calls.get(&protocol::pipeline(pipeline))?)?;
+        let view: PipelineView = parse(calls.get(&protocol::brief(pipeline))?)?;
         let index = view
             .jobs
             .iter()
@@ -3384,9 +3387,8 @@ pub fn debug(
                 None => println!("{line}"),
             }
         }
-        let view: Result<PipelineView, String> = calls
-            .get(&protocol::pipeline(task.pipeline))
-            .and_then(parse);
+        let view: Result<PipelineView, String> =
+            calls.get(&protocol::brief(task.pipeline)).and_then(parse);
         match view.map(|v| v.jobs.into_iter().next().map(|j| j.state)) {
             Ok(Some(JobState::Done(status))) if printed >= log.lines().count() => {
                 // The last lines, then its end.
@@ -4865,7 +4867,7 @@ impl Calls {
     /// time after it looks at. A server that does not know `since=` gives them all.
     fn pipelines_since(&self, since: u64) -> Result<Vec<PipelineView>, String> {
         let since = since.saturating_mul(1000);
-        self.get(&format!("{}?since={since}", protocol::PIPELINES))
+        self.get(&format!("{}?since={since}&brief=true", protocol::PIPELINES))
             .and_then(parse)
     }
 
@@ -6237,8 +6239,7 @@ pub fn verify_artifact(
         return ExitCode::FAILURE;
     };
     let result = (|| -> Result<(), String> {
-        let view: protocol::PipelineView =
-            calls.get(&protocol::pipeline(pipeline)).and_then(parse)?;
+        let view: protocol::PipelineView = calls.get(&protocol::brief(pipeline)).and_then(parse)?;
         let artifact = view
             .jobs
             .iter()
@@ -8630,8 +8631,7 @@ pub fn download_artifacts(
                 _ => return Err("--pipeline and --job, or --latest --artifact".into()),
             },
         };
-        let view: protocol::PipelineView =
-            calls.get(&protocol::pipeline(pipeline)).and_then(parse)?;
+        let view: protocol::PipelineView = calls.get(&protocol::brief(pipeline)).and_then(parse)?;
         let (index, kept) = view
             .jobs
             .iter()

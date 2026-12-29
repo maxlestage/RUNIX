@@ -5238,6 +5238,11 @@ async fn aside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> 
 }
 
 fn view(p: &Pipeline) -> PipelineView {
+    viewed(p, false)
+}
+
+/// The same; `brief`: without what the reports hold, that is not even copied.
+fn viewed(p: &Pipeline, brief: bool) -> PipelineView {
     PipelineView {
         id: p.id,
         name: p.plan.name.clone(),
@@ -5277,12 +5282,15 @@ fn view(p: &Pipeline) -> PipelineView {
                 waiting: job.waiting.clone(),
                 artifacts: job.artifacts.clone(),
                 tools: job.tools.to_vec(),
-                tests: job.tests.clone(),
-                coverage: job.coverage.as_ref().map(|c| c.counts()),
-                findings: job.findings.clone(),
-                mutants: job.mutants.clone(),
+                tests: match brief {
+                    true => Vec::new(),
+                    false => job.tests.clone(),
+                },
+                coverage: (job.coverage.as_ref().filter(|_| !brief)).map(|c| c.counts()),
+                findings: job.findings.clone().filter(|_| !brief),
+                mutants: job.mutants.clone().filter(|_| !brief),
                 outputs: job.outputs.clone(),
-                measures: job.measures.clone(),
+                measures: job.measures.clone().filter(|_| !brief),
                 cache: job.cache.clone(),
                 usage: job.usage,
                 toolchains: job.toolchains.clone(),
@@ -5375,21 +5383,23 @@ async fn pipelines(
         return (
             headers,
             json,
-            by_lots(server, ids, |inner, p| [seen(inner, p)]),
+            by_lots(server, ids, move |inner, p| [seen(inner, p, listed.brief)]),
         )
             .into_response();
     }
     // Only those of the page; and nobody waits while they are written out.
-    let page: Vec<PipelineView> = page.into_iter().map(|p| seen(&inner, p)).collect();
+    let page: Vec<PipelineView> = (page.into_iter())
+        .map(|p| seen(&inner, p, listed.brief))
+        .collect();
     drop(inner);
     (headers, Json(page)).into_response()
 }
 
 /// A pipeline as the lists of the API show it.
-fn seen(inner: &Inner, p: &Pipeline) -> PipelineView {
+fn seen(inner: &Inner, p: &Pipeline, brief: bool) -> PipelineView {
     PipelineView {
         left_ms: advice::left(inner, p),
-        ..view(p)
+        ..viewed(p, brief)
     }
 }
 
@@ -5651,6 +5661,7 @@ async fn pipeline(
     State(server): State<Shared>,
     headers: HeaderMap,
     Path(id): Path<u64>,
+    Query(how): Query<Brief>,
 ) -> Response {
     if let Err(refusal) = server.user(&headers) {
         return refusal.into_response();
@@ -5660,9 +5671,16 @@ async fn pipeline(
     inner.explain();
     server.persist_quietly(&mut inner).await;
     match inner.pipelines.iter().find(|p| p.id == id) {
-        Some(p) => Json(rebuild::view(&inner, p)).into_response(),
+        Some(p) => Json(rebuild::view(&inner, p, how.brief)).into_response(),
         None => refuse(StatusCode::NOT_FOUND, "no such pipeline").into_response(),
     }
+}
+
+/// `?brief=true`: a pipeline without what the reports of its jobs hold.
+#[derive(serde::Deserialize, Default)]
+struct Brief {
+    #[serde(default)]
+    brief: bool,
 }
 
 /// `?timestamps=true`: each line of a log after when it was written; `?level=warning`:
