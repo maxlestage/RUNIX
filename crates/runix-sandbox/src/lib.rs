@@ -1276,6 +1276,43 @@ fn signal_groups(groups: &[i32], signal: Signal) {
 #[cfg(not(unix))]
 fn signal_groups(_: &[i32], _: Signal) {}
 
+/// Asks what is in this process group to end (`SIGTERM`); whether it could be: on Windows,
+/// nothing can.
+pub fn ask_to_end(group: u32) -> bool {
+    #[cfg(unix)]
+    if let Ok(group @ 2..) = i32::try_from(group) {
+        // SAFETY: kill only sends a signal, here to a process group the job led.
+        return unsafe { libc::kill(-group, libc::SIGTERM) } == 0;
+    }
+    let _ = group;
+    false
+}
+
+/// Whether something still runs in this process group.
+pub fn runs_in(group: u32) -> bool {
+    #[cfg(unix)]
+    if let Ok(group @ 2..) = i32::try_from(group) {
+        // SAFETY: no signal is sent: it only says whether the group has a process, that
+        // may be one that ended and that its parent does not collect.
+        return unsafe { libc::kill(-group, 0) } == 0 && !members(&[group]).is_empty();
+    }
+    let _ = group;
+    false
+}
+
+/// Stops all that is in this process group.
+pub fn stop_group(group: u32) {
+    if let Ok(group @ 2..) = i32::try_from(group) {
+        // Without `ps`, which says what is left, at least once.
+        #[cfg(unix)]
+        // SAFETY: kill only sends a signal, here to a process group the job led.
+        unsafe {
+            libc::kill(-group, libc::SIGKILL);
+        }
+        stop_process_groups(&[group]);
+    }
+}
+
 /// Stops what is left in these process groups: how many processes there were.
 #[cfg(unix)]
 fn stop_process_groups(groups: &[i32]) -> usize {

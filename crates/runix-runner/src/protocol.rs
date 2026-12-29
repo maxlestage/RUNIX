@@ -486,6 +486,9 @@ pub struct Heartbeat {
     /// It stops: it is given no other job, and none is kept for it to come back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopping: bool,
+    /// The jobs it was stopped in the middle of: another machine may take them now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub given_back: Vec<Task>,
     /// What time its clock says (milliseconds since 1970).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<u64>,

@@ -535,6 +535,54 @@ fn what_was_told_before_the_end_was_kept_is_not_told_again() {
     assert_eq!(ids.len(), 1, "{:?}", forge.told.lock().unwrap());
 }
 
+/// The server is killed while its database writes that the channel is to be told: the
+/// channel was told nothing yet, and is told once by the next server.
+#[test]
+fn nothing_is_told_before_it_is_kept_that_it_is() {
+    let Some(world) = world("kept", "echo built") else {
+        return;
+    };
+    let (forge, postgres) = (&world.forge, &world.postgres);
+    std::fs::write(
+        world.dir().join("notify.yml"),
+        format!(
+            "channels:\n  - kind: webhook\n    url: {}/channel\n    events: [passed, failed]\n",
+            world.address
+        ),
+    )
+    .unwrap();
+    let first = world.serve();
+    world.opened();
+    // The database takes for ever to write what is on its way.
+    postgres
+        .psql(
+            "CREATE FUNCTION hang() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(600); RETURN NEW; END $$; CREATE TRIGGER hang BEFORE INSERT OR UPDATE ON server_state FOR EACH ROW WHEN (NEW.name = 'notifications') EXECUTE FUNCTION hang()",
+        )
+        .unwrap();
+    let _agent = world.agent();
+    let told = || forge.told.lock().unwrap().clone();
+    until("nothing was to be told", || {
+        let hangs =
+            postgres.psql("SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'");
+        hangs.unwrap().contains('1').then_some(())
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(told().is_empty(), "{:?}", told());
+    drop(first);
+    postgres
+        .psql(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND backend_type = 'client backend'; DROP TRIGGER hang ON server_state",
+        )
+        .unwrap();
+
+    let _second = world.serve();
+    until("the channel was never told", || {
+        (!told().is_empty()).then_some(())
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(told().len(), 1, "{:?}", told());
+}
+
 /// A job that failed, run again by hand and that fails again: its pipeline ends twice, and
 /// the channel is told of both, though the server started again in between.
 #[test]

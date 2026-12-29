@@ -92,7 +92,7 @@ pub(crate) fn claims(
     running: &HashMap<String, usize>,
 ) -> Vec<Claim> {
     let mut waiting: Vec<(&Pipeline, usize, Instant)> = Vec::new();
-    let held = crate::turns::held(&inner.pipelines);
+    let held = crate::turns::held(&inner.pipelines, &inner.agents);
     for p in (inner.pipelines.iter()).filter(|p| !p.done && !p.paused && !held.contains_key(&p.id))
     {
         for (i, job) in p.jobs.iter().enumerate() {

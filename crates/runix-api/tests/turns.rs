@@ -223,6 +223,9 @@ fn a_group_runs_no_more_pipelines_at_a_time_than_its_limit() {
     assert_eq!(given(&agent), []);
     // Cancelled, it gives its place back too, once its job is over.
     post(&server, &format!("{urgent}/cancel"));
+    assert_eq!(given(&agent), [], "its agent did not stop it yet");
+    let why = format!("the concurrency group main: 1 pipeline at once, #{urgent} before it");
+    assert_eq!(waiting(&server, second), Some(why));
     pass(&agent, task(urgent, 0));
     assert_eq!(given(&agent), [task(second, 0)]);
 }

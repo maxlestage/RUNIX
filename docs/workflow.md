@@ -160,7 +160,8 @@ others wait, and say why (`the concurrency group main: 1 pipeline at once, #41 b
 it`); when a place is free, the highest priority goes first, then the oldest. A pipeline
 keeps its place from its first job to its last, and gives it back while it only waits for
 someone (paused, or a manual job to approve): resumed or approved, it goes before those
-that have not begun. A job run to be debugged, or built again alone, is outside of its
+that have not begun. Cancelled, it keeps it until its agents have stopped its jobs: two
+deployments never cross. A job run to be debugged, or built again alone, is outside of its
 group. `runix pipeline run`, on one machine, runs one pipeline and does not look at it.
 The name may hold `${{ branch }}` (the branch, or the tag) and the
 [parameters](#parameters): `group: "deploy ${{ parameters.target }}"` deploys to staging
@@ -1250,9 +1251,18 @@ own, or follow it with `if ($LASTEXITCODE) { exit $LASTEXITCODE }` in PowerShell
 `|| exit /b 1` in `cmd`.
 
 `cmd` and `powershell` are shells of Windows: a job of another system cannot name
-them. A container runs `sh` or `bash`. Out of time or cancelled, a step on Windows is
-stopped with every process it started (its whole tree), as on Linux and macOS (its
-process group).
+them. A container runs `sh` or `bash`.
+
+### Stopped
+
+Out of time or cancelled, all that a step started (its process group, all that runs in its
+container) is asked to end, by `SIGTERM`, and has 10 seconds for it: Terraform stops what it
+does and gives back the lock of its state, a test removes what it made (`trap 'rm -rf data'
+EXIT` in `bash`). What still runs then is killed, and the log says so. On Windows a step is
+stopped at once, with every process it started (its whole tree).
+
+Ctrl-C in `runix pipeline run` does the same of all its jobs, removes their containers and
+ends with the exit code 130; a second one does not wait for them.
 
 ### Network
 

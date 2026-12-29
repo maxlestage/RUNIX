@@ -50,9 +50,13 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   that nothing was written to for an hour (the server was killed as they came).
 - **Agents** are lost after `--offline-after` seconds without a request (30 by default);
   their jobs go back to the queue when their `retry` allows it (`runner_lost`), or fail.
-  Stopping an agent (`runix agent stop`, its machine shut down, Ctrl-C) ends it in the
-  middle of its jobs, and it tells the server nothing: they are given back so too. To lose
-  none, `runix agent pause` it first, and stop it once `runix agent list` says it runs none.
+  Stopping an agent (`runix agent stop`, its machine shut down, `docker stop`, Ctrl-C) ends
+  it in the middle of its jobs: they are asked to end (`SIGTERM`, 10 seconds: see
+  [Stopped](workflow.md#stopped)), then given back so at once (`agent mac-mini was
+  stopped`). Told again meanwhile, it does not wait for them. On Windows it tells the server
+  nothing. To lose none, `runix agent pause` it first, and stop it once `runix agent list`
+  says it runs none. `docker stop` waits 10 seconds only: `docker stop --time 30` for an
+  agent in a container.
 - **Orphan jobs**: each heartbeat lists the jobs the agent runs, and those that ended
   whose result the server does not have yet. A job given to an agent that three
   heartbeats in a row leave out (it restarted, or lost it, while it still answers) is an

@@ -2580,6 +2580,10 @@ impl Server {
         notify::notify(self, inner);
         let Some(db) = &self.db else { return };
         let failed = self.write(db, inner).await;
+        // Kept or not: they are told. (By the node that leads now, else.)
+        if !self.retired() {
+            self.notifier.go();
+        }
         // The database is away: what comes next is not kept either, and is not said to be.
         inner.unwritten = failed.as_ref().is_some_and(runix_db::away) || self.retired();
         if let Some(e) = failed {
@@ -2654,6 +2658,7 @@ impl Server {
                             kept.has(part);
                         }
                     }
+                    self.notifier.go();
                 }
                 Err(e) => failed = Some(e),
             }
@@ -3107,6 +3112,25 @@ impl Inner {
         }
     }
 
+    /// The jobs agent `me` was stopped in the middle of, by who looks after its machine:
+    /// given back at once, not once it was not heard from for long.
+    fn given_back(&mut self, me: usize, tasks: &[Task]) {
+        let name = self.agents[me].name.clone();
+        for &task in tasks {
+            let before = self.agents[me].running.len();
+            self.agents[me].running.retain(|t| *t != task);
+            if self.agents[me].running.len() == before {
+                continue;
+            }
+            self.news = true;
+            self.agents[me].unseen.remove(&task);
+            let why = format!("agent {name} was stopped before it started it");
+            if !self.never_started(task, format!("{why}: the job goes back to the queue")) {
+                self.give_back(task, &format!("agent {name} was stopped"));
+            }
+        }
+    }
+
     /// Says, for every job ready to run, why no agent has it yet: every compatible
     /// machine is busy, or no machine can run it, and why, machine by machine.
     fn explain(&mut self) {
@@ -3118,7 +3142,7 @@ impl Inner {
     fn explain_from(&mut self, first: usize) {
         let sidelined: Vec<bool> = (0..self.agents.len()).map(|i| self.sidelined(i)).collect();
         let running = running_by_organisation(&self.pipelines);
-        let held = turns::held(&self.pipelines);
+        let held = turns::held(&self.pipelines, &self.agents);
         let taken = room::taken(&self.agents, &self.pipelines);
         let claims = room::claims(self, &sidelined, &taken, &running);
         let slots = |simulated: bool| -> (Vec<Slot>, Vec<&Agent>) {
@@ -3751,6 +3775,7 @@ async fn heartbeat(
             // jobs that would have gone to it go to the others.
             inner.news |= inner.agents[me].stopped != beat.stopping;
             inner.agents[me].stopped = beat.stopping;
+            inner.given_back(me, &beat.given_back);
             if beat.stopping {
                 server.waits.end(inner.agents[me].seq);
             }
@@ -3888,7 +3913,7 @@ async fn hand_out(
         .map(|i| inner.sidelined(i))
         .collect();
     let running = running_by_organisation(&inner.pipelines);
-    let held = turns::held(&inner.pipelines);
+    let held = turns::held(&inner.pipelines, &inner.agents);
     let taken = room::taken(&inner.agents, &inner.pipelines);
     let claims = room::claims(inner, &sidelined, &taken, &running);
     let slots: Vec<Slot> = order

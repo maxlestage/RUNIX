@@ -2499,6 +2499,55 @@ fn the_parts_of_a_job_share_its_tests_out() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// What a job runs: `tidy.sh` needs a second to put things in order once asked to end, longer
+/// than the shell that waits for it; `deaf.sh` does not hear.
+const TIDY: &str =
+    "trap 'sleep 1; echo tidied; exit 0' TERM\necho begins\nwhile :; do sleep 0.1; done\n";
+const DEAF: &str = "trap '' TERM\necho begins\nwhile :; do sleep 0.1; done\n";
+
+/// Out of time (or cancelled: the same), the programs of a job have a while to end by
+/// themselves: Terraform gives back the lock of its state. Not for ever.
+#[cfg(unix)]
+#[test]
+fn a_job_out_of_time_puts_things_in_order_before_it_is_stopped() {
+    let dir = project("in-order");
+    std::fs::write(dir.join("tidy.sh"), TIDY).unwrap();
+    std::fs::write(dir.join("deaf.sh"), DEAF).unwrap();
+    let os = std::env::consts::OS;
+    let job = |name: &str| {
+        format!(
+            "  {name}:\n    runner: {os}\n    timeout: 1s\n    steps:\n      - checkout\n      - run: |\n          sh {name}.sh\n          echo never\n"
+        )
+    };
+    let text = format!("jobs:\n{}{}", job("tidy"), job("deaf"));
+    let began = Instant::now();
+    let (report, _) = go(&dir, &text, |_| {});
+    assert!(began.elapsed() < Duration::from_secs(30));
+    let log =
+        |index: usize| std::fs::read_to_string(report.jobs[index].log.as_ref().unwrap()).unwrap();
+    let killed = "asked to end, it still ran 10 s later: killed";
+    for index in [0, 1] {
+        let said = log(index);
+        assert_eq!(
+            report.jobs[index].status,
+            Status::TimedOut { step: 2 },
+            "{said}"
+        );
+        assert!(
+            said.contains("begins") && !said.contains("out | never"),
+            "{said}"
+        );
+        assert_eq!(said.contains("tidied"), index == 0, "{said}");
+        assert_eq!(said.contains(killed), index == 1, "{said}");
+    }
+    assert!(
+        report.jobs[0].duration < Duration::from_secs(8),
+        "{:?}",
+        report.jobs[0]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The tool that tried a test again and says in the end that it passes is believed; a
 /// failure that its command hides is not.
 #[test]

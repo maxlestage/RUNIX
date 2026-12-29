@@ -180,6 +180,13 @@ __attribute__((constructor)) static void out(void) {{
     steps:
       - run: '(while :; do rm -rf out; mkdir out; echo x > out/id; rm -rf out; ln -s {home_at}/.ssh out; done) & sleep 0.3; kill -KILL 0'
       - artifact: {{ upload: out, name: raced, when: always }}
+  tidy:
+    runner: linux
+    timeout: 2s
+    steps:
+      - run: |
+          (trap "sleep 1; echo tidied in its box; exit" TERM; while :; do sleep 0.1; done)
+          echo never
   pipe:
     runner: linux
     steps:
@@ -312,6 +319,8 @@ __attribute__((constructor)) static void out(void) {{
         "neighbours: 0",
         "java 21",
         "out | extracted",
+        // Out of time, asked to end first, though its shell is gone sooner.
+        "out | tidied in its box",
         // The folder of a tool, without the settings of the user.
         "of cargo: one",
     ] {

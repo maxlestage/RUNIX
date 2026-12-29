@@ -3012,6 +3012,7 @@ dependencies = [
  "clap_complete",
  "flate2",
  "hmac",
+ "libc",
  "rcgen",
  "rpassword",
  "runix-api",

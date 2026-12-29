@@ -1967,13 +1967,32 @@ fn serve_agent(
     let mut cut: Option<(Duration, String)> = None;
     let mut cuts = 0u32;
     let mut leaving = false;
+    // Told to end now: the jobs it was in the middle of, until the server knows.
+    let _runs = runix_executor::Runs::new();
+    let mut halting = false;
+    let mut handed: Vec<Task> = Vec::new();
     // An ephemeral one runs one job, with what it found when it started.
     let mut looking = (!once)
         .then(|| Looking::at(profile, Duration::from_secs(registered.offline_after)))
         .flatten();
 
     loop {
-        let stopping = stop.load(Ordering::Relaxed);
+        let stopping = stop.load(Ordering::Relaxed) || halted();
+        if halted() && !std::mem::replace(&mut halting, true) {
+            if !running.is_empty() {
+                say(&format!(
+                    "told to stop: its {} job(s) are asked to end, and go back to the server",
+                    running.len()
+                ));
+            }
+            for job in running.values() {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        // Not started: it will not be.
+        if halting {
+            handed.extend(given.drain(..).map(|g| g.task));
+        }
         // The server is told at once: the request that waits there is answered.
         if stopping && !leaving {
             leaving = true;
@@ -2031,7 +2050,7 @@ fn serve_agent(
                 }
             }
             for task in done {
-                let job = running.remove(&task).expect("listed above");
+                let mut job = running.remove(&task).expect("listed above");
                 let result = job.run.join().unwrap_or_else(|_| JobResult {
                     id: String::new(),
                     status: Status::Failed {
@@ -2054,6 +2073,25 @@ fn serve_agent(
                     images: Vec::new(),
                     clean: false,
                 });
+                // Stopped in the middle: what it is worth is for another machine to say.
+                if halting && result.status != Status::Passed {
+                    // What it said last; whoever stops this agent does not wait for it.
+                    let _ = flush(
+                        &client,
+                        task,
+                        job.attempt,
+                        &job.lines,
+                        &mut job.sent,
+                        FLUSH,
+                        say,
+                    );
+                    say(&format!("{}: stopped, given back", result.id));
+                    handed.push(task);
+                    if !config.keep {
+                        let _ = std::fs::remove_dir_all(&job.dir);
+                    }
+                    continue;
+                }
                 say(&format!("{}: {:?}", result.id, result.status));
                 let mut result = result;
                 // Reused from the result the server gave: the shared cache.
@@ -2222,7 +2260,7 @@ fn serve_agent(
                     starts
                 });
             }
-            if !given.is_empty() {
+            if !given.is_empty() || !handed.is_empty() {
                 last_beat = None;
             }
             // While jobs run, often enough to stop a cancelled one quickly; and to end the
@@ -2258,6 +2296,7 @@ fn serve_agent(
                     log: log.clone(),
                     // Said as soon as it is known: it takes no other job.
                     stopping,
+                    given_back: handed.clone(),
                     at: Some(protocol::now_millis()),
                     tools: news.clone(),
                 });
@@ -2275,6 +2314,7 @@ fn serve_agent(
                     lines.drain(..over);
                 }
                 let protocol::Beat { cancel, lost } = beat?;
+                handed.clear();
                 if let Some(looking) = &mut looking {
                     looking.told(news);
                 }
@@ -2468,6 +2508,7 @@ fn serve_agent(
                 failures = 0;
                 let over = stopping || (once && taken > 0);
                 if over
+                    && handed.is_empty()
                     && running.is_empty()
                     && ended.is_empty()
                     && delivering.is_empty()
@@ -3069,6 +3110,20 @@ fn execute(
         });
     }
     result
+}
+
+/// Set when this program is told to end: see [`halted_by`].
+static HALT: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
+
+/// The agents of this program stop once `halt` is set: they take no job any more, ask those
+/// they run to end, and give them back to the server. (The `stop` of [`serve`] lets those
+/// that run go to their end.)
+pub fn halted_by(halt: Arc<AtomicBool>) {
+    let _ = HALT.set(halt);
+}
+
+fn halted() -> bool {
+    HALT.get().is_some_and(|h| h.load(Ordering::Relaxed))
 }
 
 /// The room on the disk of an agent, looked after as it runs: once a day, and when little

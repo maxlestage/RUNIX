@@ -4,6 +4,8 @@
 //! its workflow as it likes, holds none of the pipelines of the repository it comes from.
 //!
 //! A pipeline has a place while it has something to do: a job that runs, or one ready to.
+//! Cancelled, it keeps it until the agents have stopped its jobs: two deployments of a
+//! group never cross.
 //! Paused, or waiting for someone's approval, it lets the next one go, and waits for a
 //! place again once it is resumed or approved. Places go first to those that run, then to
 //! those that began, then by priority, then to the oldest.
@@ -11,23 +13,31 @@
 //! Nothing of it is kept: it is known from the pipelines as they are, after a restart too.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use runix_runner::protocol::JobState;
 
-use crate::{Pipeline, ready};
+use crate::{Agent, Pipeline, ready};
 
 /// How the reason a job waits for the group of its pipeline starts.
 pub(crate) const GROUP_WAIT: &str = "the concurrency group ";
 
 /// The pipelines whose jobs are not handed out for now, by id, and why.
-pub(crate) fn held(pipelines: &[Pipeline]) -> HashMap<u64, String> {
+pub(crate) fn held(pipelines: &[Pipeline], agents: &[Agent]) -> HashMap<u64, String> {
+    // Those of which an agent has a job, whatever became of it for the server.
+    let on_agents: HashSet<u64> = (agents.iter().filter(|a| a.online))
+        .flat_map(|a| a.running.iter().map(|t| t.pipeline))
+        .collect();
     let mut groups: HashMap<(String, &str), Vec<_>> = HashMap::new();
-    for p in pipelines.iter().filter(|p| !p.done) {
+    for p in pipelines {
         let Some(concurrency) = &p.plan.concurrency else {
             continue;
         };
-        let runs = p.jobs.iter().any(|j| j.state == JobState::Running);
+        let stops = on_agents.contains(&p.id);
+        if p.done && !stops {
+            continue;
+        }
+        let runs = stops || p.jobs.iter().any(|j| j.state == JobState::Running);
         if !runs && (p.paused || !(0..p.jobs.len()).any(|i| ready(p, i))) {
             continue;
         }

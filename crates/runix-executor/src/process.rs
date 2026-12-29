@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -399,6 +399,112 @@ fn show(
     }
 }
 
+/// How long the programs of a job that is cancelled, or out of time, have to end by
+/// themselves once they are asked to: Terraform gives back the lock of its state, a test
+/// removes what it made.
+pub(crate) const GRACE: Duration = Duration::from_secs(10);
+
+/// How many things of this process run jobs, and look at whether they must stop.
+static RUNS: AtomicUsize = AtomicUsize::new(0);
+/// The programs of the jobs that end are not waited for any more.
+static HURRY: AtomicBool = AtomicBool::new(false);
+
+/// Something runs jobs, as long as this lives: what tells the program to end is for them
+/// first.
+#[derive(Debug)]
+pub struct Runs(());
+
+impl Runs {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Runs {
+        RUNS.fetch_add(1, Ordering::Relaxed);
+        Runs(())
+    }
+}
+
+impl Drop for Runs {
+    fn drop(&mut self) {
+        RUNS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether something runs jobs ([`Runs`]); may be called from the handler of a signal.
+pub fn runs_jobs() -> bool {
+    RUNS.load(Ordering::Relaxed) > 0
+}
+
+/// No program asked to end is waited for any more; false when it was said before. May be
+/// called from the handler of a signal.
+pub fn hurry() -> bool {
+    !HURRY.swap(true, Ordering::Relaxed)
+}
+
+pub(crate) fn hurried() -> bool {
+    HURRY.load(Ordering::Relaxed)
+}
+
+/// How a command is asked to end, before it is stopped.
+#[derive(Clone, Copy)]
+pub(crate) enum Asked<'a> {
+    /// It is not: one of RUNIX, that has nothing to put in order.
+    No,
+    /// All that is in its process group is, by `SIGTERM`; on Windows nothing can be.
+    Group,
+    /// By this, that comes back once nothing of it runs, after [`GRACE`] at most: whether
+    /// it had to stop some of it.
+    By(&'a dyn Fn() -> bool),
+}
+
+/// Asks the command to end, and waits for it as long as it may take: what it consumed, and
+/// whether some of it had to be stopped.
+fn finish(child: &mut std::process::Child, asked: Asked) -> (Consumed, bool) {
+    let mut consumed = None;
+    let mut ended = false;
+    let mut over = |child: &mut std::process::Child, ended: &mut bool| {
+        if !*ended && let Ok(Some((_, of_it))) = reap(child, false) {
+            consumed = of_it;
+            *ended = true;
+        }
+        *ended
+    };
+    let forced = match asked {
+        Asked::No => true,
+        Asked::Group => {
+            let group = child.id();
+            let began = Instant::now();
+            // What it started may take longer than the shell that waits for it.
+            let left = |ended: bool| !ended || runix_sandbox::runs_in(group);
+            let mut runs = runix_sandbox::ask_to_end(group);
+            while runs && began.elapsed() < GRACE && !hurried() {
+                let ended = over(child, &mut ended);
+                runs = left(ended);
+                if runs {
+                    std::thread::sleep(if ended { LOOK * 5 } else { LOOK });
+                }
+            }
+            left(over(child, &mut ended))
+        }
+        Asked::By(ask) => {
+            let forced = ask();
+            let began = Instant::now();
+            while !over(child, &mut ended) && began.elapsed() < Duration::from_secs(1) {
+                std::thread::sleep(LOOK);
+            }
+            forced
+        }
+    };
+    if ended {
+        // The number of a process that ended may be that of another one: only its group.
+        if matches!(asked, Asked::Group) {
+            runix_sandbox::stop_group(child.id());
+        }
+    } else {
+        stop(child);
+        consumed = reap(child, true).ok().flatten().and_then(|(_, c)| c);
+    }
+    (consumed, forced && !matches!(asked, Asked::No))
+}
+
 /// Stops the command and everything it started.
 fn stop(child: &mut std::process::Child) {
     #[cfg(windows)]
@@ -442,7 +548,16 @@ pub fn run(
     if output.plain {
         plain_modes(&mut cmd);
     }
-    follow(cmd, deadline, output, sandbox, None, true, None)
+    follow(
+        cmd,
+        deadline,
+        output,
+        sandbox,
+        None,
+        true,
+        None,
+        Asked::Group,
+    )
 }
 
 /// What it creates has the usual modes, whatever those of the agent.
@@ -491,17 +606,27 @@ pub fn run_fed(
     };
     cmd.current_dir(workdir);
     given(&mut cmd, env, sandbox);
-    follow(cmd, deadline, output, sandbox, Some(input), true, None)
+    follow(
+        cmd,
+        deadline,
+        output,
+        sandbox,
+        Some(input),
+        true,
+        None,
+        Asked::Group,
+    )
 }
 
 /// [`run_command`], fed with `input` (see [`run_fed`]).
-pub fn run_command_fed(
+pub(crate) fn run_command_fed(
     cmd: Command,
     deadline: Option<Instant>,
     output: &Output,
     input: &Input,
+    asked: Asked,
 ) -> End {
-    follow(cmd, deadline, output, None, Some(input), false, None)
+    follow(cmd, deadline, output, None, Some(input), false, None, asked)
 }
 
 /// Writes the lines of `input` to `to`, until `done` or nothing more can come.
@@ -525,9 +650,14 @@ fn feed(mut to: std::process::ChildStdin, input: &Input, output: &Output, done: 
 }
 
 /// Runs a prepared command: its lines go to the output, and it is stopped at the
-/// deadline.
-pub fn run_command(cmd: Command, deadline: Option<Instant>, output: &Output) -> End {
-    follow(cmd, deadline, output, None, None, false, None)
+/// deadline, `asked` first.
+pub(crate) fn run_command(
+    cmd: Command,
+    deadline: Option<Instant>,
+    output: &Output,
+    asked: Asked,
+) -> End {
+    follow(cmd, deadline, output, None, None, false, None, asked)
 }
 
 /// [`run_command`], and what it wrote of its errors.
@@ -537,7 +667,16 @@ pub fn run_command_heard(
     output: &Output,
 ) -> (End, String) {
     let heard = Mutex::new(String::new());
-    let end = follow(cmd, deadline, output, None, None, false, Some(&heard));
+    let end = follow(
+        cmd,
+        deadline,
+        output,
+        None,
+        None,
+        false,
+        Some(&heard),
+        Asked::No,
+    );
     (end, heard.into_inner().unwrap_or_default())
 }
 
@@ -587,7 +726,8 @@ pub fn run_quietly(
                 }
             }
         });
-        let (end, _) = wait(&mut child, deadline, &|| cancel.load(Ordering::Relaxed));
+        let cancelled = || cancel.load(Ordering::Relaxed);
+        let (end, _, _) = wait(&mut child, deadline, &cancelled, Asked::No);
         ended.store(true, Ordering::Relaxed);
         end
     });
@@ -620,7 +760,7 @@ pub fn run_read(mut cmd: Command, deadline: Instant, most: u64) -> (End, Vec<u8>
     }
     let said = read(child.stdout.take(), most);
     let errors = read(child.stderr.take(), most);
-    let (end, _) = wait(&mut child, Some(deadline), &|| false);
+    let (end, _, _) = wait(&mut child, Some(deadline), &|| false, Asked::No);
     // What a program it left behind still holds open is not waited for.
     let all = |of: Receiver<Vec<u8>>| of.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
     let said = all(said);
@@ -631,6 +771,7 @@ pub fn run_read(mut cmd: Command, deadline: Instant, most: u64) -> (End, Vec<u8>
 /// [`run_command`], its process group followed by the sandbox of the job; what it
 /// consumed counted in the usage of the job when it is `measured` (a step on this
 /// machine, not a command that drives a container).
+#[allow(clippy::too_many_arguments)]
 fn follow(
     mut cmd: Command,
     deadline: Option<Instant>,
@@ -639,6 +780,7 @@ fn follow(
     input: Option<&Input>,
     measured: bool,
     heard: Option<&Mutex<String>>,
+    asked: Asked,
 ) -> End {
     cmd.stdin(if input.is_some() {
         Stdio::piped()
@@ -700,7 +842,14 @@ fn follow(
             let done = &done;
             scope.spawn(move || feed(to, input, output, done));
         }
-        let (end, usage) = wait(&mut child, deadline, &|| output.cancelled());
+        let (end, usage, forced) = wait(&mut child, deadline, &|| output.cancelled(), asked);
+        if forced {
+            let when = match hurried() {
+                true => "it is not waited for".to_owned(),
+                false => format!("it still ran {} s later", GRACE.as_secs()),
+            };
+            output.line(Stream::Runix, &format!("asked to end, {when}: killed"));
+        }
         done.store(true, Ordering::Relaxed);
         let stopped = matches!(end, End::TimedOut | End::Cancelled);
         if let Ok(mut until) = until.lock() {
@@ -738,12 +887,14 @@ type Consumed = Option<(u64, u64)>;
 /// How often a job is looked at while its command runs, for whether it is cancelled.
 pub const LOOK: Duration = Duration::from_millis(20);
 
-/// Waits for the command, stopped at the deadline or when the job is cancelled.
+/// Waits for the command, stopped at the deadline or when the job is cancelled, `asked`
+/// first; and whether some of it had to be, though it was.
 fn wait(
     child: &mut std::process::Child,
     deadline: Option<Instant>,
     cancelled: &dyn Fn() -> bool,
-) -> (End, Consumed) {
+    asked: Asked,
+) -> (End, Consumed, bool) {
     let mut ending = Ending::of(child);
     loop {
         match reap(child, false) {
@@ -754,20 +905,19 @@ fn wait(
                         Err(signal) => End::Killed(signal),
                     },
                     consumed,
+                    false,
                 );
             }
             Ok(None) => {}
-            Err(e) => return (End::Error(e.to_string()), None),
+            Err(e) => return (End::Error(e.to_string()), None, false),
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
-            stop(child);
-            let consumed = reap(child, true).ok().flatten().and_then(|(_, c)| c);
-            return (End::TimedOut, consumed);
+            let (consumed, forced) = finish(child, asked);
+            return (End::TimedOut, consumed, forced);
         }
         if cancelled() {
-            stop(child);
-            let consumed = reap(child, true).ok().flatten().and_then(|(_, c)| c);
-            return (End::Cancelled, consumed);
+            let (consumed, forced) = finish(child, asked);
+            return (End::Cancelled, consumed, forced);
         }
         let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
         ending.wait(left.map_or(LOOK, |left| left.min(LOOK)));
@@ -909,10 +1059,11 @@ mod tests {
                 let mut child = Command::new("sleep").arg("0.002").spawn().unwrap();
                 let still = AtomicBool::new(false);
                 let began = Instant::now();
-                let (end, consumed) = wait(&mut child, None, &|| {
+                let looked = || {
                     still.store(true, Ordering::Relaxed);
                     false
-                });
+                };
+                let (end, consumed, _) = wait(&mut child, None, &looked, Asked::No);
                 assert!(matches!(end, End::Exited(0)));
                 assert!(consumed.is_some_and(|(_, memory)| memory > 0));
                 still.load(Ordering::Relaxed).then(|| began.elapsed())

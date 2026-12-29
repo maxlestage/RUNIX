@@ -279,7 +279,7 @@ fn unit(kind: Kind, arguments: &[String], environment: &Path, system: bool) -> S
          \n\
          [Service]\n\
          EnvironmentFile={}\n\
-         ExecStart={}\n\
+         ExecStart={}\n{}\
          Restart=always\n\
          RestartSec=5\n\
          \n\
@@ -287,6 +287,11 @@ fn unit(kind: Kind, arguments: &[String], environment: &Path, system: bool) -> S
          WantedBy={}\n",
         environment.display(),
         command.join(" "),
+        // The agent asks its jobs to end itself, then gives them back.
+        match kind {
+            Kind::Agent => "KillMode=mixed\n",
+            Kind::Server => "",
+        },
         if system {
             "multi-user.target"
         } else {
@@ -1117,6 +1122,10 @@ mod tests {
         ), "{text}");
         assert!(text.contains("EnvironmentFile=/home/me/.config/runix/agent.env\n"));
         assert!(text.contains("WantedBy=default.target\n"));
+        assert!(
+            text.contains("\nKillMode=mixed\nRestart=always\n"),
+            "{text}"
+        );
         assert!(
             unit(Kind::Agent, &args, Path::new("/etc/runix/agent.env"), true)
                 .contains("multi-user.target")

@@ -1081,6 +1081,46 @@ fn kill_inside(name: &str) -> bool {
     answer(exec, &|| began.elapsed() >= KILL_WAIT).is_ok_and(|out| out.status.success())
 }
 
+/// Asks what runs in a container, but its first process, to end; what still does after
+/// [`process::GRACE`] is killed: whether some was.
+fn end_inside(name: &str) -> bool {
+    // Looked at every 0.2 s for what is left (some `sleep` only count whole seconds). What
+    // ended and nobody waits for is not; nor the `sleep` of the first process, which starts
+    // another one.
+    let ask = format!(
+        r#"left() {{
+  for p in /proc/[0-9]*; do
+    case ${{p#/proc/}} in 1|$$) continue;; esac
+    s=; {{ read -r s < $p/stat; }} 2>/dev/null
+    case $s in ''|*") Z "*|*"(sleep) "?" 1 "*) ;; *) return 0;; esac
+  done
+  return 1
+}}
+kill -15 -1; n=0; end=0
+while left; do
+  [ $n -lt {} ] || {{ end=3; break; }}
+  n=$((n+1)); sleep 0.2 2>/dev/null || sleep 1 || exit 4
+done
+kill -9 -1; exit $end"#,
+        process::GRACE.as_millis() / 200
+    );
+    let mut exec = docker();
+    exec.args(["exec", "--user", "0", name, "sh", "-c", &ask]);
+    let began = Instant::now();
+    let said = answer(exec, &|| {
+        process::hurried() || began.elapsed() >= process::GRACE + Duration::from_secs(5)
+    });
+    match said.map(|out| out.status.code()) {
+        Ok(Some(0)) => false,
+        Ok(Some(3)) => true,
+        // An image without `sleep`, a shell that a step removed.
+        _ => {
+            kill_inside(name);
+            process::hurried()
+        }
+    }
+}
+
 /// Kills a container, with all that runs in it.
 fn kill(name: &str) -> bool {
     docker()
@@ -1471,9 +1511,11 @@ impl Container {
             exec.args([&self.name, "sh", "-c", &back, shell.name()]);
         }
         exec.args(shell.strict()).args(["-c", command]);
+        let ask = || end_inside(&self.name);
+        let asked = process::Asked::By(&ask);
         let end = match input {
-            Some(input) => process::run_command_fed(exec, deadline, output, input),
-            None => process::run_command(exec, deadline, output),
+            Some(input) => process::run_command_fed(exec, deadline, output, input, asked),
+            None => process::run_command(exec, deadline, output, asked),
         };
         if let Ok(mut proxy) = self.egress.lock()
             && let Some(proxy) = proxy.as_mut()

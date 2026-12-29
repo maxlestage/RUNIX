@@ -848,6 +848,10 @@ mod imp {
                 std::process::exit(ended.unwrap_or_else(|code| code))
             }
             child => {
+                // What the agent asks its group is for the command: this launcher ends
+                // with it, and all of it with this launcher.
+                // SAFETY: it only says what this process does of a signal.
+                unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
                 let mut writes = writes;
                 // On an error the child ends: it never reads what it waits for.
                 let known = super::alive(&child.to_string())
@@ -949,6 +953,13 @@ mod imp {
         )
     }
 
+    /// The agent asked the job to end.
+    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    extern "C" fn asked(_: libc::c_int) {
+        ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// The first process of the namespace: a `/proc` of its own, then the command.
     fn first(command: &[String], cwd: &std::path::Path, filter: bool) -> Result<i32, i32> {
         // Gone with the launcher, whatever happens to it.
@@ -980,23 +991,40 @@ mod imp {
         if std::env::set_current_dir(cwd).is_err() {
             return Err(failed(&cwd.display().to_string()));
         }
+        // What it started may take longer to end than the command: the shell goes first.
+        // The command itself has the usual answer to this signal: `exec` gives it back.
+        // SAFETY: a handler that only stores a flag.
+        unsafe {
+            let handler = asked as extern "C" fn(libc::c_int);
+            libc::signal(libc::SIGTERM, handler as libc::sighandler_t);
+        }
+        let mut result = None;
         // SAFETY: one thread; the child goes on as this program does.
         match unsafe { libc::fork() } {
             -1 => Err(failed("its command")),
             0 => Err(run(command, filter)),
             // What its command leaves behind becomes its own: waited for, until the
-            // command itself ends. The rest ends with this process.
+            // command itself ends; asked to end, until nothing is left. The rest ends with
+            // this process.
             child => loop {
                 let mut status = 0;
                 // SAFETY: waitpid writes the status it is given.
                 let ended = unsafe { libc::waitpid(-1, &mut status, 0) };
+                let asked = || ASKED.load(std::sync::atomic::Ordering::Relaxed);
                 if ended == child {
-                    return Ok(code(status));
+                    // Asked with it, a moment later perhaps.
+                    if libc::WIFSIGNALED(status) && !asked() {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    if !asked() {
+                        return Ok(code(status));
+                    }
+                    result = Some(code(status));
                 }
                 if ended < 0
                     && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
                 {
-                    return Err(126);
+                    return result.ok_or(126);
                 }
             },
         }

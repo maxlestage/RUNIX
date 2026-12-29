@@ -29,10 +29,11 @@ pub mod room;
 pub mod rule;
 pub mod split;
 
-/// How a command of the agent itself is run.
 pub use process::{End, give_back_memory, on_path, run_quietly, run_read};
 /// What the shell of a job run to be debugged reads (see [`Single::input`]).
 pub use process::{Input, Shell};
+/// How a command of the agent itself is run.
+pub use process::{Runs, hurry, runs_jobs};
 pub use received::{Received, ReceivedFile, wanted};
 /// Removes a folder a job may have made read-only in part.
 pub use runix_sandbox::remove;
@@ -350,6 +351,8 @@ pub struct Options {
     /// What its jobs run on this machine see of it, kept apart ([`Single::private`]);
     /// none: they see the machine as their user does.
     pub private: Option<View>,
+    /// Set to stop the run: the jobs that run are asked to end, no other starts.
+    pub cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The variable of the agent's environment that names the addresses and networks inside
@@ -386,6 +389,7 @@ impl Options {
             peers: Vec::new(),
             internal: internal_networks(),
             private: None,
+            cancel: Arc::default(),
         }
     }
 
@@ -458,6 +462,9 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
         .collect();
     // fast_finish: the jobs that must pass are done; those still running are stopped.
     let mut finished = false;
+    // The run itself was: the same, of all of them.
+    let mut interrupted = false;
+    let _runs = process::Runs::new();
     let (done_tx, done_rx) = mpsc::channel::<(usize, JobResult)>();
     let context = Arc::new(RunContext {
         run,
@@ -468,8 +475,8 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
         keep: options.keep,
         emit: emit.clone(),
         secrets: options.secrets.clone(),
-        // A local run is stopped with Ctrl-C, which stops its commands with it.
-        cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        // Of each job (`stops`).
+        cancel: options.cancel.clone(),
         cache: options.project.join(runix_cache::DIR),
         // A peer clones the project where it is, at its commit.
         source: options
@@ -548,6 +555,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                 }
             }
         }
+        let mut stop_all = None;
         // fast_finish: once every job that must pass is done, the pipeline ends; the
         // jobs allowed to fail that are not done are cancelled.
         if plan.fast_finish
@@ -559,6 +567,13 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                 .all(|(job, result)| job.allow_failure || result.is_some())
         {
             finished = true;
+            stop_all = Some(FAST_FINISH);
+        }
+        if !interrupted && options.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            interrupted = true;
+            stop_all = Some(INTERRUPTED);
+        }
+        if let Some(why) = stop_all {
             for (i, job) in plan.jobs.iter().enumerate() {
                 if results[i].is_some() {
                     continue;
@@ -568,7 +583,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                 } else {
                     let result = JobResult {
                         id: job.id.clone(),
-                        status: Status::Cancelled(FAST_FINISH.to_owned()),
+                        status: Status::Cancelled(why.to_owned()),
                         attempts: 0,
                         duration: Duration::ZERO,
                         log: None,
@@ -624,14 +639,23 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
         if running == 0 {
             break;
         }
-        let Ok((i, result)) = done_rx.recv() else {
-            break;
+        let (i, result) = match done_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(done) => done,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         running -= 1;
         // Stopped by fast_finish: said so.
         let result = match result.status {
-            Status::Cancelled(_) if finished => JobResult {
-                status: Status::Cancelled(FAST_FINISH.to_owned()),
+            Status::Cancelled(_) if finished || interrupted => JobResult {
+                status: Status::Cancelled(
+                    if interrupted {
+                        INTERRUPTED
+                    } else {
+                        FAST_FINISH
+                    }
+                    .to_owned(),
+                ),
                 ..result
             },
             _ => result,
@@ -854,6 +878,8 @@ pub fn outcome_among<'a>(jobs: impl Iterator<Item = (&'a Status, bool)>) -> Outc
     }
 }
 
+/// Why the jobs of a local run that was interrupted (Ctrl-C) did not end.
+pub const INTERRUPTED: &str = "interrupted";
 /// Why a job allowed to fail was cancelled by `fast_finish`.
 pub const FAST_FINISH: &str = "fast_finish: the jobs that must pass are done";
 

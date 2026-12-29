@@ -668,6 +668,10 @@ pub(crate) fn notify(server: &Server, inner: &Inner) {
     if !server.notifier.is_empty() {
         digests(server, inner);
     }
+    // Else once the database has it.
+    if server.db.is_none() {
+        server.notifier.go();
+    }
 }
 
 /// A pipeline that had ended runs again (a job by hand, one approved): how it ends then is
@@ -971,6 +975,8 @@ pub(crate) fn follow(server: std::sync::Weak<Server>) {
             // The database is away: the next request finds out whether it is back.
             if !inner.unwritten {
                 server.persist_quietly(&mut inner).await;
+            } else if !server.retired() {
+                server.notifier.go();
             }
         }
     });

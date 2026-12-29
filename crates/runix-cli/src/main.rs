@@ -37,6 +37,7 @@ mod docs;
 mod doctor;
 mod host;
 mod included;
+mod interrupt;
 mod kubernetes;
 mod lock;
 mod logfile;
@@ -5662,6 +5663,7 @@ fn run_pipeline(
                 .map(|v| (name.clone(), runix_secrets::Value(v)))
         })
         .collect();
+    options.cancel = interrupt::heard();
     let report = match runix_executor::run(&plan, &options) {
         Ok(report) => report,
         Err(e) => {
@@ -5688,6 +5690,9 @@ fn run_pipeline(
             "waiting for an approval",
             ExitCode::from(3),
         ),
+        Outcome::Cancelled if options.cancel.load(std::sync::atomic::Ordering::Relaxed) => {
+            (paint.dim("⊗"), "interrupted", ExitCode::from(130))
+        }
         Outcome::Cancelled => (paint.dim("⊗"), "cancelled", ExitCode::FAILURE),
     };
     let mut summary = format!(

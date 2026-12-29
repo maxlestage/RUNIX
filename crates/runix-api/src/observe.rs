@@ -242,7 +242,7 @@ fn ready_jobs(inner: &crate::Inner) -> (usize, Duration) {
     let mut ready = 0;
     let mut oldest = Duration::ZERO;
     // One whose turn has not come waits for no machine.
-    let held = crate::turns::held(&inner.pipelines);
+    let held = crate::turns::held(&inner.pipelines, &inner.agents);
     for p in (inner.pipelines.iter()).filter(|p| !p.done && !p.paused && !held.contains_key(&p.id))
     {
         for (i, j) in p.jobs.iter().enumerate() {

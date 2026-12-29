@@ -684,6 +684,42 @@ fn a_registry_that_fails_for_now_is_asked_again() {
     assert_eq!(leftover_containers("again"), "");
 }
 
+/// What a job runs: `tidy.sh` needs a second to put things in order once asked to end, longer
+/// than the shell that waits for it; `deaf.sh` does not hear.
+const TIDY: &str =
+    "trap 'sleep 1; echo tidied; exit 0' TERM\necho begins\nwhile :; do sleep 0.1; done\n";
+const DEAF: &str = "trap '' TERM\necho begins\nwhile :; do sleep 0.1; done\n";
+
+/// As on the machine: what runs in the container is asked to end, then killed.
+#[test]
+fn a_container_out_of_time_puts_things_in_order_before_it_is_stopped() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = project("in-order");
+    std::fs::write(dir.join("tidy.sh"), TIDY).unwrap();
+    std::fs::write(dir.join("deaf.sh"), DEAF).unwrap();
+    let job = |name: &str| {
+        format!(
+            "  {name}:\n    runner: linux\n    container: {IMAGE}\n    timeout: 5s\n    steps:\n      - checkout\n      - run: |\n          sh {name}.sh\n          echo never\n"
+        )
+    };
+    let killed = "runix: asked to end, it still ran 10 s later: killed";
+    for name in ["tidy", "deaf"] {
+        let (report, lines) = go(&dir, &format!("jobs:\n{}", job(name)));
+        let said = |line: &str| lines.iter().any(|l| l == line);
+        assert_eq!(
+            report.jobs[0].status,
+            Status::TimedOut { step: 2 },
+            "{lines:#?}"
+        );
+        assert!(said("begins") && !said("never"), "{lines:#?}");
+        assert_eq!(said("tidied"), name == "tidy", "{lines:#?}");
+        assert_eq!(said(killed), name == "deaf", "{lines:#?}");
+        assert_eq!(leftover_containers(name), "");
+    }
+}
+
 /// A registry that takes the connection and never answers holds a job no longer than its
 /// timeout, nor once it is cancelled.
 #[test]

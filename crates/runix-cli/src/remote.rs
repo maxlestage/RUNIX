@@ -972,6 +972,7 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
             "the containers of its jobs are held by the AppArmor profile {name}"
         ));
     }
+    runix_runner::halted_by(crate::interrupt::heard());
     let play = runix_runner::real(
         options.isolate.then_some(besides),
         profile.most,

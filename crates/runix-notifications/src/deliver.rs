@@ -77,6 +77,8 @@ struct Lane {
     queue: Mutex<Option<SyncSender<Waiting>>>,
     /// What waits, the one that is tried first.
     waiting: Arc<Mutex<Vec<Waiting>>>,
+    /// Among them, those not to be tried before [`Notifier::go`].
+    held: Mutex<Vec<Waiting>>,
     /// Changes when something begins or ceases to wait.
     changes: Arc<AtomicU64>,
 }
@@ -126,6 +128,7 @@ impl Notifier {
                 counters: Arc::default(),
                 queue: Mutex::new(None),
                 waiting: Arc::default(),
+                held: Mutex::default(),
                 changes: changes.clone(),
             });
         }
@@ -151,6 +154,7 @@ impl Notifier {
         let oldest = nanos_now().saturating_sub(STALE.as_nanos() as u64);
         for w in kept.into_iter().filter(|w| w.stamp >= oldest) {
             if let Some(lane) = self.lanes.iter().find(|l| l.key == w.channel) {
+                lane.wait(w.clone());
                 lane.enqueue(w);
             }
         }
@@ -186,22 +190,44 @@ impl Notifier {
         })
     }
 
-    /// To every channel that wants it.
+    /// To every channel that wants it, once it may [`go`](Notifier::go).
     pub fn send(&self, n: &Notification) {
         for lane in self.lanes.iter().filter(|l| l.channel.wants(n)) {
-            lane.enqueue(Waiting::new(&lane.key, n.clone()));
+            lane.hold(n);
         }
     }
 
-    /// To one channel (a digest).
+    /// To one channel (a digest), once it may [`go`](Notifier::go).
     pub fn send_to(&self, index: usize, n: &Notification) {
         if let Some(lane) = self.lanes.get(index) {
-            lane.enqueue(Waiting::new(&lane.key, n.clone()));
+            lane.hold(n);
+        }
+    }
+
+    /// What was sent goes: to be called once it is written that it waits. One that went
+    /// before would be told again, as another, by the server that starts after a kill.
+    pub fn go(&self) {
+        for lane in &self.lanes {
+            for w in std::mem::take(&mut *locked(&lane.held)) {
+                lane.enqueue(w);
+            }
         }
     }
 }
 
 impl Lane {
+    fn wait(&self, w: Waiting) {
+        locked(&self.waiting).push(w);
+        self.changes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn hold(&self, n: &Notification) {
+        let w = Waiting::new(&self.key, n.clone());
+        locked(&self.held).push(w.clone());
+        self.wait(w);
+    }
+
+    /// One that waits already, to be tried now.
     fn enqueue(&self, w: Waiting) {
         let mut queue = locked(&self.queue);
         let tx = queue.get_or_insert_with(|| {
@@ -224,10 +250,9 @@ impl Lane {
             });
             tx
         });
-        locked(&self.waiting).push(w.clone());
-        self.changes.fetch_add(1, Ordering::SeqCst);
         if let Err(TrySendError::Full(w) | TrySendError::Disconnected(w)) = tx.try_send(w) {
             locked(&self.waiting).retain(|other| other.stamp != w.stamp);
+            self.changes.fetch_add(1, Ordering::SeqCst);
             self.counters.lost.fetch_add(1, Ordering::Relaxed);
             eprintln!(
                 "notification to {:?} lost, too many wait for it: {}",
