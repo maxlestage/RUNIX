@@ -1215,6 +1215,28 @@ fn find_cycle(jobs: &IndexMap<String, Job>) -> Option<Vec<String>> {
 }
 
 #[cfg(test)]
+mod needs {
+    #[test]
+    fn a_job_may_depend_on_one_named_without_a_list() {
+        let of = |needs: &str| {
+            crate::parse(&format!(
+                "jobs:\n  a:\n    runner: linux\n    steps: [{{ run: a }}]\n  b:\n    needs: {needs}\n    runner: linux\n    steps: [{{ run: b }}]\n"
+            ))
+            .map(|w| w.jobs["b"].depends_on.clone())
+            .map_err(|e| e.problems().join("\n"))
+        };
+        assert_eq!(of("a").unwrap(), ["a"]);
+        assert_eq!(of("[a]").unwrap(), ["a"]);
+        assert!(of("nobody").unwrap_err().contains("nobody"));
+        let said = of("{ a: 1 }").unwrap_err();
+        assert!(
+            said.contains("the name of a job, or a list of them"),
+            "{said}"
+        );
+    }
+}
+
+#[cfg(test)]
 mod expiry {
     #[test]
     fn expire_in_is_a_duration_checked_when_read() {

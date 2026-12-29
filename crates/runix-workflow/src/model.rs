@@ -227,8 +227,9 @@ pub struct Job {
     /// Runs the steps in a new container of this image (Linux), destroyed afterwards.
     #[serde(default)]
     pub container: Option<Container>,
-    /// The jobs that must succeed first. `needs:` is accepted too.
-    #[serde(default, alias = "needs")]
+    /// The jobs that must succeed first: a list, or the name of one. `needs:` is
+    /// accepted too.
+    #[serde(default, alias = "needs", deserialize_with = "names")]
     pub depends_on: Vec<String>,
     /// A condition, e.g. `branch == "main"`.
     #[serde(default, rename = "if")]
@@ -366,6 +367,27 @@ pub struct CacheSpec {
     /// its `tools` are found without being named.
     #[serde(default)]
     pub key: Vec<String>,
+}
+
+/// Names in a list, or one alone (`needs: build`).
+fn names<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<String>, D::Error> {
+    struct Names;
+    impl<'de> serde::de::Visitor<'de> for Names {
+        type Value = Vec<String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("the name of a job, or a list of them ([lint, test])")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, name: &str) -> Result<Self::Value, E> {
+            Ok(vec![name.to_owned()])
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, list: A) -> Result<Self::Value, A::Error> {
+            Deserialize::deserialize(serde::de::value::SeqAccessDeserializer::new(list))
+        }
+    }
+    from.deserialize_any(Names)
 }
 
 /// What is written with its keys, and only so: read otherwise, a list would give its values

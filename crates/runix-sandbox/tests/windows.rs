@@ -158,6 +158,7 @@ fn child() {
                     let port = own.local_addr().unwrap().port();
                     std::thread::spawn(move || {
                         for mut stream in own.incoming().flatten() {
+                            let _ = stream.read(&mut [0u8; 1024]);
                             let _ = stream.write_all(
                                 b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nown",
                             );

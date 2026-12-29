@@ -2464,7 +2464,7 @@ mod imp {
     }
 
     /// Lets the AppContainers of this machine read and write `NUL`, until it restarts:
-    /// Windows closes it to them, and most tools open it for the programs they start
+    /// Windows Server 2025 closes it to them, and most tools open it for the programs they start
     /// (git, cargo, npm: "Access is denied"). What is written there goes nowhere. Only an
     /// administrator may.
     fn open_nul() -> std::io::Result<()> {

@@ -306,7 +306,7 @@ project that includes it starts from, and each says what is its own.
 | `machine` | `{ os, execution, pool, architecture }`: `execution: simulated` for a machine that is not there (a Mac in RUNIX LAB); a simulated result is never presented as a real one; `pool` and `architecture`: see [Architectures and pools](#architectures-and-pools) |
 | `container` | An image (`rust:1`, or `{ image: rust:1 }`): the steps run in a new Linux container, destroyed afterwards; of the architecture the job names, if it names one; with `volumes`, those it shares with its [services](#services) |
 | `shell` | The shell its steps run in: `sh` (by default), `bash`, `pwsh`, `powershell` or `cmd` (below) |
-| `depends_on` (or `needs`) | The jobs that must pass first; the jobs form a DAG, run in stages |
+| `depends_on` (or `needs`) | The jobs that must pass first: a list, or the name of one; the jobs form a DAG, run in stages |
 | `if` | A condition on `branch`, `tag`, `event` and the [parameters](#parameters) (`parameters.NAME`), with `==`, `!=`, `&&`, `\|\|`, `!` and parentheses |
 | `manual` | Waits for an approval: given in advance (`--approve NAME` or `--approve all`), or, on a server, once it waits (`runix job approve PIPELINE JOB`, the button of its page in the web interface, or the API), with the `approve` permission; it then runs, and so do the jobs left out because it waited. Run again after it failed or was cancelled, it waits for an approval again, unless who asks may give it |
 | `matrix` | One job per combination of the values of its axes; `${{ matrix.NAME }}` in the steps; `exclude`, `include` and `allow_failures`: the combinations removed, added and allowed to fail (below) |
@@ -1103,9 +1103,11 @@ through it too.
   opens the port of the proxy before its first step: what runs in it reaches that port,
   and no other of the machine. The `curl.exe` of Windows checks whether a certificate was
   revoked without going through a proxy: give it `--ssl-revoke-best-effort`.
-  Windows closes `NUL` to every AppContainer, and most tools open it (git, cargo, npm):
-  the agent opens it to them, for the whole machine and until it restarts, when it is an
-  administrator (its service is). Otherwise they fail with `Access is denied`.
+  Windows Server 2025 closes `NUL` to every AppContainer (Windows 11 25H2 does not), and
+  most tools open it: git, cargo and npm fail there with `Access is denied`. An agent that
+  is an administrator opens it to them, for the whole machine and until it restarts; its
+  service is not one: run `runix agent status` as an administrator each time the machine
+  starts (a scheduled task does it), which opens it too.
 
 ### What a container may do
 
