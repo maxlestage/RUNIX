@@ -264,7 +264,12 @@ pub(crate) async fn retried(
     job: usize,
 ) -> Result<runix_runner::protocol::PipelineView, Refusal> {
     let approves = who.role.can(runix_auth::Permission::Approve);
-    decided(server, id, |pipeline| retry_job(pipeline, job, approves)).await
+    decided(server, id, |pipeline| {
+        retry_job(pipeline, job, approves)?;
+        crate::notify::ends_again(server, id);
+        Ok(())
+    })
+    .await
 }
 
 /// Approves a manual job waiting for an approval: it, and the jobs left out because it
@@ -313,7 +318,12 @@ pub(crate) async fn approved(
     id: u64,
     job: usize,
 ) -> Result<runix_runner::protocol::PipelineView, Refusal> {
-    decided(server, id, |pipeline| approve_job(pipeline, job)).await
+    decided(server, id, |pipeline| {
+        approve_job(pipeline, job)?;
+        crate::notify::ends_again(server, id);
+        Ok(())
+    })
+    .await
 }
 
 /// What somebody decides of a pipeline, its approvals kept, and the pipeline then.

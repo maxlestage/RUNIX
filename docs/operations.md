@@ -1482,7 +1482,8 @@ that wait for an approval. Each kind
 gets its format (Slack and Discord messages, a Teams Adaptive Card for a Workflows
 webhook, a Matrix message, an email over SMTP or SMTPS, a JSON document for a webhook),
 with a link to the pipeline (`--public-url`), each event once, in the order they
-happened, whatever the other channels do. What a channel does not take because it cannot
+happened, whatever the other channels do. A pipeline whose job is run again by hand, or
+approved, after it ended tells how it ends then too. What a channel does not take because it cannot
 be reached or is down (408, 429, a 5xx, a passing refusal of the mail server) is sent
 again, after a second, then two, a minute at the most (or what its `Retry-After` says),
 for an hour; what it refuses otherwise is lost, and written in the log of the server.

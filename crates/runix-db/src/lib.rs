@@ -1016,12 +1016,21 @@ impl Db {
 
     /// What the server remembers under `name`, in place of what it did.
     pub async fn save_state(&self, name: &str, value: &serde_json::Value) -> Result<(), Error> {
+        self.save_states(&[(name, value)]).await
+    }
+
+    /// Several of them, all or none.
+    pub async fn save_states(&self, states: &[(&str, &serde_json::Value)]) -> Result<(), Error> {
+        let (names, values): (Vec<&str>, Vec<Json<&serde_json::Value>>) = states
+            .iter()
+            .map(|(name, value)| (*name, Json(*value)))
+            .unzip();
         sqlx::query(
-            "INSERT INTO server_state (name, value) VALUES ($1, $2)
+            "INSERT INTO server_state (name, value) SELECT * FROM unnest($1::text[], $2::jsonb[])
              ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
         )
-        .bind(name)
-        .bind(Json(value))
+        .bind(names)
+        .bind(values)
         .execute(&self.pool)
         .await?;
         Ok(())

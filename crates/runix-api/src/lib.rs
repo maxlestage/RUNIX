@@ -2615,14 +2615,22 @@ impl Server {
             }
         }
         // Before what they tell of: what the database has of an event is never news again.
-        for (name, value, part) in notify::unsaved(self) {
+        // At once: one on its way is always known as told.
+        let notes = notify::unsaved(self);
+        if !notes.is_empty() {
             if self.retired() || failed.as_ref().is_some_and(runix_db::away) {
                 return failed;
             }
-            match db.save_state(name, &value).await {
+            let states: Vec<_> = notes
+                .iter()
+                .map(|(name, value, _)| (*name, value))
+                .collect();
+            match db.save_states(&states).await {
                 Ok(()) => {
                     if let Ok(mut kept) = self.kept_notes.lock() {
-                        kept.has(part);
+                        for (_, _, part) in notes {
+                            kept.has(part);
+                        }
                     }
                 }
                 Err(e) => failed = Some(e),
