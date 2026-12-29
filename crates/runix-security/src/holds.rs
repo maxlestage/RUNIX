@@ -12,7 +12,8 @@ use serde_json::Value;
 use sha1::{Digest, Sha1};
 
 use crate::formats::{encoded, purl_python};
-use crate::named::Metadata;
+use crate::named::{self, Metadata};
+use crate::sources::Found;
 use crate::{Component, again, languages, purl_cargo, purl_npm};
 
 /// A file that says which packages are there.
@@ -37,6 +38,8 @@ pub(crate) struct Held {
     pub packages: Vec<Component>,
     /// The jars that do not say which one they are.
     pub nameless: Vec<Nameless>,
+    /// The licences of the packages that say theirs here, by package URL.
+    pub licences: Vec<(String, Found)>,
 }
 
 /// A jar without a name, that a registry may know by its content.
@@ -96,9 +99,31 @@ pub(crate) fn read(kind: Kind, path: &str, data: &[u8]) -> Held {
             return held;
         }
     };
+    let licence = match kind {
+        Kind::Npm | Kind::NpmApplication => {
+            let package = serde_json::from_slice(data).unwrap_or_default();
+            named::npm(&package).map(|licence| Ok((licence, "its package.json".to_owned())))
+        }
+        Kind::Python => Some(
+            Metadata::installed(&text())
+                .2
+                .licence()
+                .map(|licence| (licence, "its metadata".to_owned())),
+        ),
+        Kind::Gem => gem_licence(&text()).map(|licence| Ok((licence, "its gemspec".to_owned()))),
+        _ => None,
+    };
+    let licences = match (licence, &*packages) {
+        (Some(licence), [package]) => vec![(package.purl.clone(), licence)],
+        _ if kind == Kind::Composer => (languages::composer_licenses(&text()).into_iter())
+            .map(|(purl, licence)| (purl, Ok((licence, "installed.json".to_owned()))))
+            .collect(),
+        _ => Vec::new(),
+    };
     Held {
         packages,
         nameless: Vec::new(),
+        licences,
     }
 }
 
@@ -157,6 +182,17 @@ fn gem(text: &str) -> Vec<Component> {
         }
         _ => Vec::new(),
     }
+}
+
+/// `s.licenses = ["MIT".freeze, "Ruby".freeze]`: of several, nothing says that
+/// one may be chosen.
+fn gem_licence(text: &str) -> Option<String> {
+    let said = text.lines().find_map(|line| {
+        let (left, right) = line.trim().split_once('=')?;
+        left.trim().ends_with(".licenses").then_some(right)
+    })?;
+    let quoted: Vec<&str> = said.split('"').skip(1).step_by(2).collect();
+    (!quoted.is_empty()).then(|| quoted.join(" AND "))
 }
 
 fn composer(data: &[u8]) -> Vec<Component> {
@@ -499,7 +535,12 @@ fn rust(data: &[u8]) -> Option<Vec<Component>> {
         }
         if let (Some(name), Some(version)) = (package["name"].as_str(), package["version"].as_str())
         {
-            out.push(component("cargo", name, version, purl_cargo(name, version)));
+            let mut found = component("cargo", name, version, purl_cargo(name, version));
+            // As a Cargo.lock says it.
+            if package["source"] == "crates.io" {
+                found.source = Some("registry+https://github.com/rust-lang/crates.io-index".into());
+            }
+            out.push(found);
         }
     }
     Some(out)
@@ -588,6 +629,11 @@ mod tests {
         );
         let gem = b"Gem::Specification.new do |s|\n  s.name = \"rack\".freeze\n  s.version = \"2.2.8\"\n\n  s.required_ruby_version = Gem::Requirement.new(\">= 2.3.0\".freeze)\nend\n";
         assert_eq!(purls(Kind::Gem, "", gem), ["pkg:gem/rack@2.2.8"]);
+        // Of several licences, all are taken.
+        assert_eq!(
+            gem_licence("  s.licenses = [\"MIT\".freeze, \"Ruby\".freeze]\n").as_deref(),
+            Some("MIT AND Ruby")
+        );
         let package = r#"{"name":"Monolog/monolog","version":"2.9.1"}"#;
         for composer in [
             format!(r#"{{"packages":[{package}]}}"#),

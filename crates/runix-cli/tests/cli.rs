@@ -1618,8 +1618,12 @@ fn an_image_whose_packages_rpm_installed() {
     let deps_dev = {
         let asked = asked.clone();
         stand_in(move |path, _| {
+            // Its licence is not known there, and the third time nor is the jar.
+            if !path.starts_with("/v3/query") {
+                return (404, serde_json::json!({}));
+            }
             asked.lock().unwrap().push(path.to_owned());
-            if asked.lock().unwrap().len() > 1 {
+            if asked.lock().unwrap().len() > 2 {
                 return (404, serde_json::json!({}));
             }
             let key = |name: &str| {
@@ -1638,7 +1642,7 @@ fn an_image_whose_packages_rpm_installed() {
         ),
         (
             "app/node_modules/left/package.json",
-            br#"{"name":"left","version":"1.0.0"}"#,
+            br#"{"name":"left","version":"1.0.0","license":"ISC"}"#,
         ),
     ]);
     let whole = archive(&[
@@ -1682,6 +1686,22 @@ fn an_image_whose_packages_rpm_installed() {
     assert!(
         asked.lock().unwrap()[0].starts_with("/v3/query?hash.type=SHA1&hash.value="),
         "{asked:?}"
+    );
+    // The licences, as the packages say them there, else as their registry does.
+    let out = bare(&["licenses", "--image", "bare.tar", "--allow", "ISC"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    for line in [
+        "✗ pkg:maven/org.lz4/lz4-java@1.8.0 no SPDX licence (",
+        "2 packages, 2 licences (bare.tar), 1 refused",
+    ] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+    let out = bare(&["sbom", "--image", "bare.tar", "--licenses"]);
+    let bom: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        bom["components"][0]["licenses"][0]["expression"], "ISC",
+        "{bom}"
     );
     let out = bare(&["vulns", "--image", "bare.tar", "--osv", &left]);
     let text = String::from_utf8_lossy(&out.stdout);
@@ -1728,11 +1748,10 @@ fn the_vulnerabilities_of_a_container_image() {
         text.contains("medium pkg:apk/alpine/busybox@1.36.1-r15?distro=alpine-3.19.0 ALPINE-CVE-2023-42363 CVE-2023-42363 A use-after-free vulnerability was discovered in xasprintf function in xfuncs_printf.c:344 in BusyBox v.1.36.1. · fixed in 1.36.1-r17"),
         "{text}"
     );
-    let packages = asked.lock().unwrap().len();
+    // Asked once by source, and counted as `apk info` does.
+    assert!(asked.lock().unwrap().len() < 15);
     assert!(
-        text.contains(&format!(
-            "✓ 1 vulnerability in {packages} packages (alpine:3.19.0: alpine 3.19.0)"
-        )),
+        text.contains("✓ 1 vulnerability in 15 packages (alpine:3.19.0: alpine 3.19.0)"),
         "{text}"
     );
     assert!(

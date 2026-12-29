@@ -19,6 +19,8 @@ pub(crate) struct Package {
     pub module: Option<String>,
     /// The files it brought.
     pub files: Vec<String>,
+    /// Its licence, in the words of its distribution.
+    pub licence: String,
 }
 
 fn at<const N: usize>(bytes: &[u8], from: usize) -> Option<[u8; N]> {
@@ -114,6 +116,7 @@ fn package(header: &[u8]) -> Option<Package> {
         })
         .collect();
     Some(Package {
+        licence: text(1014).unwrap_or_default(),
         source: source.unwrap_or_else(|| (name.clone(), version.clone())),
         name,
         version,

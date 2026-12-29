@@ -178,7 +178,7 @@ enum Command {
         command: ArtifactsCommand,
     },
     /// The software bill of materials of the project, from its lockfiles (Cargo.lock,
-    /// package-lock.json): every third-party package, its exact version, package URL,
+    /// package-lock.json, go.sum, uv.lock…): every third-party package, its exact version, package URL,
     /// checksum and dependencies, as CycloneDX 1.6 or SPDX 2.3 (JSON). With --image,
     /// that of the packages of a container image.
     Sbom {
@@ -187,7 +187,7 @@ enum Command {
         project: PathBuf,
         /// A container image instead: an archive of `docker image save`, or an image
         /// of the local Docker (saved first).
-        #[arg(long, conflicts_with_all = ["project", "licenses"])]
+        #[arg(long, conflicts_with = "project")]
         image: Option<String>,
         /// cyclonedx or spdx.
         #[arg(long, default_value = "cyclonedx")]
@@ -325,11 +325,16 @@ enum Command {
     /// package-lock.json), else from its registry; a package that only holds the text of
     /// its licence is known by it. With --deny or --allow, a policy:
     /// a package is refused when no way its expression allows avoids the refused
-    /// licences, and the exit code is then 1.
+    /// licences, and the exit code is then 1. With --image, those of the packages of a
+    /// container image, of its distribution and of languages, as they say them in it.
     Licenses {
         /// The project.
         #[arg(default_value = ".")]
         project: PathBuf,
+        /// A container image instead: an archive of `docker image save`, or an image
+        /// of the local Docker (saved first).
+        #[arg(long, conflicts_with = "project")]
+        image: Option<String>,
         /// Licences refused, separated by commas (`GPL-3.0-only,AGPL-3.0-only`).
         #[arg(long, value_delimiter = ',')]
         deny: Vec<String>,
@@ -4398,9 +4403,47 @@ fn outdated(
     }
 }
 
+/// The licences the packages of an image say they have in it.
+type Told = std::collections::BTreeMap<String, Result<(String, String), String>>;
+
+/// The packages of the project, or those of an image and what they say of their licences;
+/// what is not read of it is told.
+fn inventory_of(
+    project: &Path,
+    image: Option<&str>,
+    paint: &Paint,
+) -> Result<(runix_security::Inventory, Option<Told>), String> {
+    let Some(name) = image else {
+        return Ok((runix_security::inventory(project)?, None));
+    };
+    let mut found = image_packages(name)?;
+    for what in &found.unread {
+        eprintln!("{}", paint.err(&format!("not read: {what}")));
+    }
+    for jar in &found.nameless {
+        eprintln!("no known package: {}", jar.path);
+    }
+    let told = std::mem::take(&mut found.licences);
+    Ok((found.inventory(name), Some(told)))
+}
+
+fn licences_of(
+    project: &Path,
+    inventory: &runix_security::Inventory,
+    told: Option<Told>,
+    sites: LicenceSites,
+) -> Result<Vec<runix_security::licenses::Licensed>, String> {
+    let (packages, sites) = (&inventory.components, sites.read());
+    match told {
+        Some(told) => runix_security::licenses::of_image(&told, packages, &sites),
+        None => runix_security::licenses::licenses(project, packages, &sites),
+    }
+}
+
 /// `runix licenses`.
 fn licenses(
     project: &Path,
+    image: Option<&str>,
     deny: Vec<String>,
     allow: Vec<String>,
     sites: LicenceSites,
@@ -4409,16 +4452,14 @@ fn licenses(
 ) -> ExitCode {
     use runix_security::licenses::{Policy, refused};
     let policy = Policy { allow, deny };
-    let inventory = match runix_security::inventory(project) {
-        Ok(i) => i,
+    let (inventory, told) = match inventory_of(project, image, paint) {
+        Ok(found) => found,
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
             return ExitCode::FAILURE;
         }
     };
-    let sites = sites.read();
-    let packages = match runix_security::licenses::licenses(project, &inventory.components, &sites)
-    {
+    let packages = match licences_of(project, &inventory, told, sites) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
@@ -4831,19 +4872,7 @@ fn sbom(
     licenses: Option<LicenceSites>,
     paint: &Paint,
 ) -> ExitCode {
-    let inventory = match image {
-        Some(image) => image_packages(image).map(|found| {
-            for what in &found.unread {
-                eprintln!("{}", paint.err(&format!("not read: {what}")));
-            }
-            for jar in &found.nameless {
-                eprintln!("no known package: {}", jar.path);
-            }
-            found.inventory(image)
-        }),
-        None => runix_security::inventory(project),
-    };
-    let mut inventory = match inventory {
+    let (mut inventory, told) = match inventory_of(project, image, paint) {
         Ok(i) => i,
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
@@ -4852,7 +4881,7 @@ fn sbom(
     };
     let looked = licenses.is_some();
     if let Some(sites) = licenses {
-        match runix_security::licenses::licenses(project, &inventory.components, &sites.read()) {
+        match licences_of(project, &inventory, told, sites) {
             Ok(found) => {
                 inventory.licenses = found
                     .into_iter()
@@ -6435,11 +6464,12 @@ fn main() -> ExitCode {
         } => outdated(&project, &fail_on, sites, json, &paint),
         Command::Licenses {
             project,
+            image,
             deny,
             allow,
             sites,
             json,
-        } => licenses(&project, deny, allow, sites, json, &paint),
+        } => licenses(&project, image.as_deref(), deny, allow, sites, json, &paint),
         Command::Leaks {
             project,
             history,

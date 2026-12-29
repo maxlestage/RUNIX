@@ -39,7 +39,8 @@ fn the_packages_of_an_alpine_image_and_their_vulnerabilities() {
         ("alpine", "3.19.0")
     );
     let purls: Vec<&str> = image.components.iter().map(|c| c.purl.as_str()).collect();
-    // busybox once, though ssl_client and busybox-binsh come from it too.
+    // As `apk info` lists them; those of another source say which one.
+    assert_eq!(purls.len(), 15, "{purls:?}");
     assert_eq!(
         purls.iter().filter(|p| p.contains("/busybox@")).count(),
         1,
@@ -52,9 +53,16 @@ fn the_packages_of_an_alpine_image_and_their_vulnerabilities() {
     assert!(
         purls
             .iter()
-            .any(|p| p.starts_with("pkg:apk/alpine/openssl@3.1.")),
+            .any(|p| p.starts_with("pkg:apk/alpine/libssl3@3.1.")
+                && p.ends_with("&upstream=openssl")),
         "{purls:?}"
     );
+    let licences: Vec<&str> = (image.licences.values())
+        .filter_map(|told| told.as_ref().ok())
+        .map(|(licence, _)| licence.as_str())
+        .collect();
+    assert_eq!(licences.len(), 15, "{:?}", image.licences);
+    assert!(licences.contains(&"GPL-2.0-only"), "{licences:?}");
     assert!(image.components.iter().all(|c| c.ecosystem == "apk"));
 
     let findings = match scan("https://api.osv.dev", &image.components) {
@@ -108,11 +116,11 @@ fn archive(name: &str, layers: &[Vec<u8>]) -> std::path::PathBuf {
 #[test]
 fn the_packages_of_languages_in_an_image() {
     let package = |name: &str, version: &str| {
-        serde_json::json!({ "name": name, "version": version }).to_string()
+        serde_json::json!({ "name": name, "version": version, "license": "Apache 2.0" }).to_string()
     };
     let (kept, gone) = (package("kept", "1.0.0"), package("gone", "1.0.0"));
     let (old, new) = (package("moved", "1.0.0"), package("moved", "2.0.0"));
-    let python = |name: &str| format!("Name: {name}\nVersion: 1.0\n");
+    let python = |name: &str| format!("Name: {name}\nVersion: 1.0\nLicense: Whatever\n");
     let (own, pip) = (python("owned"), python("by-pip"));
     let base = tar(&[
         ("etc/os-release", b"ID=debian\nVERSION_ID=13\n"),
@@ -127,6 +135,10 @@ fn the_packages_of_languages_in_an_image() {
         (
             "usr/lib/python3/dist-packages/owned-1.0.dist-info/METADATA",
             own.as_bytes(),
+        ),
+        (
+            "usr/share/doc/python3-owned/copyright",
+            b"Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\n\nFiles: *\nLicense: GPL-2+\n",
         ),
         ("app/node_modules/kept/package.json", kept.as_bytes()),
         ("app/node_modules/gone/package.json", gone.as_bytes()),
@@ -157,6 +169,22 @@ fn the_packages_of_languages_in_an_image() {
         ["app/node_modules/kept/package.json"]
     );
     assert!(image.unread.is_empty() && image.nameless.is_empty());
+    // And the licence of each, as it says it there.
+    let told: Vec<Result<&str, &str>> = (purls.iter())
+        .map(|purl| match &image.licences[*purl] {
+            Ok((licence, _)) => Ok(licence.as_str()),
+            Err(why) => Err(why.as_str()),
+        })
+        .collect();
+    assert_eq!(
+        told,
+        [
+            Ok("GPL-2.0-or-later"),
+            Ok("Apache-2.0"),
+            Ok("Apache-2.0"),
+            Err("only said to be `Whatever`"),
+        ]
+    );
 
     // Of a distribution that is not read, the rest is; and that is said.
     let other = tar(&[

@@ -7,7 +7,7 @@
 //! ([`outdated`]); and the dynamic analysis of a running
 //! application ([`dast`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -34,6 +34,9 @@ mod sources;
 pub mod terraform;
 mod texts;
 pub mod vulns;
+mod worded;
+
+use worded::REFERENCE;
 
 use base64::Engine;
 use serde_json::{Value, json};
@@ -578,6 +581,8 @@ pub fn spdx(inventory: &Inventory) -> Value {
         .enumerate()
         .map(|(n, c)| (c.purl.as_str(), spdx_id(n + 1, c)))
         .collect();
+    // What has no id of SPDX is to be described in the document that names it.
+    let mut own: BTreeSet<String> = BTreeSet::new();
     let mut packages = vec![json!({
         "SPDXID": "SPDXRef-Package-0-root",
         "name": inventory.name,
@@ -609,13 +614,16 @@ pub fn spdx(inventory: &Inventory) -> Value {
         }
         // Declared when looked up: an SPDX expression, or no assertion.
         if !inventory.licenses.is_empty() {
-            package["licenseDeclared"] = json!(
-                inventory
-                    .licenses
-                    .get(&c.purl)
-                    .filter(|l| licenses::parse(l).is_ok())
-                    .map_or("NOASSERTION", String::as_str)
+            let said = inventory.licenses.get(&c.purl);
+            let declared = said.and_then(|l| worded::declared(l));
+            let declared = declared.unwrap_or_else(|| "NOASSERTION".to_owned());
+            let named = declared.split([' ', '(', ')']);
+            own.extend(
+                named
+                    .filter(|id| id.starts_with(REFERENCE))
+                    .map(str::to_owned),
             );
+            package["licenseDeclared"] = json!(declared);
         }
         packages.push(package);
         relationships.push(json!({
@@ -633,7 +641,7 @@ pub fn spdx(inventory: &Inventory) -> Value {
             }
         }
     }
-    json!({
+    let mut document = json!({
         "spdxVersion": "SPDX-2.3",
         "dataLicense": "CC0-1.0",
         "SPDXID": "SPDXRef-DOCUMENT",
@@ -651,7 +659,18 @@ pub fn spdx(inventory: &Inventory) -> Value {
         },
         "packages": packages,
         "relationships": relationships,
-    })
+    });
+    if !own.is_empty() {
+        let own = own.iter().map(|id| {
+            json!({
+                "licenseId": id,
+                "name": id.trim_start_matches(REFERENCE),
+                "extractedText": "Named so by the packages under it, whose files give its text.",
+            })
+        });
+        document["hasExtractedLicensingInfos"] = own.collect();
+    }
+    document
 }
 
 #[cfg(test)]

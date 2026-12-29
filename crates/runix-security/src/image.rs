@@ -8,13 +8,15 @@
 //! packages themselves, their source, or both. And what other means installed there:
 //! `node_modules`, the packages of Python, the modules of a program of Go ([`crate::holds`]).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 use serde_json::Value;
 
 use crate::holds::{self, Held, Nameless};
+use crate::sources::Found;
+use crate::worded::{self, Words};
 use crate::{Component, Inventory, rpm};
 
 /// The distribution of an image, from its `os-release`.
@@ -37,6 +39,9 @@ pub struct Image {
     pub components: Vec<Component>,
     /// Where the packages of languages are, by their package URL.
     pub places: BTreeMap<String, Vec<String>>,
+    /// The licences its packages say they have, by package URL, and where they do; or why
+    /// what they say is none.
+    pub licences: BTreeMap<String, Result<(String, String), String>>,
     /// The jars that do not say which one they are.
     pub nameless: Vec<Nameless>,
     /// What there is in it that is not read.
@@ -133,7 +138,14 @@ fn wanted(path: &str) -> bool {
         || path
             .strip_prefix(DPKG_LISTS)
             .is_some_and(|rest| rest.ends_with(".list"))
+        // The file, or the folder when it is a link to that of another package.
+        || path.strip_prefix(DOCUMENTS).is_some_and(|rest| {
+            rest.strip_suffix("/copyright").unwrap_or(rest).find('/').is_none()
+        })
 }
+
+/// What each package of dpkg says of itself: its licence.
+const DOCUMENTS: &str = "usr/share/doc/";
 
 /// The files each package of dpkg brought.
 const DPKG_LISTS: &str = "var/lib/dpkg/info/";
@@ -343,30 +355,8 @@ pub fn os_release(text: &str) -> Option<Distro> {
     })
 }
 
-/// The installed packages of an apk database (`lib/apk/db/installed`), as (source
-/// package, version): its origin (`o:`), or its name (`P:`) without one.
-pub fn apk_installed(text: &str) -> Vec<(String, String)> {
-    let mut out = BTreeSet::new();
-    for block in text.split("\n\n") {
-        let (mut name, mut origin, mut version) = (None, None, None);
-        for line in block.lines() {
-            if let Some(v) = line.strip_prefix("P:") {
-                name = Some(v.trim());
-            } else if let Some(v) = line.strip_prefix("o:") {
-                origin = Some(v.trim());
-            } else if let Some(v) = line.strip_prefix("V:") {
-                version = Some(v.trim());
-            }
-        }
-        if let (Some(source), Some(version)) = (origin.or(name), version) {
-            out.insert((source.to_owned(), version.to_owned()));
-        }
-    }
-    out.into_iter().collect()
-}
-
-/// The packages of an apk database, each with its source, for the distributions whose
-/// advisories name either.
+/// The packages of an apk database (`lib/apk/db/installed`), each with its source: its
+/// origin (`o:`), or itself without one.
 fn apk_packages(text: &str) -> Vec<rpm::Package> {
     let mut out = Vec::new();
     for block in text.split("\n\n") {
@@ -378,16 +368,17 @@ fn apk_packages(text: &str) -> Vec<rpm::Package> {
             name: name.to_owned(),
             version: version.to_owned(),
             source: (field("o:").unwrap_or(name).to_owned(), version.to_owned()),
+            licence: field("L:").unwrap_or_default().to_owned(),
             ..rpm::Package::default()
         });
     }
     out
 }
 
-/// The installed packages of a dpkg status file, as (source package, version): the
-/// package's `Source:` (with its own version when it gives one), or the package itself.
-pub fn dpkg_status(text: &str) -> Vec<(String, String)> {
-    let mut out = BTreeSet::new();
+/// The packages installed of a dpkg status file, each with its source: its `Source:` (with
+/// its own version when it gives one), or itself without one.
+fn dpkg_packages(text: &str) -> Vec<rpm::Package> {
+    let mut out = Vec::new();
     for stanza in text.split("\n\n") {
         let mut fields: BTreeMap<&str, &str> = BTreeMap::new();
         for line in stanza.lines() {
@@ -405,25 +396,22 @@ pub fn dpkg_status(text: &str) -> Vec<(String, String)> {
         {
             continue;
         }
-        let (Some(package), Some(version)) = (fields.get("Package"), fields.get("Version")) else {
+        let (Some(name), Some(version)) = (fields.get("Package"), fields.get("Version")) else {
             continue;
         };
-        let (source, version) = match fields.get("Source") {
-            Some(source) => match source.split_once(' ') {
-                Some((name, own)) => (
-                    name.trim(),
-                    own.trim()
-                        .trim_start_matches('(')
-                        .trim_end_matches(')')
-                        .trim(),
-                ),
-                None => (*source, *version),
-            },
-            None => (*package, *version),
+        let source = fields.get("Source").unwrap_or(name);
+        let (source, of) = match source.split_once(' ') {
+            Some((source, own)) => (source, own.trim().trim_matches(['(', ')']).trim()),
+            None => (*source, *version),
         };
-        out.insert((source.to_owned(), version.to_owned()));
+        out.push(rpm::Package {
+            name: (*name).to_owned(),
+            version: (*version).to_owned(),
+            source: (source.to_owned(), of.to_owned()),
+            ..rpm::Package::default()
+        });
     }
-    out.into_iter().collect()
+    out
 }
 
 /// A part of a package URL, with what it may not hold as such encoded.
@@ -442,29 +430,13 @@ pub(crate) fn encode(text: &str) -> String {
     out
 }
 
-/// The package URL of a package of a distribution:
-/// `pkg:apk/alpine/busybox@1.37.0-r18?distro=alpine-3.22.2`.
-pub fn purl(distro: &Distro, name: &str, version: &str) -> String {
-    let kind = match distro.id.as_str() {
-        "alpine" => "apk",
-        _ => "deb",
-    };
-    format!(
-        "pkg:{kind}/{}/{}@{}?distro={}-{}",
-        distro.id,
-        encode(name),
-        encode(version),
-        distro.id,
-        distro.version
-    )
-}
-
 /// The package URL of a package that says which source it was made of:
 /// `pkg:rpm/rocky/openssl-libs@3.0.7-24.el9?distro=rocky-9.3&epoch=1&upstream=openssl-3.0.7-24.el9.src.rpm`.
 fn purl_with_source(kind: &str, distro: &Distro, package: &rpm::Package) -> String {
+    // An epoch is in the version of Debian, and beside that of RPM.
     let (epoch, version) = match package.version.split_once(':') {
-        Some((epoch, version)) => (Some(epoch), version),
-        None => (None, package.version.as_str()),
+        Some((epoch, version)) if kind == "rpm" => (Some(epoch), version),
+        _ => (None, package.version.as_str()),
     };
     let mut out = format!(
         "pkg:{kind}/{}/{}@{}?distro={}",
@@ -483,9 +455,13 @@ fn purl_with_source(kind: &str, distro: &Distro, package: &rpm::Package) -> Stri
         out.push_str(&format!("&rpmmod={}", encode(module)));
     }
     let (name, version) = &package.source;
-    let version = version.split_once(':').map_or(version.as_str(), |v| v.1);
     let source = match kind {
-        "rpm" => format!("{name}-{version}.src.rpm"),
+        "rpm" => {
+            let version = version.split_once(':').map_or(version.as_str(), |v| v.1);
+            format!("{name}-{version}.src.rpm")
+        }
+        _ if *name == package.name && *version == package.version => return out,
+        "deb" if *version != package.version => format!("{name}@{version}"),
         _ => name.clone(),
     };
     out + "&upstream=" + &encode(&source)
@@ -535,6 +511,7 @@ const OF_APK: [&str; 3] = ["wolfi", "chainguard", "minimos"];
 struct Installed {
     components: Vec<Component>,
     files: HashSet<String>,
+    licences: BTreeMap<String, Found>,
 }
 
 fn text(data: Vec<u8>) -> String {
@@ -552,84 +529,101 @@ fn installed(
             .map(text)
             .ok_or("no apk database in the image (lib/apk/db/installed)")
     };
-    let with_source = if OF_RPM.iter().any(|start| id.starts_with(start)) {
-        let packages = rpm_packages(files)?;
-        let brought = packages.iter().flat_map(|p| p.files.clone()).collect();
-        Some(("rpm", packages, brought))
-    } else if OF_APK.contains(&id.as_str()) {
-        let database = apk()?;
-        Some(("apk", apk_packages(&database), holds::of_apk(&database)))
-    } else {
-        None
-    };
-    if let Some((kind, packages, files)) = with_source {
-        let mut components: Vec<Component> = (packages.into_iter())
-            .map(|package| Component {
-                ecosystem: kind,
-                purl: purl_with_source(kind, distro, &package),
-                name: package.name,
-                version: package.version,
-                hash: None,
-                source: None,
-                depends_on: Vec::new(),
-                unpinned: false,
-            })
-            .collect();
-        components.sort_by(|a, b| a.purl.cmp(&b.purl));
-        // The same for two architectures.
-        components.dedup_by(|a, b| a.purl == b.purl);
-        return Ok(Some(Installed { components, files }));
-    }
-    let (packages, brought) = match id.as_str() {
-        "alpine" => {
+    let (kind, packages, brought): (&'static str, Vec<rpm::Package>, HashSet<String>) =
+        if OF_RPM.iter().any(|start| id.starts_with(start)) {
+            let packages = rpm_packages(files)?;
+            let brought = packages.iter().flat_map(|p| p.files.clone()).collect();
+            ("rpm", packages, brought)
+        } else if id == "alpine" || OF_APK.contains(&id.as_str()) {
             let database = apk()?;
-            (apk_installed(&database), holds::of_apk(&database))
+            ("apk", apk_packages(&database), holds::of_apk(&database))
+        } else if ["debian", "ubuntu"].contains(&id.as_str()) {
+            let (status, brought) = dpkg(files)?;
+            ("deb", dpkg_packages(&status), brought)
+        } else {
+            return Ok(None);
+        };
+    let mut licences = BTreeMap::new();
+    let mut components: Vec<Component> = Vec::new();
+    for package in packages {
+        let purl = purl_with_source(kind, distro, &package);
+        // The same for two architectures.
+        if licences.contains_key(&purl) {
+            continue;
         }
-        "debian" | "ubuntu" => {
-            let mut status = read(files, "var/lib/dpkg/status")
-                .map(text)
-                .unwrap_or_default();
-            let mut brought = HashSet::new();
-            for path in files.keys() {
-                let content = || read(files, path).map(text).unwrap_or_default();
-                if path.starts_with(DPKG_LISTS) {
-                    brought.extend(holds::of_dpkg(&content()));
-                } else if path.starts_with("var/lib/dpkg/status.d/") {
-                    // `5f3b…  usr/bin/x`, of the distroless images.
-                    if path.ends_with(".md5sums") {
-                        let sums = content();
-                        let files = sums.lines().filter_map(|line| line.split_once("  "));
-                        brought.extend(files.map(|(_, file)| file.to_owned()));
-                    } else {
-                        status.push_str("\n\n");
-                        status.push_str(&content());
-                    }
-                }
+        let from = |licence| (licence, format!("its package, of {}", distro.name));
+        let licence = match kind {
+            "deb" => match copyright(files, &package.name) {
+                Some(text) => worded::debian(&text).map(from),
+                None => Err("no copyright file in the image".to_owned()),
+            },
+            _ if package.licence.is_empty() => Err("its package names no licence".to_owned()),
+            _ => {
+                let words = match kind {
+                    "apk" => Words::Apk,
+                    _ => Words::Rpm,
+                };
+                (words.expression(&package.licence).map(from))
+                    .ok_or_else(|| format!("its package says `{}`", package.licence))
             }
-            if status.trim().is_empty() {
-                return Err("no dpkg database in the image (var/lib/dpkg/status)".into());
-            }
-            (dpkg_status(&status), brought)
-        }
-        _ => return Ok(None),
-    };
-    let components = packages
-        .into_iter()
-        .map(|(name, version)| Component {
-            ecosystem: if id == "alpine" { "apk" } else { "deb" },
-            purl: purl(distro, &name, &version),
-            name,
-            version,
+        };
+        licences.insert(purl.clone(), licence);
+        components.push(Component {
+            ecosystem: kind,
+            purl,
+            name: package.name,
+            version: package.version,
             hash: None,
             source: None,
             depends_on: Vec::new(),
             unpinned: false,
-        })
-        .collect();
+        });
+    }
+    components.sort_by(|a, b| a.purl.cmp(&b.purl));
     Ok(Some(Installed {
         components,
         files: brought,
+        licences,
     }))
+}
+
+/// What dpkg says is installed, and the files it brought.
+fn dpkg(files: &BTreeMap<String, Content>) -> Result<(String, HashSet<String>), String> {
+    let mut status = read(files, "var/lib/dpkg/status")
+        .map(text)
+        .unwrap_or_default();
+    let mut brought = HashSet::new();
+    for path in files.keys() {
+        let content = || read(files, path).map(text).unwrap_or_default();
+        if path.starts_with(DPKG_LISTS) {
+            brought.extend(holds::of_dpkg(&content()));
+        } else if path.starts_with("var/lib/dpkg/status.d/") {
+            // `5f3b…  usr/bin/x`, of the distroless images.
+            if path.ends_with(".md5sums") {
+                let sums = content();
+                let files = sums.lines().filter_map(|line| line.split_once("  "));
+                brought.extend(files.map(|(_, file)| file.to_owned()));
+            } else {
+                status.push_str("\n\n");
+                status.push_str(&content());
+            }
+        }
+    }
+    if status.trim().is_empty() {
+        return Err("no dpkg database in the image (var/lib/dpkg/status)".into());
+    }
+    Ok((status, brought))
+}
+
+/// The `copyright` of a package of Debian, in its folder or in the one this is a link to.
+fn copyright(files: &BTreeMap<String, Content>, package: &str) -> Option<String> {
+    let folder = format!("{DOCUMENTS}{package}");
+    let path = match files.get(&folder) {
+        Some(Content::Symlink(target)) if target.starts_with('/') => normalize(target),
+        Some(Content::Symlink(target)) => normalize(&format!("{DOCUMENTS}{target}")),
+        _ => folder,
+    };
+    read(files, &format!("{path}/copyright")).map(text)
 }
 
 /// What an image is made of, from the files of its layers, laid in order.
@@ -657,7 +651,7 @@ fn inventory(layers: &[Layer], tags: Vec<String>) -> Result<Image, String> {
         }),
         None => Installed::default(),
     };
-    let mut components = found.components;
+    let (mut components, mut licences) = (found.components, found.licences);
     let mut languages: BTreeMap<String, Component> = BTreeMap::new();
     let mut places: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut nameless = Vec::new();
@@ -670,6 +664,13 @@ fn inventory(layers: &[Layer], tags: Vec<String>) -> Result<Image, String> {
             continue;
         }
         nameless.extend(held.nameless.iter().cloned());
+        for (purl, licence) in &held.licences {
+            // Another copy of it may say more.
+            match licences.get(purl) {
+                Some(Ok(_)) => {}
+                _ => drop(licences.insert(purl.clone(), licence.clone())),
+            }
+        }
         for package in &held.packages {
             let at = places.entry(package.purl.clone()).or_default();
             if !at.contains(path) {
@@ -690,6 +691,7 @@ fn inventory(layers: &[Layer], tags: Vec<String>) -> Result<Image, String> {
     Ok(Image {
         distro,
         components,
+        licences,
         places,
         nameless,
         unread,
@@ -795,23 +797,22 @@ mod tests {
     #[test]
     fn package_databases() {
         let apk = "C:Q1abc=\nP:busybox\nV:1.37.0-r18\no:busybox\n\nP:ssl_client\nV:1.37.0-r18\no:busybox\n\nP:libcrypto3\nV:3.5.1-r0\no:openssl\n\nP:alpine-baselayout\nV:3.7.0-r0\n";
+        let purls = |distro: &Distro, kind, packages: Vec<rpm::Package>| -> Vec<String> {
+            (packages.iter())
+                .map(|package| purl_with_source(kind, distro, package))
+                .collect()
+        };
+        let alpine = os_release("ID=alpine\nVERSION_ID=3.22.2\n").unwrap();
         assert_eq!(
-            apk_installed(apk),
+            purls(&alpine, "apk", apk_packages(apk)),
             [
-                ("alpine-baselayout".to_owned(), "3.7.0-r0".to_owned()),
-                ("busybox".into(), "1.37.0-r18".into()),
-                ("openssl".into(), "3.5.1-r0".into()),
+                "pkg:apk/alpine/busybox@1.37.0-r18?distro=alpine-3.22.2",
+                "pkg:apk/alpine/ssl_client@1.37.0-r18?distro=alpine-3.22.2&upstream=busybox",
+                "pkg:apk/alpine/libcrypto3@3.5.1-r0?distro=alpine-3.22.2&upstream=openssl",
+                "pkg:apk/alpine/alpine-baselayout@3.7.0-r0?distro=alpine-3.22.2",
             ]
         );
-        let dpkg = "Package: libssl3t64\nStatus: install ok installed\nSource: openssl\nVersion: 3.5.1-1\nDescription: Secure Sockets Layer\n toolkit\n\nPackage: libc6\nStatus: install ok installed\nSource: glibc (2.41-12)\nVersion: 2.41-12+b1\n\nPackage: old\nStatus: deinstall ok config-files\nVersion: 1.0\n\nPackage: bash\nStatus: install ok installed\nVersion: 5.2.37-2\n";
-        assert_eq!(
-            dpkg_status(dpkg),
-            [
-                ("bash".to_owned(), "5.2.37-2".to_owned()),
-                ("glibc".into(), "2.41-12".into()),
-                ("openssl".into(), "3.5.1-1".into()),
-            ]
-        );
+        let dpkg = "Package: libssl3t64\nStatus: install ok installed\nSource: openssl\nVersion: 3.5.1-1\nDescription: Secure Sockets Layer\n toolkit\n\nPackage: libc6\nStatus: install ok installed\nSource: glibc (2.41-12)\nVersion: 2.41-12+b1\n\nPackage: old\nStatus: deinstall ok config-files\nVersion: 1.0\n\nPackage: bash\nStatus: install ok installed\nVersion: 1:5.2.37-2\n";
         let distro = os_release(
             "PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\nNAME=\"Debian GNU/Linux\"\nVERSION_ID=\"13\"\nID=debian\n",
         )
@@ -825,8 +826,12 @@ mod tests {
             ("debian", "13", "Debian GNU/Linux 13 (trixie)")
         );
         assert_eq!(
-            purl(&distro, "libstdc++", "1:2.0+b1"),
-            "pkg:deb/debian/libstdc%2B%2B@1%3A2.0%2Bb1?distro=debian-13"
+            purls(&distro, "deb", dpkg_packages(dpkg)),
+            [
+                "pkg:deb/debian/libssl3t64@3.5.1-1?distro=debian-13&upstream=openssl",
+                "pkg:deb/debian/libc6@2.41-12%2Bb1?distro=debian-13&upstream=glibc%402.41-12",
+                "pkg:deb/debian/bash@1%3A5.2.37-2?distro=debian-13",
+            ]
         );
     }
 

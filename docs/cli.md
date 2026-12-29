@@ -105,6 +105,7 @@ runix vulns --sbom bom.cdx.json --fail-on high
 runix licenses
 runix licenses --deny GPL-3.0-only,AGPL-3.0-only
 runix licenses --allow MIT,Apache-2.0,ISC --json
+runix licenses --image app.tar --deny AGPL-3.0-only,AGPL-3.0-or-later
 runix licenses --allow MIT --known "pkg:pypi/packaging@24.0=Apache-2.0 OR BSD-2-Clause"
 runix outdated
 runix outdated --fail-on breaking --json
@@ -211,7 +212,8 @@ by its SHA-1, and by nothing else, in deps.dev (`RUNIX_DEPS_DEV_URL`); one it do
 is counted as not covered. What the distribution installed itself (its
 `python3-requests`) is told by its own advisories only. An image that holds a program and
 no distribution is read as well.
-`runix sbom --image` writes the SBOM of all this. The SBOM that Syft or Trivy wrote of an
+`runix sbom --image` writes the SBOM of all this, with the licences if `--licenses` is
+given. The SBOM that Syft or Trivy wrote of an
 image can be given to `--sbom`: the source they tell of each package is what is asked.
 `runix licenses` gives the licence of every package of the lockfiles, as an SPDX
 expression (`MIT OR Apache-2.0`, `(MIT OR Apache-2.0) AND Unicode-3.0`; the old
@@ -255,6 +257,15 @@ code is 1. `GPL-2.0` and `GPL-2.0+`, the old names, are taken as `GPL-2.0-only` 
 `--known`, once somebody read it: a package URL, with its version or for all of them, and
 an SPDX expression. `runix sbom --licenses` takes the same options.
 
+With `--image`, `runix licenses` gives those of the packages of a container image, as each
+says it there: the package of Alpine, Red Hat, SUSE…, the `copyright` file of Debian and
+Ubuntu (the licences of every part of its sources: all of them apply), `package.json`,
+`METADATA`, the gemspec, `installed.json`; the modules of Go, the crates, the jars and the
+packages of NuGet are asked as those of a lockfile are. The words of a distribution are put
+in those of SPDX when they are the same for sure (`GPLv2+`, `ASL 2.0`, `Expat`); what SPDX
+has no id for, or what could be two licences, keeps its name: `LicenseRef-Debian-public-domain`,
+`LicenseRef-RPM-LGPLv2-or-later`, `LicenseRef-RPM-BSD`. `--deny` and `--allow` take these too.
+A `copyright` of Debian written for people only gives none.
 `runix licenses`, `vulns`, `outdated` and `risky` honour `SSL_CERT_FILE`, as curl does:
 behind a proxy that inspects TLS, they trust the authorities of that bundle.
 

@@ -6,7 +6,16 @@
 use serde_json::Value;
 
 use crate::licenses::{Expr, parse};
-use crate::texts;
+use crate::{texts, worded};
+
+/// An expression of SPDX as it is; and that of words everybody understands (`Apache 2.0`),
+/// which are not one. Any other as it is too.
+pub(crate) fn expression(text: &str) -> String {
+    match parse(text) {
+        Ok(_) => text.to_owned(),
+        Err(_) => named(text).unwrap_or_else(|| text.to_owned()),
+    }
+}
 
 /// The licence an npm `package.json` gives: a string, the old `{ "type": "MIT" }`, or the
 /// older list of these, one of which may be chosen.
@@ -16,7 +25,7 @@ pub(crate) fn npm(package: &Value) -> Option<String> {
             .or_else(|| l["type"].as_str())
             .map(str::trim)
             .filter(|l| !l.is_empty())
-            .map(str::to_owned)
+            .map(expression)
     };
     one(&package["license"]).or_else(|| {
         let all: Vec<String> = package["licenses"]
@@ -168,78 +177,9 @@ fn of_classifier(classifier: &str) -> Option<&'static str> {
     })
 }
 
-/// The SPDX ids people write as they are. Any other word that would read as one (`BSD`,
-/// `GPL`, `Proprietary`) is no licence known.
-const IDS: [&str; 62] = [
-    "0BSD",
-    "AFL-2.1",
-    "AFL-3.0",
-    "AGPL-3.0",
-    "AGPL-3.0+",
-    "AGPL-3.0-only",
-    "AGPL-3.0-or-later",
-    "Apache-1.1",
-    "Apache-2.0",
-    "Artistic-1.0",
-    "Artistic-2.0",
-    "BlueOak-1.0.0",
-    "BSD-2-Clause",
-    "BSD-2-Clause-Patent",
-    "BSD-3-Clause",
-    "BSD-3-Clause-Clear",
-    "BSD-4-Clause",
-    "BSL-1.0",
-    "BUSL-1.1",
-    "CC-BY-3.0",
-    "CC-BY-4.0",
-    "CC-BY-SA-4.0",
-    "CC0-1.0",
-    "CDDL-1.0",
-    "CECILL-2.1",
-    "CNRI-Python",
-    "ECL-2.0",
-    "Elastic-2.0",
-    "EPL-1.0",
-    "EPL-2.0",
-    "EUPL-1.1",
-    "EUPL-1.2",
-    "GPL-2.0",
-    "GPL-2.0+",
-    "GPL-2.0-only",
-    "GPL-2.0-or-later",
-    "GPL-3.0",
-    "GPL-3.0+",
-    "GPL-3.0-only",
-    "GPL-3.0-or-later",
-    "HPND",
-    "ISC",
-    "LGPL-2.1",
-    "LGPL-2.1+",
-    "LGPL-2.1-only",
-    "LGPL-2.1-or-later",
-    "LGPL-3.0",
-    "LGPL-3.0+",
-    "LGPL-3.0-only",
-    "LGPL-3.0-or-later",
-    "MIT",
-    "MIT-0",
-    "MIT-CMU",
-    "MPL-1.1",
-    "MPL-2.0",
-    "PostgreSQL",
-    "PSF-2.0",
-    "Python-2.0",
-    "Unicode-3.0",
-    "Unlicense",
-    "Zlib",
-    "ZPL-2.1",
-];
-
 fn known(expr: &Expr) -> bool {
     match expr {
-        Expr::License(id) | Expr::With(id, _) => {
-            IDS.iter().any(|known| known.eq_ignore_ascii_case(id))
-        }
+        Expr::License(id) | Expr::With(id, _) => worded::id(id).is_some(),
         Expr::And(all) | Expr::Or(all) => all.iter().all(known),
     }
 }
