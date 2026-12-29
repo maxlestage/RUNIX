@@ -1208,7 +1208,12 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
     if problems.is_empty() {
         size::check(&workflow.jobs, problems);
     }
-    if let Some(cycle) = find_cycle(&workflow.jobs) {
+    if let Some(mut cycle) = find_cycle(&workflow.jobs) {
+        // Enough of a long one to find it.
+        if cycle.len() > 12 {
+            let more = format!("({} more)", cycle.len() - 11);
+            cycle.splice(8..cycle.len() - 3, [more]);
+        }
         problems.push(format!(
             "the jobs depend on each other in a cycle: {}",
             cycle.join(" → ")
@@ -1650,5 +1655,27 @@ mod gpus {
             let said = problems(step);
             assert!(said.contains(why), "{step}: {said}");
         }
+    }
+
+    #[test]
+    fn what_is_wrong_is_said_to_who_wrote_it() {
+        let said = |text: &str| super::parse(text).unwrap_err().to_string();
+        let twice = said("jobs:\n  a: { runner: linux }\n  a: { runner: linux }\n");
+        assert!(twice.contains("duplicate mapping key: a"), "{twice}");
+        assert!(!twice.contains("Policy"), "{twice}");
+        let itself = said("jobs:\n  a: &a\n    <<: *a\n");
+        assert!(itself.contains("an anchor cannot hold itself"), "{itself}");
+        // A long cycle, cut: each name in it is a job or how many are left out.
+        let jobs: String = (0..500)
+            .map(|i| {
+                let next = (i + 1) % 500;
+                format!("  j{i}: {{ runner: linux, needs: j{next}, steps: [{{ run: a }}] }}\n")
+            })
+            .collect();
+        let cycle = said(&format!("jobs:\n{jobs}"));
+        assert!(
+            cycle.ends_with("j6 → j7 → (490 more) → j498 → j499 → j0"),
+            "{cycle}"
+        );
     }
 }

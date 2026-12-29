@@ -4,7 +4,8 @@
 
 use runix_executor::{Status, Stream, Usage};
 use runix_runner::protocol::{Diagnosis, JobState, Line, NumberedLine};
-use runix_workflow::PlannedJob;
+use runix_workflow::model::Network;
+use runix_workflow::{Action, PlannedJob};
 
 /// How many lines of the log a diagnosis quotes, at most.
 const QUOTED: usize = 12;
@@ -156,6 +157,9 @@ pub(crate) fn diagnose(
             hints.push("A signal stopped it: killed from outside, or out of memory.".to_owned());
         }
     }
+    if let (Status::Failed { step, .. }, Some(_)) = (status, &command) {
+        hints.extend(told(&segment, planned, *step));
+    }
     if step == Some(0) && hints.is_empty() {
         hints.push(
             "Its preparation failed (its workspace, container, services or toolchains): the lines below say which.".to_owned(),
@@ -218,6 +222,81 @@ fn meaning(
         130 => hints.push("Interrupted (SIGINT).".to_owned()),
         c if c > 128 && c < 160 => hints.push(format!("Stopped by signal {}.", c - 128)),
         _ => {}
+    }
+    hints
+}
+
+/// What the lines of the command it failed at (its step `step`, from 1) say most likely, with
+/// what the job is given: no file of its project, no network, a small disk.
+fn told(segment: &[(usize, String)], planned: &PlannedJob, step: usize) -> Vec<String> {
+    let mut hints = Vec::new();
+    if !matches!(planned.actions.get(step - 1), Some(Action::Run { .. })) {
+        return hints;
+    }
+    let says = |words: &[&str]| {
+        (segment.iter()).any(|(_, text)| words.iter().any(|word| text.contains(word)))
+    };
+    // The files of its project come with `checkout`, or by its own hand.
+    let has_files = planned.actions[..step - 1]
+        .iter()
+        .any(|action| match action {
+            Action::Builtin { name } => name == "checkout",
+            Action::Run { command, .. } => command.contains("git "),
+            _ => false,
+        });
+    if !has_files
+        && says(&[
+            "No such file or directory",
+            "cannot find the file",
+            "cannot find the path",
+            "Cannot find path",
+            "Cannot find module",
+            "could not find `Cargo.toml`",
+            "does not contain main module",
+            "go.mod file not found",
+            "no makefile found",
+            "not a git repository",
+            "existing package-lock.json",
+            "ENOENT",
+            "there is no POM in this directory",
+            "does not contain a Gradle build",
+            "Could not open input file",
+            "file or directory not found",
+        ])
+    {
+        hints.push(
+            "It has no `checkout` step before this one: the files of the project are not in its workspace. Add `- checkout` to the start of its `steps:`.".to_owned(),
+        );
+    }
+    let resources = planned.resources.as_ref();
+    let network = resources.and_then(|r| r.network);
+    if matches!(network, Some(Network::None | Network::Restricted))
+        && says(&[
+            "ould not resolve",
+            "name resolution",
+            "Name or service not known",
+            "getaddrinfo",
+            "etwork is unreachable",
+            "CONNECT tunnel failed",
+            "unable to resolve host",
+            "no such host",
+        ])
+    {
+        hints.push(match network {
+            Some(Network::None) => "It has no network (`network: none`): what it needs is to be there before it, or its `network:` to be `restricted` to the hosts it may reach.".to_owned(),
+            _ => "Its network is restricted (`network: restricted`): a host it is to reach has to be in `hosts: { allow: […] }`.".to_owned(),
+        });
+    }
+    if says(&[
+        "o space left on device",
+        "ENOSPC",
+        "not enough space on the disk",
+    ]) {
+        let limit = resources.and_then(|r| r.disk.as_deref());
+        hints.push(match limit {
+            Some(limit) => format!("A disk was full: it may use {limit} (`disk:` of its `resources:`), and its machine has to have it free."),
+            None => "A disk was full: the one of its machine, most likely. `disk:` in its `resources:` has it given only to a machine with that much free.".to_owned(),
+        });
     }
     hints
 }
@@ -306,6 +385,48 @@ mod tests {
                 text: "sh: 1: cargo: not found".into()
             }]
         );
+    }
+
+    /// What real tools say in an empty workspace, without network, on a full disk.
+    #[test]
+    fn what_a_job_is_not_given_is_said() {
+        let hints = |job_says: &str, before: &str, text: &str| {
+            let planned = job(&format!(
+                "jobs:\n  t:\n    runner: linux\n{job_says}    steps:\n{before}      - run: ./build\n"
+            ));
+            let step = planned.steps.len();
+            let log = [line(Stream::Runix, "$ ./build"), line(Stream::Stderr, text)];
+            let failed = JobState::Done(Status::Failed {
+                step,
+                code: Some(1),
+            });
+            diagnose(&planned, &failed, &log, None).unwrap().hints
+        };
+        for said in [
+            "error: could not find `Cargo.toml` in `/work` or any parent directory",
+            "make: *** No targets specified and no makefile found.  Stop.",
+            "bash: line 1: ./build: No such file or directory",
+            "npm error The `npm ci` command can only install with an existing package-lock.json or",
+        ] {
+            let alone = hints("", "", said);
+            assert!(
+                matches!(&alone[..], [h] if h.contains("no `checkout` step")),
+                "{said}: {alone:?}"
+            );
+            for before in ["      - checkout\n", "      - run: git clone x .\n"] {
+                assert!(hints("", before, said).is_empty(), "{said}: {before}");
+            }
+        }
+        let resolve = "curl: (6) Could not resolve host: example.org";
+        assert!(hints("", "", resolve).is_empty());
+        for (network, hint) in [("none", "has no network"), ("restricted", "`hosts:")] {
+            let resources = format!("    resources: {{ network: {network} }}\n");
+            let said = hints(&resources, "", resolve);
+            assert!(matches!(&said[..], [h] if h.contains(hint)), "{said:?}");
+        }
+        let full = "cp: error writing 'a': No space left on device";
+        assert!(hints("", "", full)[0].contains("the one of its machine"));
+        assert!(hints("    resources: { disk: 5GB }\n", "", full)[0].contains("may use 5GB"));
     }
 
     #[test]
