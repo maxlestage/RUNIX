@@ -16,9 +16,14 @@ use crate::{Options, Output, Report, copied_out, inside, load, safe_relative};
 /// How long the tests of the runs of a job (the latest first) usually take, for its
 /// `split:` steps: by name too when one shares out `names`.
 pub fn usual(runs: &[Vec<TestCase>], names: bool) -> Times {
-    let (suites, tests) = runix_tests::times(runs.iter().map(Vec::as_slice));
+    let [suites, tests, failed] = runix_tests::times(runs.iter().map(Vec::as_slice));
     let tests = if names { tests } else { BTreeMap::new() };
-    Times { suites, tests }.longest()
+    let times = Times {
+        suites,
+        tests,
+        failed,
+    };
+    times.longest()
 }
 
 /// The jobs of a plan that share their tests out, by name, and whether it is by `names`.
@@ -93,7 +98,7 @@ pub(crate) fn step(
     place: &Place<'_>,
     output: &Output,
 ) -> Result<String, String> {
-    let (part, parts) = job.shard.ok_or("the job has no parts")?;
+    let (part, parts) = job.shard.unwrap_or((1, 1));
     let to = safe_relative(asked.to)?;
     let items = match asked.names {
         Some(names) => listed(names, place)?,
@@ -120,19 +125,29 @@ pub(crate) fn step(
     } else {
         "file"
     };
-    Ok(format!(
-        "split: {many} {what}{} for part {part} of {parts}, {}",
-        if many == 1 { "" } else { "s" },
-        if share.known == 0 {
-            "as many as the others: how long they take is not known yet".to_owned()
-        } else {
-            format!(
-                "{} of {} as they usually take",
-                took(share.time),
-                took(share.all)
-            )
-        }
-    ))
+    let s = if many == 1 { "" } else { "s" };
+    let mut said = match (job.shard, share.known) {
+        (None, 0) => format!("split: {many} {what}{s}"),
+        (None, _) => format!(
+            "split: {many} {what}{s}, {} as they usually take",
+            took(share.all)
+        ),
+        (_, 0) => format!(
+            "split: {many} {what}{s} for part {part} of {parts}, as many as the others: how long they take is not known yet"
+        ),
+        _ => format!(
+            "split: {many} {what}{s} for part {part} of {parts}, {} of {} as they usually take",
+            took(share.time),
+            took(share.all)
+        ),
+    };
+    if share.first > 0 {
+        said.push_str("; first, ");
+        said.push_str(&share.items[..share.first.min(3)].join(", "));
+        said.push_str(if share.first > 3 { "…" } else { "" });
+        said.push_str(": failed lately, or new");
+    }
+    Ok(said)
 }
 
 fn write(base: &Path, to: &Path, text: &str) -> Result<(), String> {

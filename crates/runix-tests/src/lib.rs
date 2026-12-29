@@ -804,12 +804,17 @@ const TIMED: (usize, usize) = (5, 20);
 
 /// How long the tests of a job usually take, in milliseconds, by the tests of its runs (the
 /// latest first): their median, of each that the last runs had. By suite, all its tests
-/// together; and by name, alone and after its suite.
-pub fn times<'a>(
-    runs: impl Iterator<Item = &'a [TestCase]>,
-) -> (BTreeMap<String, u64>, BTreeMap<String, u64>) {
+/// together; and by name, alone and after its suite. Then how much each of these failed
+/// lately: 1000 in the latest run, 500 in the one before, 333 in the one before that…
+pub fn times<'a>(runs: impl Iterator<Item = &'a [TestCase]>) -> [BTreeMap<String, u64>; 3] {
+    let mut failed: BTreeMap<String, u64> = BTreeMap::new();
     let mut all: HashMap<(&str, &str), Vec<Duration>> = HashMap::new();
     for (at, cases) in runs.filter(|r| !r.is_empty()).take(TIMED.1).enumerate() {
+        let fails = cases.iter().filter(|c| c.outcome == Outcome::Failed);
+        let names = fails.flat_map(|c| [c.suite.clone(), c.name.clone(), c.key()]);
+        for name in names.filter(|n| !n.is_empty()).collect::<BTreeSet<_>>() {
+            *failed.entry(name).or_default() += 1000 / (at as u64 + 1);
+        }
         for case in cases.iter().filter(|c| c.outcome != Outcome::Skipped) {
             let key = (case.suite.as_str(), case.name.as_str());
             if at < TIMED.0 {
@@ -833,7 +838,7 @@ pub fn times<'a>(
             add(&mut tests, format!("{suite}::{name}"));
         }
     }
-    (suites, tests)
+    [suites, tests, failed]
 }
 
 /// What the memory of the tests says, over some runs (the latest first).

@@ -1,7 +1,8 @@
 //! `parallel: 4`: a job in parts that run side by side, each on its machine, as a matrix of
 //! an axis `shard` (`1/4`, `2/4`…). And what its `split:` step gives each: its share of the
 //! tests, each part as long as the others by how long they usually take. The parts are told
-//! the same durations, and find the same shares: no test is left out, nor run twice.
+//! the same durations, and find the same shares: no test is left out, nor run twice. Those
+//! that failed lately, and the new ones, come first in it.
 
 use std::collections::BTreeMap;
 
@@ -59,9 +60,6 @@ pub(crate) fn check(job: &Job) -> Vec<String> {
         let Step::Split(s) = step else { continue };
         splits = true;
         let mut say = |what: String| problems.push(format!("step {}: split: {what}", n + 1));
-        if job.parallel.is_none() {
-            say("the job has no parts (`parallel: 4`)".to_owned());
-        }
         match (s.split.files.is_empty(), &s.split.names) {
             (true, None) => {
                 say("say what to share: `files:`, patterns of files of the project (\"tests/**/*.spec.ts\"), or `names:`, a file that lists them".to_owned());
@@ -113,16 +111,22 @@ pub struct Times {
     /// Each by its name, and by its suite and its name (`suite::name`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tests: BTreeMap<String, u64>,
+    /// How much those that failed lately did, by any of these names.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub failed: BTreeMap<String, u64>,
 }
+
+/// What a test nobody has seen yet weighs, beside one that failed (1000 in the last run).
+const NEW: u64 = 500;
 
 impl Times {
     pub fn is_empty(&self) -> bool {
-        self.suites.is_empty() && self.tests.is_empty()
+        self.suites.is_empty() && self.tests.is_empty() && self.failed.is_empty()
     }
 
     /// The longest ones, no more than [`MOST_TIMES`] of each kind.
     pub fn longest(mut self) -> Times {
-        for times in [&mut self.suites, &mut self.tests] {
+        for times in [&mut self.suites, &mut self.tests, &mut self.failed] {
             if times.len() > MOST_TIMES {
                 let mut all: Vec<(String, u64)> = std::mem::take(times).into_iter().collect();
                 all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -137,44 +141,62 @@ impl Times {
     /// report names after it, by its path (`tests/cart.spec.ts`), a part of it
     /// (`cart.spec.ts`), or as a module (`tests.test_cart.TestTotal`, `com.acme.CartTest`).
     pub fn of(&self, item: &str) -> Option<u64> {
-        if let Some(time) = self.tests.get(item).or_else(|| self.suites.get(item)) {
+        let named = self.tests.get(item).copied();
+        named.or_else(|| about(&self.suites, item))
+    }
+
+    /// How likely `item` is to fail, beside the others: 0 for one that always passed.
+    fn risk(&self, item: &str) -> u64 {
+        let failed = about(&self.failed, item).filter(|weight| *weight > 0);
+        failed.unwrap_or_else(|| match self.of(item) {
+            None if !(self.suites.is_empty() && self.tests.is_empty()) => NEW,
+            _ => 0,
+        })
+    }
+}
+
+/// What is known of `item`, by its name or as a file ([`Times::of`]).
+fn about(known: &BTreeMap<String, u64>, item: &str) -> Option<u64> {
+    if let Some(value) = known.get(item) {
+        return Some(*value);
+    }
+    let path = item.replace('\\', "/");
+    let path = path.strip_prefix("./").unwrap_or(&path);
+    let ends = |text: &'_ str| {
+        let after = text.match_indices('/').map(|(at, _)| at + 1);
+        std::iter::once(0).chain(after).collect::<Vec<_>>()
+    };
+    for at in ends(path) {
+        if let Some(time) = known.get(&path[at..]) {
             return Some(*time);
         }
-        let path = item.replace('\\', "/");
-        let path = path.strip_prefix("./").unwrap_or(&path);
-        let ends = |text: &'_ str| {
-            let after = text.match_indices('/').map(|(at, _)| at + 1);
-            std::iter::once(0).chain(after).collect::<Vec<_>>()
-        };
-        for at in ends(path) {
-            if let Some(time) = self.suites.get(&path[at..]) {
-                return Some(*time);
-            }
-        }
-        let name = path.rfind('/').map_or(0, |at| at + 1);
-        let stem = path[name..].rfind('.').filter(|at| *at > 0);
-        let stem = stem.map_or(path, |at| &path[..name + at]);
-        for at in ends(stem) {
-            let module = stem[at..].replace('/', ".");
-            let within = format!("{module}.");
-            let inside = (self.suites.range(within.clone()..))
-                .take_while(|(suite, _)| suite.starts_with(&within))
-                .map(|(_, time)| *time);
-            let own = self.suites.get(&module).copied();
-            let all: Vec<u64> = own.into_iter().chain(inside).collect();
-            if !all.is_empty() {
-                return Some(all.iter().fold(0, |sum, time| sum.saturating_add(*time)));
-            }
-        }
-        None
     }
+    let name = path.rfind('/').map_or(0, |at| at + 1);
+    let stem = path[name..].rfind('.').filter(|at| *at > 0);
+    let stem = stem.map_or(path, |at| &path[..name + at]);
+    for at in ends(stem) {
+        let module = stem[at..].replace('/', ".");
+        let within = format!("{module}.");
+        let inside = (known.range(within.clone()..))
+            .take_while(|(suite, _)| suite.starts_with(&within))
+            .map(|(_, time)| *time);
+        let own = known.get(&module).copied();
+        let all: Vec<u64> = own.into_iter().chain(inside).collect();
+        if !all.is_empty() {
+            return Some(all.iter().fold(0, |sum, time| sum.saturating_add(*time)));
+        }
+    }
+    None
 }
 
 /// The share of a part.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Share {
-    /// In the order of the list.
+    /// Those that failed lately and the new ones, the most likely to fail first, then the
+    /// others in the order of the list.
     pub items: Vec<String>,
+    /// How many are first for that.
+    pub first: usize,
     /// How long they usually take, in milliseconds: those nobody has seen yet, as long as
     /// the median of the others.
     pub time: u64,
@@ -219,11 +241,12 @@ pub fn share(items: &[String], times: &Times, part: u32, parts: u32) -> Result<S
     let &(time, _) = load.ok_or_else(|| format!("no part {part} of {parts}"))?;
     let mine: std::collections::HashSet<&String> = mine.into_iter().collect();
     let mut left = mine.clone();
+    let kept = items.iter().filter(|item| left.remove(item));
+    let mut kept: Vec<(u64, String)> = kept.map(|i| (times.risk(i), i.clone())).collect();
+    kept.sort_by_key(|(risk, _)| std::cmp::Reverse(*risk));
     Ok(Share {
-        items: (items.iter())
-            .filter(|item| left.remove(item))
-            .cloned()
-            .collect(),
+        first: kept.iter().filter(|(risk, _)| *risk > 0).count(),
+        items: kept.into_iter().map(|(_, item)| item).collect(),
         time,
         all: loads.iter().fold(0, |all, l| all.saturating_add(l.0)),
         known: known.len(),
@@ -240,6 +263,7 @@ mod tests {
         Times {
             suites: of(suites),
             tests: of(tests),
+            failed: BTreeMap::new(),
         }
     }
 
@@ -327,6 +351,22 @@ mod tests {
         );
         assert_eq!((two.items.len(), two.time), (3, 700));
         assert_eq!((one.all, one.known), (1500, 5));
+        // Those that failed lately first, by a test of theirs, then the new one.
+        let mut failed = times.clone();
+        failed.failed = [("b".to_owned(), 500), ("d".to_owned(), 1000)].into();
+        let ordered = |part| share(&items, &failed, part, 2).unwrap();
+        assert_eq!(
+            (ordered(1).items, ordered(1).first),
+            (vec!["d".to_owned(), "a".into(), "e".into()], 1)
+        );
+        assert_eq!(
+            (ordered(2).items, ordered(2).first),
+            (vec!["b".to_owned(), "new".into(), "c".into()], 2)
+        );
+        assert_eq!(
+            share(&items, &failed, 1, 1).unwrap().items,
+            ["d", "b", "new", "a", "c", "e"]
+        );
         // Nothing known: as many each.
         let none = |part| share(&items, &Times::default(), part, 2).unwrap();
         assert_eq!((none(1).items.len(), none(2).items.len()), (3, 3));
@@ -387,11 +427,6 @@ mod tests {
             assert!(e.contains(why), "{e}");
         }
         for (more, step, why) in [
-            (
-                "",
-                "{ files: a, to: b }",
-                "step 1: split: the job has no parts",
-            ),
             ("parallel: 2, ", "{ to: b }", "say what to share"),
             ("parallel: 2, ", "{ files: a, names: c, to: b }", "not both"),
             ("parallel: 2, ", "{ files: 'a[', to: b }", "files: `a[`"),

@@ -2109,7 +2109,7 @@ fn the_parts_of_a_job_share_its_tests_out() {
     assert_eq!(second.outcome, Outcome::Failed);
     let known = [
         "part 1 of 2: t/a.sh t/deep/d.sh",
-        "part 2 of 2: t/b.sh t/c.sh t/e.sh t/new.sh",
+        "part 2 of 2: t/new.sh t/b.sh t/c.sh t/e.sh",
     ];
     assert_eq!(shares(&lines), known);
     let said = log(&second, 1);
@@ -2136,6 +2136,49 @@ fn the_parts_of_a_job_share_its_tests_out() {
             "part 2 of 2: t/a.sh t/b.sh t/c.sh t/deep/d.sh t/e.sh"
         ]
     );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Those that failed lately come first, also in a job of one part.
+#[test]
+fn the_tests_that_failed_lately_come_first() {
+    let dir = project("failed-first");
+    let os = std::env::consts::OS;
+    let run = |failing: &str| {
+        let text = format!(
+            r#"jobs:
+  test:
+    runner: {os}
+    steps:
+      - run: printf 'a\nb\nc\nd\n' > all
+      - split: {{ names: all, to: mine }}
+      - run: |
+          {{
+            echo '<testsuite name="all">'
+            while read -r test; do
+              echo "<testcase classname=\"s\" name=\"$test\" time=\"1\">"
+              if [ "$test" = "{failing}" ]; then echo '<failure message="no"/>'; fi
+              echo '</testcase>'
+            done < mine
+            echo '</testsuite>'
+          }} > junit.xml
+      - tests: junit.xml
+      - run: echo "order:" $(cat mine)
+"#
+        );
+        let (report, lines) = go(&dir, &text, |_| {});
+        let line = lines.into_iter().find(|(_, l)| l.starts_with("order: "));
+        let log = std::fs::read_to_string(report.jobs[0].log.as_ref().unwrap()).unwrap();
+        (line.unwrap().1, log)
+    };
+    assert_eq!(run("c").0, "order: a b c d");
+    let (order, log) = run("d");
+    assert_eq!(order, "order: c a b d");
+    assert!(
+        log.contains("split: 4 lines, 4.0 s as they usually take; first, c: failed lately, or new"),
+        "{log}"
+    );
+    assert_eq!(run("").0, "order: d c a b");
     let _ = std::fs::remove_dir_all(dir);
 }
 

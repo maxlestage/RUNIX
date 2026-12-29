@@ -480,7 +480,10 @@ jobs:
 - `files` is a pattern of files of the project, or a list of them: those its `checkout`
   brought, never what a step made or installed (`node_modules`). `names` is a file of the
   workspace that lists what to share out, one by line. `to` is given the share, one by
-  line, in the same order.
+  line: those that failed in the last runs and the new ones first, the most likely to fail
+  before the others, then the rest in the order of the list. A tool that runs them in the
+  order it is given then fails sooner. Without `parallel`, the job has them all, in that
+  order.
 - The shares take as long as each other, by how long the tests took in the last runs of the
   job (its [`tests:`](#steps)): the longest first, each to the part that has the least to do.
   A file is known by the name its report gives its tests: its path, the end of it, or its
@@ -1397,7 +1400,7 @@ image has no `cat`, nor when its runtime has a kernel of its own that does not s
 | `sarif: PATH` | What an analysis of the code found, in SARIF, the format most tools write (Semgrep, CodeQL, Bandit, Ruff, gosec, ESLint, Clippy through `clippy-sarif`…), read even when a step before it failed; `fail_on: high` (or `critical`, `medium`, `low`) fails the job on a finding that serious, or more (see [Analysis of the code](#analysis-of-the-code)) |
 | `mutants: PATH` | What the tests let through, from the report of a tool that changes the code to try them (cargo-mutants, Stryker, PIT), read even when a step before it failed; `at_least: 80` fails the job when fewer than 80 % of the mutants are noticed (see [Mutants](#mutants)) |
 | `measures: PATH` | What a benchmark or a load test measured, from the report of its tool (Criterion, `go test -bench`, hyperfine, pytest-benchmark, Google Benchmark, JMH, k6) or from a list of your own, read even when a step before it failed, and compared with what the branch usually gives; `worse_by: 10` fails the job when a measure is worse by more than 10 % (see [Measures](#measures)) |
-| `split: { files: PATTERNS, to: FILE }` | In a job that is `parallel`, the share of this part of the files of the project that match (or `names: FILE`, of the lines of a file), by how long their tests usually take ([above](#parts-that-share-the-tests-out)) |
+| `split: { files: PATTERNS, to: FILE }` | The share of this part (all of it, when the job is not `parallel`) of the files of the project that match (or `names: FILE`, of the lines of a file), by how long their tests usually take, those that failed lately first ([above](#parts-that-share-the-tests-out)) |
 | `plugin: NAME` | A plugin (below), `NAME` or `NAME@1.2` for the versions it takes, with its inputs under `with:` |
 | `federate: { peer: NAME }` | A pipeline run by another RUNIX, a peer (below), at the same commit: the step waits for it and passes when it passes; with `artifacts: [NAME]`, its artifacts come into the workspace |
 
