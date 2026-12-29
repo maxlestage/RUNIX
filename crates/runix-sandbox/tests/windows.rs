@@ -152,6 +152,33 @@ fn child() {
                 Ok(_) => println!("RESULT reach connected"),
                 Err(e) => println!("RESULT reach refused ({e})"),
             }
+            // A server of its own, for itself and for another program of the job.
+            match std::net::TcpListener::bind("127.0.0.1:0") {
+                Ok(own) => {
+                    let port = own.local_addr().unwrap().port();
+                    std::thread::spawn(move || {
+                        for mut stream in own.incoming().flatten() {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nown",
+                            );
+                        }
+                    });
+                    let own = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+                    match std::net::TcpStream::connect_timeout(&own, Duration::from_secs(5)) {
+                        Ok(_) => println!("RESULT own connected"),
+                        Err(e) => println!("RESULT own refused ({e})"),
+                    }
+                    let other = Command::new("curl.exe")
+                        .args(["-s", "-m", "10", &format!("http://{own}/")])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output();
+                    match other {
+                        Ok(o) if o.stdout == b"own" => println!("RESULT other connected"),
+                        other => println!("RESULT other refused ({other:?})"),
+                    }
+                }
+                Err(e) => println!("RESULT own not bound ({e})"),
+            }
             for (place, dir) in [
                 ("workspace", std::env::current_dir().unwrap()),
                 ("temp", std::env::temp_dir()),
@@ -309,6 +336,7 @@ fn without_network_a_command_reaches_nothing_and_writes_only_its_own_folders() {
     let temp = sandbox.env();
     let (code, text) = run_in(Some(&mut sandbox), &workspace, &what);
     assert_eq!(code, Some(0), "{text}");
+    println!("{text}");
     let reach = result(&text, "reach");
     assert!(
         reach.len() == 1 && reach[0].starts_with("reach refused"),
