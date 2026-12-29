@@ -7034,6 +7034,42 @@ fn init_writes_the_workflow_of_the_language_of_the_project_and_it_runs() {
 /// With the last Rythme published, installed as a toolchain in the folder of the test.
 #[cfg(unix)]
 #[test]
+fn init_writes_the_workflow_of_a_deno_project_and_it_runs() {
+    let dir = folder("init-deno");
+    let write = |file: &str, text: &str| std::fs::write(dir.join(file), text).unwrap();
+    write("deno.json", "{ \"name\": \"@acme/sum\" }\n");
+    // As asdf and mise read it.
+    write(".tool-versions", "deno 2.9.10\n");
+    write(
+        "sum.ts",
+        "export const sum = (a: number, b: number) => a + b;\n",
+    );
+    let test = "import { sum } from \"./sum.ts\";\n\nDeno.test(\"adds\", () => {\n  if (sum(2, 3) !== 5) throw new Error(\"2 + 3\");\n});\n";
+    write("sum_test.ts", test);
+    let out = runix(&dir, &["init"]);
+    assert_eq!(
+        text(&out.stdout),
+        "✓ created .runix/pipeline.yml · deno (deno.json) · deno 2.9.10\n",
+        "{}",
+        text(&out.stderr)
+    );
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(["pipeline", "run", "--branch", "main"])
+            .current_dir(&dir)
+            .env("RUNIX_TOOLCHAINS", dir.join(".runix/cache/toolchains"))
+            .output()
+            .unwrap()
+    };
+    let out = run();
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{stdout}{}", text(&out.stderr));
+    write("sum_test.ts", &test.replace("!== 5", "!== 6"));
+    let out = run();
+    assert!(!out.status.success(), "{}", text(&out.stdout));
+}
+
+#[test]
 fn init_writes_the_workflow_of_a_rythme_project_and_it_runs() {
     let dir = folder("init-rythme");
     let write = |file: &str, text: &str| {

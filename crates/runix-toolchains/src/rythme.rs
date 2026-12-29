@@ -145,9 +145,9 @@ fn unlisted(releases: &str, dir: &Path, listed: &[String]) -> Option<(String, Ho
     let release = {
         let _haste = Haste::when(true);
         let release = published(releases, LATEST, here().ok()?).ok()??;
-        if with_sum(dir, &release.sha256).is_none() {
+        if with_sum(dir, &release.sum).is_none() {
             let last = published(releases, &format!("v{}", listed.last()?), here().ok()?);
-            if last.is_ok_and(|last| last.is_some_and(|last| last.sha256 == release.sha256)) {
+            if last.is_ok_and(|last| last.is_some_and(|last| last.sum == release.sum)) {
                 return None;
             }
         }
@@ -171,10 +171,10 @@ fn named(releases: &str, dir: &Path, version: &str) -> Result<(String, How), Str
 /// The last version published: kept already when a version kept is this very program.
 fn latest(releases: &str, dir: &Path, mut release: Release) -> Result<(String, How), String> {
     for _ in 1..TRIES {
-        if let Some(version) = with_sum(dir, &release.sha256) {
+        if let Some(version) = with_sum(dir, &release.sum) {
             return Ok((version, How::Kept));
         }
-        let sha256 = release.sha256.clone();
+        let sha256 = release.sum.clone();
         let error = match fetch(dir, release) {
             Ok(got) => return Ok(got),
             Err(e) => e,
@@ -182,7 +182,7 @@ fn latest(releases: &str, dir: &Path, mut release: Release) -> Result<(String, H
         // Another version may have been published between its sum and its program: the new
         // one is then read whole. The same sum again: the error stands.
         match published(releases, LATEST, here()?) {
-            Ok(Some(now)) if now.sha256 != sha256 => release = now,
+            Ok(Some(now)) if now.sum != sha256 => release = now,
             _ => return Err(error),
         }
     }
@@ -273,7 +273,7 @@ fn in_sums(sums: &str, releases: &str, tag: &str, platform: Platform) -> Option<
     Some(Release {
         version: tag.trim_start_matches('v').to_owned(),
         url: format!("{releases}/{tag}/{file}"),
-        sha256,
+        sum: sha256,
         holds: Holds::Program,
         build: None,
     })
@@ -307,11 +307,11 @@ pub(crate) fn version_of(bin: &Path, release: &Release) -> Result<String, String
         .nth(2)
         .ok_or_else(|| format!("{}: not the address of a release", release.url))?;
     if let Some(same) = published(releases, &format!("v{version}"), here()?)?
-        && same.sha256 != release.sha256
+        && same.sum != release.sum
     {
         return Err(format!(
             "{} says it is Rythme {version}, and {} is another program (SHA-256 {} and {}): not installed",
-            release.url, same.url, release.sha256, same.sha256
+            release.url, same.url, release.sum, same.sum
         ));
     }
     Ok(version.to_owned())

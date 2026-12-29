@@ -325,7 +325,7 @@ jobs:
       - name: The steps of a job in PowerShell and cmd, stopped with what they started
         if: ${{ !cancelled() }}
         run: cargo test -p runix-executor --test shells -- --nocapture
-      - name: The toolchains of the six languages, installed on a Windows and run
+      - name: The toolchains of every language, installed on a Windows and run
         if: ${{ !cancelled() }}
         run: cargo test -p runix-toolchains -- --nocapture
       - name: A server hands real jobs to the agent of a Windows machine

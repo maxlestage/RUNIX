@@ -149,3 +149,80 @@ fn rust_python_and_java_are_installed_and_build_and_run() {
     );
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn dotnet_bun_and_deno_are_installed_and_build_and_run() {
+    let home = std::env::temp_dir().join(format!("runix-toolchains-net-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let work = home.join("work");
+    std::fs::create_dir_all(work.join("app")).unwrap();
+    let mut env = vec![("HOME".to_owned(), work.display().to_string())];
+
+    // Bun: the latest 1.x of its releases, and `bunx`, itself under another name.
+    let bun = ensure(&home, "bun", "1").unwrap();
+    assert!(bun.version.starts_with("1."), "{bun:?}");
+    assert!(
+        matches!(&bun.how, How::Installed { url, .. } if url.starts_with("https://github.com/oven-sh/bun/releases/download/bun-v1.")),
+        "{bun:?}"
+    );
+    std::fs::write(
+        work.join("hello.ts"),
+        "const n: number = 6 * 7; console.log(`hello ${n}`);\n",
+    )
+    .unwrap();
+    for program in ["bun", "bunx"] {
+        let version = run(&bun.bin, program, &["--version"], &env, &work);
+        assert_eq!(version.trim(), bun.version, "{program}");
+    }
+    let hello = |bin: &Path, program: &str, args: &[&str]| run(bin, program, args, &env, &work);
+    assert_eq!(hello(&bun.bin, "bun", &["hello.ts"]), "hello 42\n");
+    assert_eq!(ensure(&home, "bun", "1").unwrap().how, How::Kept);
+
+    // Deno: a whole version, then one too old to be checked.
+    let deno = ensure(&home, "deno", "2.9.10").unwrap();
+    assert!(
+        hello(&deno.bin, "deno", &["--version"]).starts_with("deno 2.9.10 "),
+        "{deno:?}"
+    );
+    assert_eq!(hello(&deno.bin, "deno", &["run", "hello.ts"]), "hello 42\n");
+    let e = ensure(&home, "deno", "2.0.0").unwrap_err();
+    assert!(e.contains("nothing to check it against"), "{e}");
+
+    // The SDK of .NET, with its DOTNET_ROOT; a program is built and run.
+    let dotnet = ensure(&home, "dotnet", "10").unwrap();
+    assert!(dotnet.version.starts_with("10.0."), "{dotnet:?}");
+    assert!(
+        matches!(&dotnet.how, How::Installed { url, .. } if url.starts_with("https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.")),
+        "{dotnet:?}"
+    );
+    assert_eq!(
+        dotnet.env,
+        [("DOTNET_ROOT".into(), dotnet.bin.display().to_string())]
+    );
+    for (file, text) in [
+        (
+            "app.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>\n",
+        ),
+        ("app.cs", "System.Console.WriteLine(\"hello from .NET\");\n"),
+    ] {
+        std::fs::write(work.join("app").join(file), text).unwrap();
+    }
+    env.extend(dotnet.env.clone());
+    for (name, value) in [
+        ("DOTNET_CLI_TELEMETRY_OPTOUT", "1"),
+        ("DOTNET_NOLOGO", "1"),
+        // A machine without the ICU libraries runs it too.
+        ("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1"),
+    ] {
+        env.push((name.into(), value.into()));
+    }
+    let version = run(&dotnet.bin, "dotnet", &["--version"], &env, &work);
+    assert_eq!(version.trim(), dotnet.version);
+    let said = run(&dotnet.bin, "dotnet", &["run"], &env, &work.join("app"));
+    assert!(said.contains("hello from .NET"), "{said}");
+    assert_eq!(ensure(&home, "dotnet", "10.0").unwrap().how, How::Kept);
+    let e = ensure(&home, "dotnet", "10.1").unwrap_err();
+    assert!(e.contains(".NET has no SDK 10.1"), "{e}");
+    let _ = std::fs::remove_dir_all(&home);
+}

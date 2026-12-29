@@ -1,6 +1,6 @@
 //! `.runix/lock.toml`: the very toolchains and images a commit is built with, written by
 //! `runix lock` and committed beside the workflow. For a toolchain, its version and the
-//! SHA-256 of its archive on each platform; for an image, its digest.
+//! SHA-256 of its archive on each platform (its SHA-512, for .NET); for an image, its digest.
 //!
 //! It holds no address: what a repository writes there would otherwise be downloaded and
 //! run on the machine, outside the sandbox of its job. The address is computed from the
@@ -53,7 +53,24 @@ pub struct Locked {
     #[serde(default)]
     pub build: Option<String>,
     /// The SHA-256 of its archive, by platform.
+    #[serde(default)]
     pub sha256: BTreeMap<String, String>,
+    /// Its SHA-512, when it is what its site publishes (.NET).
+    #[serde(default)]
+    pub sha512: BTreeMap<String, String>,
+}
+
+impl Locked {
+    /// The sum of its archive for a platform: its SHA-256, or its SHA-512.
+    pub fn sum(&self, platform: &str) -> Option<&String> {
+        (self.sha256.get(platform)).or_else(|| self.sha512.get(platform))
+    }
+
+    /// The platforms it is locked for.
+    pub fn platforms(&self) -> Vec<&str> {
+        let all = self.sha256.keys().chain(self.sha512.keys());
+        all.map(String::as_str).collect()
+    }
 }
 
 /// An image, as the workflow names it, and the digest of what it is.
@@ -77,7 +94,12 @@ pub fn pinned(image: &str) -> bool {
 }
 
 fn is_sha256(text: &str) -> bool {
-    text.len() == 64
+    is_sum(text, 64)
+}
+
+/// The digits of a sum, as `runix lock` writes them.
+fn is_sum(text: &str, digits: usize) -> bool {
+    text.len() == digits
         && text
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -145,12 +167,14 @@ impl Lock {
             {
                 return wrong(format!("{}: `{build}` is not a build", t.language));
             }
-            for (platform, sha256) in &t.sha256 {
-                if !PLATFORMS.contains(&platform.as_str()) {
-                    return wrong(format!("{}: `{platform}` is not a platform", t.language));
-                }
-                if !is_sha256(sha256) {
-                    return wrong(format!("{}: `{sha256}` is not a SHA-256", t.language));
+            for (sums, digits, kind) in [(&t.sha256, 64, "SHA-256"), (&t.sha512, 128, "SHA-512")] {
+                for (platform, sum) in sums {
+                    if !PLATFORMS.contains(&platform.as_str()) {
+                        return wrong(format!("{}: `{platform}` is not a platform", t.language));
+                    }
+                    if !is_sum(sum, digits) {
+                        return wrong(format!("{}: `{sum}` is not a {kind}", t.language));
+                    }
                 }
             }
         }
@@ -205,9 +229,13 @@ impl Lock {
                 let _ = writeln!(out, "build = \"{build}\"");
             }
             // One by line: a change reads well.
-            out.push_str("[toolchain.sha256]\n");
-            for (platform, sha256) in &t.sha256 {
-                let _ = writeln!(out, "{platform} = \"{sha256}\"");
+            for (sums, kind) in [(&t.sha256, "sha256"), (&t.sha512, "sha512")] {
+                if !sums.is_empty() {
+                    let _ = writeln!(out, "[toolchain.{kind}]");
+                }
+                for (platform, sum) in sums {
+                    let _ = writeln!(out, "{platform} = \"{sum}\"");
+                }
             }
         }
         let mut images: Vec<&Image> = self.images.iter().collect();
@@ -237,6 +265,7 @@ mod tests {
                 version: "3.13.1".into(),
                 build: Some("20251201".into()),
                 sha256: [("linux-x86_64".to_owned(), SUM.to_owned())].into(),
+                sha512: [("macos-arm64".to_owned(), SUM.repeat(2))].into(),
             }],
             vec![Image {
                 name: "ghcr.io/acme/tool:1".into(),
@@ -296,6 +325,11 @@ mod tests {
                 "linux-x86_64 = \"0123",
                 "linux-x86_64 = \"ABCD",
                 "is not a SHA-256",
+            ),
+            (
+                "macos-arm64 = \"0123",
+                "macos-arm64 = \"123",
+                "is not a SHA-512",
             ),
             ("\"python\"", "\"cobol\"", "is no language"),
             ("\"ghcr.io", "\"--privileged", "is not the name of an image"),

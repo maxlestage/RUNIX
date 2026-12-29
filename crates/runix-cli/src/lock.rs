@@ -125,7 +125,7 @@ fn write(
                 paint.ok("✓"),
                 says(&new),
                 old.map_or(String::new(), |o| format!(" (was {})", says(o))),
-                new.sha256.keys().cloned().collect::<Vec<_>>().join(", ")
+                new.platforms().join(", ")
             );
         }
         locked.push(new);

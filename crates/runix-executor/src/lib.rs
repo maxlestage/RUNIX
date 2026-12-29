@@ -1579,7 +1579,7 @@ fn look_up(
         if let Some(locked) = &g.locked {
             let of = runix_toolchains::here()
                 .ok()
-                .and_then(|p| locked.sha256.get(p.name));
+                .and_then(|p| locked.sum(p.name));
             said += &format!(" {} {}", locked.version, of.map_or("", String::as_str));
         }
     }

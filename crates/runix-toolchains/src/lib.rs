@@ -1,5 +1,5 @@
 //! The toolchains a job declares (`toolchains: { node: 22, go: "1.23", rust: stable,
-//! python: "3.13", java: 21, rythme: latest }`), as Travis CI installs the version of a
+//! python: "3.13", java: 21, dotnet: 10, bun: 1, deno: 2, rythme: latest }`), as Travis CI installs the version of a
 //! language a build asks for, but kept on the machine.
 //!
 //! - **Resolved** from the index of the language: `22` is the latest Node.js 22.x, `lts`
@@ -13,8 +13,9 @@
 //!   run into the cache; on Windows, that has no shell to run it, what it would copy but
 //!   the documentation), Java from Eclipse Temurin (Adoptium), CPython from
 //!   python-build-standalone (the builds `uv` uses; python.org has none for Linux),
-//!   Rythme from the site of its releases. It is **checked**: its SHA-256 must be the one
-//!   its source publishes, or nothing is installed. A site that fails (a 504, an archive
+//!   the SDK of .NET from Microsoft (builds.dotnet.microsoft.com), Bun from its releases,
+//!   Deno from dl.deno.land, Rythme from the site of its releases. It is **checked**: its
+//!   SHA-256 (its SHA-512, for .NET) must be the one its source publishes, or nothing is installed. A site that fails (a 504, an archive
 //!   cut in the middle) is asked again, for some forty seconds.
 //! - **Kept** in the cache of the machine (`~/.cache/runix/toolchains`, or
 //!   `RUNIX_TOOLCHAINS`), one folder per version: the jobs that follow, of any
@@ -33,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 
 mod again;
 pub mod lock;
@@ -44,13 +45,16 @@ use again::{Fault, Haste, patiently};
 use unpacked::{components, settle, unpack};
 
 /// The languages a job may declare, with where they come from.
-pub const LANGUAGES: [(&str, &str); 6] = [
+pub const LANGUAGES: [(&str, &str); 9] = [
     ("node", "nodejs.org"),
     ("go", "go.dev"),
     ("rust", "static.rust-lang.org"),
     ("python", "python-build-standalone"),
     ("java", "Eclipse Temurin (api.adoptium.net)"),
     ("rythme", "the site of its releases"),
+    ("dotnet", "builds.dotnet.microsoft.com"),
+    ("bun", "the releases of oven-sh/bun"),
+    ("deno", "dl.deno.land"),
 ];
 
 /// Whether `language` is one RUNIX installs.
@@ -186,7 +190,7 @@ pub fn ensure_locked_from(
 ) -> Result<Toolchain, String> {
     let name = format!("toolchain {} {}", locked.language, locked.version);
     let platform = here().map_err(|e| format!("{name}: {e}"))?;
-    let sha256 = locked.sha256.get(platform.name).ok_or_else(|| {
+    let sum = locked.sum(platform.name).ok_or_else(|| {
         format!(
             "{name} is not locked for {}: run `runix lock --update {}`",
             platform.name, locked.language
@@ -202,10 +206,11 @@ pub fn ensure_locked_from(
             platform,
         )
         .map_err(|e| format!("{name}: {e}"))?,
-        sha256: sha256.clone(),
+        sum: sum.clone(),
         holds: match locked.language.as_str() {
             "rust" => Holds::Installer,
             "rythme" => Holds::Program,
+            "deno" | "dotnet" => Holds::Bare,
             _ => Holds::Folder,
         },
         build: locked.build.clone(),
@@ -213,7 +218,7 @@ pub fn ensure_locked_from(
     by_sum(home, &locked.language, &locked.wanted, release).map_err(|e| format!("{name}: {e}"))
 }
 
-/// The build `release` is, in a folder named by its SHA-256.
+/// The build `release` is, in a folder named by its SHA-256 (or by as much of its SHA-512).
 fn by_sum(
     home: &Path,
     language: &str,
@@ -221,11 +226,12 @@ fn by_sum(
     release: Release,
 ) -> Result<Toolchain, String> {
     let dir = home.join("locked").join(language);
-    let how = if installed(&dir, &release.sha256) {
+    let folder = &release.sum[..64.min(release.sum.len())];
+    let how = if installed(&dir, folder) {
         How::Kept
     } else {
         let started = Instant::now();
-        let (_, sha256, bytes) = install(&dir, &release, Some(&release.sha256))?;
+        let (_, sha256, bytes) = install(&dir, &release, Some(folder))?;
         How::Installed {
             url: release.url.clone(),
             sha256,
@@ -234,7 +240,7 @@ fn by_sum(
         }
     };
     Ok(ready(
-        &dir.join(&release.sha256),
+        &dir.join(folder),
         language,
         wanted,
         &release.version,
@@ -279,6 +285,9 @@ fn address(
             "https://api.adoptium.net/v3/binary/version/{}/{os}/{arch}/jdk/hotspot/normal/eclipse",
             java_release(version).replace('+', "%2B")
         ),
+        "dotnet" => format!("{DOTNET}/Sdk/{version}/dotnet-sdk-{version}-{os}-{arch}.{packed}"),
+        "bun" => format!("{BUN}/bun-v{version}/bun-{os}-{arch}.zip"),
+        "deno" => format!("{DENO}/v{version}/deno-{}.zip", platform.triple()),
         _ => format!("{rythme_releases}/v{version}/rythme-{os}-{arch}.{packed}"),
     })
 }
@@ -322,12 +331,15 @@ pub fn locked_from(
             version: release.version.clone(),
             build: release.build.clone(),
             sha256: Default::default(),
+            sha512: Default::default(),
         });
         asked = precise(&release.version, release.build.as_deref());
-        locked.sha256.insert(
-            platform.name.to_owned(),
-            release.sha256.to_ascii_lowercase(),
-        );
+        let sum = release.sum.to_ascii_lowercase();
+        let sums = match is_sha512(&sum) {
+            true => &mut locked.sha512,
+            false => &mut locked.sha256,
+        };
+        sums.insert(platform.name.to_owned(), sum);
     }
     found.ok_or_else(|| format!("{name}: nothing for any platform"))
 }
@@ -445,10 +457,11 @@ fn ready(at: &Path, language: &str, wanted: &str, version: &str, how: How) -> To
             .filter(|bin| bin.is_dir())
             .unwrap_or_else(|| root.clone()),
         scripts: Some(root.join("Scripts")).filter(|s| language == "python" && s.is_dir()),
-        env: if language == "java" {
-            vec![("JAVA_HOME".into(), root.display().to_string())]
-        } else {
-            Vec::new()
+        env: match language {
+            "java" => vec![("JAVA_HOME".into(), root.display().to_string())],
+            // Where a program built for .NET looks for it.
+            "dotnet" => vec![("DOTNET_ROOT".into(), root.display().to_string())],
+            _ => Vec::new(),
         },
         how,
     }
@@ -458,8 +471,8 @@ fn ready(at: &Path, language: &str, wanted: &str, version: &str, how: How) -> To
 struct Release {
     version: String,
     url: String,
-    /// As the site publishes it.
-    sha256: String,
+    /// As the site publishes it: its SHA-256, or its SHA-512 (twice as many digits).
+    sum: String,
     holds: Holds,
     build: Option<String>,
 }
@@ -469,6 +482,8 @@ struct Release {
 enum Holds {
     /// The toolchain, in a folder.
     Folder,
+    /// The toolchain, in none.
+    Bare,
     /// An installer to run (`install.sh` of Rust), in a folder.
     Installer,
     /// The program alone (`rythme`), that says its version.
@@ -605,13 +620,25 @@ fn download(url: &str) -> Result<String, String> {
     })
 }
 
-/// Downloads `url` into the file `to`: its SHA-256 and its size.
-fn download_to(url: &str, to: &Path) -> Result<(String, u64), Fault> {
+/// Whether a sum is a SHA-512, by its length.
+fn is_sha512(sum: &str) -> bool {
+    sum.len() == 128
+}
+
+/// What was downloaded into a file.
+struct Got {
+    sha256: String,
+    sha512: String,
+    bytes: u64,
+}
+
+/// Downloads `url` into the file `to`.
+fn download_to(url: &str, to: &Path) -> Result<Got, Fault> {
     let mut response = agent().get(url).call().map_err(|e| Fault::asked(url, &e))?;
     let mut reader = response.body_mut().as_reader();
     let here = |e: std::io::Error| Fault::last(format!("{}: {e}", to.display()));
     let mut file = std::fs::File::create(to).map_err(here)?;
-    let mut hasher = Sha256::new();
+    let (mut sha256, mut sha512) = (Sha256::new(), Sha512::new());
     let mut bytes = 0u64;
     let mut buffer = vec![0u8; 1 << 16];
     loop {
@@ -621,16 +648,17 @@ fn download_to(url: &str, to: &Path) -> Result<(String, u64), Fault> {
         if n == 0 {
             break;
         }
-        hasher.update(&buffer[..n]);
+        sha256.update(&buffer[..n]);
+        sha512.update(&buffer[..n]);
         std::io::Write::write_all(&mut file, &buffer[..n]).map_err(here)?;
         bytes += n as u64;
     }
-    let sha256 = hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    Ok((sha256, bytes))
+    let hex = |sum: &[u8]| sum.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(Got {
+        sha256: hex(&sha256.finalize()),
+        sha512: hex(&sha512.finalize()),
+        bytes,
+    })
 }
 
 /// A system and a processor.
@@ -687,16 +715,17 @@ impl Platform {
             (_, System::Linux) => "linux",
             ("java", System::Mac) => "mac",
             ("rythme", System::Mac) => "macos",
+            ("dotnet", System::Mac) => "osx",
             (_, System::Mac) => "darwin",
-            ("node", System::Windows) => "win",
+            ("node" | "dotnet", System::Windows) => "win",
             (_, System::Windows) => "windows",
         };
         let arch = match (language, self.arm()) {
             // There is no Rythme for a Windows on ARM: it runs that of an x86-64 one.
             ("rythme", true) if self.system() == System::Windows => "x86_64",
-            ("java", true) => "aarch64",
+            ("java" | "bun", true) => "aarch64",
             (_, true) => "arm64",
-            ("node" | "java", false) => "x64",
+            ("node" | "java" | "dotnet" | "bun", false) => "x64",
             ("go", false) => "amd64",
             (_, false) => "x86_64",
         };
@@ -759,6 +788,9 @@ fn resolve(language: &str, wanted: &str, platform: Platform) -> Result<Option<Re
         "go" => go(wanted, platform),
         "rust" => rust(wanted, platform),
         "python" => python(wanted, platform),
+        "dotnet" => dotnet(wanted, platform),
+        "bun" => bun(wanted, platform),
+        "deno" => deno(wanted, platform),
         _ => java(wanted, platform),
     }
 }
@@ -798,10 +830,10 @@ fn node(wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
         let (sum, name) = l.split_once(char::is_whitespace)?;
         (name.trim() == file).then(|| sum.to_owned())
     });
-    Ok(sha256.map(|sha256| Release {
+    Ok(sha256.map(|sum| Release {
         url: format!("https://nodejs.org/dist/v{found}/{file}"),
         version: found,
-        sha256,
+        sum,
         holds: Holds::Folder,
         build: None,
     }))
@@ -843,7 +875,7 @@ fn go(wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
     Ok(file.map(|file| Release {
         version: release.version.trim_start_matches("go").to_owned(),
         url: format!("https://go.dev/dl/{}", file.filename),
-        sha256: file.sha256.clone(),
+        sum: file.sha256.clone(),
         holds: Holds::Folder,
         build: None,
     }))
@@ -911,7 +943,7 @@ fn rust(wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
         url: toml_value(&manifest, &section, "url")
             .ok_or_else(|| format!("{url}: no archive for {target}"))?
             .to_owned(),
-        sha256: toml_value(&manifest, &section, "hash")
+        sum: toml_value(&manifest, &section, "hash")
             .ok_or_else(|| format!("{url}: no SHA-256 for {target}"))?
             .to_owned(),
         holds: Holds::Installer,
@@ -970,7 +1002,7 @@ fn python(wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
             Some(Release {
                 version: version.to_owned(),
                 url: format!("{prefix}/{name}"),
-                sha256: (*sum).to_owned(),
+                sum: (*sum).to_owned(),
                 holds: Holds::Folder,
                 build: Some(rest.strip_suffix(&suffix)?.to_owned()),
             })
@@ -1021,7 +1053,7 @@ fn java(wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
             .map(|p| Release {
                 version: wanted.to_owned(),
                 url: p.link,
-                sha256: p.checksum,
+                sum: p.checksum,
                 holds: Holds::Folder,
                 build: None,
             }));
@@ -1056,13 +1088,192 @@ fn java(wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
             .trim_start_matches("jdk")
             .to_owned(),
         url: asset.binary.package.link,
-        sha256: asset.binary.package.checksum,
+        sum: asset.binary.package.checksum,
         holds: Holds::Folder,
         build: None,
     }))
 }
 
-/// Downloads the archive of a release, checks its SHA-256, and unpacks it (its first
+/// The SDKs of .NET, and what is said of its versions.
+const DOTNET: &str = "https://builds.dotnet.microsoft.com/dotnet";
+
+fn dotnet(wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
+    #[derive(Deserialize)]
+    struct Index {
+        #[serde(rename = "releases-index")]
+        channels: Vec<Channel>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    struct Channel {
+        /// `10.0`
+        channel_version: String,
+        support_phase: String,
+        #[serde(default)]
+        release_type: String,
+    }
+    #[derive(Deserialize)]
+    struct Releases {
+        releases: Vec<Sdks>,
+    }
+    #[derive(Deserialize)]
+    struct Sdks {
+        #[serde(default)]
+        sdks: Vec<Sdk>,
+        /// The only one, before there were several.
+        sdk: Option<Sdk>,
+    }
+    #[derive(Deserialize)]
+    struct Sdk {
+        version: String,
+        #[serde(default)]
+        files: Vec<SdkFile>,
+    }
+    #[derive(Deserialize)]
+    struct SdkFile {
+        name: String,
+        rid: Option<String>,
+        #[serde(default)]
+        hash: String,
+    }
+    let url = format!("{DOTNET}/release-metadata/releases-index.json");
+    let index: Index = serde_json::from_str(&get_text(&url)?).map_err(|e| format!("{url}: {e}"))?;
+    let missing = || format!(".NET has no SDK {wanted}");
+    // `10.0` of `10`, `10.0` or `10.0.405`: the newest first.
+    let line: Vec<&str> = wanted.split('.').take(2).collect();
+    let line = line.join(".");
+    let channel = (index.channels.iter())
+        .find(|c| match wanted {
+            "latest" | "stable" | "current" | "lts" => {
+                !matches!(c.support_phase.as_str(), "preview" | "go-live")
+                    && (wanted != "lts" || c.release_type == "lts")
+            }
+            _ => matches(&c.channel_version, &line),
+        })
+        .ok_or_else(missing)?;
+    let url = format!(
+        "{DOTNET}/release-metadata/{}/releases.json",
+        channel.channel_version
+    );
+    let releases: Releases =
+        serde_json::from_str(&get_text(&url)?).map_err(|e| format!("{url}: {e}"))?;
+    let sdk = (releases.releases.into_iter())
+        .flat_map(|r| r.sdks.into_iter().chain(r.sdk))
+        // Not a preview nor a release candidate.
+        .filter(|sdk| whole(&sdk.version) && matches(&sdk.version, wanted))
+        .max_by_key(|sdk| numbers(&sdk.version))
+        .ok_or_else(missing)?;
+    let (os, arch) = platform.names("dotnet");
+    let rid = format!("{os}-{arch}");
+    let file = (sdk.files.iter())
+        .find(|f| f.rid.as_deref() == Some(&rid) && f.name.ends_with(platform.packed()));
+    Ok(match file {
+        Some(file) => Some(Release {
+            url: address("", "dotnet", &sdk.version, None, platform)?,
+            sum: file.hash.clone(),
+            version: sdk.version,
+            holds: Holds::Bare,
+            build: None,
+        }),
+        None => None,
+    })
+}
+
+/// The releases of Bun, and the registry that lists its versions.
+const BUN: &str = "https://github.com/oven-sh/bun/releases/download";
+const BUN_INDEX: &str = "https://registry.npmjs.org/bun";
+
+fn bun(wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
+    #[derive(Deserialize)]
+    struct Index {
+        versions: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
+    }
+    let version = if whole(wanted) {
+        wanted.to_owned()
+    } else {
+        let index: Index =
+            serde_json::from_str(&get_text(BUN_INDEX)?).map_err(|e| format!("{BUN_INDEX}: {e}"))?;
+        (index.versions.into_keys())
+            // Not one of a day (`1.5.0-canary.20261228.1`).
+            .filter(|v| whole(v) && matches(v, wanted))
+            .max_by_key(|v| numbers(v))
+            .ok_or_else(|| format!("Bun has no release {wanted}"))?
+    };
+    let (os, arch) = platform.names("bun");
+    let file = format!("bun-{os}-{arch}.zip");
+    let sums_url = format!("{BUN}/bun-v{version}/SHASUMS256.txt");
+    let sums = get_text(&sums_url).map_err(|e| format!("Bun has no release {wanted} ({e})"))?;
+    let sum = sums.lines().find_map(|l| {
+        let (sum, name) = l.split_once(char::is_whitespace)?;
+        (name.trim() == file).then(|| sum.to_owned())
+    });
+    Ok(match sum {
+        Some(sum) => Some(Release {
+            url: address("", "bun", &version, None, platform)?,
+            version,
+            sum,
+            holds: Holds::Folder,
+            build: None,
+        }),
+        None => None,
+    })
+}
+
+/// The releases of Deno, and the list of its versions.
+const DENO: &str = "https://dl.deno.land/release";
+const DENO_INDEX: &str = "https://deno.com/versions.json";
+
+fn deno(wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
+    #[derive(Deserialize)]
+    struct Index {
+        cli: Vec<String>,
+    }
+    let version = if whole(wanted) {
+        wanted.to_owned()
+    } else if wanted == "lts" {
+        get_text("https://dl.deno.land/release-lts-latest.txt")?
+            .trim()
+            .trim_start_matches('v')
+            .to_owned()
+    } else {
+        let index: Index = serde_json::from_str(&get_text(DENO_INDEX)?)
+            .map_err(|e| format!("{DENO_INDEX}: {e}"))?;
+        (index.cli.iter())
+            .map(|v| v.trim_start_matches('v'))
+            .filter(|v| whole(v) && matches(v, wanted))
+            .max_by_key(|v| numbers(v))
+            .ok_or_else(|| format!("Deno has no release {wanted}"))?
+            .to_owned()
+    };
+    if !whole(&version) {
+        return Err(format!("Deno: `{version}` is not a version"));
+    }
+    let url = address("", "deno", &version, None, platform)?;
+    let sums_url = format!("{url}.sha256sum");
+    let said = match get_text(&sums_url) {
+        Ok(said) => said,
+        Err(e) if e.contains("404") => {
+            return Err(format!(
+                "Deno {version}: no SHA-256 is published for {} ({sums_url}): nothing to check it against",
+                platform.name
+            ));
+        }
+        Err(e) => return Err(e),
+    };
+    // `SUM  FILE`, or what PowerShell says of a file (`Hash : SUM`).
+    let sum = (said.split_whitespace())
+        .find(|w| w.len() == 64 && w.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| format!("{sums_url}: no SHA-256 in it"))?;
+    Ok(Some(Release {
+        sum: sum.to_owned(),
+        version,
+        url,
+        holds: Holds::Bare,
+        build: None,
+    }))
+}
+
+/// Downloads the archive of a release, checks its sum, and unpacks it (its first
 /// folder left out) into `dir/VERSION`, or the folder `named`; its version, SHA-256 and
 /// size.
 fn install(
@@ -1082,18 +1293,23 @@ fn install(
     let archive = dir.join(format!("{unique}.archive"));
     let partial = dir.join(&unique);
     let result = (|| {
-        let (sha256, bytes) = patiently(|| download_to(&release.url, &archive))?;
-        if !sha256.eq_ignore_ascii_case(&release.sha256) {
+        let got = patiently(|| download_to(&release.url, &archive))?;
+        let (kind, sum) = match is_sha512(&release.sum) {
+            true => ("SHA-512", &got.sha512),
+            false => ("SHA-256", &got.sha256),
+        };
+        if !sum.eq_ignore_ascii_case(&release.sum) {
             return Err(format!(
-                "{}: its SHA-256 is {sha256}, {} {}: not installed",
+                "{}: its {kind} is {sum}, {} {}: not installed",
                 release.url,
                 match named {
                     Some(_) => "not the one asked for,",
                     None => "the site publishes",
                 },
-                release.sha256
+                release.sum
             ));
         }
+        let (sha256, bytes) = (got.sha256, got.bytes);
         let mut version = release.version.clone();
         unpacked::readable(&partial)?;
         match release.holds {
@@ -1130,7 +1346,9 @@ fn install(
                 if cfg!(windows) && release.build.is_some() {
                     unpacked::named_as_elsewhere(&partial)?;
                 }
+                unpacked::bunx(&partial)?;
             }
+            Holds::Bare => unpack(&archive, &partial, 0)?,
         }
         std::fs::write(partial.join(MARK), format!("{}\n{sha256}\n", release.url))
             .map_err(|e| e.to_string())?;
@@ -1178,6 +1396,9 @@ mod tests {
             ("go", "1.23"),
             ("rust", "1.84"),
             ("python", "3.13"),
+            ("dotnet", "10"),
+            ("bun", "1.5.0"),
+            ("deno", "2"),
         ] {
             let _kept = Remembered::start();
             for platform in Platform::ALL {
@@ -1219,7 +1440,7 @@ mod tests {
     fn an_unknown_language_is_refused() {
         let e = ensure(Path::new("/nonexistent"), "cobol", "1").unwrap_err();
         assert!(
-            e.contains("RUNIX installs node, go, rust, python, java, rythme"),
+            e.contains("RUNIX installs node, go, rust, python, java, rythme, dotnet, bun, deno"),
             "{e}"
         );
     }

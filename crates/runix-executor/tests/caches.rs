@@ -933,6 +933,44 @@ const COMPOSER_LOCK: &str = r#"{
 }
 "#;
 
+const DENO_LOCK: &str = r#"{
+  "version": "5",
+  "specifiers": {
+    "jsr:@std/assert@1.0.10": "1.0.10",
+    "jsr:@std/internal@^1.0.5": "1.0.14",
+    "npm:is-odd@3.0.1": "3.0.1"
+  },
+  "jsr": {
+    "@std/assert@1.0.10": {
+      "integrity": "59b5cbac5bd55459a19045d95cc7c2ff787b4f8527c0dd195078ff6f9481fbb3",
+      "dependencies": [
+        "jsr:@std/internal"
+      ]
+    },
+    "@std/internal@1.0.14": {
+      "integrity": "291516b3d4c35024d6ffbc0a9df5bf4c64116e05b50012cf846710152d2ffdf7"
+    }
+  },
+  "npm": {
+    "is-number@6.0.0": {
+      "integrity": "sha512-Wu1VHeILBK8KAWJUAiSZQX94GmOE45Rg6/538fKwiloUu21KncEkYGPqob2oSZ5mUT73vLGrHQjKw3KMPwfDzg=="
+    },
+    "is-odd@3.0.1": {
+      "integrity": "sha512-CQpnWPrDwmP1+SMHXZhtLtJv90yiyVfluGsX5iNCVkrhQtU3TQHsUWPG9wkdk9Lgd5yNpAg9jQEo90CBaXgWMA==",
+      "dependencies": [
+        "is-number"
+      ]
+    }
+  },
+  "workspace": {
+    "dependencies": [
+      "jsr:@std/assert@1.0.10",
+      "npm:is-odd@3.0.1"
+    ]
+  }
+}
+"#;
+
 #[test]
 fn bundler_composer_and_bun_download_once() {
     if here("bundle") {
@@ -978,6 +1016,42 @@ fn bundler_composer_and_bun_download_once() {
         if let Some((_, second)) = twice(&project, "composer", "", &env, script) {
             assert!(second.contains("LoggerInterface.php"), "{second}");
         }
+    }
+}
+
+/// With the Deno RUNIX installs, as `deno` is seldom on a machine.
+#[test]
+fn deno_downloads_once() {
+    let project = Project::new("deno");
+    project
+        .write(
+            "web/deno.json",
+            r#"{ "imports": { "@std/assert": "jsr:@std/assert@1.0.10", "is-odd": "npm:is-odd@3.0.1" } }"#,
+        )
+        .write("web/deno.lock", DENO_LOCK)
+        .write(
+            "web/odd_test.ts",
+            "import { assertEquals } from \"@std/assert\";\nimport isOdd from \"is-odd\";\nDeno.test(\"odd\", () => assertEquals(isOdd(3), true));\n",
+        );
+    let deno = runix_toolchains::ensure(&project.0.join("tools"), "deno", "2.9.10").unwrap();
+    let deno = deno.bin.join("deno");
+    let home = project.home();
+    let env = [("HOME", home.as_str()), ("NO_COLOR", "1")];
+    let deno = deno.display();
+    let script = format!(
+        "cd web\nls \"$DENO_DIR\"\n{deno} install --frozen\n{deno} test --frozen --cached-only\n"
+    );
+    if let Some((first, second)) = twice(&project, "deno", "", &env, &script) {
+        assert!(
+            first.contains("runix: cache deno: DENO_DIR in .runix-cache/deno; key: web/deno.lock"),
+            "{first}"
+        );
+        assert!(second.contains("ok | 1 passed"), "{second}");
+        // What it computed of the project is not kept.
+        assert!(
+            second.contains("npm\n") && !second.contains("gen\n"),
+            "{second}"
+        );
     }
 }
 

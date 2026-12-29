@@ -9,7 +9,9 @@ use std::time::Duration;
 /// Where an entry of an archive goes, its first `skip` folders left out: none for these
 /// folders, an error for a path outside `to`.
 fn place(path: &Path, skip: usize) -> Result<Option<PathBuf>, String> {
-    let inner: PathBuf = path.components().skip(skip).collect();
+    // `./dotnet` is `dotnet`.
+    let named = path.components().filter(|c| *c != Component::CurDir);
+    let inner: PathBuf = named.skip(skip).collect();
     if inner
         .components()
         .any(|c| !matches!(c, Component::Normal(_)))
@@ -80,6 +82,13 @@ fn unzip(file: File, to: &Path, skip: usize) -> Result<(), String> {
         }
         let mut out = File::create(&target).map_err(wrong)?;
         std::io::copy(&mut entry, &mut out).map_err(wrong)?;
+        // Its programs run, where a system asks a file whether it does.
+        #[cfg(unix)]
+        if let Some(mode) = entry.unix_mode().filter(|mode| mode & 0o111 != 0) {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(0o644 | (mode & 0o111));
+            out.set_permissions(mode).map_err(wrong)?;
+        }
     }
     Ok(())
 }
@@ -111,6 +120,19 @@ pub(crate) fn named_as_elsewhere(python: &Path) -> Result<(), String> {
             .map_err(wrong)?;
     }
     Ok(())
+}
+
+/// `bunx`, as the installer of Bun names it: Bun itself, that sees how it is called.
+/// Nothing in the folder of another language.
+pub(crate) fn bunx(folder: &Path) -> Result<(), String> {
+    let of = |name: &str| folder.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let (bun, bunx) = (of("bun"), of("bunx"));
+    if !bun.is_file() || bunx.exists() {
+        return Ok(());
+    }
+    std::fs::hard_link(&bun, &bunx)
+        .or_else(|_| std::fs::copy(&bun, &bunx).map(drop))
+        .map_err(|e| format!("{}: {e}", bunx.display()))
 }
 
 /// The folder of a toolchain to be, that every job of a Windows may read and run, as it

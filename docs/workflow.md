@@ -665,12 +665,13 @@ jobs:
 | `composer` | the packages it downloads | `composer.lock` | `COMPOSER_CACHE_DIR` |
 | `nuget` | the packages `dotnet restore` downloads | `packages.lock.json`, `packages.*.lock.json`, `*.csproj`, `*.fsproj`, `*.vbproj`, `Directory.Packages.props`, `global.json` | `NUGET_PACKAGES` |
 | `bun` | its cache | `bun.lock`, `bun.lockb` | `BUN_INSTALL_CACHE_DIR` |
+| `deno` | the packages (npm, JSR) and the modules it downloads | `deno.lock` | `DENO_DIR` |
 
 - **Key.** It is made of all these files in the project, those of its sub-folders too (a
   monorepo), but not those under `vendor` or `node_modules`; the files under `key:` are
   added to them. They are read, as those of `key:`, in the commit the job runs for,
   before its first step: a lockfile that a step writes does not count. The lockfiles of
-  npm, pnpm, Yarn, Bun, Bundler, Composer and Rythme say all there is in what is kept: it is kept once for each
+  npm, pnpm, Yarn, Bun, Deno, Bundler, Composer and Rythme say all there is in what is kept: it is kept once for each
   key, and again only when a job downloaded more files than were put back. What the other tools
   keep changes without them (`target`, a plugin of Maven) and is kept again after each
   run that changed it, only the pieces that changed being added.
@@ -1018,10 +1019,10 @@ have the same values. They are not secrets: the page of the pipeline shows them,
 
 `toolchains:` names the version of each language its steps use, as Travis CI's
 `node_js:`, `go:`, `rust:`, `python:` or `jdk:` do: `node` (Node.js), `go`, `rust`,
-`python` (CPython), `java` and `rythme`. Before its first step, the machine that runs the
+`python` (CPython), `java`, `rythme`, `dotnet` (the SDK of .NET), `bun` and `deno`. Before its first step, the machine that runs the
 job resolves each version from the official index of the language, downloads it for its
-system and processor (Linux, macOS or Windows, x86-64 or ARM64), and checks its SHA-256 against
-the one its source publishes: a mismatch fails the job and installs nothing. A site that
+system and processor (Linux, macOS or Windows, x86-64 or ARM64), and checks its SHA-256
+(its SHA-512, for .NET) against the one its source publishes: a mismatch fails the job and installs nothing. A site that
 fails, or cuts an archive in its middle, is asked again for some forty seconds before the
 job fails; when a version that matches is on the machine, the job uses it without waiting.
 
@@ -1032,6 +1033,9 @@ job fails; when a version that matches is on the machine, the job uses it withou
 | `rust` | `stable`, `beta`, `nightly`, `"1.84"` (the latest 1.84.x), `1.84.1` | static.rust-lang.org: its installer, run into the cache (`rustc`, `cargo`, the standard library) |
 | `python` | `"3.13"` (the latest 3.13.x), `latest`, `3.13.1` | python-build-standalone (the builds `uv` uses; python.org has none for Linux) |
 | `java` | `21` (the latest Java 21), `lts`, `latest` | Eclipse Temurin (api.adoptium.net); `JAVA_HOME` is set for the steps |
+| `dotnet` | `10` or `"10.0"` (the latest SDK of .NET 10), `lts`, `latest`, `10.0.405` | Microsoft (builds.dotnet.microsoft.com); `DOTNET_ROOT` is set for the steps |
+| `bun` | `1` (the latest 1.x), `"1.5"`, `latest`, `1.5.0` | its releases (github.com/oven-sh/bun), the list of its versions from the npm registry; `bunx` too |
+| `deno` | `2` (the latest 2.x), `"2.9"`, `lts`, `latest`, `2.9.10` | dl.deno.land; a version whose SHA-256 is not published there (2.0, and 1.x) is not installed |
 | `rythme` | `"5.2"` (the latest 5.2.x), `latest`, `5.2.0` (see below) | the site of its releases (`pub-557c67d3ac8344c8a14acaf22f106562.r2.dev`) |
 
 The versions of Rythme are those its site lists in `versions.txt`, when it does, and its
@@ -1092,7 +1096,7 @@ container brings its own tools: a job with `container:` cannot also declare tool
 
 `node: "22"` or `container: rust:1` is not the same thing from one day to the next.
 `runix lock` writes `.runix/lock.toml`, to commit beside the workflow: for each toolchain
-its exact version and the SHA-256 of its archive on Linux, macOS and Windows, x86-64 and ARM64; for
+its exact version and the SHA-256 (for .NET, the SHA-512) of its archive on Linux, macOS and Windows, x86-64 and ARM64; for
 each image of a `container:` or of a service, its digest.
 
 ```toml

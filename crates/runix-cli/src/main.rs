@@ -4884,8 +4884,9 @@ fn init(force: bool, template: Option<starter::Template>, paint: &Paint) -> Exit
         .iter()
         .find(|(t, _)| *t == template)
         .map_or_else(String::new, |(_, file)| format!(" ({file})"));
-    let pinned = starter::pinned(template, &here)
-        .map_or_else(String::new, |v| format!(" · {} {v}", template.name()));
+    let pinned = starter::pinned(template, &here).map_or_else(String::new, |v| {
+        format!(" · {} {v}", starter::language(template, &here))
+    });
     println!(
         "{} created {DEFAULT_FILE} · {}{why}{pinned}",
         paint.ok("✓"),

@@ -35,10 +35,13 @@ runix pipeline run
 (`Cargo.toml`), Node.js (`package.json`, with npm, pnpm, yarn or bun after its lockfile, and
 its `lint`, `test` and `build` scripts), Go (`go.mod`), Python (`pyproject.toml`,
 `requirements.txt`, `setup.py`: in a virtual environment, with pytest when the project
-names it, else unittest), Java (`pom.xml`, `build.gradle`), Rythme (`rythme.toml`), or
+names it, else unittest), Java (`pom.xml`, `build.gradle`), .NET (a solution, a project or
+`global.json`), Deno (`deno.json`), Rythme (`rythme.toml`), or
 steps to fill in when nothing says. The version of its language the project pins (`rust-toolchain.toml`,
 `.nvmrc` or `.node-version`, the `go` line of `go.mod`, `.python-version`, the release
-of a `pom.xml`, the oldest Rythme that a `rythme.toml` asks for) becomes the
+of a `pom.xml`, the SDK of `global.json` or the newest `net10.0` of the projects of .NET,
+`.deno-version`, the `packageManager` or `.bun-version` of Bun, the oldest Rythme that a
+`rythme.toml` asks for; else its line in `.tool-versions`) becomes the
 `toolchains:` of its jobs; nothing pinned, the tools of the
 machine. What its tool downloads is kept from one run to the next (`cache:`). `--template` chooses another kind, as `runix init` says when it finds several.
 

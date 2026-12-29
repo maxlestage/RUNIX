@@ -78,7 +78,7 @@ const COREPACK: Downloads = Downloads {
     kept: &[],
 };
 
-const TOOLS: [Tool; 14] = [
+const TOOLS: [Tool; 15] = [
     Tool {
         name: "cargo",
         locks: &["**/Cargo.lock"],
@@ -408,6 +408,21 @@ const TOOLS: [Tool; 14] = [
             option: None,
             folder: "bun",
             kept: &[],
+        }],
+        output: None,
+        config: None,
+        asked: None,
+    },
+    Tool {
+        name: "deno",
+        locks: &["**/deno.lock"],
+        pinned: true,
+        downloads: &[Downloads {
+            variables: &["DENO_DIR"],
+            option: None,
+            folder: "deno",
+            // Not what it computed of the project (`gen`, its databases).
+            kept: &["npm", "remote", "deps"],
         }],
         output: None,
         config: None,

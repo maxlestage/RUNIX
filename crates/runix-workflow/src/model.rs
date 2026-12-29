@@ -337,9 +337,9 @@ pub struct Service {
 
 /// The tools whose downloads a job can keep by their name alone (`cache: cargo`): the
 /// executor knows which folders, which variables and which lockfiles are theirs.
-pub const CACHED_TOOLS: [&str; 14] = [
+pub const CACHED_TOOLS: [&str; 15] = [
     "cargo", "npm", "pnpm", "yarn", "python", "maven", "gradle", "swift", "rythme", "go",
-    "bundler", "composer", "nuget", "bun",
+    "bundler", "composer", "nuget", "bun", "deno",
 ];
 
 /// `cache: true`, or `cache: { inputs: ['src/**', Cargo.lock] }`: the files the job
@@ -964,7 +964,9 @@ pub const MATRIX_WORDS: [&str; 3] = ["exclude", "include", "allow_failures"];
 pub const SHELLS: [&str; 5] = ["sh", "bash", "pwsh", "powershell", "cmd"];
 
 /// The languages whose toolchain a job may declare (`toolchains:`).
-pub const TOOLCHAINS: [&str; 6] = ["node", "go", "rust", "python", "java", "rythme"];
+pub const TOOLCHAINS: [&str; 9] = [
+    "node", "go", "rust", "python", "java", "rythme", "dotnet", "bun", "deno",
+];
 
 impl<'de> Deserialize<'de> for Matrix {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
