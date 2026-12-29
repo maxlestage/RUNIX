@@ -666,6 +666,8 @@ jobs:
 | `nuget` | the packages `dotnet restore` downloads | `packages.lock.json`, `packages.*.lock.json`, `*.csproj`, `*.fsproj`, `*.vbproj`, `Directory.Packages.props`, `global.json` | `NUGET_PACKAGES` |
 | `bun` | its cache | `bun.lock`, `bun.lockb` | `BUN_INSTALL_CACHE_DIR` |
 | `deno` | the packages (npm, JSR) and the modules it downloads | `deno.lock` | `DENO_DIR` |
+| `dart` | the packages Dart and Flutter download | `pubspec.lock`, `pubspec.yaml` | `PUB_CACHE` |
+| `mix` | the packages of Hex, with the Hex and the Rebar that `mix local.hex --if-missing` and `mix local.rebar --if-missing` install | `mix.lock` | `HEX_HOME`, `MIX_HOME` |
 
 - **Key.** It is made of all these files in the project, those of its sub-folders too (a
   monorepo), but not those under `vendor` or `node_modules`; the files under `key:` are
@@ -689,7 +691,7 @@ jobs:
   `pip.conf`…) are read as ever; when one of them names a folder too, the tool decides
   between it and the variable. The settings of the user of the machine that the variables
   would hide (`config.toml` and `credentials.toml` of Cargo, `gradle.properties` and the
-  init scripts of Gradle, `credentials.toml` of Rythme) are linked where the tool now looks for them, except for a job
+  init scripts of Gradle, `credentials.toml` of Rythme, `hex.config` of Hex) are linked where the tool now looks for them, except for a job
   kept apart (`runix agent run --isolate`); they are never kept. `cargo install` still
   installs where it did.
 - **Build output.** `target` and `.build` are looked for where the tool puts them unless

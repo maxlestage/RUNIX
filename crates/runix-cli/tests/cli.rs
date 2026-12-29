@@ -7031,6 +7031,89 @@ fn init_writes_the_workflow_of_the_language_of_the_project_and_it_runs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The kinds that say in their files how they are installed and tested.
+#[cfg(unix)]
+#[test]
+fn init_writes_what_the_lockfile_and_the_files_of_the_project_say() {
+    let run = |dir: &Path| {
+        let out = runix(dir, &["pipeline", "run", "--branch", "trunk"]);
+        let said = format!("{}{}", text(&out.stdout), text(&out.stderr));
+        (out.status.success(), said)
+    };
+    if ["cmake", "ctest", "c++"]
+        .iter()
+        .all(|t| has(t, "--version"))
+    {
+        let dir = folder("init-cmake");
+        // Its default branch is neither `main` nor `master`.
+        let git = Command::new("git")
+            .args(["init", "-q", "-b", "trunk"])
+            .current_dir(&dir)
+            .status();
+        assert!(git.unwrap().success());
+        let listed = "cmake_minimum_required(VERSION 3.16)\nproject(sum CXX)\nenable_testing()\nadd_executable(sum sum.cpp)\nadd_test(NAME sum COMMAND sum)\n";
+        std::fs::write(dir.join("CMakeLists.txt"), listed).unwrap();
+        std::fs::write(
+            dir.join("sum.cpp"),
+            "int main() { return 2 + 3 == 5 ? 0 : 1; }\n",
+        )
+        .unwrap();
+        let out = runix(&dir, &["init"]);
+        assert_eq!(
+            text(&out.stdout),
+            "✓ created .runix/pipeline.yml · cmake (CMakeLists.txt)\n"
+        );
+        let workflow = std::fs::read_to_string(dir.join(".runix/pipeline.yml")).unwrap();
+        assert!(workflow.contains("branches: [trunk]"), "{workflow}");
+        let (passed, said) = run(&dir);
+        assert!(passed && said.contains("100% tests passed"), "{said}");
+        std::fs::write(dir.join("sum.cpp"), "int main() { return 1; }\n").unwrap();
+        assert!(!run(&dir).0);
+        let _ = std::fs::remove_dir_all(&dir);
+    } else {
+        eprintln!("skipped: no cmake here");
+    }
+
+    if !has("python3", "--version") {
+        eprintln!("skipped: no python3 here");
+        return;
+    }
+    // pytest is in an extra: what installs the project alone does not bring it.
+    let dir = folder("init-uv");
+    let write = |file: &str, text: &str| std::fs::write(dir.join(file), text).unwrap();
+    write(
+        "pyproject.toml",
+        "[project]\nname = \"sum\"\nversion = \"0.1.0\"\nrequires-python = \">=3.10\"\n[project.optional-dependencies]\ntest = [\"pytest\"]\n",
+    );
+    write("test_sum.py", "def test_sum():\n    assert 2 + 3 == 5\n");
+    // As its developer does.
+    let ready = Command::new("sh")
+        .args(["-c", "python3 -m venv .uv && .uv/bin/python -m pip install -q uv && .uv/bin/uv lock -q && rm -r .uv"])
+        .current_dir(&dir)
+        .status();
+    if !ready.unwrap().success() {
+        eprintln!("skipped: PyPI is not reachable here");
+        return;
+    }
+    assert!(runix(&dir, &["init"]).status.success());
+    let workflow = std::fs::read_to_string(dir.join(".runix/pipeline.yml")).unwrap();
+    assert!(
+        workflow.contains("uv sync --locked --extra test"),
+        "{workflow}"
+    );
+    let (passed, said) = run(&dir);
+    assert!(passed && said.contains("1 passed"), "{said}");
+    // The lockfile is not that of the project any more.
+    let project = std::fs::read_to_string(dir.join("pyproject.toml")).unwrap();
+    write(
+        "pyproject.toml",
+        &project.replace("[\"pytest\"]", "[\"pytest\", \"six\"]"),
+    );
+    let (passed, said) = run(&dir);
+    assert!(!passed && said.contains("uv.lock"), "{said}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// With the last Rythme published, installed as a toolchain in the folder of the test.
 #[cfg(unix)]
 #[test]

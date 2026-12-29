@@ -78,7 +78,7 @@ const COREPACK: Downloads = Downloads {
     kept: &[],
 };
 
-const TOOLS: [Tool; 15] = [
+const TOOLS: [Tool; 17] = [
     Tool {
         name: "cargo",
         locks: &["**/Cargo.lock"],
@@ -426,6 +426,41 @@ const TOOLS: [Tool; 15] = [
         }],
         output: None,
         config: None,
+        asked: None,
+    },
+    Tool {
+        name: "dart",
+        // A package that is published has no lockfile in its repository.
+        locks: &["**/pubspec.lock", "**/pubspec.yaml"],
+        pinned: false,
+        downloads: &[Downloads {
+            variables: &["PUB_CACHE"],
+            option: None,
+            folder: "dart",
+            // Not the programs installed for the user (`global_packages`, `bin`).
+            kept: &["hosted", "hosted-hashes", "git"],
+        }],
+        output: None,
+        config: None,
+        asked: None,
+    },
+    Tool {
+        name: "mix",
+        locks: &["**/mix.lock"],
+        // With Hex and Rebar themselves, that `mix local.hex` installs.
+        pinned: false,
+        downloads: &[Downloads {
+            variables: &["HEX_HOME", "MIX_HOME"],
+            option: None,
+            folder: "mix",
+            kept: &[],
+        }],
+        output: None,
+        config: Some(Config {
+            home: ".hex",
+            files: &["hex.config"],
+            install: None,
+        }),
         asked: None,
     },
 ];
