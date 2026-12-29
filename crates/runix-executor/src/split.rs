@@ -22,6 +22,7 @@ pub fn usual(runs: &[Vec<TestCase>], names: bool) -> Times {
         suites,
         tests,
         failed,
+        cut: false,
     };
     times.longest()
 }

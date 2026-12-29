@@ -13,8 +13,9 @@ use crate::model::{Cache, Job, Matrix, Scalar, Step};
 
 /// The most parts of a job.
 pub const MOST: u32 = 64;
-/// The most durations of each kind told to the parts of a job: the longest ones.
-pub const MOST_TIMES: usize = 10_000;
+/// The most durations of each kind told to the parts of a job: the longest ones. The others
+/// are shared out evenly, as many to each part.
+pub const MOST_TIMES: usize = 2_000;
 /// The axis its parts are told apart by.
 pub const AXIS: &str = "shard";
 
@@ -114,6 +115,9 @@ pub struct Times {
     /// How much those that failed lately did, by any of these names.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub failed: BTreeMap<String, u64>,
+    /// Some are not told: one that is not here is not a new one for that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
 }
 
 /// What a test nobody has seen yet weighs, beside one that failed (1000 in the last run).
@@ -128,6 +132,7 @@ impl Times {
     pub fn longest(mut self) -> Times {
         for times in [&mut self.suites, &mut self.tests, &mut self.failed] {
             if times.len() > MOST_TIMES {
+                self.cut = true;
                 let mut all: Vec<(String, u64)> = std::mem::take(times).into_iter().collect();
                 all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 all.truncate(MOST_TIMES);
@@ -149,7 +154,7 @@ impl Times {
     fn risk(&self, item: &str) -> u64 {
         let failed = about(&self.failed, item).filter(|weight| *weight > 0);
         failed.unwrap_or_else(|| match self.of(item) {
-            None if !(self.suites.is_empty() && self.tests.is_empty()) => NEW,
+            None if !self.cut && !(self.suites.is_empty() && self.tests.is_empty()) => NEW,
             _ => 0,
         })
     }
@@ -263,7 +268,7 @@ mod tests {
         Times {
             suites: of(suites),
             tests: of(tests),
-            failed: BTreeMap::new(),
+            ..Times::default()
         }
     }
 
@@ -334,6 +339,30 @@ mod tests {
             all.sort();
             assert_eq!(all, unique);
         }
+    }
+
+    /// Of a great many, the longest are told: the others are no new ones, and each part has
+    /// as many of them.
+    #[test]
+    fn the_longest_of_a_great_many_are_enough() {
+        let items: Vec<String> = (0..10_000).map(|n| format!("t{n}")).collect();
+        let time = |n: usize| if n < 100 { 60_000 } else { 1 + (n % 50) as u64 };
+        let tests = (items.iter().enumerate()).map(|(n, i)| (i.clone(), time(n)));
+        let all = Times {
+            tests: tests.collect(),
+            ..Times::default()
+        };
+        let told = all.clone().longest();
+        assert_eq!((told.tests.len(), told.cut), (MOST_TIMES, true));
+        let shares: Vec<Share> = (1..=4)
+            .map(|part| share(&items, &told, part, 4).unwrap())
+            .collect();
+        assert!(shares.iter().all(|s| s.first == 0));
+        let took = |s: &Share| s.items.iter().filter_map(|i| all.of(i)).sum::<u64>();
+        let took: Vec<u64> = shares.iter().map(took).collect();
+        let (least, most) = (took.iter().min().unwrap(), took.iter().max().unwrap());
+        assert!(most - least < most / 50, "{took:?}");
+        assert!(!Times::default().longest().cut);
     }
 
     #[test]
