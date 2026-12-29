@@ -75,6 +75,27 @@ pub struct Client {
     secret: Option<String>,
     /// Why it cannot talk to the server at all (its TLS files), said by every request.
     broken: Option<String>,
+    /// The end of the job it works for, past which it asks for nothing.
+    end: Option<JobEnd>,
+}
+
+/// What ends a job: set once it is cancelled, and when its time is over.
+#[derive(Clone)]
+struct JobEnd {
+    cancelled: Arc<AtomicBool>,
+    deadline: Option<Instant>,
+}
+
+impl JobEnd {
+    /// How it ended, if it did.
+    fn reached(&self) -> Option<End> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Some(End::Cancelled);
+        }
+        self.deadline
+            .is_some_and(|d| Instant::now() >= d)
+            .then_some(End::TimedOut)
+    }
 }
 
 /// Why a request failed.
@@ -186,6 +207,7 @@ impl Client {
             stalled,
             base: servers.first().cloned().unwrap_or_default(),
             servers,
+            end: None,
             secret: None,
             broken,
         }
@@ -198,8 +220,29 @@ impl Client {
         self.stalled + Duration::from_secs(bytes / HANDLED)
     }
 
+    /// The same, for a job: it asks for nothing once that is cancelled or out of time.
+    fn until(&self, cancelled: &Arc<AtomicBool>, deadline: Option<Instant>) -> Client {
+        Client {
+            end: Some(JobEnd {
+                cancelled: cancelled.clone(),
+                deadline,
+            }),
+            ..self.clone()
+        }
+    }
+
+    /// Whether the job it works for goes on.
+    fn goes_on(&self) -> Result<(), Error> {
+        match self.end.as_ref().and_then(JobEnd::reached) {
+            Some(End::Cancelled) => Err(Error::Refused(0, "the job is cancelled".into())),
+            Some(_) => Err(Error::Refused(0, "the job is out of time".into())),
+            None => Ok(()),
+        }
+    }
+
     /// Whether it can talk to a server at all: not when its TLS files are wrong.
     fn ready(&self) -> Result<(), Error> {
+        self.goes_on()?;
         match &self.broken {
             Some(why) => Err(Error::Refused(0, why.clone())),
             None => Ok(()),
@@ -2933,19 +2976,10 @@ fn execute(
     let made = std::fs::create_dir_all(&logs)
         .and_then(|()| std::fs::write(dir.join(runix_executor::leftovers::OWN), &attempt));
     let started = Instant::now();
+    let deadline = (assignment.job.timeout).map(|t| started + Duration::from_secs(t));
     let cloned = match made {
         Err(e) => Err((End::Error(String::new()), e.to_string())),
-        Ok(()) => source::clone(
-            assignment,
-            &attempt,
-            &source,
-            assignment
-                .job
-                .timeout
-                .map(|t| started + Duration::from_secs(t)),
-            &cancel,
-            &say,
-        ),
+        Ok(()) => source::clone(assignment, &attempt, &source, deadline, &cancel, &say),
     };
     if let Err((end, why)) = cloned {
         let status = match end {
@@ -2974,13 +3008,12 @@ fn execute(
         Some(Ok(view)) => Some(view),
         Some(Err(e)) => return lost(format!("its agent keeps its jobs apart (--isolate): {e}")),
     };
-    let received = received::before(
-        client,
-        assignment,
-        &dir.join("received"),
-        &cancel,
-        &|text| say(Stream::Runix, text),
-    );
+    // What it receives ends with it.
+    let coming = client.until(&cancel, deadline);
+    let received = received::before(&coming, assignment, &dir.join("received"), &|text| {
+        say(Stream::Runix, text)
+    });
+    let leaving = client.until(&cancel, None);
     let single = Single {
         run: u32::try_from(task.pipeline).unwrap_or(u32::MAX),
         pipeline: assignment.pipeline.clone(),
@@ -3008,15 +3041,27 @@ fn execute(
         apart: apart.clone(),
     };
     // The folders it keeps: from the server, when this machine has not their key.
-    let shared = folders::before(client, assignment, &single.project, &cache, &|text| {
+    let shared = folders::before(&coming, assignment, &single.project, &cache, &|text| {
         say(Stream::Runix, text)
     });
+    if let Some(end) = coming.end.as_ref().and_then(JobEnd::reached) {
+        return JobResult {
+            status: match end {
+                End::Cancelled => Status::Cancelled(
+                    "cancelled while its artifacts and its folders were received".into(),
+                ),
+                _ => Status::TimedOut { step: 0 },
+            },
+            duration: started.elapsed(),
+            ..lost("not begun: its artifacts and its folders were still coming".into())
+        };
+    }
     // The folder is removed by the agent, once the artifacts are sent; the cache stays.
     let result = runix_executor::run_one(&assignment.job, &single);
     if let Some(shared) = shared
         && result.status == Status::Passed
     {
-        folders::after(client, task, &shared, &cache, &|text| {
+        folders::after(&leaving, task, &shared, &cache, &|text| {
             say(Stream::Runix, text);
         });
     }
@@ -3239,6 +3284,55 @@ mod transfer_tests {
             Err(Error::Unreachable(_))
         ));
         assert!(began.elapsed() < Duration::from_secs(20));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn what_a_job_receives_ends_with_it() {
+        const SIZE: u64 = 1 << 20;
+        // A server that gives a kilobyte every 20 ms: 20 s for the file.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let _ = stream.read(&mut [0; 4096]);
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {SIZE}\r\n\r\n");
+                while stream.write_all(&[7; 1024]).is_ok() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        });
+        let path = std::env::temp_dir().join(format!("runix-ends-{}", std::process::id()));
+        let task = Task {
+            pipeline: 1,
+            job: 0,
+        };
+        let client = Client::limited(&address, LIMIT, STALLED);
+        let sha256 = runix_artifacts::sha256_of_bytes(&vec![7; SIZE as usize]);
+        let asked = |client: &Client| {
+            let got = client.received_file(task, &sha256, SIZE, &path);
+            got.unwrap_err().to_string()
+        };
+        let began = Instant::now();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let later = cancelled.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            later.store(true, Ordering::Relaxed);
+        });
+        let job = client.until(&cancelled, None);
+        assert!(asked(&job).contains("the job is cancelled"));
+        assert!(asked(&job).contains("the job is cancelled"), "asks no more");
+        let job = client.until(
+            &Arc::default(),
+            Some(Instant::now() + Duration::from_millis(300)),
+        );
+        assert!(asked(&job).contains("the job is out of time"));
+        assert!(
+            began.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            began.elapsed()
+        );
         let _ = std::fs::remove_file(&path);
     }
 

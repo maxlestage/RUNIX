@@ -5,7 +5,6 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use runix_artifacts::transfer;
@@ -43,7 +42,13 @@ impl Client {
 
     /// A file of one of them, of `size` bytes, written to `path`: a new one. Cut on its way,
     /// it goes on from what came, for as long as more of it does each time.
-    fn received_file(&self, task: Task, sha256: &str, size: u64, path: &Path) -> Result<(), Error> {
+    pub(crate) fn received_file(
+        &self,
+        task: Task,
+        sha256: &str,
+        size: u64,
+        path: &Path,
+    ) -> Result<(), Error> {
         let written = |e: std::io::Error| refused(format!("cannot write a file received: {e}"));
         let mut into = Coming {
             file: std::fs::File::create(path).map_err(written)?,
@@ -119,6 +124,7 @@ impl Client {
             if read == 0 {
                 break;
             }
+            self.goes_on()?;
             into.came += read as u64;
             if into.came > size {
                 return Err(refused(format!("more than its {size} bytes")));
@@ -220,13 +226,7 @@ fn answered(
 }
 
 /// Fetches the files of `artifacts` into `dir`, each once, under its SHA-256.
-fn fetch(
-    client: &Client,
-    task: Task,
-    artifacts: &[ForJob],
-    dir: &Path,
-    cancel: &AtomicBool,
-) -> Result<(), Error> {
+fn fetch(client: &Client, task: Task, artifacts: &[ForJob], dir: &Path) -> Result<(), Error> {
     std::fs::create_dir_all(dir).map_err(|e| refused(format!("{}: {e}", dir.display())))?;
     let mut seen = HashSet::new();
     let files: Vec<(&str, std::path::PathBuf, u64)> = artifacts
@@ -241,14 +241,9 @@ fn fetch(
         .iter()
         .map(|(s, p, size)| (*s, p.as_path(), *size))
         .collect();
-    folders::each(&lots(all), true, |lot| {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(refused("cancelled".into()));
-        }
-        match lot.as_slice() {
-            [(sha256, path, size)] => client.received_file(task, sha256, *size, path),
-            several => client.received_together(task, several),
-        }
+    folders::each(&lots(all), true, |lot| match lot.as_slice() {
+        [(sha256, path, size)] => client.received_file(task, sha256, *size, path),
+        several => client.received_together(task, several),
     })
     .map(|_| ())
 }
@@ -259,7 +254,6 @@ pub(crate) fn before(
     client: &Client,
     assignment: &Assignment,
     dir: &Path,
-    cancel: &AtomicBool,
     say: &dyn Fn(String),
 ) -> Vec<Received> {
     let wanted: Vec<(&str, &str)> = runix_executor::wanted(&assignment.job).collect();
@@ -287,7 +281,7 @@ pub(crate) fn before(
         Err(e) => return none(format!("the artifacts of earlier jobs were not given: {e}")),
     };
     let began = std::time::Instant::now();
-    if let Err(e) = fetch(client, task, &artifacts, dir, cancel) {
+    if let Err(e) = fetch(client, task, &artifacts, dir) {
         return none(format!("not received: {e}"));
     }
     let given: Vec<&ForJob> = artifacts.iter().filter(|a| a.refused.is_none()).collect();
