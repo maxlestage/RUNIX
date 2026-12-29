@@ -1057,7 +1057,11 @@ The versions of Rythme are those its site lists in `versions.txt`, when it does,
 - a version that is not published fails the job, and says so.
 
 The downloads honour `SSL_CERT_FILE`, as curl does: behind a proxy that inspects TLS,
-the agent trusts the authorities of that bundle. It is kept in the cache of the machine
+the agent trusts the authorities of that bundle. The programs of the steps have their own
+ways (`NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`…, that a job kept apart gets from its
+agent too); Java only knows the authorities it comes with, until the job says otherwise:
+`env: { JAVA_TOOL_OPTIONS: -Djavax.net.ssl.trustStore=/etc/ssl/certs/java/cacerts }` (those
+of a Debian or Ubuntu with its `ca-certificates-java`). A toolchain is kept in the cache of the machine
 (`~/.cache/runix/toolchains`, or `RUNIX_TOOLCHAINS` for the agent): the jobs that
 follow, of any pipeline, find it there, and a whole version found there needs no
 network (a partial one without network: the newest one kept that matches). Its `bin`
