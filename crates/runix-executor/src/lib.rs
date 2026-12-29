@@ -20,6 +20,7 @@ mod handed;
 mod inside;
 pub mod leftovers;
 pub mod pieces;
+mod places;
 mod process;
 mod received;
 pub mod rule;
@@ -2544,7 +2545,8 @@ fn run_attempt(
                         None => inside::text(&workdir, relative, held)?,
                     };
                     let roots: Vec<&str> = names.iter().map(String::as_str).collect();
-                    runix_tests::coverage::parse(&text).map(|c| c.inside(&roots))
+                    (runix_tests::coverage::parse(&text))
+                        .map(|c| places::placed(c.inside(&roots), &workdir, held))
                 });
                 match read {
                     Ok(coverage) => {

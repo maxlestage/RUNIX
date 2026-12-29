@@ -177,6 +177,7 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
             lines: 4,
             files: vec![("src/lib.rs".into(), 3, 4)],
             ran: [("src/lib.rs".to_owned(), "2n3cu".to_owned())].into(),
+            from: None,
         }),
         findings: Some(runix_tests::sarif::Findings {
             tools: ["Semgrep".to_owned()].into(),
