@@ -4529,16 +4529,20 @@ fn gave(
 async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish) -> Response {
     let Task { pipeline, job } = task;
     let Finish {
-        result,
+        mut result,
         attempt,
         artifacts,
         cache,
     } = finish;
     // Only for the job of the agent that says so: what follows reads the files it names.
+    let masks;
     {
         let mut inner = server.inner.lock().await;
         match running_on(&mut inner, &headers, task, attempt) {
-            Ok(Report::Running(_)) => {}
+            Ok(Report::Running(_)) => {
+                let job = inner.pipeline(pipeline).and_then(|p| p.jobs.get(job));
+                masks = job.map(|j| j.masks.clone()).unwrap_or_default();
+            }
             // Received already: its answer was lost on the way, or it was not written.
             Ok(Report::Again) => {
                 server.persist(&mut inner).await;
@@ -4548,12 +4552,15 @@ async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish)
         }
     }
     // Its files, as the server holds them: without the lock, many or large ones take time.
-    let looked = match artifacts::look(&server, &artifacts).await {
+    let looked = match artifacts::look(&server, &artifacts, &masks).await {
         Ok(looked) => looked,
         Err(e) => {
             return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
         }
     };
+    // As for its log: a second guard, after the agent's.
+    let hidden = runix_secrets::Masks::new(masks);
+    result.hide(|text| runix_security::leaks::redact(&hidden.hide_said(text)).0);
     let mut inner = server.inner.lock().await;
     let me = match running_on(&mut inner, &headers, task, attempt) {
         // A machine cut off by a fault of the lab: its result is lost.

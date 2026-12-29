@@ -1683,7 +1683,9 @@ says so; `GET /api/v1/alerts` raises `secrets-in-logs` with the jobs concerned: 
 credential is to be revoked. (The secrets a job was given are masked anyway.) The text
 files of an artifact (up to 5 MB each) are checked when it is received: what is found is
 kept with the artifact (`PATH:LINE RULE` and the first characters, never the
-credential), said in the log, and raised by the `secrets-in-artifacts` alert.
+credential), said in the log, and raised by the `secrets-in-artifacts` alert. So is where
+such a file holds a secret its job was given (from 8 characters), in any of the forms
+masked in a log.
 
 ## Release policies
 

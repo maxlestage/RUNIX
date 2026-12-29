@@ -156,6 +156,30 @@ pub struct JobResult {
     pub clean: bool,
 }
 
+impl JobResult {
+    /// What its reports say, without a secret: the names and the messages of its tests, of
+    /// its findings, of its mutants and of its measures.
+    pub fn hide(&mut self, hidden: impl Fn(&str) -> String) {
+        for test in &mut self.tests {
+            for text in [&mut test.suite, &mut test.name]
+                .into_iter()
+                .chain(&mut test.message)
+            {
+                *text = hidden(text);
+            }
+        }
+        for finding in self.findings.iter_mut().flat_map(|f| &mut f.list) {
+            finding.message = hidden(&finding.message);
+        }
+        for survivor in self.mutants.iter_mut().flat_map(|m| &mut m.list) {
+            survivor.change = hidden(&survivor.change);
+        }
+        for measure in self.measures.iter_mut().flat_map(|m| &mut m.list) {
+            measure.name = hidden(&measure.name);
+        }
+    }
+}
+
 /// A toolchain a job was given: its language, the version its workflow asked for
 /// (`lts`, `22`) and the one it got (`22.12.0`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1098,28 +1122,6 @@ impl Output {
         self.cancel.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The beginning of a line, less the beginning of a secret at its end: cut there, it
-    /// would not be found, nor masked.
-    fn whole<'a>(&self, text: &'a str) -> &'a str {
-        let begun = |mask: &str| {
-            mask.char_indices()
-                .map(|(at, _)| &mask[..at])
-                .skip(1)
-                .filter(|begins| text.ends_with(begins))
-                .map(str::len)
-                .last()
-        };
-        let secret = self
-            .masks
-            .values()
-            .iter()
-            .flat_map(|v| v.lines())
-            .filter_map(begun)
-            .max()
-            .unwrap_or(0);
-        &text[..text.len() - secret]
-    }
-
     fn line(&self, stream: Stream, text: &str) {
         let text = self.masks.hide(text);
         let mark = match stream {
@@ -1356,7 +1358,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             Err(e) => output.line(Stream::Runix, &format!("cache: not recorded: {e}")),
         }
     }
-    JobResult {
+    let mut result = JobResult {
         id: job.id.clone(),
         status: status.0,
         attempts: attempt,
@@ -1386,7 +1388,9 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             .map(|mut i| std::mem::take(&mut *i))
             .unwrap_or_default(),
         clean: job.reproducible && date_of(&context.project).is_some(),
-    }
+    };
+    result.hide(|text| output.masks.hide_said(text));
+    result
 }
 
 /// The tests of a report (see [`runix_tests::parse`]), or of every one of a folder: its

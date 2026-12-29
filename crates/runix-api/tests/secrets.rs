@@ -189,6 +189,11 @@ fn secrets_are_scoped_given_by_name_and_masked() {
       secrets: [DEPLOY_TOKEN]
       steps:
         - run: 'echo "using $DEPLOY_TOKEN" && test "$DEPLOY_TOKEN" = dt-9f8e7d6c && test -z "$RELEASE_KEY"'
+        - run: |
+            mkdir out
+            echo "<testsuite><testcase name='signs in'><failure message='refused: app:$DEPLOY_TOKEN@db'/></testcase></testsuite>" > out/junit.xml
+        - tests: out/junit.xml
+          artifact: reports
     release:
       runner: {os}
       secrets: [RELEASE_KEY]
@@ -265,6 +270,13 @@ fn secrets_are_scoped_given_by_name_and_masked() {
     let deploy = log(&server, id, 0);
     assert!(deploy.contains("using ***"), "{deploy}");
     assert!(!deploy.contains("dt-9f8e7d6c"));
+    // Nor in what its reports say; and the file that holds it is told.
+    let said = v.jobs[0].tests[0].message.as_deref();
+    assert_eq!(said, Some("refused: app:***@db"));
+    assert_eq!(
+        v.jobs[0].artifacts[0].leaks,
+        ["junit.xml:1 a secret given to the job"]
+    );
     // On main, the release secret is out of its scope: the job does not run.
     match &v.jobs[1].state {
         JobState::Done(Status::Unavailable(why)) => {

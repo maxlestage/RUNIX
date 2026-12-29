@@ -357,7 +357,7 @@ fn show(
         match printed.recv_timeout(Duration::from_millis(50)) {
             Ok(Printed { stream, text, over }) => {
                 let text = if over > 0 {
-                    let kept = output.whole(&text);
+                    let kept = output.masks.whole(&text);
                     let all = text.len() as u64 + over;
                     format!("{kept}… (a line of {all} bytes: its end is not kept)")
                 } else {

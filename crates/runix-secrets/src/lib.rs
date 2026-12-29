@@ -577,7 +577,40 @@ impl Masks {
         out.push_str(&text[kept..]);
         out
     }
+
+    pub fn finds(&self, text: &str) -> bool {
+        self.found.as_ref().is_some_and(|f| f.is_match(text))
+    }
+
+    /// A text cut at some length, less the beginning of a value at its end: cut there, it
+    /// would not be found, nor masked.
+    pub fn whole<'a>(&self, text: &'a str) -> &'a str {
+        let begun = |value: &str| {
+            value
+                .char_indices()
+                .map(|(at, _)| &value[..at])
+                .skip(1)
+                .filter(|begins| text.ends_with(begins))
+                .map(str::len)
+                .last()
+        };
+        let lines = self.values.iter().flat_map(|v| v.lines()).map(str::trim);
+        let secret = lines.filter_map(begun).max().unwrap_or(0);
+        &text[..text.len() - secret]
+    }
+
+    /// A text a report says, which may have been cut (after hundreds of characters).
+    pub fn hide_said(&self, text: &str) -> String {
+        match text.strip_suffix('…') {
+            Some(cut) => self.hide(self.whole(cut)) + "…",
+            None if text.chars().count() >= CUT => self.hide(self.whole(text)),
+            None => self.hide(text),
+        }
+    }
 }
+
+/// From how many characters on a text could have been cut.
+const CUT: usize = 200;
 
 /// The text with every value replaced by [`MASK`] ([`Masks`], for one text).
 pub fn mask(text: &str, values: &[String]) -> String {
@@ -924,6 +957,13 @@ mod tests {
         assert_eq!(mask("abc", &values), "abc");
         assert_eq!(mask("got line two", &values), "got ***");
         assert_eq!(mask("nothing here", &[]), "nothing here");
+        // One cut in its middle, in a text that is.
+        let secret = Masks::new(vec!["s3cr3t-token".into()]);
+        let long = "x".repeat(CUT - 5) + "s3cr3";
+        assert_eq!(secret.hide_said(&long), "x".repeat(CUT - 5));
+        assert_eq!(secret.hide_said("with s3cr3…"), "with …");
+        assert_eq!(secret.hide_said("two s"), "two s");
+        assert!(secret.finds("a s3cr3t-token") && !secret.finds("s3cr3"));
         // Two that overlap, two that follow each other, one within another.
         let values = ["abcdef".to_owned(), "defghi".into(), "bcde".into()];
         assert_eq!(mask("+abcdefghi+", &values), "+***+");
