@@ -511,6 +511,16 @@ new version. If a migration fails, the backup restores the database as it was
 older database applies the missing migrations itself; the upgrade does it beforehand,
 after a backup.
 
+A [cluster](#a-cluster-of-nodes) can also be upgraded node by node, without a pause of its
+service longer than a change of leader: back it up while it runs (`runix backup`), then
+stop, replace and start each node in its turn, those on standby first, the leader last.
+The first new node applies the migrations beside the older leader, which goes on; when
+that one stops, a new node leads, and the jobs that were running go on to their end. Do not
+leave it half done: an older node started again after that refuses the database, as a later
+RUNIX wrote it. The agents may be upgraded before or after. This holds because every
+migration from the 63rd on only adds to the database; from a version that has fewer
+(`--check` says how many), stop every node first.
+
 The role `runner` is unknown to a RUNIX that came before it: that one does not start on a
 database with a token, an invitation or a team of this role. Going back to it takes the
 backup made before the upgrade. Its agents and the new ones work with either server: an

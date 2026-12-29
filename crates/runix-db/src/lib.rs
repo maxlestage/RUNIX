@@ -562,8 +562,19 @@ impl Db {
             .acquire_timeout(std::time::Duration::from_secs(10))
             .connect_with(options.application_name(APPLICATION))
             .await?;
-        sqlx::migrate!("./migrations").run(&pool).await?;
-        Ok(Db { pool })
+        match sqlx::migrate!("./migrations").run(&pool).await {
+            Err(sqlx::migrate::MigrateError::VersionMissing(n)) => Err(Error::Configuration(
+                format!(
+                    "a later RUNIX wrote this database (its migration {n} is unknown to this \
+                     version): start that version, or restore the backup made before the upgrade"
+                )
+                .into(),
+            )),
+            done => {
+                done?;
+                Ok(Db { pool })
+            }
+        }
     }
 
     /// Connects, leaving the schema as it is (to back it up before an upgrade).

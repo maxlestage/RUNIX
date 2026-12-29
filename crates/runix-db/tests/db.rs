@@ -1493,3 +1493,54 @@ async fn pipelines_read_some_at_a_time_are_all_there_in_order() {
     drop(left);
     assert_eq!(db.pipelines().await.unwrap(), read);
 }
+
+/// An older version started on a database a later one brought further says so, rather than
+/// name a migration it does not have.
+#[tokio::test]
+async fn a_database_of_a_later_version_is_refused_in_plain_words() {
+    let Some(postgres) = database() else { return };
+    Db::connect(&postgres.url).await.unwrap();
+    let later = "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+                 VALUES (9999, 'later', TRUE, '', 0)";
+    postgres.psql(later).unwrap();
+    let said = Db::connect(&postgres.url).await.err().unwrap().to_string();
+    assert!(
+        said.contains("a later RUNIX wrote this database (its migration 9999"),
+        "{said}"
+    );
+}
+
+/// A cluster is upgraded node by node: the older leader goes on with the database of the new
+/// version until it stops. A migration only adds, then, and what it adds to a table is
+/// filled in by itself for the rows the older one writes.
+#[test]
+fn the_migrations_only_add_so_that_an_older_leader_goes_on() {
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let mut seen = 0;
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        // Those before were made when every node stopped first.
+        if name[..4].parse::<u32>().unwrap() < 63 {
+            continue;
+        }
+        seen += 1;
+        let text = std::fs::read_to_string(entry.path()).unwrap();
+        let code: Vec<&str> = (text.lines())
+            .map(|l| l.split("--").next().unwrap_or_default())
+            .collect();
+        for statement in code.join(" ").to_uppercase().split(';') {
+            let words = statement.split_whitespace().collect::<Vec<_>>().join(" ");
+            for taken in ["DROP ", "RENAME ", "TRUNCATE ", " TYPE ", "SET NOT NULL"] {
+                assert!(!words.contains(taken), "{name}: {words}");
+            }
+            for column in words.split("ADD COLUMN ").skip(1) {
+                assert!(
+                    !column.contains("NOT NULL") || column.contains("DEFAULT"),
+                    "{name}: {column}"
+                );
+            }
+        }
+    }
+    assert!(seen >= 18, "{seen}");
+}
