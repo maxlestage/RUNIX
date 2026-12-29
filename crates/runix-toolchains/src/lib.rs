@@ -1,5 +1,5 @@
 //! The toolchains a job declares (`toolchains: { node: 22, go: "1.23", rust: stable,
-//! python: "3.13", java: 21, dotnet: 10, bun: 1, deno: 2, dart: 3, rythme: latest }`), as Travis CI installs the version of a
+//! python: "3.13", java: 21, dotnet: 10, bun: 1, deno: 2, dart: 3, flutter: 3, rythme: latest }`), as Travis CI installs the version of a
 //! language a build asks for, but kept on the machine.
 //!
 //! - **Resolved** from the index of the language: `22` is the latest Node.js 22.x, `lts`
@@ -14,13 +14,14 @@
 //!   the documentation), Java from Eclipse Temurin (Adoptium), CPython from
 //!   python-build-standalone (the builds `uv` uses; python.org has none for Linux),
 //!   the SDK of .NET from Microsoft (builds.dotnet.microsoft.com), Bun from its releases,
-//!   Deno from dl.deno.land, Dart from its archive (dart.dev), Rythme from the site of its releases. It is **checked**: its
+//!   Deno from dl.deno.land, Dart from its archive (dart.dev), Flutter from its own, Rythme from the site of its releases. It is **checked**: its
 //!   SHA-256 (its SHA-512, for .NET) must be the one its source publishes, or nothing is installed. A site that fails (a 504, an archive
 //!   cut in the middle) is asked again, for some forty seconds.
 //! - **Kept** in the cache of the machine (`~/.cache/runix/toolchains`, or
 //!   `RUNIX_TOOLCHAINS`), one folder per version: the jobs that follow, of any
 //!   pipeline, find it there. A whole version found there needs no network; a partial one
-//!   is resolved again, and without network the newest one kept that matches is used.
+//!   is resolved again, and without network the newest one kept that matches is used. One
+//!   that no job has used for long is removed ([`stored`]).
 //!
 //! With a `.runix/lock.toml` in the repository ([`lock`]), the very build it says, checked
 //! against its SHA-256, in a folder named by it: a job without a lock never gets that one.
@@ -39,13 +40,14 @@ use sha2::{Digest, Sha256, Sha512};
 mod again;
 pub mod lock;
 mod rythme;
+pub mod stored;
 mod unpacked;
 
 use again::{Fault, Haste, patiently};
 use unpacked::{components, settle, unpack};
 
 /// The languages a job may declare, with where they come from.
-pub const LANGUAGES: [(&str, &str); 10] = [
+pub const LANGUAGES: [(&str, &str); 11] = [
     ("node", "nodejs.org"),
     ("go", "go.dev"),
     ("rust", "static.rust-lang.org"),
@@ -56,6 +58,7 @@ pub const LANGUAGES: [(&str, &str); 10] = [
     ("bun", "the releases of oven-sh/bun"),
     ("deno", "dl.deno.land"),
     ("dart", "the archive of dart.dev"),
+    ("flutter", "the archive of flutter.dev"),
 ];
 
 /// Whether `language` is one RUNIX installs.
@@ -112,6 +115,10 @@ pub struct Toolchain {
     /// What the steps are also given (`JAVA_HOME`).
     pub env: Vec<(String, String)>,
     pub how: How,
+    /// Its folder in the cache of the machine.
+    pub at: PathBuf,
+    /// Nobody removes it as long as this lives.
+    pub hold: stored::Hold,
 }
 
 /// How it came to be on the machine.
@@ -216,7 +223,9 @@ pub fn ensure_locked_from(
         },
         build: locked.build.clone(),
     };
-    by_sum(home, &locked.language, &locked.wanted, release).map_err(|e| format!("{name}: {e}"))
+    stored::held(home, || {
+        by_sum(home, &locked.language, &locked.wanted, &release).map_err(|e| format!("{name}: {e}"))
+    })
 }
 
 /// The build `release` is, in a folder named by its SHA-256 (or by as much of its SHA-512).
@@ -224,7 +233,7 @@ fn by_sum(
     home: &Path,
     language: &str,
     wanted: &str,
-    release: Release,
+    release: &Release,
 ) -> Result<Toolchain, String> {
     let dir = home.join("locked").join(language);
     let folder = &release.sum[..64.min(release.sum.len())];
@@ -232,7 +241,7 @@ fn by_sum(
         How::Kept
     } else {
         let started = Instant::now();
-        let (_, sha256, bytes) = install(&dir, &release, Some(folder))?;
+        let (_, sha256, bytes) = install(&dir, release, Some(folder))?;
         How::Installed {
             url: release.url.clone(),
             sha256,
@@ -290,6 +299,14 @@ fn address(
         "bun" => format!("{BUN}/bun-v{version}/bun-{os}-{arch}.zip"),
         "deno" => format!("{DENO}/v{version}/deno-{}.zip", platform.triple()),
         "dart" => format!("{DART}/{version}/sdk/dartsdk-{os}-{arch}-release.zip"),
+        "flutter" => {
+            let arm = if platform.arm() { "_arm64" } else { "" };
+            let packed = match platform.system() {
+                System::Linux => "tar.xz",
+                _ => "zip",
+            };
+            format!("{FLUTTER}/stable/{os}/flutter_{os}{arm}_{version}-stable.{packed}")
+        }
         _ => format!("{rythme_releases}/v{version}/rythme-{os}-{arch}.{packed}"),
     })
 }
@@ -358,14 +375,14 @@ pub fn precise(version: &str, build: Option<&str>) -> String {
 /// The toolchain of `language` at `wanted`, from the cache of the machine (`home`), or
 /// installed there first.
 pub fn ensure(home: &Path, language: &str, wanted: &str) -> Result<Toolchain, String> {
-    from(rythme::RELEASES, home, language, wanted)
+    stored::held(home, || from(rythme::RELEASES, home, language, wanted))
 }
 
 /// [`ensure`] for Rythme, its releases at another address laid out the same: a server of
 /// the tests, that answers what the real one does not today.
 #[doc(hidden)]
 pub fn ensure_rythme_from(releases: &str, home: &Path, wanted: &str) -> Result<Toolchain, String> {
-    from(releases, home, "rythme", wanted)
+    stored::held(home, || from(releases, home, "rythme", wanted))
 }
 
 fn from(
@@ -413,7 +430,7 @@ fn from(
     };
     // A Python of one build: another may be kept under its version.
     if language == "python" && wanted.contains('+') {
-        return by_sum(home, language, &wanted, release)
+        return by_sum(home, language, &wanted, &release)
             .map_err(|e| format!("toolchain {language} {wanted}: {e}"));
     }
     if installed(&dir, &release.version) {
@@ -466,6 +483,8 @@ fn ready(at: &Path, language: &str, wanted: &str, version: &str, how: How) -> To
             _ => Vec::new(),
         },
         how,
+        at: at.to_path_buf(),
+        hold: Default::default(),
     }
 }
 
@@ -585,17 +604,22 @@ fn roots() -> Option<ureq::tls::RootCerts> {
     (!certs.is_empty()).then(|| ureq::tls::RootCerts::new_with_certs(&certs))
 }
 
-fn agent() -> ureq::Agent {
+fn agent(time: Duration) -> ureq::Agent {
     let mut config = ureq::Agent::config_builder();
     if let Some(roots) = roots() {
         config = config.tls_config(ureq::tls::TlsConfig::builder().root_certs(roots).build());
     }
     config
         .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_global(Some(Duration::from_secs(600)))
+        .timeout_global(Some(time))
         .user_agent(concat!("runix/", env!("CARGO_PKG_VERSION")))
         .build()
         .into()
+}
+
+/// How long an answer may take: Flutter is an archive of two gigabytes.
+fn time(url: &str) -> Duration {
+    Duration::from_secs(if url.starts_with(FLUTTER) { 3600 } else { 600 })
 }
 
 fn get_text(url: &str) -> Result<String, String> {
@@ -613,7 +637,10 @@ fn get_text(url: &str) -> Result<String, String> {
 
 fn download(url: &str) -> Result<String, String> {
     patiently(|| {
-        let mut r = agent().get(url).call().map_err(|e| Fault::asked(url, &e))?;
+        let mut r = agent(time(url))
+            .get(url)
+            .call()
+            .map_err(|e| Fault::asked(url, &e))?;
         r.body_mut()
             .with_config()
             .limit(64 * 1024 * 1024)
@@ -636,7 +663,10 @@ struct Got {
 
 /// Downloads `url` into the file `to`.
 fn download_to(url: &str, to: &Path) -> Result<Got, Fault> {
-    let mut response = agent().get(url).call().map_err(|e| Fault::asked(url, &e))?;
+    let mut response = agent(time(url))
+        .get(url)
+        .call()
+        .map_err(|e| Fault::asked(url, &e))?;
     let mut reader = response.body_mut().as_reader();
     let here = |e: std::io::Error| Fault::last(format!("{}: {e}", to.display()));
     let mut file = std::fs::File::create(to).map_err(here)?;
@@ -716,7 +746,7 @@ impl Platform {
         let os = match (language, self.system()) {
             (_, System::Linux) => "linux",
             ("java", System::Mac) => "mac",
-            ("rythme" | "dart", System::Mac) => "macos",
+            ("rythme" | "dart" | "flutter", System::Mac) => "macos",
             ("dotnet", System::Mac) => "osx",
             (_, System::Mac) => "darwin",
             ("node" | "dotnet", System::Windows) => "win",
@@ -794,6 +824,7 @@ fn resolve(language: &str, wanted: &str, platform: Platform) -> Result<Option<Re
         "bun" => bun(wanted, platform),
         "deno" => deno(wanted, platform),
         "dart" => dart(wanted, platform),
+        "flutter" => flutter(wanted, platform),
         _ => java(wanted, platform),
     }
 }
@@ -1328,6 +1359,48 @@ fn dart(wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
     }))
 }
 
+/// The releases of Flutter, with the list of those of each system.
+const FLUTTER: &str = "https://storage.googleapis.com/flutter_infra_release/releases";
+
+fn flutter(wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
+    #[derive(Deserialize)]
+    struct Index {
+        releases: Vec<Listed>,
+    }
+    #[derive(Deserialize)]
+    struct Listed {
+        channel: String,
+        version: String,
+        /// None before there were two.
+        dart_sdk_arch: Option<String>,
+        #[serde(default)]
+        sha256: String,
+    }
+    let (os, _) = platform.names("flutter");
+    let at = format!("{FLUTTER}/releases_{os}.json");
+    let index: Index = serde_json::from_str(&get_text(&at)?).map_err(|e| format!("{at}: {e}"))?;
+    let stable = || {
+        (index.releases.iter())
+            .filter(|r| r.channel == "stable" && whole(&r.version) && matches(&r.version, wanted))
+    };
+    if stable().next().is_none() {
+        return Err(format!("Flutter has no stable release {wanted}"));
+    }
+    // One published again is there twice: the last one is said first.
+    let found = stable()
+        .filter(|r| (r.dart_sdk_arch.as_deref() == Some("arm64")) == platform.arm())
+        .rev()
+        .max_by_key(|r| numbers(&r.version));
+    let Some(found) = found else { return Ok(None) };
+    Ok(Some(Release {
+        url: address("", "flutter", &found.version, None, platform)?,
+        version: found.version.clone(),
+        sum: found.sha256.clone(),
+        holds: Holds::Folder,
+        build: None,
+    }))
+}
+
 /// Downloads the archive of a release, checks its sum, and unpacks it (its first
 /// folder left out) into `dir/VERSION`, or the folder `named`; its version, SHA-256 and
 /// size.
@@ -1455,11 +1528,17 @@ mod tests {
             ("bun", "1.5.0"),
             ("deno", "2"),
             ("dart", "3"),
+            ("flutter", "3.50.4"),
         ] {
             let _kept = Remembered::start();
             for platform in Platform::ALL {
-                let release = resolve(language, wanted, platform)
-                    .unwrap()
+                let release = resolve(language, wanted, platform).unwrap();
+                // Flutter has none for these.
+                if let ("flutter", "linux-arm64" | "windows-arm64") = (language, platform.name) {
+                    assert!(release.is_none());
+                    continue;
+                }
+                let release = release
                     .unwrap_or_else(|| panic!("{language} has nothing for {}", platform.name));
                 let computed = address(
                     "",
@@ -1497,7 +1576,7 @@ mod tests {
         let e = ensure(Path::new("/nonexistent"), "cobol", "1").unwrap_err();
         assert!(
             e.contains(
-                "RUNIX installs node, go, rust, python, java, rythme, dotnet, bun, deno, dart"
+                "RUNIX installs node, go, rust, python, java, rythme, dotnet, bun, deno, dart, flutter"
             ),
             "{e}"
         );

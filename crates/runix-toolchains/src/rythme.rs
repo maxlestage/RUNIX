@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use crate::again::{Fault, Haste, patiently};
 use crate::{
     Holds, How, MARK, Platform, Release, agent, here, install, installed, kept, matches, numbers,
-    whole,
+    time, whole,
 };
 
 /// Where Rythme publishes its releases, as its own `install.sh` reads them.
@@ -221,7 +221,7 @@ fn fetch(dir: &Path, release: Release) -> Result<(String, How), String> {
 
 /// The text at `url`; none when nothing is there.
 fn text(url: &str) -> Result<Option<String>, String> {
-    patiently(|| match agent().get(url).call() {
+    patiently(|| match agent(time(url)).get(url).call() {
         Ok(mut answer) => {
             let text = answer.body_mut().read_to_string();
             text.map(Some).map_err(|e| Fault::cut(url, &e))

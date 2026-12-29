@@ -1616,6 +1616,32 @@ fn copied_out(
 pub use runix_runner_agent::Most;
 pub use runix_sandbox::{AUTHORITIES, View, homes};
 
+/// Removes the toolchains of the machine no job has used for `RUNIX_TOOLCHAINS_UNUSED`
+/// (90 days; `never` keeps them all); what to say of it, if there is.
+fn unused_toolchains(home: &Path) -> Option<String> {
+    use runix_toolchains::stored::{UNUSED, prune};
+    let said = std::env::var("RUNIX_TOOLCHAINS_UNUSED").unwrap_or_default();
+    let unused = match said.trim() {
+        "" => UNUSED,
+        "never" => return None,
+        text => match runix_workflow::units::parse_duration(text) {
+            Ok(seconds) => Duration::from_secs(seconds),
+            Err(e) => return Some(format!("RUNIX_TOOLCHAINS_UNUSED: {e}, or never")),
+        },
+    };
+    let gone = prune(home, unused, false);
+    let bytes: u64 = gone.iter().map(|one| one.bytes).sum();
+    let names: Vec<String> = gone.iter().map(|one| one.name()).collect();
+    (!gone.is_empty()).then(|| {
+        format!(
+            "toolchains no job has used for {} days, removed: {} ({:.1} MB)",
+            unused.as_secs() / 86_400,
+            names.join(", "),
+            bytes as f64 / 1e6
+        )
+    })
+}
+
 /// Where the toolchains RUNIX installs on this machine are.
 pub fn toolchains() -> PathBuf {
     runix_toolchains::home()
@@ -2073,11 +2099,14 @@ fn run_attempt(
     for (axis, value) in &job.matrix {
         env.push((format!("RUNIX_MATRIX_{}", variable(axis)), value.clone()));
     }
-    // Its toolchains, from the cache of the machine or installed there, first in its PATH.
+    // Its toolchains, from the cache of the machine or installed there, first in its PATH;
+    // nobody removes them until it ends.
+    let mut in_use = Vec::new();
     if !job.toolchains.is_empty() {
         let home = runix_toolchains::home();
         let mut bins = Vec::new();
         let mut used = Vec::new();
+        let mut installed = false;
         for one in given {
             let ready = match &one.locked {
                 Some(locked) => runix_toolchains::ensure_locked(&home, locked),
@@ -2100,9 +2129,11 @@ fn run_attempt(
                         url: toolchain.url.clone(),
                         locked: one.locked.is_some(),
                     });
+                    installed |= matches!(toolchain.how, runix_toolchains::How::Installed { .. });
                     env.extend(toolchain.env);
                     bins.push(toolchain.bin);
                     bins.extend(toolchain.scripts);
+                    in_use.push(toolchain.hold);
                 }
                 Err(e) => {
                     output.line(Stream::Runix, &e);
@@ -2116,6 +2147,10 @@ fn run_attempt(
         }
         if let Ok(mut t) = output.toolchains.lock() {
             *t = used;
+        }
+        // One more on the disk: those no job has used for long make room.
+        if installed && let Some(line) = unused_toolchains(&home) {
+            output.line(Stream::Runix, &line);
         }
         let path = std::env::var_os("PATH").unwrap_or_default();
         let joined = std::env::join_paths(bins.into_iter().chain(std::env::split_paths(&path)))

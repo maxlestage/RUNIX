@@ -69,6 +69,10 @@ runix pipeline retry
 runix pipeline retry --run 3
 runix cache inspect
 runix cache inspect --branch main --event push --json
+runix toolchains
+runix toolchains --json
+runix toolchains prune --unused 30d --dry-run
+runix toolchains prune --unused 30d
 runix job logs test
 runix job logs "test (linux, stable)" --run 3
 runix job explain 12 test --server https://ci.example.org

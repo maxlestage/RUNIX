@@ -74,7 +74,7 @@ enum Command {
     /// pom.xml or build.gradle, a project of .NET, deno.json, Gemfile, composer.json,
     /// Package.swift, pubspec.yaml, mix.exs, CMakeLists.txt, rythme.toml), with the version
     /// of the language it pins (rust-toolchain.toml, .nvmrc, go.mod, .python-version,
-    /// pom.xml, global.json, .tool-versions) as its toolchains.
+    /// pom.xml, global.json, .fvmrc, .tool-versions) as its toolchains.
     Init {
         /// Replace the file if it exists.
         #[arg(long)]
@@ -611,6 +611,16 @@ enum Command {
         by: Option<String>,
         /// As JSON (with --against: `current` and `against`; with --by: `report`, `by`
         /// and `groups`).
+        #[arg(long)]
+        json: bool,
+    },
+    /// The toolchains this machine keeps for its jobs (`toolchains:`), with their size and
+    /// when a job last used them (in ~/.cache/runix/toolchains, or RUNIX_TOOLCHAINS).
+    #[command(args_conflicts_with_subcommands = true)]
+    Toolchains {
+        #[command(subcommand)]
+        command: Option<ToolchainsCommand>,
+        /// As JSON.
         #[arg(long)]
         json: bool,
     },
@@ -3159,6 +3169,25 @@ enum JobCommand {
         server: String,
         #[arg(long)]
         token: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ToolchainsCommand {
+    /// Removes the toolchains no job has used for a while, and what an installation
+    /// killed in its middle left. One a job is using stays. RUNIX does it by itself when
+    /// it installs one, after 90 days (RUNIX_TOOLCHAINS_UNUSED: another duration, or
+    /// `never`).
+    Prune {
+        /// How long without a job: 90d, 12h…
+        #[arg(long, default_value = "90d")]
+        unused: String,
+        /// Says which, and removes nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -6610,6 +6639,7 @@ fn main() -> ExitCode {
             json,
             &paint,
         ),
+        Command::Toolchains { command, json } => toolchains(command, json, &paint),
         Command::Cache {
             command:
                 Some(CacheCommand::Inspect {
@@ -7258,6 +7288,104 @@ pub(crate) fn size(bytes: u64) -> String {
     } else {
         format!("{:.1} MB", bytes as f64 / f64::from(1u32 << 20))
     }
+}
+
+/// `runix toolchains`, and `prune`.
+fn toolchains(command: Option<ToolchainsCommand>, json: bool, paint: &Paint) -> ExitCode {
+    use runix_toolchains::stored::{Stored, prune, stored};
+    let home = runix_toolchains::home();
+    let days = |s: &Stored| Some(s.used?.elapsed().unwrap_or_default().as_secs() / 86_400);
+    let print = |all: &[Stored]| {
+        let all: Vec<_> = all
+            .iter()
+            .map(|s| {
+                let used = s
+                    .used
+                    .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
+                serde_json::json!({
+                    "language": s.language,
+                    "version": (!s.locked).then_some(&s.version),
+                    "sha256": s.locked.then_some(&s.version),
+                    "url": s.url,
+                    "folder": s.folder,
+                    "bytes": s.bytes,
+                    "used_at": used.map(|at| at.as_secs()),
+                })
+            })
+            .collect();
+        println!("{:#}", serde_json::Value::from(all));
+        ExitCode::SUCCESS
+    };
+    let total = |all: &[Stored]| size(all.iter().map(|s| s.bytes).sum());
+    let lines = |all: &[Stored]| {
+        let width = all
+            .iter()
+            .map(|s| s.name().chars().count())
+            .max()
+            .unwrap_or(0);
+        for s in all {
+            let used = match days(s) {
+                None => "used before RUNIX wrote it down".to_owned(),
+                Some(0) => "used today".to_owned(),
+                Some(n) => format!("used {} ago", plural(n as usize, "day")),
+            };
+            println!(
+                "  {:<width$}  {:>9}  {}",
+                s.name(),
+                size(s.bytes),
+                paint.dim(&used)
+            );
+        }
+    };
+    let Some(ToolchainsCommand::Prune {
+        unused,
+        dry_run,
+        json,
+    }) = command
+    else {
+        let all = stored(&home);
+        if json {
+            return print(&all);
+        }
+        if all.is_empty() {
+            println!("no toolchain in {}", home.display());
+            return ExitCode::SUCCESS;
+        }
+        println!(
+            "{} in {}, {}",
+            plural(all.len(), "toolchain"),
+            home.display(),
+            total(&all)
+        );
+        lines(&all);
+        return ExitCode::SUCCESS;
+    };
+    let age = match runix_workflow::units::parse_duration(&unused) {
+        Ok(seconds) => Duration::from_secs(seconds),
+        Err(e) => {
+            eprintln!("{} --unused: {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let gone = prune(&home, age, dry_run);
+    if json {
+        return print(&gone);
+    }
+    if gone.is_empty() {
+        println!("no toolchain unused for {unused} in {}", home.display());
+        return ExitCode::SUCCESS;
+    }
+    let (mark, done) = match dry_run {
+        true => (paint.dim("·"), "would be removed"),
+        false => (paint.ok("✓"), "removed"),
+    };
+    println!(
+        "{mark} {} {done}, {}",
+        plural(gone.len(), "toolchain"),
+        total(&gone)
+    );
+    lines(&gone);
+    ExitCode::SUCCESS
 }
 
 fn agent_status(json: bool, paint: &Paint) -> ExitCode {

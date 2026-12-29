@@ -1021,7 +1021,7 @@ have the same values. They are not secrets: the page of the pipeline shows them,
 
 `toolchains:` names the version of each language its steps use, as Travis CI's
 `node_js:`, `go:`, `rust:`, `python:` or `jdk:` do: `node` (Node.js), `go`, `rust`,
-`python` (CPython), `java`, `rythme`, `dotnet` (the SDK of .NET), `bun`, `deno` and `dart`. Before its first step, the machine that runs the
+`python` (CPython), `java`, `rythme`, `dotnet` (the SDK of .NET), `bun`, `deno`, `dart` and `flutter`. Before its first step, the machine that runs the
 job resolves each version from the official index of the language, downloads it for its
 system and processor (Linux, macOS or Windows, x86-64 or ARM64), and checks its SHA-256
 (its SHA-512, for .NET) against the one its source publishes: a mismatch fails the job and installs nothing. A site that
@@ -1038,7 +1038,8 @@ job fails; when a version that matches is on the machine, the job uses it withou
 | `dotnet` | `10` or `"10.0"` (the latest SDK of .NET 10), `lts`, `latest`, `10.0.405` | Microsoft (builds.dotnet.microsoft.com); `DOTNET_ROOT` is set for the steps |
 | `bun` | `1` (the latest 1.x), `"1.5"`, `latest`, `1.5.0` | its releases (github.com/oven-sh/bun), the list of its versions from the npm registry; `bunx` too |
 | `deno` | `2` (the latest 2.x), `"2.9"`, `lts`, `latest`, `2.9.10` | dl.deno.land; a version whose SHA-256 is not published there (2.0, and 1.x) is not installed |
-| `dart` | `3` (the latest 3.x), `"3.14"`, `stable`, `latest`, `3.14.5` | the archive of dart.dev (storage.googleapis.com/dart-archive), its stable releases; Flutter is not installed |
+| `dart` | `3` (the latest 3.x), `"3.14"`, `stable`, `latest`, `3.14.5` | the archive of dart.dev (storage.googleapis.com/dart-archive), its stable releases |
+| `flutter` | `3` (the latest 3.x), `"3.50"`, `stable`, `latest`, `3.50.4` | the archive of flutter.dev (storage.googleapis.com/flutter_infra_release), its stable releases, with their own `dart`; for Linux and Windows on x86-64 and for macOS: there is none for the others. It needs `git`, and some 4 GB on the machine |
 | `rythme` | `"5.2"` (the latest 5.2.x), `latest`, `5.2.0` (see below) | the site of its releases (`pub-557c67d3ac8344c8a14acaf22f106562.r2.dev`) |
 
 The versions of Rythme are those its site lists in `versions.txt`, when it does, and its
@@ -1060,7 +1061,11 @@ the agent trusts the authorities of that bundle. It is kept in the cache of the 
 (`~/.cache/runix/toolchains`, or `RUNIX_TOOLCHAINS` for the agent): the jobs that
 follow, of any pipeline, find it there, and a whole version found there needs no
 network (a partial one without network: the newest one kept that matches). Its `bin`
-goes first in the `PATH` of the steps; the log says what was installed or found. The
+goes first in the `PATH` of the steps; the log says what was installed or found. When it
+installs one, a machine removes those no job has used for 90 days
+(`RUNIX_TOOLCHAINS_UNUSED`: another duration, `30d`, or `never`), never one a job is using;
+`runix toolchains` shows what it keeps, with the size of each and its last use, and
+`runix toolchains prune --unused 30d` removes some at once (as the user of the agent). The
 server keeps the version each job got (`toolchains` in the view of its jobs), and a
 replay of the pipeline asks for that very one (see `runix pipeline replay`).
 
