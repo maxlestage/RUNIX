@@ -16,10 +16,10 @@ use serde::Deserialize;
 
 use crate::{Pipeline, Shared, ui};
 
-/// Where the results of a pipeline go, its commit aside: the repository its forge has it in,
-/// that of the target for a pull request of a fork.
-fn place(p: &Pipeline) -> Option<String> {
-    let url = p.status_url.as_ref()?;
+/// Where the results of a pipeline go, its commit and the merge request it is of aside: the
+/// repository its forge has it in, that of the target for a pull request of a fork.
+pub(crate) fn place(p: &Pipeline) -> Option<String> {
+    let url = p.status_url.as_ref()?.split('?').next()?;
     Some(url.replace(&p.source.revision, ""))
 }
 

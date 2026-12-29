@@ -21,6 +21,9 @@ struct Coming {
     came: u64,
 }
 
+/// How many times the source of a job is asked for again.
+const SOURCE_TRIES: u32 = 20;
+
 fn refused(why: String) -> Error {
     Error::Refused(0, why)
 }
@@ -190,6 +193,57 @@ impl Client {
         match asked.iter().find(|s| !seen.contains(*s)) {
             Some(missing) => Err(refused(format!("the file {missing} did not come"))),
             None => Ok(()),
+        }
+    }
+
+    /// The repository of the job of `task`, as a bundle of Git the server makes, written to
+    /// `path`. It may take it a while: asked again, it goes on with the same.
+    pub(crate) fn source(&self, task: Task, path: &Path) -> Result<(), Error> {
+        let mut tries = 0;
+        loop {
+            match self.source_once(task, path) {
+                Err(Error::Unreachable(_)) if tries < SOURCE_TRIES => tries += 1,
+                done => return done,
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    fn source_once(&self, task: Task, path: &Path) -> Result<(), Error> {
+        let written = |e: std::io::Error| refused(format!("cannot write the source: {e}"));
+        let request = self
+            .transfers
+            .get(format!("{}{}", self.base, protocol::source(task)))
+            .header("Accept-Encoding", "identity")
+            .config()
+            // Not longer: a job cancelled meanwhile stops soon.
+            .timeout_recv_response(Some(Duration::from_secs(50)))
+            .timeout_recv_body(None)
+            .timeout_per_read(Some(Duration::from_secs(50)))
+            .build();
+        let mut response = self.asked(request)?;
+        let size: Option<u64> = (response.headers().get("Content-Length"))
+            .and_then(|size| size.to_str().ok()?.parse().ok());
+        let mut file = std::fs::File::create(path).map_err(written)?;
+        let mut reader = response.body_mut().as_reader();
+        let mut buffer = vec![0u8; 256 * 1024];
+        let mut came = 0u64;
+        loop {
+            let read = reader
+                .read(&mut buffer)
+                .map_err(|e| Error::Unreachable(e.to_string()))?;
+            if read == 0 {
+                break;
+            }
+            self.goes_on()?;
+            came += read as u64;
+            file.write_all(&buffer[..read]).map_err(written)?;
+        }
+        match size {
+            Some(size) if size != came => Err(Error::Unreachable(format!(
+                "{came} bytes came, of the {size} of the source"
+            ))),
+            _ => Ok(()),
         }
     }
 

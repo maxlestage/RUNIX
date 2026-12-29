@@ -9,6 +9,7 @@ route of the API table is asked of a real server.
 
 | Page | What it covers |
 |---|---|
+| [Architecture](architecture.md) | The parts of RUNIX, the life of a pipeline, where everything is kept, whom it trusts |
 | [Workflows](workflow.md) | The `.runix/pipeline.yml` format: jobs, dependencies, conditions, matrices, machines, containers, resources, retries, cache, secrets, artifacts, test reports, plugins, monorepo packages |
 | [Command line](cli.md) | Every `runix` command, with examples |
 | [API](api.md) | Every route of the server, who may call it, what is promised not to change, and the client for Rust programs |

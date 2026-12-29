@@ -208,7 +208,10 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   (its *secret token*, `X-Gitlab-Token`) rather than a signature: its push, tag push
   and merge request events are taken the same way, a merge request when it is opened,
   reopened or updated with new commits (an edit of its title runs nothing), from
-  another project a fork; closed or merged, its previews go. GitLab tells up to 20
+  another project a fork; closed or merged, its previews go. GitLab shows a merge request
+  the statuses of the project it comes from: those of a fork go there when `--forge-token`
+  may write in that fork (at least as a developer), to the target project otherwise, where
+  the comment alone is seen on the merge request. GitLab tells up to 20
   commits of a push, and not whether it was forced: beyond 20, every job of a monorepo
   runs. Bitbucket Cloud signs with the same secret (`X-Hub-Signature`, HMAC-SHA256):
   its pushes (each branch or tag of a push on its own), and its pull requests created or
@@ -229,6 +232,12 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   *Releases events* of GitLab; Bitbucket has none): one published while the server was
   stopped, that the forge does not deliver again, starts nothing; start it by hand, at its
   tag (`manual: true`).
+- **A server on a private network**: a forge may refuse to send its webhooks to a private
+  or local address, and says so in the deliveries of the webhook, or in its own log.
+  Gitea allows it in its `app.ini`, `[egress.scopes.webhook.allow.runix]` with `CIDRS =
+  10.1.2.3/32` (before its version 29, as Forgejo, `[webhook]` with `ALLOWED_HOST_LIST =
+  private`); GitLab, in *Admin, Settings, Network, Outbound requests*, by adding the
+  address to those its webhooks may reach.
 - **Another system starts a pipeline** (`webhook: true` in the trigger of its workflow):
   the same address and the same secret, with `X-Runix-Event: start` and a JSON body: the
   repository, the branch or the tag (`ref`; the default branch otherwise) and the values
@@ -1702,7 +1711,12 @@ longest that matches), with a username and a token read from the variable it nam
 when the server starts (it does not start without it): GitHub takes `x-access-token`
 and a token, GitLab `oauth2`, Bitbucket `x-token-auth`, Gitea and Forgejo the name of
 the user. The server reads the workflow of such a repository with it, and gives it to
-each job of its pipelines for its clone, never to a pull request from a fork. Git gets
+each job of its pipelines for its clone, never to a pull request from a fork: the server
+then fetches the commit itself and gives its jobs the source, without the credential. A
+fork it cannot read (somebody else's, private) is read in the repository the pull request
+targets, where GitHub, GitLab, Gitea and Forgejo keep its commit: a credential for that one
+is enough, and its jobs then get that commit, the branch it targets and no other. The files
+such a repository keeps in Git LFS stay pointers. Git gets
 it as an HTTP header for that `url` only, through its environment: it is never on a
 command line, nor written in the clone, and it is masked in the logs. Over SSH
 (`git@host:…`, `ssh://…`), a credential is a private key, a deploy key the forge gives

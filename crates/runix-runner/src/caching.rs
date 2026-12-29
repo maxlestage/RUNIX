@@ -275,6 +275,7 @@ mod tests {
                 repository: "https://git.example.org/app".into(),
                 revision: "abc".into(),
             },
+            tag: None,
             outcome: None,
             jobs,
             replay_of: None,

@@ -3022,7 +3022,21 @@ fn execute(
     let deadline = runix_executor::longest(assignment.job.timeout, true).map(|t| started + t);
     let cloned = match made {
         Err(e) => Err((End::Error(String::new()), e.to_string())),
-        Ok(()) => source::clone(assignment, &attempt, &source, deadline, &cancel, &say),
+        Ok(()) => {
+            let from_server = |path: &Path| {
+                let client = client.until(&cancel, deadline);
+                client.source(task, path).map_err(|e| e.to_string())
+            };
+            source::clone(
+                assignment,
+                &attempt,
+                &source,
+                deadline,
+                &cancel,
+                &say,
+                &from_server,
+            )
+        }
     };
     if let Err((end, why)) = cloned {
         let status = match end {

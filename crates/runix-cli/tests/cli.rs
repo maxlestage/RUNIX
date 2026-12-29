@@ -7992,10 +7992,9 @@ pipeline:
         ),
         "{stdout}"
     );
-    assert!(
-        !stdout.contains("▸ build") && !stdout.contains("build │"),
-        "{stdout}"
-    );
+    // Until then, the job that begins is told.
+    let begins = lines.iter().position(|l| *l == "▸ build").unwrap();
+    assert!(begins < build && !stdout.contains("build │"), "{stdout}");
     let table = std::fs::read_to_string(&summary).unwrap();
     assert!(
         table.starts_with("### RUNIX · pipeline main failed · run #1\n\n| Job | Result | Duration |\n|---|---|---|\n"),

@@ -151,6 +151,7 @@ fn usual(path: &str, jobs: &Mutex<Vec<&'static str>>) -> (u16, String) {
                 peers: Vec::new(),
                 git: None,
                 fork: false,
+                source_here: false,
                 cache: None,
                 folders_key: None,
                 usual: Vec::new(),

@@ -23,6 +23,9 @@ const FORGE_TOKEN: &str = "glpat-forge-token-for-statuses";
 #[derive(Clone, Default)]
 struct Kept {
     statuses: Arc<Mutex<Vec<(String, Value)>>>,
+    /// Those of the fork, project 12, and whether it takes any.
+    theirs: Arc<Mutex<Vec<(String, Value)>>>,
+    open: Arc<AtomicBool>,
     notes: Arc<Mutex<Vec<(u64, String)>>>,
 }
 
@@ -66,12 +69,32 @@ fn gitlab() -> (String, Kept) {
             post(
                 |State(k): State<Kept>,
                  UrlPath(sha): UrlPath<String>,
+                 axum::extract::RawQuery(query): axum::extract::RawQuery,
                  headers: HeaderMap,
-                 Json(body): Json<Value>| async move {
+                 Json(mut body): Json<Value>| async move {
                     if !authorized(&headers) {
                         return (StatusCode::UNAUTHORIZED, Json(json!({})));
                     }
+                    body["query"] = json!(query);
                     k.statuses.lock().unwrap().push((sha, body));
+                    (StatusCode::CREATED, Json(json!({ "id": 1 })))
+                },
+            ),
+        )
+        .route(
+            "/api/v4/projects/7/merge_requests/3",
+            get(|| async { Json(json!({ "iid": 3, "source_project_id": 12 })) }),
+        )
+        .route(
+            "/api/v4/projects/12/statuses/{sha}",
+            post(
+                |State(k): State<Kept>,
+                 UrlPath(sha): UrlPath<String>,
+                 Json(body): Json<Value>| async move {
+                    if !k.open.load(Ordering::Relaxed) {
+                        return (StatusCode::FORBIDDEN, Json(json!({})));
+                    }
+                    k.theirs.lock().unwrap().push((sha, body));
                     (StatusCode::CREATED, Json(json!({ "id": 1 })))
                 },
             ),
@@ -449,7 +472,47 @@ fn gitlab_starts_pipelines_and_is_told_their_results() {
     );
     assert_eq!(code, 201, "{answer}");
     assert_eq!(answer["fork"], true);
-    assert!(view(&server, answer["pipeline"].as_u64().unwrap()).fork);
+    let theirs = answer["pipeline"].as_u64().unwrap();
+    assert!(view(&server, theirs).fork);
+    // Its commit is on no branch of the project: GitLab, which looks for one, refuses its
+    // status (`404 References for commit Not Found`) unless it names what it is of.
+    let of = |number: u64| {
+        let statuses = kept.statuses.lock().unwrap();
+        let its = |b: &Value| {
+            let said = b["description"].as_str().unwrap_or_default();
+            said.starts_with(&format!("RUNIX #{number} "))
+        };
+        let of: Vec<Value> = (statuses.iter().filter(|(_, b)| its(b)))
+            .map(|(_, b)| b["query"].clone())
+            .collect();
+        of
+    };
+    until(&kept, "the end of the fork", |_| of(theirs).len() == 2);
+    let named = |q: &Value| *q == "ref=refs/merge-requests/3/head";
+    assert!(of(theirs).iter().all(named), "{:?}", of(theirs));
+    assert!(of(updated).iter().all(Value::is_null));
+    // Compared with its target, all the same.
+    let first = format!("pipeline #{theirs}");
+    until(&kept, "its note", |k| {
+        k.notes.lock().unwrap()[0].1.contains(&first)
+    });
+
+    // Where the token may, in the fork, whose statuses are those the merge request shows.
+    kept.open.store(true, Ordering::Relaxed);
+    let (code, answer) = hook(
+        &server,
+        "Merge Request Hook",
+        Some(HOOK),
+        &merge_request("reopen", &fixed, None, 12),
+    );
+    assert_eq!(code, 201, "{answer}");
+    let theirs = answer["pipeline"].as_u64().unwrap();
+    until(&kept, "the end in the fork", |k| {
+        k.theirs.lock().unwrap().len() == 2
+    });
+    assert_eq!(of(theirs).len(), 0);
+    let (sha, status) = kept.theirs.lock().unwrap()[1].clone();
+    assert_eq!((sha, &status["state"]), (fixed.clone(), &json!("success")));
 
     // Merged: its previews go (it had none).
     let (code, answer) = hook(

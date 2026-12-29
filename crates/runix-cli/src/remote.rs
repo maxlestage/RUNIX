@@ -2727,7 +2727,7 @@ pub fn pipelines(
             p.id,
             p.name,
             runix_auth::project_of(&p.source.repository),
-            p.branch.as_deref().unwrap_or("-")
+            p.runs_for().unwrap_or_else(|| "-".into())
         );
     }
     counted(

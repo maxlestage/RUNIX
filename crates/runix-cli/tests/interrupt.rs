@@ -27,7 +27,10 @@ fn runix(dir: &Path) -> Command {
     cmd.current_dir(dir)
         .env("RUNIX_TOKEN", TOKEN)
         .env("HOME", dir.join("home"))
-        .env("NO_COLOR", "1");
+        .env("NO_COLOR", "1")
+        // There, the log of a job comes whole at its end.
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("GITLAB_CI");
     cmd
 }
 
@@ -108,6 +111,49 @@ fn an_interrupted_run_leaves_nothing_running() {
     assert!(!text().contains("│ never"), "{}", text());
     let record = std::fs::read_to_string(dir.join(".runix/runs/1/run.json")).unwrap();
     assert!(record.contains("interrupted"), "{record}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `runix pipeline run | tee log`: Ctrl-C ends `tee` too.
+#[test]
+fn a_run_nobody_reads_any_more_goes_on_to_its_end() {
+    // Until it begins, its output is read; then no more.
+    let begun = |dir: &Path| {
+        let mut run = Running(
+            runix(dir)
+                .args(["pipeline", "run"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut lines = std::io::BufReader::new(run.0.stdout.take().unwrap()).lines();
+        assert!(lines.any(|line| line.unwrap().contains("begins")));
+        drop((lines, run.0.stderr.take()));
+        run
+    };
+    let record = |dir: &Path| std::fs::read_to_string(dir.join(".runix/runs/1/run.json")).unwrap();
+
+    let dir = project("unread", "");
+    let mut run = begun(&dir);
+    tell(&run.0, libc::SIGINT);
+    assert_eq!(run.0.wait().unwrap().code(), Some(130));
+    assert!(!runs(&dir));
+    assert!(record(&dir).contains("interrupted"), "{}", record(&dir));
+    let _ = std::fs::remove_dir_all(dir);
+
+    // Nor is it stopped by what it says to nobody.
+    let dir = project("unheard", "");
+    let more = "echo begins\nsleep 1\nfor n in 1 2 3; do echo $n; done\necho done > \"$1\"\n";
+    std::fs::write(dir.join("job.sh"), more).unwrap();
+    let workflow = dir.join(".runix/pipeline.yml");
+    let text = std::fs::read_to_string(&workflow).unwrap();
+    let to = dir.join("ended");
+    let text = text.replace("sh job.sh", &format!("sh job.sh {}", to.display()));
+    std::fs::write(&workflow, text).unwrap();
+    let mut run = begun(&dir);
+    assert_eq!(run.0.wait().unwrap().code(), Some(0));
+    assert!(to.exists());
     let _ = std::fs::remove_dir_all(dir);
 }
 

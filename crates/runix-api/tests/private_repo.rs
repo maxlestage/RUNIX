@@ -1,5 +1,6 @@
 //! A private repository over HTTPS: the server reads its workflow, and the agent clones
-//! it, with the credential the server was given; a pull request from a fork gets none.
+//! it, with the credential the server was given; a pull request from a fork gets none, and
+//! the server gives its source itself.
 //! The repository is served for real by `git http-backend` (Git's smart HTTP), behind
 //! a Basic authentication that refuses whoever does not give the token. And one over
 //! SSH, served by a real sshd that knows only its deploy key. A repository with
@@ -21,7 +22,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use hmac::{Hmac, KeyInit, Mac};
 use runix_runner::credentials::GitCredential;
-use runix_runner::protocol::{self, JobState, PipelineView};
+use runix_runner::protocol::{self, PipelineView};
 use serde_json::{Value, json};
 use sha2::Sha256;
 
@@ -429,7 +430,7 @@ fn a_private_repository_is_read_and_cloned_with_its_credential() {
     std::fs::write(
         work_tree.join(".runix/pipeline.yml"),
         format!(
-            "pipeline:\n  name: private\n  trigger:\n    push:\n      branches: [main]\n    pull_request: true\n  jobs:\n    build:\n      runner: {os}\n      steps:\n        - checkout\n        - run: cat secret-sauce.txt\n"
+            "pipeline:\n  name: private\n  trigger:\n    push:\n      branches: [main]\n    pull_request: true\n  jobs:\n    build:\n      runner: {os}\n      steps:\n        - checkout\n        - run: cat secret-sauce.txt\n        - run: n=$(git rev-list --count HEAD); echo $n commit$([ $n = 1 ] || echo s)\n        - run: git branch --remotes\n"
         ),
     )
     .unwrap();
@@ -532,7 +533,8 @@ fn a_private_repository_is_read_and_cloned_with_its_credential() {
     assert_eq!(holding(&work, GIT_TOKEN.as_bytes()), Vec::<PathBuf>::new());
     assert_eq!(holding(&work, basic.as_bytes()), Vec::<PathBuf>::new());
 
-    // A pull request from a fork: the server reads it, its job gets no credential.
+    // A pull request from a fork: its job gets no credential, and is given the source by the
+    // server.
     let pull_request = json!({
         "action": "opened",
         "number": 4,
@@ -552,15 +554,53 @@ fn a_private_repository_is_read_and_cloned_with_its_credential() {
         "{answer}"
     );
     let (view, log) = finished(&home, answer["pipeline"].as_u64().unwrap());
-    assert_eq!(view.outcome, Some(runix_executor::Outcome::Failed), "{log}");
-    assert!(log.contains("cannot get the source"), "{log}");
-    assert_eq!(
-        view.jobs[0].state,
-        JobState::Done(runix_executor::Status::Failed {
-            step: 0,
-            code: None
-        })
+    assert_eq!(view.outcome, Some(runix_executor::Outcome::Passed), "{log}");
+    assert!(
+        log.contains("the server gives its source")
+            && log.contains("  out | only for those let in")
+            && log.contains("  out | 1 commit"),
+        "{log}"
     );
+    assert!(!log.contains(GIT_TOKEN) && !log.contains(&basic), "{log}");
+    assert_eq!(holding(&work, GIT_TOKEN.as_bytes()), Vec::<PathBuf>::new());
+    assert_eq!(holding(&work, basic.as_bytes()), Vec::<PathBuf>::new());
+
+    // The fork is somebody else's, which the server cannot read: its commit is read in the
+    // repository it targets, where the forge keeps it, and nothing else of it is given but
+    // the branch it targets.
+    let bare = forge.root.join("app.git");
+    std::fs::write(work_tree.join("theirs.txt"), "from the fork\n").unwrap();
+    git(&work_tree, &["add", "."]);
+    git(&work_tree, &["commit", "--quiet", "-m", "theirs"]);
+    let theirs = git(&work_tree, &["rev-parse", "HEAD"]);
+    let to = bare.to_str().unwrap();
+    git(
+        &work_tree,
+        &["push", "--quiet", to, "HEAD:refs/pull/5/head"],
+    );
+    git(
+        &work_tree,
+        &["push", "--quiet", to, &format!("{sha}:refs/heads/hidden")],
+    );
+    let mut unreadable = pull_request.clone();
+    unreadable["number"] = json!(5);
+    unreadable["pull_request"]["number"] = json!(5);
+    unreadable["pull_request"]["head"] = json!({ "ref": "main", "sha": theirs, "repo": {
+        "clone_url": format!("{address}/someone/app.git"), "full_name": "someone/app" } });
+    let (code, answer) = signed(&home, "pull_request", &unreadable);
+    assert_eq!(code, 201, "{answer}");
+    let (view, log) = finished(&home, answer["pipeline"].as_u64().unwrap());
+    assert_eq!(view.outcome, Some(runix_executor::Outcome::Passed), "{log}");
+    assert_eq!(view.source.repository, format!("{address}/someone/app.git"));
+    assert!(
+        log.contains("the server gives its source")
+            && log.contains("  out | 2 commits")
+            && log.contains("  out |   origin/main")
+            && log.contains("  out |   origin/pull/5")
+            && !log.contains("hidden"),
+        "{log}"
+    );
+    assert_eq!(holding(&work, GIT_TOKEN.as_bytes()), Vec::<PathBuf>::new());
 
     // A server without the credential cannot read it.
     let stranger = server("stranger", vec![elsewhere]);

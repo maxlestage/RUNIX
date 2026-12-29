@@ -596,6 +596,7 @@ mod tests {
                 revision: "abc".into(),
             },
             branch: Some(branch.into()),
+            tag: None,
             outcome: Some(outcome),
             jobs,
             replay_of: None,

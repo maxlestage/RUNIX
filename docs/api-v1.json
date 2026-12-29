@@ -16,6 +16,7 @@
     "GET /api/v1/agents/jobs/{pipeline}/{job}/artifacts/{sha256}": "agent",
     "GET /api/v1/agents/jobs/{pipeline}/{job}/folders": "agent",
     "GET /api/v1/agents/jobs/{pipeline}/{job}/folders/{sha256}": "agent",
+    "GET /api/v1/agents/jobs/{pipeline}/{job}/source": "agent",
     "GET /api/v1/agents/{agent}": "token",
     "GET /api/v1/agents/{agent}/log": "token",
     "GET /api/v1/alerts": "token",
@@ -561,7 +562,8 @@
         "source": {
           "repository": "string",
           "revision": "string"
-        }
+        },
+        "tag?": "string"
       }
     ],
     "GET /api/v1/pipelines/{pipeline}": {

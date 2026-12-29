@@ -1652,6 +1652,12 @@ fn cpu_time(ms: u64) -> String {
     }
 }
 
+/// What a pipeline runs for, after its commit.
+fn runs_for(pull_request: Option<u64>, tag: Option<&str>, branch: Option<&str>) -> String {
+    runix_runner::protocol::runs_for(pull_request, tag, branch)
+        .map_or_else(String::new, |what| format!(" · {}", esc(&what)))
+}
+
 /// A duration read by people: `42s`, `3m 05s`, `1h 02m`.
 pub(crate) fn took(d: Duration) -> String {
     let s = d.as_secs();
@@ -1824,10 +1830,11 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
             badge(&mut body, outcome_badge(*outcome));
             let _ = write!(
                 body,
-                "</div><p class=\"meta\">{done}/{} done · {} @ {}</p></a></li>",
+                "</div><p class=\"meta\">{done}/{} done · {} @ {}{}</p></a></li>",
                 plural(p.jobs.len(), "job"),
                 esc(&p.source.repository),
-                esc(short(&p.source.revision))
+                esc(short(&p.source.revision)),
+                runs_for(p.pull_request, p.tag.as_deref(), p.branch.as_deref())
             );
         }
         body.push_str("</ul>");
@@ -2084,9 +2091,10 @@ pub(crate) async fn pipeline(
     badge(&mut body, outcome_badge(v.outcome));
     let _ = write!(
         body,
-        "</div><p class=\"sub\">{} @ {}{}{}{}</p>{}{}<h2>Graph</h2>{}<h2>Jobs</h2><ul class=\"list\">",
+        "</div><p class=\"sub\">{} @ {}{}{}{}{}</p>{}{}<h2>Graph</h2>{}<h2>Jobs</h2><ul class=\"list\">",
         esc(&v.source.repository),
         esc(short(&v.source.revision)),
+        runs_for(v.pull_request, v.tag.as_deref(), v.branch.as_deref()),
         v.after.map_or_else(String::new, |id| format!(
             " · after <a href=\"/pipelines/{id}\">#{id}</a>"
         )),

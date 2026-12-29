@@ -89,6 +89,7 @@ mod teams;
 pub use assistant::{About as AssistantAbout, Assistant, LINES as ASSISTANT_LINES};
 mod secrets;
 mod simulate;
+mod sources;
 mod startpage;
 mod starts;
 mod structured;
@@ -1001,6 +1002,8 @@ struct Pipeline {
     /// The branch that pull request targets: its comment compares it with the last
     /// pipeline there.
     base: Option<String>,
+    /// The repository that pull request targets, when it comes from a fork.
+    target: Option<String>,
     /// What that pull request changes, for its comment.
     changes: Option<crate::changes::Changes>,
     /// That pull request comes from a fork: no secret for its jobs.
@@ -1031,6 +1034,8 @@ struct Pipeline {
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Proposal {
     base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
     changes: Option<crate::changes::Changes>,
 }
 
@@ -1038,6 +1043,8 @@ struct Proposal {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Origin {
     pub(crate) pull_request: Option<u64>,
+    /// The repository that pull request targets, when it comes from a fork.
+    pub(crate) target: Option<String>,
     pub(crate) fork: bool,
     /// It waits for an approval before any of its jobs runs (a fork, under
     /// `--approve-forks`).
@@ -1095,11 +1102,12 @@ impl Pipeline {
     }
 
     fn proposal_row(&self) -> Option<serde_json::Value> {
-        if self.base.is_none() && self.changes.is_none() {
+        if self.base.is_none() && self.changes.is_none() && self.target.is_none() {
             return None;
         }
         serde_json::to_value(Proposal {
             base: self.base.clone(),
+            target: self.target.clone(),
             changes: self.changes.clone(),
         })
         .ok()
@@ -1270,6 +1278,8 @@ struct Server {
     /// What is known of the upkeep of the files kept.
     upkeep: std::sync::Mutex<upkeep::Known>,
     layers: upkeep::Layers,
+    /// The sources of the forks given to their jobs.
+    sources: sources::Bundles,
     /// The files of the registries (`data/registry`), in the bucket too when there is
     /// one.
     registry_files: runix_artifacts::Mirror,
@@ -1383,6 +1393,7 @@ pub fn router(config: Config) -> Router {
         checking: Arc::default(),
         upkeep: std::sync::Mutex::new(upkeep::known(&config.data)),
         layers: Default::default(),
+        sources: Default::default(),
         registry_files,
         publishing: Mutex::default(),
         charts: Default::default(),
@@ -1681,6 +1692,7 @@ async fn open_with(
                 held: stored.pipeline.held,
                 pull_request: stored.pipeline.pull_request,
                 base: proposal.base,
+                target: proposal.target,
                 changes: proposal.changes,
                 untold: forge::Untold::kept(
                     stored.pipeline.untold_status,
@@ -1725,6 +1737,7 @@ async fn open_with(
         checking: Arc::default(),
         upkeep: std::sync::Mutex::new(upkeep::known(&config.data)),
         layers: Default::default(),
+        sources: Default::default(),
         registry_files,
         publishing: Mutex::default(),
         charts: Default::default(),
@@ -1865,6 +1878,10 @@ fn routes(server: Server) -> Router {
         .route(
             "/api/v1/agents/jobs/{pipeline}/{job}/folders/{sha256}",
             get(folders::file),
+        )
+        .route(
+            "/api/v1/agents/jobs/{pipeline}/{job}/source",
+            get(sources::give),
         )
         .route(
             "/api/v1/agents/jobs/{pipeline}/{job}/artifacts",
@@ -4096,6 +4113,7 @@ async fn hand_out(
                     let agent = &mut inner.agents[me];
                     let variables = pipeline.variables();
                     let given_it = given_to(&pipeline.plan, i, &pipeline.jobs);
+                    let source_here = sources::gives(server, pipeline);
                     let job = &mut pipeline.jobs[i];
                     job.state = JobState::Running;
                     job.agent = Some(agent.name.clone());
@@ -4192,6 +4210,7 @@ async fn hand_out(
                         peers,
                         git,
                         fork: pipeline.fork,
+                        source_here,
                         cache: shared,
                         folders_key: planned
                             .folders
@@ -5135,6 +5154,7 @@ impl Inner {
                 .fallback
                 .clone()
                 .filter(|_| origin.pull_request.is_some()),
+            target: origin.target.clone(),
             changes: origin.changes.clone(),
             fork: origin.fork,
             status_url: origin.status_url.clone(),
@@ -5300,6 +5320,7 @@ fn viewed(p: &Pipeline, brief: bool) -> PipelineView {
             .collect(),
         after: chains::started_by(p),
         source: p.source.clone(),
+        tag: p.tag.clone(),
         branch: p.branch.clone(),
         outcome: outcome(p),
         jobs: p

@@ -257,6 +257,10 @@ fn missing(why: String, revision: &str) -> String {
 /// private repository with the credential the server gave, which Git gets through its
 /// environment. Stopped at the deadline, or once the job is cancelled: a server may take
 /// the connection and never answer. One that fails for now is asked again.
+///
+/// The jobs of a pull request from a fork are never given what opens a private repository:
+/// the server, which has it, then gives the repository itself (`from_server`, a bundle of
+/// Git written to the path it is given).
 pub(crate) fn clone(
     assignment: &Assignment,
     attempt: &str,
@@ -264,6 +268,7 @@ pub(crate) fn clone(
     deadline: Option<Instant>,
     cancel: &AtomicBool,
     say: &dyn Fn(Stream, String),
+    from_server: &dyn Fn(&Path) -> Result<(), String>,
 ) -> Got {
     let source = &assignment.source;
     // Its key and the hosts it trusts, over SSH, removed once the clone is done.
@@ -307,7 +312,7 @@ pub(crate) fn clone(
         );
     }
     let target = into.to_string_lossy();
-    git.ask(
+    let cloned = git.ask(
         &[
             "clone",
             "--quiet",
@@ -320,7 +325,38 @@ pub(crate) fn clone(
         &|| {
             let _ = runix_executor::remove(into);
         },
-    )?;
+    );
+    let mut lfs_here = lfs;
+    match cloned {
+        Err((End::Exited(_), why)) if assignment.source_here => {
+            say(
+                Stream::Runix,
+                "the repository is private, and a pull request from a fork gets nothing that opens it: the server gives its source".into(),
+            );
+            let _ = runix_executor::remove(into);
+            let bundle = into.with_extension("bundle");
+            let given = from_server(&bundle)
+                .map_err(|said| {
+                    (
+                        End::Error(String::new()),
+                        format!("{why}\nthe server: {said}"),
+                    )
+                })
+                .and_then(|()| {
+                    let from = bundle.to_string_lossy();
+                    git.run(&["clone", "--quiet", "--no-checkout", &from, &target], None)
+                });
+            let _ = std::fs::remove_file(&bundle);
+            given?;
+            let set = ["remote", "set-url", "origin", &source.repository];
+            git.run(&set, Some(into))?;
+            // The bundle has none of the files kept beside the repository.
+            git.variables
+                .push(("GIT_LFS_SKIP_SMUDGE".into(), "1".into()));
+            lfs_here = false;
+        }
+        cloned => cloned?,
+    }
     git.ask(
         &[
             "checkout",
@@ -363,7 +399,7 @@ pub(crate) fn clone(
     } else {
         git.submodules(into, "", None)?;
     }
-    if !lfs {
+    if !lfs_here {
         let asked = &[
             "grep",
             "-z",
@@ -376,7 +412,11 @@ pub(crate) fn clone(
         if !git.read(asked, into).is_empty() {
             say(
                 Stream::Runix,
-                "warning: this repository has files in Git LFS, and this machine has no git-lfs: its jobs get their pointers instead".into(),
+                match lfs {
+                    true => "warning: this repository has files in Git LFS, which the server does not give: the job gets their pointers instead",
+                    false => "warning: this repository has files in Git LFS, and this machine has no git-lfs: its jobs get their pointers instead",
+                }
+                .into(),
             );
         }
     }

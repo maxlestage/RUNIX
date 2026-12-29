@@ -98,6 +98,7 @@ pub(crate) async fn start(
         held: original.fork && approve_forks,
         pull_request: original.pull_request,
         base: None,
+        target: original.target.clone(),
         changes: None,
         fork: original.fork,
         // Its result is reported nowhere: it is not a result of the branch.

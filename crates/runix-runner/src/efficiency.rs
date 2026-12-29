@@ -244,6 +244,7 @@ mod tests {
                 repository: "r".into(),
                 revision: "c".into(),
             },
+            tag: None,
             outcome: None,
             jobs,
             replay_of: None,

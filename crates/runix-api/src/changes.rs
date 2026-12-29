@@ -89,6 +89,7 @@ pub(crate) struct Sides<'a> {
     pub(crate) head_reference: &'a str,
     pub(crate) head: &'a str,
     pub(crate) head_credential: Option<&'a GitCredential>,
+    pub(crate) number: u64,
 }
 
 /// How deep each side is fetched first: enough for most pull requests; the whole
@@ -156,6 +157,20 @@ pub(crate) fn read(dir: &Path, sides: &Sides) -> Result<Changes, String> {
             ],
             sides.head_credential,
         )
+    };
+    // A fork that cannot be read: its commit is in the repository it targets too.
+    let fetch_head = |extra: &str| {
+        fetch_head(extra).or_else(|why| {
+            let mut names = vec![sides.head.to_owned()];
+            names.extend(crate::sources::heads(sides.number));
+            (names.iter())
+                .find_map(|name| {
+                    let what = format!("+{name}:refs/runix/head");
+                    let args = ["fetch", "--quiet", extra, "--", sides.target_url, &what];
+                    git(&args, sides.target_credential).ok()
+                })
+                .ok_or(why)
+        })
     };
     fetch_head(&format!("--depth={DEPTH}"))?;
     let head = git(&["rev-parse", "refs/runix/head"], None)?;

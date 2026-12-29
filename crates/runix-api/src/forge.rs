@@ -487,20 +487,57 @@ fn deliver(agent: &ureq::Agent, out: Outgoing, down: &mut Option<std::time::Inst
     if let Some(target) = status.target {
         body[if bitbucket(&url) { "url" } else { "target_url" }] = target.into();
     }
+    let told = |url: &str| {
+        let sent = agent
+            .post(url)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Accept", "application/vnd.github+json")
+            .send_json(&body);
+        answer(sent).map(|_| ())
+    };
     let taken = until_taken(down, || {
-        answer(
-            agent
-                .post(&url)
-                .header("Authorization", format!("Bearer {token}"))
-                .header("Accept", "application/vnd.github+json")
-                .send_json(&body),
-        )
-        .map(|_| ())
+        // Where the token may, in the fork: GitLab shows a merge request the statuses of the
+        // project it comes from, and those only.
+        if let Some(its) = in_the_fork(agent, &url, &token)? {
+            match told(&its) {
+                Err(refused) if !refused.later => {}
+                taken => return taken,
+            }
+        }
+        told(&url)
     });
     if let Err(e) = &taken {
         tracing::warn!("status not reported to {url}: {}", e.why);
     }
     settle(about, &taken);
+}
+
+/// The address of the status `url` in the project of the fork a merge request of GitLab
+/// comes from: `url` names that merge request (`?ref=refs/merge-requests/N/head`). None for
+/// any other status, or when that project is not told (gone, or closed to the token).
+fn in_the_fork(agent: &ureq::Agent, url: &str, token: &str) -> Result<Option<String>, Refused> {
+    let named = || {
+        let (address, of) = url.split_once("?ref=refs/merge-requests/")?;
+        let (project, sha) = address.split_once("/statuses/")?;
+        Some((project, sha, of.strip_suffix("/head")?))
+    };
+    let Some((project, sha, number)) = named().filter(|_| gitlab(url)) else {
+        return Ok(None);
+    };
+    let asked = agent
+        .get(format!("{project}/merge_requests/{number}"))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/json");
+    let request = match answer(asked.call()) {
+        Ok(request) => request,
+        Err(refused) if refused.later => return Err(refused),
+        Err(_) => return Ok(None),
+    };
+    let from = request["source_project_id"].as_u64();
+    let projects = project.rsplit_once('/').map(|(projects, _)| projects);
+    Ok(from
+        .zip(projects)
+        .map(|(id, projects)| format!("{projects}/{id}/statuses/{sha}")))
 }
 
 /// Says what became of the end of a pipeline.
@@ -810,11 +847,7 @@ fn deliver_comment(
 /// workflow and repository (its statuses go to the same place, its commit aside).
 pub(crate) fn base_of<'a>(pipelines: &'a [Pipeline], pipeline: &Pipeline) -> Option<&'a Pipeline> {
     let branch = pipeline.base.as_deref()?;
-    let place = |p: &Pipeline| {
-        p.status_url
-            .as_ref()
-            .map(|u| u.replace(&p.source.revision, ""))
-    };
+    let place = crate::measured::place;
     let mine = place(pipeline)?;
     pipelines.iter().rev().find(|p| {
         p.id != pipeline.id
@@ -1246,19 +1279,25 @@ fn compare(
     }
     if let (Some(here), Some(there)) = (lasted(pipeline), lasted(base)) {
         let (h, t) = (here.as_secs_f64(), there.as_secs_f64());
-        let change = if t > 0.0 {
-            format!(", {:+.0} %", (h - t) / t * 100.0)
+        // Nothing is told of a difference too small to be written.
+        let change = if crate::ui::took(here) == crate::ui::took(there) {
+            let _ = writeln!(out, "- duration: the same ({})", crate::ui::took(here));
+            None
+        } else if t > 0.0 {
+            Some(format!(", {:+.0} %", (h - t) / t * 100.0))
         } else {
-            String::new()
+            Some(String::new())
         };
         let sign = if here >= there { "+" } else { "−" };
-        let _ = writeln!(
-            out,
-            "- duration: {} against {} ({sign}{}{change})",
-            crate::ui::took(here),
-            crate::ui::took(there),
-            crate::ui::took(here.abs_diff(there))
-        );
+        if let Some(change) = change {
+            let _ = writeln!(
+                out,
+                "- duration: {} against {} ({sign}{}{change})",
+                crate::ui::took(here),
+                crate::ui::took(there),
+                crate::ui::took(here.abs_diff(there))
+            );
+        }
     }
     // The parts of a job (`parallel:`) are not the same ones from run to run: together.
     let covered = |of: &Pipeline, planned: &PlannedJob| {

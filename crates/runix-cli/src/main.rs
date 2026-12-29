@@ -29,6 +29,20 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+// Those of the standard library end the program in the middle of what it does when nobody
+// reads it any more: here, and in the modules below, `printed` says what happens then.
+macro_rules! print {
+    ($($what:tt)*) => { $crate::printed(format_args!($($what)*)) };
+}
+macro_rules! println {
+    () => { $crate::printed(format_args!("\n")) };
+    ($($what:tt)*) => { $crate::printed(format_args!("{}\n", format_args!($($what)*))) };
+}
+macro_rules! eprintln {
+    () => { $crate::warned(format_args!("\n")) };
+    ($($what:tt)*) => { $crate::warned(format_args!("{}\n", format_args!($($what)*))) };
+}
+
 mod ask;
 mod backup;
 mod bench;
@@ -5509,10 +5523,9 @@ fn run_pipeline(
     let print = move |event: &Event| {
         let paint = Paint(colour);
         match event {
+            // In a CI too, where its log comes whole at its end: what runs is seen.
             Event::Started { job, attempt } if *attempt == 1 => {
-                if ci.is_none() {
-                    println!("{} {job}", paint.dim("▸"));
-                }
+                println!("{} {job}", paint.dim("▸"));
             }
             Event::Started { .. } => {}
             Event::Line { job, stream, text } => {
@@ -5732,21 +5745,32 @@ fn run_pipeline(
     code
 }
 
-/// `runix sbom | head`: once nobody reads what it prints, the command ends without a word,
-/// as the others do (with the code a shell gives those that a closed pipe stopped).
-fn ends_with_its_reader() {
-    let others = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let said = info.payload_as_str().unwrap_or_default();
-        // What `println!` says; its error by the codes of Unix and of Windows, whose words
-        // are those of the system.
-        let closed = ["(os error 32)", "(os error 109)", "(os error 232)"];
-        if said.starts_with("failed printing to stdout") && closed.iter().any(|e| said.ends_with(e))
-        {
-            std::process::exit(141);
-        }
-        others(info);
-    }));
+/// Whether this command runs jobs: it ends them, whether somebody still reads what it
+/// prints or not (`runix pipeline run | tee log`, where Ctrl-C ends `tee` too).
+static RUNS_JOBS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What `print!` and `println!` do here. `runix sbom | head`: once nobody reads what it
+/// prints, the command ends without a word, as the others do (with the code a shell gives
+/// those that a closed pipe stopped).
+fn printed(text: std::fmt::Arguments) {
+    use std::io::Write;
+    let Err(e) = std::io::stdout().lock().write_fmt(text) else {
+        return;
+    };
+    if RUNS_JOBS.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    if e.kind() == std::io::ErrorKind::BrokenPipe {
+        std::process::exit(141);
+    }
+    eprintln!("runix: cannot write what it says: {e}");
+    std::process::exit(1);
+}
+
+/// What `eprint!` and `eprintln!` do here: an error nobody reads stops nothing.
+fn warned(text: std::fmt::Arguments) {
+    use std::io::Write;
+    let _ = std::io::stderr().lock().write_fmt(text);
 }
 
 fn main() -> ExitCode {
@@ -5769,9 +5793,7 @@ fn main() -> ExitCode {
                 command: PipelineCommand::Run { .. } | PipelineCommand::Retry { .. }
             }
     );
-    if !runs {
-        ends_with_its_reader();
-    }
+    RUNS_JOBS.store(runs, std::sync::atomic::Ordering::Relaxed);
     match cli.command {
         Command::Init { force, template } => init(force, template, &paint),
         Command::Validate { file, whole: false } => validate(&file, &paint),

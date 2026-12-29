@@ -922,6 +922,7 @@ async fn propose(server: &Shared, delivery: Option<&Delivery>, pr: Proposed) -> 
     let changes = {
         let head_credential = credential_for(server, &pr.clone_url);
         let target_credential = credential_for(server, &pr.target_url);
+        let number = pr.number;
         let (target_url, target, head_url, head_reference, head) = (
             pr.target_url.clone(),
             pr.target.clone(),
@@ -941,6 +942,7 @@ async fn propose(server: &Shared, delivery: Option<&Delivery>, pr: Proposed) -> 
                         head_reference: &head_reference,
                         head: &head,
                         head_credential: head_credential.as_ref(),
+                        number,
                     },
                 )
             })
@@ -965,6 +967,8 @@ async fn propose(server: &Shared, delivery: Option<&Delivery>, pr: Proposed) -> 
     let origin = Origin {
         asked: delivery.map(|d| Arc::new(d.name(&pr.head_reference))),
         pull_request: Some(pr.number),
+        target: Some(pr.target_url.clone())
+            .filter(|url| pr.fork && !url.is_empty() && *url != pr.clone_url),
         fallback: Some(pr.target.clone()),
         fork: pr.fork,
         isolated: pr.fork && server.rules().isolate_forks,
@@ -975,7 +979,14 @@ async fn propose(server: &Shared, delivery: Option<&Delivery>, pr: Proposed) -> 
             .fork_network
             .filter(|_| pr.fork)
             .map(|network| (network, server.config.policy.fork_hosts.clone())),
-        status_url: pr.status_url,
+        // GitLab looks for the branches of the project that have the commit, and refuses the
+        // status when none does: that of a fork is on none.
+        status_url: pr
+            .status_url
+            .map(|url| match pr.fork && crate::forge::gitlab(&url) {
+                true => format!("{url}?ref=refs/merge-requests/{}/head", pr.number),
+                false => url,
+            }),
         comments_url: pr.comments_url,
         workflow: None,
         changes,
@@ -1637,8 +1648,22 @@ pub(crate) async fn start(
         let reference = reference.clone();
         let credential = credential_for(server, &source.repository);
         let reader = Reader::new(server, origin.fork);
+        // A fork the server cannot read: its commit is in the repository its pull request
+        // targets too.
+        let target = (origin.target.clone().zip(origin.pull_request))
+            .map(|(url, number)| (credential_for(server, &url), url, number));
         tokio::task::spawn_blocking(move || {
-            workflow_at(&source, &reference, credential.as_ref(), &reader)
+            let read = workflow_at(&source, &reference, credential.as_ref(), &reader);
+            let (Err(why), Some((credential, url, number))) = (&read, target) else {
+                return read;
+            };
+            let there = Source {
+                repository: url,
+                revision: source.revision.clone(),
+            };
+            (crate::sources::heads(number).iter())
+                .find_map(|head| workflow_at(&there, head, credential.as_ref(), &reader).ok())
+                .ok_or_else(|| why.clone())
         })
         .await
     };
@@ -1766,13 +1791,26 @@ pub(crate) type Found = (Whole, Result<runix_monorepo::Graph, String>, String);
 
 /// A temporary repository for `work`, removed after it.
 pub(crate) fn scratch<T>(work: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
-    let mut bytes = [0u8; 8];
-    getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
-    let name: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    let dir = std::env::temp_dir().join(format!("runix-hook-{name}"));
+    let dir = folder("hook")?;
     let result = work(&dir);
     let _ = std::fs::remove_dir_all(&dir);
     result
+}
+
+/// A new temporary folder, which only the user of the server reads: a private repository
+/// may be fetched there.
+pub(crate) fn folder(what: &str) -> Result<std::path::PathBuf, String> {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
+    let name: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let dir = std::env::temp_dir().join(format!("runix-{what}-{name}"));
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut new = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut new, 0o700);
+    new.create(&dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(dir)
 }
 
 /// The workflow file of the repository at the commit: fetched into a temporary

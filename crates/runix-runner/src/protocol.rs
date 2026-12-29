@@ -285,6 +285,12 @@ pub fn folders(task: Task) -> String {
     format!("/api/v1/agents/jobs/{}/{}/folders", task.pipeline, task.job)
 }
 
+/// `GET`: the repository of the job of `task`, as a bundle of Git, when the server gives it
+/// ([`Assignment::source_here`]).
+pub fn source(task: Task) -> String {
+    format!("/api/v1/agents/jobs/{}/{}/source", task.pipeline, task.job)
+}
+
 /// `GET`: the file of an archive [`folders`] gave.
 pub fn folder_file(task: Task, sha256: &str) -> String {
     format!("{}/{sha256}", folders(task))
@@ -609,6 +615,10 @@ pub struct Assignment {
     /// repository alone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fork: bool,
+    /// The server gives its source ([`source`]) when the agent cannot clone it: a pull
+    /// request from a fork of a private repository.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_here: bool,
     /// The shared cache: the last result of this job recorded on a machine of this
     /// system and architecture, which it reuses when its steps and inputs are the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2104,6 +2114,9 @@ pub struct PipelineView {
     /// The branch it runs for, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// The Git tag it runs for, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
     /// Once every job is done.
     pub outcome: Option<Outcome>,
     pub jobs: Vec<JobView>,
@@ -2139,6 +2152,31 @@ pub struct PipelineView {
     /// The pipeline whose end started it (`trigger: pipeline:`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<u64>,
+}
+
+impl PipelineView {
+    /// What it runs for, in words: `main`, `tag v1.2.0`, `pull request 4 (feature)`.
+    pub fn runs_for(&self) -> Option<String> {
+        runs_for(
+            self.pull_request,
+            self.tag.as_deref(),
+            self.branch.as_deref(),
+        )
+    }
+}
+
+/// What a pipeline runs for, in words.
+pub fn runs_for(
+    pull_request: Option<u64>,
+    tag: Option<&str>,
+    branch: Option<&str>,
+) -> Option<String> {
+    match (pull_request, tag, branch) {
+        (Some(number), _, Some(branch)) => Some(format!("pull request {number} ({branch})")),
+        (Some(number), _, None) => Some(format!("pull request {number}")),
+        (None, Some(tag), _) => Some(format!("tag {tag}")),
+        (None, None, branch) => branch.map(str::to_owned),
+    }
 }
 
 /// `GET`: what would make the pipelines faster ([`crate::advice::Advice`]), what saves the

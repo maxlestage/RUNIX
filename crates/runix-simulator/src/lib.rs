@@ -511,6 +511,7 @@ mod tests {
             peers: Vec::new(),
             git: None,
             fork: false,
+            source_here: false,
             cache: None,
             usual: Vec::new(),
         }
