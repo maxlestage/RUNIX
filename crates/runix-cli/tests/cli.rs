@@ -6207,14 +6207,14 @@ fn a_list_of_years_is_read_whole_or_said_to_be_cut() {
         assert_eq!(code, Some(1), "{out}{err}");
         assert!(err.contains("the answer of the server was cut"), "{err}");
     }
-    // A report asks for what it looks at, and no more.
+    // Each asks for what it looks at, and no more: not what the reports of the jobs hold.
     let asked = served.join().unwrap();
     assert!(
-        asked[0].starts_with("GET /api/v1/pipelines HTTP"),
+        asked[0].starts_with("GET /api/v1/pipelines?brief=true HTTP"),
         "{asked:?}"
     );
     assert!(
-        asked[1].starts_with("GET /api/v1/pipelines?since="),
+        asked[1].starts_with("GET /api/v1/pipelines?since=") && asked[1].contains("&brief=true "),
         "{asked:?}"
     );
 }
