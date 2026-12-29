@@ -826,7 +826,11 @@ differs:
 ## Secrets
 
 A secret is encrypted on the server (AES-256-GCM), given only to the jobs that name it
-and whose repository (and branch, when given) it belongs to, and masked in their logs.
+and whose repository (and branch, when given) it belongs to, and masked in their logs: the
+value (each line of it when it has several, from 4 characters), and the same as programs
+write it: in Base64, even within a longer text (`Authorization: Basic …`), in an address
+(`%2F`), in a JSON string, quoted by a shell under `set -x`. One that a step encrypts,
+cuts or writes backwards is no longer known to be one.
 Its value is read from the standard input, never from the command line:
 
 ```sh

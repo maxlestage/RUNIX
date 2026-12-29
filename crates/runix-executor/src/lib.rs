@@ -1152,12 +1152,11 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             job: job.id.clone(),
             log: Mutex::new(file),
             emit: context.emit.clone(),
-            masks: context
-                .secrets_of(job)
-                .into_iter()
-                .map(|(_, v)| v)
-                .chain(context.peers.iter().map(|p| p.token.clone()))
-                .collect(),
+            masks: runix_secrets::written(
+                (context.secrets_of(job).into_iter())
+                    .map(|(_, v)| v)
+                    .chain(context.peers.iter().map(|p| p.token.clone())),
+            ),
             tests: Mutex::new(Vec::new()),
             coverage: Mutex::new(None),
             findings: Mutex::new(None),

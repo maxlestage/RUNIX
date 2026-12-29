@@ -285,9 +285,9 @@ mod tests {
         std::fs::write(&working, "half").unwrap();
         let long_ago = SystemTime::now() - 2 * ABANDONED;
         for left in [&partial, &archive] {
-            // A folder is opened to be read only.
-            let file = File::open(left).unwrap();
-            if file.set_modified(long_ago).is_err() {
+            // Windows opens no folder this way.
+            let dated = File::open(left).and_then(|file| file.set_modified(long_ago));
+            if dated.is_err() {
                 eprintln!("skipped: no date for {}", left.display());
             }
         }

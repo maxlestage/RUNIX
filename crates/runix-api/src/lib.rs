@@ -1595,7 +1595,7 @@ async fn open_with(
                         },
                         &names,
                     )
-                    .map(|(given, _)| given.into_iter().map(|(_, v)| v.0).collect())
+                    .map(|(given, _)| runix_secrets::written(given.into_iter().map(|(_, v)| v.0)))
                     .unwrap_or_default()
                 } else {
                     Vec::new()
@@ -4124,15 +4124,16 @@ async fn hand_out(
                         })
                         .flatten()
                         .cloned();
-                    job.masks = given
-                        .iter()
-                        .map(|(_, v)| v.0.clone())
-                        .chain(peers.iter().map(|p| p.token.clone()))
-                        .chain(
-                            git.iter()
-                                .flat_map(runix_runner::credentials::GitCredential::secrets),
-                        )
-                        .collect();
+                    job.masks = runix_secrets::written(
+                        given
+                            .iter()
+                            .map(|(_, v)| v.0.clone())
+                            .chain(peers.iter().map(|p| p.token.clone()))
+                            .chain(
+                                git.iter()
+                                    .flat_map(runix_runner::credentials::GitCredential::secrets),
+                            ),
+                    );
                     job.tools = inner.once.tools(tools_of(&agent.profile));
                     agent.running.push(task);
                     let assignment = Assignment {
@@ -4251,7 +4252,8 @@ async fn issue(
     }
     match values {
         Ok(values) => {
-            job.masks.extend(values.iter().map(|(_, v)| v.clone()));
+            let given = values.iter().map(|(_, v)| v.clone());
+            job.masks.extend(runix_secrets::written(given));
             // What it asked for (`DB`) is what it is given (`DB_USERNAME`, `DB_PASSWORD`).
             let names = &mut assignment.job.secrets;
             names.retain(|n| !asked.contains(n));

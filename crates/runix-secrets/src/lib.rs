@@ -458,6 +458,76 @@ pub fn expired(sealed: &Sealed, now: u64) -> bool {
     sealed.expires_at.is_some_and(|at| at <= now)
 }
 
+/// The values, and what programs write them as: in Base64 (alone, or after a user name as
+/// in `Authorization: Basic …`), in an address (`%2F`), in a JSON string (`\"`), quoted by
+/// a shell that says what it runs (`'\''`). To be given to [`mask`]; a value written any
+/// other way is not known to be one.
+pub fn written(values: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut all = Vec::new();
+    for value in values {
+        let mut found = in_base64(&value);
+        for line in value.lines().map(str::trim) {
+            found.push(in_an_address(line));
+            found.push(in_json(line));
+            found.push(line.replace('\'', r"'\''"));
+        }
+        // A form shorter than 8 characters could be anything.
+        found.retain(|form| form.len() >= 8 && *form != value);
+        all.push(value);
+        all.append(&mut found);
+    }
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
+/// What is there of the value in the Base64 of any text that holds it: three characters
+/// make four digits, so it is one of three, by what is before. The digits it shares with
+/// what is around are left out. Those of the value alone may be on several lines.
+fn in_base64(value: &str) -> Vec<String> {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD_NO_PAD;
+    let mut found = Vec::new();
+    for before in 0..3 {
+        let bytes = [&vec![0; before], value.as_bytes()].concat();
+        let digits = STANDARD_NO_PAD.encode(&bytes);
+        let own = &digits[(before * 8).div_ceil(6)..bytes.len() * 8 / 6];
+        found.push(own.to_owned());
+        if before == 0 {
+            for width in [64, 76] {
+                if own.len() > width {
+                    let lines = own.as_bytes().chunks(width);
+                    found.extend(lines.map(|l| String::from_utf8_lossy(l).into_owned()));
+                }
+            }
+        }
+    }
+    let in_addresses: Vec<String> = (found.iter())
+        .filter(|digits| digits.contains(['+', '/']))
+        .map(|digits| digits.replace('+', "-").replace('/', "_"))
+        .collect();
+    found.extend(in_addresses);
+    found
+}
+
+fn in_an_address(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(byte.into());
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn in_json(text: &str) -> String {
+    text.replace('\\', r"\\")
+        .replace('"', r#"\""#)
+        .replace('\t', r"\t")
+}
+
 /// The text with every value replaced by [`MASK`]; the longest first, so that a value
 /// containing another is masked whole. Values shorter than 4 characters are not
 /// masked (they would hide ordinary words, and protect nothing).
@@ -821,6 +891,45 @@ mod tests {
         assert_eq!(mask("abc", &values), "abc");
         assert_eq!(mask("got line two", &values), "got ***");
         assert_eq!(mask("nothing here", &[]), "nothing here");
+    }
+
+    #[test]
+    fn a_value_is_masked_as_programs_write_it() {
+        use base64::Engine;
+        use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+        let value = "p/q+r\"s\\t'u?v>w~x";
+        let masks = written([value.to_owned()]);
+        let hidden = |text: &str, left: &str| assert_eq!(mask(text, &masks), left, "{text}");
+        hidden(&format!("it is {value}."), "it is ***.");
+        hidden(&format!("{{\"a\":{:?}}}", value), "{\"a\":\"***\"}");
+        hidden(
+            "https://u:p%2Fq%2Br%22s%5Ct%27u%3Fv%3Ew~x@example.org",
+            "https://u:***@example.org",
+        );
+        hidden(r#"+ login 'p/q+r"s\t'\''u?v>w~x'"#, "+ login '***'");
+        // At any place in a longer text, but for a digit or two at its ends.
+        for user in ["", "a:", "ab:", "abc:", "a longer name:"] {
+            let text = format!("{user}{value}\n");
+            for said in [STANDARD.encode(&text), URL_SAFE_NO_PAD.encode(&text)] {
+                let left = mask(&said, &masks);
+                let around = user.len() * 8 / 6 + 1 + 4 + MASK.len();
+                assert!(left.contains(MASK) && left.len() <= around, "{said} {left}");
+            }
+        }
+        // A key, as `base64` writes it, on lines of 76 digits; and of 64.
+        let key: String = (0..40).map(|n| format!("line {n} of a key\n")).collect();
+        let masks = written([key.clone()]);
+        let digits = STANDARD.encode(&key);
+        for width in [64, 76] {
+            for line in digits.as_bytes().chunks(width) {
+                let line = String::from_utf8_lossy(line);
+                let left = mask(&line, &masks);
+                assert!(left.len() <= MASK.len() + 4, "{line} {left}");
+            }
+        }
+        // What is short is not looked for in other forms: it would be anywhere.
+        assert_eq!(written(["abcd".to_owned()]), ["abcd"]);
+        assert_eq!(mask("YWJjZA==", &written(["abcd".to_owned()])), "YWJjZA==");
     }
 }
 
