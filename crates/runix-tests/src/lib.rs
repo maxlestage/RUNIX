@@ -823,7 +823,7 @@ pub fn times<'a>(
     for ((suite, name), durations) in all {
         let time = median(durations).unwrap_or_default().as_millis();
         let time = u64::try_from(time).unwrap_or(u64::MAX);
-        let mut add = |to: &mut BTreeMap<String, u64>, name: String| {
+        let add = |to: &mut BTreeMap<String, u64>, name: String| {
             let sum = to.entry(name).or_default();
             *sum = sum.saturating_add(time);
         };
