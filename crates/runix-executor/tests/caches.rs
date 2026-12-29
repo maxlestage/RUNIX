@@ -1055,6 +1055,69 @@ fn deno_downloads_once() {
     }
 }
 
+#[test]
+fn dart_downloads_once() {
+    if !here("dart") {
+        return;
+    }
+    let project = Project::new("dart");
+    project
+        .write(
+            "app/pubspec.yaml",
+            "name: app\nenvironment:\n  sdk: ^3.0.0\ndependencies:\n  path: 1.9.1\n",
+        )
+        .write(
+            "app/bin/app.dart",
+            "import 'package:path/path.dart' as p;\nvoid main() => print(p.join('a', 'b'));\n",
+        );
+    let home = project.home();
+    let env = [("HOME", home.as_str())];
+    let script = "cd app\nls \"$PUB_CACHE\"\ndart pub get || dart pub get --offline\ndart run bin/app.dart\n";
+    if let Some((first, second)) = twice(&project, "dart", "", &env, script) {
+        assert!(
+            first.contains(
+                "runix: cache dart: PUB_CACHE in .runix-cache/dart; key: app/pubspec.yaml"
+            ),
+            "{first}"
+        );
+        assert!(!first.contains("hosted-hashes\n"), "{first}");
+        assert!(
+            second.contains("hosted-hashes\n") && second.contains("a/b"),
+            "{second}"
+        );
+    }
+}
+
+#[test]
+fn mix_downloads_once() {
+    if !here("mix") {
+        return;
+    }
+    let project = Project::new("mix");
+    project
+        .write(
+            "app/mix.exs",
+            "defmodule App.MixProject do\n  use Mix.Project\n  def project, do: [app: :app, version: \"0.1.0\", deps: [{:jason, \"1.4.1\"}, {:decimal, \"2.1.1\"}]]\nend\n",
+        )
+        .write(
+            "app/mix.lock",
+            "%{\n  \"decimal\": {:hex, :decimal, \"2.1.1\", \"5611dca5d4b2c3dd497dec8f68751f1f1a54755e8ed2a966c2633cf885973ad6\", [:mix], [], \"hexpm\", \"53cfe5f497ed0e7771ae1a475575603d77425099ba5faef9394932b35020ffcc\"},\n  \"jason\": {:hex, :jason, \"1.4.1\", \"af1504e35f629ddcdd6addb3513c3853991f694921b1b9368b0bd32beb9f1b63\", [:mix], [{:decimal, \"~> 1.0 or ~> 2.0\", [hex: :decimal, repo: \"hexpm\", optional: true]}], \"hexpm\", \"fbb01ecdfd565b56261302f7e1fcc27c4fb8f32d56eab74db621fc154604a7a1\"},\n}\n",
+        );
+    let home = project.home();
+    let env = [("HOME", home.as_str())];
+    let script = "cd app\nmix local.hex --force --if-missing\nmix local.rebar --force --if-missing\nmix deps.get\nmix run -e 'IO.puts(Jason.encode!([1, 2]))'\n";
+    if let Some((first, second)) = twice(&project, "mix", "", &env, script) {
+        assert!(
+            first.contains("runix: cache mix: HEX_HOME in .runix-cache/mix; key: app/mix.lock"),
+            "{first}"
+        );
+        assert!(
+            second.contains("[1,2]") && !second.contains("creating"),
+            "{second}"
+        );
+    }
+}
+
 /// In the image of Microsoft, as `dotnet` is seldom on a machine.
 #[test]
 fn nuget_downloads_once_in_a_container() {

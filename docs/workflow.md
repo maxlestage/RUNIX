@@ -666,6 +666,8 @@ jobs:
 | `nuget` | the packages `dotnet restore` downloads | `packages.lock.json`, `packages.*.lock.json`, `*.csproj`, `*.fsproj`, `*.vbproj`, `Directory.Packages.props`, `global.json` | `NUGET_PACKAGES` |
 | `bun` | its cache | `bun.lock`, `bun.lockb` | `BUN_INSTALL_CACHE_DIR` |
 | `deno` | the packages (npm, JSR) and the modules it downloads | `deno.lock` | `DENO_DIR` |
+| `dart` | the packages Dart and Flutter download | `pubspec.lock`, `pubspec.yaml` | `PUB_CACHE` |
+| `mix` | the packages of Hex, with the Hex and the Rebar that `mix local.hex --if-missing` and `mix local.rebar --if-missing` install | `mix.lock` | `HEX_HOME`, `MIX_HOME` |
 
 - **Key.** It is made of all these files in the project, those of its sub-folders too (a
   monorepo), but not those under `vendor` or `node_modules`; the files under `key:` are
@@ -689,7 +691,7 @@ jobs:
   `pip.conf`…) are read as ever; when one of them names a folder too, the tool decides
   between it and the variable. The settings of the user of the machine that the variables
   would hide (`config.toml` and `credentials.toml` of Cargo, `gradle.properties` and the
-  init scripts of Gradle, `credentials.toml` of Rythme) are linked where the tool now looks for them, except for a job
+  init scripts of Gradle, `credentials.toml` of Rythme, `hex.config` of Hex) are linked where the tool now looks for them, except for a job
   kept apart (`runix agent run --isolate`); they are never kept. `cargo install` still
   installs where it did.
 - **Build output.** `target` and `.build` are looked for where the tool puts them unless
@@ -1409,8 +1411,8 @@ image has no `cat`, nor when its runtime has a kernel of its own that does not s
 | `run: COMMAND` | A shell command, with optional `with:` parameters (given as `RUNIX_WITH_*` variables) and an optional `name:` (one line, `Install the tools`), said in its log and wherever the job is told to have failed (`failed at step 2 "Install the tools"`: its page, `runix job diagnose`, the notifications, the summary on the pull request); a failure stops the job with its exit code. `when:` says after which steps it runs: `success` (while every step before it passed: by default), `failure` (only once one failed, as Travis CI's `after_failure`) or `always` (`after_script`); see below |
 | `artifact: { upload: PATH, name: NAME, expire_in: 7d }` | Keeps files of the job; on a server, they are sent to it (by SHA-256, each file once) and can be downloaded until they expire: after `expire_in` (`d`, `h`, `m`, `s`), or the retention of the server. `when:` as for `run`: with `failure` or `always`, kept from a job that failed too (its diagnostics); see below |
 | `artifact: { download: NAME }` | Brings into the workspace the files a job it depends on kept, in the folder `NAME`, or `to: FOLDER` (`.`: the workspace itself); `from: JOB` when several keep an artifact of this name. See [From one job to another](#from-one-job-to-another) |
-| `tests: PATH` | A JUnit XML report, that of `go test -json`, of `dotnet test --logger trx`, or of `rythme test` or `rythme verify` with `--format json` (or a folder of them), read even when a step before it failed: the tests, the failed ones, the slowest, the flaky ones and how each evolved over the commits (and, with `coverage:`, whether the coverage dropped since the run before, and where), which tests to run first and which may be useless, how long the tests would take on the next run, and how many shards they would split into with a real gain. With `artifact: NAME` beside it, the reports are kept too, as an artifact of that name, whether the job passes or fails |
-| `coverage: PATH` | A coverage report: LCOV (cargo-llvm-cov, grcov, Istanbul/Jest, c8), Cobertura XML (coverage.py, cargo-llvm-cov, Istanbul, coverlet), Clover XML (PHPUnit, Istanbul), the XML of JaCoCo, or the profile of `go test -coverprofile`; read even when a step before it failed: the lines that ran, file by file. The reports of a job, and those of the jobs of a pipeline (the parts of a `parallel:` one, unit and integration tests), are added up line by line: a line counts once, and ran when it did in one of them. The page of the job, and that of the pipeline, show the files that miss the most lines, and which lines, as `runix pipeline coverage` does. `at_least: 80` fails the job when less than 80 % of the lines of this report ran; not in a `parallel` job, whose parts are judged together by `--min-coverage` ([Releases](operations.md)) |
+| `tests: PATH` | A JUnit XML report, that of `go test -json`, of `dotnet test --logger trx`, or of `rythme test` or `rythme verify` with `--format json` (or a folder of them), read even when a step before it failed: the tests, the failed ones with why (the first cause the report gives; a test turned off, `DISABLED_` of GoogleTest or `DISABLED` of CTest, is skipped), the slowest, the flaky ones and how each evolved over the commits (and, with `coverage:`, whether the coverage dropped since the run before, and where), which tests to run first and which may be useless, how long the tests would take on the next run, and how many shards they would split into with a real gain. With `artifact: NAME` beside it, the reports are kept too, as an artifact of that name, whether the job passes or fails |
+| `coverage: PATH` | A coverage report: LCOV (cargo-llvm-cov, grcov, Istanbul/Jest, c8), Cobertura XML (coverage.py, cargo-llvm-cov, Istanbul, coverlet), Clover XML (PHPUnit, Istanbul), the XML of JaCoCo, or the profile of `go test -coverprofile`; read even when a step before it failed: the lines that ran, file by file. Each file is named by its path in the project, also when its report names it from a folder of sources, by its package (JaCoCo) or by its module (Go), unless two files may be it. The reports of a job, and those of the jobs of a pipeline (the parts of a `parallel:` one, unit and integration tests), are added up line by line: a line counts once, and ran when it did in one of them. The page of the job, and that of the pipeline, show the files that miss the most lines, and which lines, as `runix pipeline coverage` does. `at_least: 80` fails the job when less than 80 % of the lines of this report ran; not in a `parallel` job, whose parts are judged together by `--min-coverage` ([Releases](operations.md)) |
 | `sarif: PATH` | What an analysis of the code found, in SARIF, the format most tools write (Semgrep, CodeQL, Bandit, Ruff, gosec, ESLint, Clippy through `clippy-sarif`…), read even when a step before it failed; `fail_on: high` (or `critical`, `medium`, `low`) fails the job on a finding that serious, or more (see [Analysis of the code](#analysis-of-the-code)) |
 | `mutants: PATH` | What the tests let through, from the report of a tool that changes the code to try them (cargo-mutants, Stryker, PIT), read even when a step before it failed; `at_least: 80` fails the job when fewer than 80 % of the mutants are noticed (see [Mutants](#mutants)) |
 | `measures: PATH` | What a benchmark or a load test measured, from the report of its tool (Criterion, `go test -bench`, hyperfine, pytest-benchmark, Google Benchmark, JMH, BenchmarkDotNet, Vitest, k6, Locust, autocannon) or from a list of your own, read even when a step before it failed, and compared with what the branch usually gives; `worse_by: 10` fails the job when a measure is worse by more than 10 % (see [Measures](#measures)) |
@@ -1818,8 +1820,9 @@ jobs:
 
 ## Monorepos
 
-RUNIX reads the Cargo, npm, Go and uv workspaces and the Maven reactor of the project: `runix affected --since main`
-lists the packages a change touches, directly or through what depends on them, and
+RUNIX reads the Cargo, npm, Go, uv and Dart workspaces, the Maven reactor, the Gradle build
+and the solution of .NET of the project: `runix affected --since main` lists the packages a
+change touches, directly or through what depends on them, and
 `runix pipeline run --since main` runs only the jobs whose `packages` are touched (when
 in doubt, every job runs). On the server, a push received by the webhook does the same
 with the files it changes, and a pull request with the files it changes since it left
@@ -1882,4 +1885,34 @@ jobs:
     steps:
       - checkout
       - run: uv run --package acme-api pytest packages/api
+```
+
+In a Gradle build, the packages are the projects that `settings.gradle` (or
+`settings.gradle.kts`) includes, each named by its path without its first `:`
+(`include(":libs:core")` is `libs:core`). A project depends on those its script names
+(`project(":core")`, `projects.libs.core`, a task `:core:jar`), on its parent when that one
+has a script, and on those that a script of no project or the sources of `buildSrc` and
+`build-logic` name. A change to the scripts of the root, to the settings, to
+`gradle.properties`, `gradle/`, `buildSrc/` or `build-logic/` runs every job, and so does a
+build that cannot be read for sure: names that a script computes, a `projectDir`.
+
+In a repository with a solution of .NET at its root (`.sln`, `.slnx`), the packages are its
+projects (`.csproj`, `.fsproj`, `.vbproj`), each named as its file (`Acme.Api`); a project
+depends on those of its `ProjectReference`, and on those whose files it takes
+(`<Compile Include="..\Core\*.cs" />`). A change to the solution, to `global.json`, to
+`nuget.config` or to a `Directory.*.props` or `.targets` runs every job.
+
+In a workspace of Dart, the packages are the members of the `workspace:` of its
+`pubspec.yaml`, each depending on the members among its `dependencies`, its
+`dev_dependencies` and its `dependency_overrides`. A change to the root `pubspec.yaml` or
+to `pubspec.lock` runs every job.
+
+```yaml
+jobs:
+  api:
+    runner: linux
+    packages: ["libs:api"]
+    steps:
+      - checkout
+      - run: ./gradlew :libs:api:check
 ```

@@ -245,7 +245,7 @@ fn known(expr: &Expr) -> bool {
 }
 
 /// The licence some words name for sure.
-fn named(text: &str) -> Option<String> {
+pub(crate) fn named(text: &str) -> Option<String> {
     let text = text.trim();
     if parse(text).is_ok_and(|expr| known(&expr)) {
         return Some(text.to_owned());

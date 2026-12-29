@@ -1,12 +1,16 @@
 //! The workflow `runix init` writes: for the kind of project its files say (a
 //! `Cargo.toml`, a `package.json`, a `go.mod`, a `pyproject.toml` or `requirements.txt`,
 //! a `pom.xml` or a `build.gradle`, a solution or a project of .NET, a `deno.json`, a
-//! `rythme.toml`), with the commands of that language, and the version of the language
+//! `Gemfile`, a `composer.json`, a `Package.swift`, a `pubspec.yaml`, a `mix.exs`, a
+//! `CMakeLists.txt`, a `rythme.toml`), with the commands of that language, and the version of the language
 //! the project pins (`rust-toolchain.toml`, `.nvmrc`, `go.mod`, `.python-version`, the
 //! release of a `pom.xml`, `global.json`, `packageManager` for Bun; else `.tool-versions`)
-//! as its `toolchains:`. Nothing pinned: the tools of the machine. What that tool downloads is kept (`cache:`).
+//! as its `toolchains:`. Nothing pinned: the tools of the machine. What that tool downloads
+//! is kept (`cache:`).
 
-use std::path::Path;
+mod steps;
+
+use std::path::{Path, PathBuf};
 
 /// What a workflow is written for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -18,6 +22,14 @@ pub enum Template {
     Java,
     Dotnet,
     Deno,
+    Ruby,
+    Php,
+    Swift,
+    /// With Flutter too.
+    Dart,
+    Elixir,
+    /// C and C++, with CMake.
+    Cmake,
     Rythme,
     /// Any project: steps to fill in.
     Generic,
@@ -33,6 +45,12 @@ impl Template {
             Template::Java => "java",
             Template::Dotnet => "dotnet",
             Template::Deno => "deno",
+            Template::Ruby => "ruby",
+            Template::Php => "php",
+            Template::Swift => "swift",
+            Template::Dart => "dart",
+            Template::Elixir => "elixir",
+            Template::Cmake => "cmake",
             Template::Rythme => "rythme",
             Template::Generic => "generic",
         }
@@ -42,24 +60,37 @@ impl Template {
 /// The kinds of project the files of `dir` say, the first one first, with the file that
 /// says it.
 pub fn detect(dir: &Path) -> Vec<(Template, String)> {
-    const SIGNS: [(Template, &[&str]); 8] = [
+    const SIGNS: [(Template, &[&str]); 14] = [
         (Template::Rust, &["Cargo.toml"]),
         (Template::Node, &["package.json"]),
         (Template::Go, &["go.mod"]),
         (
             Template::Python,
-            &["pyproject.toml", "requirements.txt", "setup.py"],
+            &["pyproject.toml", "requirements.txt", "setup.py", "Pipfile"],
         ),
         (
             Template::Java,
-            &["pom.xml", "build.gradle", "build.gradle.kts"],
+            &[
+                "pom.xml",
+                "build.gradle",
+                "build.gradle.kts",
+                // Of a build whose projects are all in folders.
+                "settings.gradle",
+                "settings.gradle.kts",
+            ],
         ),
         // Its files are named after the project.
         (Template::Dotnet, &["global.json"]),
         (Template::Deno, &["deno.json", "deno.jsonc"]),
+        (Template::Ruby, &["Gemfile", "gems.rb"]),
+        (Template::Php, &["composer.json"]),
+        (Template::Swift, &["Package.swift"]),
+        (Template::Dart, &["pubspec.yaml"]),
+        (Template::Elixir, &["mix.exs"]),
+        (Template::Cmake, &["CMakeLists.txt"]),
         (Template::Rythme, &["rythme.toml"]),
     ];
-    SIGNS
+    let mut found: Vec<(Template, String)> = SIGNS
         .iter()
         .filter_map(|(template, files)| {
             let named = (*template == Template::Dotnet)
@@ -70,7 +101,18 @@ pub fn detect(dir: &Path) -> Vec<(Template, String)> {
                 .or_else(|| known.map(|f| (*f).to_owned()))
                 .map(|f| (*template, f))
         })
-        .collect()
+        .collect();
+    // The `package.json` of an application of Laravel, Rails, Django or Phoenix is that of
+    // its pages. Not beside any `Gemfile`: React Native has one for its tools.
+    let is = |template: Template| found.iter().any(|(t, _)| *t == template);
+    let of_pages = is(Template::Php)
+        || is(Template::Elixir)
+        || (is(Template::Ruby) && dir.join("config/application.rb").is_file())
+        || (is(Template::Python) && dir.join("manage.py").is_file());
+    if of_pages {
+        found.sort_by_key(|(t, _)| *t == Template::Node);
+    }
+    found
 }
 
 /// The solutions, then the projects of .NET in the folder `dir` itself: what `dotnet`
@@ -95,41 +137,100 @@ fn dotnet_files(dir: &Path) -> Vec<String> {
 
 /// The version of .NET its projects are for: the newest `net10.0` they name.
 fn framework(dir: &Path) -> Option<String> {
-    /// Enough of a repository to find its projects.
-    const FILES: usize = 2000;
-    let (mut folders, mut seen) = (vec![(dir.to_path_buf(), 0)], 0);
+    let says = |name: &str| {
+        [".csproj", ".fsproj", ".vbproj"]
+            .iter()
+            .any(|e| name.ends_with(e))
+            || name == "Directory.Build.props"
+    };
     let mut newest: Option<(u32, u32)> = None;
+    for path in files(dir, says) {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        // `<TargetFramework>net10.0</…>`, `<TargetFrameworks>net8.0;net10.0-windows</…>`
+        for value in text.split("<TargetFramework").skip(1) {
+            let Some((_, value)) = value.split_once('>') else {
+                continue;
+            };
+            let value = value.split('<').next().unwrap_or_default();
+            newest = newest.max(value.split(';').filter_map(|f| net(f.trim())).max());
+        }
+    }
+    newest.map(|(major, minor)| format!("{major}.{minor}"))
+}
+
+/// The files of `dir` of these names, in it and in its folders, not far: enough of a
+/// repository to know what it is.
+fn files(dir: &Path, named: impl Fn(&str) -> bool) -> Vec<PathBuf> {
+    const FILES: usize = 4000;
+    let (mut folders, mut seen, mut found) = (vec![(dir.to_path_buf(), 0)], 0, Vec::new());
     while let Some((folder, depth)) = folders.pop() {
         for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
             seen += 1;
             if seen > FILES {
-                break;
+                return found;
             }
             let (Ok(kind), Ok(name)) = (entry.file_type(), entry.file_name().into_string()) else {
                 continue;
             };
-            if kind.is_dir() && depth < 3 && !name.starts_with('.') {
+            // What was copied there is of others.
+            let others = name.starts_with('.') || ["node_modules", "venv"].contains(&&*name);
+            if kind.is_dir() && depth < 3 && !others {
                 folders.push((entry.path(), depth + 1));
-            }
-            let says = [".csproj", ".fsproj", ".vbproj"]
-                .iter()
-                .any(|e| name.ends_with(e))
-                || name == "Directory.Build.props";
-            if !kind.is_file() || !says {
-                continue;
-            }
-            let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
-            // `<TargetFramework>net10.0</…>`, `<TargetFrameworks>net8.0;net10.0-windows</…>`
-            for value in text.split("<TargetFramework").skip(1) {
-                let Some((_, value)) = value.split_once('>') else {
-                    continue;
-                };
-                let value = value.split('<').next().unwrap_or_default();
-                newest = newest.max(value.split(';').filter_map(|f| net(f.trim())).max());
+            } else if kind.is_file() && named(&name) {
+                found.push(entry.path());
             }
         }
     }
-    newest.map(|(major, minor)| format!("{major}.{minor}"))
+    found
+}
+
+/// An option of a command, when the project has the lockfile it is about.
+fn locked(dir: &Path, lockfile: &str, option: &'static str) -> &'static str {
+    if dir.join(lockfile).is_file() {
+        option
+    } else {
+        ""
+    }
+}
+
+/// The branch the others are merged in: that of the forge the project was cloned from,
+/// else the one it has.
+fn default_branch(dir: &Path) -> String {
+    let git = |args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .ok()?;
+        let text = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+        (out.status.success() && !text.is_empty()).then_some(text)
+    };
+    let of_forge = || {
+        let head = git(&["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"])?;
+        head.strip_prefix("origin/").map(str::to_owned)
+    };
+    let here = || {
+        let all = git(&["for-each-ref", "--format=%(refname:short)", "refs/heads"]);
+        let all = all.unwrap_or_default();
+        let known = ["main", "master"]
+            .into_iter()
+            .find(|b| all.lines().any(|l| l == *b));
+        match known {
+            Some(branch) => Some(branch.to_owned()),
+            // The only one, or the first one, before any commit.
+            None if all.lines().count() <= 1 => git(&["symbolic-ref", "-q", "--short", "HEAD"]),
+            None => None,
+        }
+    };
+    let plain = |b: &String| {
+        b.starts_with(|c: char| c.is_ascii_alphabetic())
+            && (b.bytes()).all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+    };
+    of_forge()
+        .or_else(here)
+        .filter(plain)
+        .unwrap_or_else(|| "main".to_owned())
 }
 
 /// `net10.0` or `net10.0-windows`; not `netstandard2.0` nor `net48`.
@@ -278,7 +379,13 @@ fn said(template: Template, dir: &Path) -> Option<String> {
             (parts.len() <= 3 && parts.iter().all(numbers))
                 .then(|| format!("{oldest}{}", ".0".repeat(3 - parts.len())))
         }
-        Template::Generic => None,
+        Template::Ruby
+        | Template::Php
+        | Template::Swift
+        | Template::Dart
+        | Template::Elixir
+        | Template::Cmake
+        | Template::Generic => None,
     }
 }
 
@@ -375,8 +482,13 @@ fn cached(template: Template, dir: &Path) -> Option<&'static str> {
         Template::Java => "gradle",
         Template::Dotnet => "nuget",
         Template::Deno => "deno",
+        Template::Ruby => "bundler",
+        Template::Php => "composer",
+        Template::Swift => "swift",
         Template::Rythme => "rythme",
-        Template::Generic => return None,
+        Template::Dart => "dart",
+        Template::Elixir => "mix",
+        Template::Cmake | Template::Generic => return None,
     })
 }
 
@@ -388,13 +500,14 @@ fn run(command: &str) -> String {
 /// The workflow of `template` for the project in `dir`.
 pub fn workflow(template: Template, dir: &Path) -> String {
     let name = project_name(dir);
+    let branch = default_branch(dir);
     let pin = pinned(template, dir);
     let pin = pin.as_deref();
     let cache = cached(template, dir);
     let tongue = language(template, dir);
     let exists = |f: &str| dir.join(f).is_file();
     let head = format!(
-        "version: 1\nproject: {name}\npipeline:\n  name: main\n  trigger:\n    push:\n      branches: [main]\n    pull_request: true\n  concurrency:\n    group: main\n    limit: 4\n  jobs:\n"
+        "version: 1\nproject: {name}\npipeline:\n  name: main\n  trigger:\n    push:\n      branches: [{branch}]\n    pull_request: true\n  concurrency:\n    group: main\n    limit: 4\n  jobs:\n"
     );
     let job = |id: &str, after: Option<&str>, condition: Option<&str>, steps: &[String]| {
         let mut out = format!("    {id}:\n      runner: linux\n");
@@ -415,13 +528,10 @@ pub fn workflow(template: Template, dir: &Path) -> String {
         }
         out
     };
-    let main = Some("branch == \"main\"");
+    let main = format!("branch == \"{branch}\"");
+    let main = Some(main.as_str());
     // What is built is what the lockfile says: a job that would change it fails.
-    let locked = if exists("Cargo.lock") {
-        " --locked"
-    } else {
-        ""
-    };
+    let locked = locked(dir, "Cargo.lock", " --locked");
     let body = match template {
         Template::Rust => [
             job(
@@ -451,7 +561,10 @@ pub fn workflow(template: Template, dir: &Path) -> String {
             let package: serde_json::Value = read(dir, "package.json")
                 .and_then(|t| serde_json::from_str(&t).ok())
                 .unwrap_or_default();
-            let script = |s: &str| package["scripts"][s].is_string();
+            let script = |s: &str| {
+                // The one `npm init` writes fails, and tests nothing.
+                (package["scripts"][s].as_str()).is_some_and(|c| !c.contains("no test specified"))
+            };
             let runner = manager(dir);
             let install = match runner {
                 "npm" if exists("package-lock.json") => "npm ci".to_owned(),
@@ -468,7 +581,7 @@ pub fn workflow(template: Template, dir: &Path) -> String {
             steps.push(if script("test") {
                 run(&format!("{runner} {test}"))
             } else {
-                run("echo \"no test script in package.json yet\"")
+                steps::no_test()
             });
             let mut out = job("tests", None, None, &steps);
             if script("build") {
@@ -491,27 +604,7 @@ pub fn workflow(template: Template, dir: &Path) -> String {
             job("build", Some("tests"), main, &[run("go build ./...")]),
         ]
         .concat(),
-        Template::Python => {
-            let mut steps = vec![run("python3 -m venv .venv")];
-            let pytest = ["requirements.txt", "requirements-dev.txt", "pyproject.toml"]
-                .iter()
-                .any(|f| read(dir, f).is_some_and(|t| t.contains("pytest")));
-            if exists("requirements.txt") {
-                steps.push(run(".venv/bin/python -m pip install -r requirements.txt"));
-            }
-            if exists("requirements-dev.txt") {
-                steps.push(run(".venv/bin/python -m pip install -r requirements-dev.txt"));
-            }
-            if exists("pyproject.toml") || exists("setup.py") {
-                steps.push(run(".venv/bin/python -m pip install ."));
-            }
-            steps.push(if pytest {
-                run(".venv/bin/python -m pytest")
-            } else {
-                run(".venv/bin/python -m unittest discover")
-            });
-            job("tests", None, None, &steps)
-        }
+        Template::Python => job("tests", None, None, &steps::python(dir)),
         Template::Java => {
             let (test, build) = if exists("pom.xml") {
                 let mvn = if exists("mvnw") { "./mvnw" } else { "mvn" };
@@ -580,6 +673,15 @@ pub fn workflow(template: Template, dir: &Path) -> String {
                 out += &job("build", Some("tests"), main, &build);
             }
             out
+        }
+        Template::Ruby => job("tests", None, None, &steps::ruby(dir)),
+        Template::Php => job("tests", None, None, &steps::php(dir)),
+        Template::Swift => job("tests", None, None, &steps::swift(dir)),
+        Template::Elixir => job("tests", None, None, &steps::elixir(dir)),
+        Template::Cmake => job("tests", None, None, &steps::cmake(dir)),
+        Template::Dart => {
+            let (lint, tests) = steps::dart(dir);
+            job("lint", None, None, &lint) + &job("tests", Some("lint"), None, &tests)
         }
         Template::Rythme => {
             let install = || run("rythme install");
@@ -658,6 +760,12 @@ mod tests {
             Template::Java,
             Template::Dotnet,
             Template::Deno,
+            Template::Ruby,
+            Template::Php,
+            Template::Swift,
+            Template::Dart,
+            Template::Elixir,
+            Template::Cmake,
             Template::Rythme,
             Template::Generic,
         ] {
@@ -668,10 +776,10 @@ mod tests {
             assert!(!text.contains("toolchains"), "{text}");
             let kept = text.matches("      cache: ").count();
             let jobs = parsed.jobs.len();
-            let wanted = if template == Template::Generic {
-                0
-            } else {
+            let wanted = if cached(template, &dir).is_some() {
                 jobs
+            } else {
+                0
             };
             assert_eq!(kept, wanted, "{text}");
         }
@@ -752,10 +860,27 @@ mod tests {
         assert_eq!(pinned(Template::Python, &dir).as_deref(), Some("3.13"));
         let text = workflow(Template::Python, &dir);
         assert!(
-            text.contains(".venv/bin/python -m pip install .\n"),
+            text.contains(".venv/bin/python -m pip install \".[test]\"\n"),
             "{text}"
         );
+        // No file of tests yet.
+        assert!(!text.contains("-m pytest"), "{text}");
+        std::fs::write(dir.join("test_x.py"), "").unwrap();
+        let text = workflow(Template::Python, &dir);
         assert!(text.contains(".venv/bin/python -m pytest"), "{text}");
+
+        // The pages of an application of another language.
+        let laravel = [("package.json", "{}"), ("composer.json", "{}")];
+        let kinds = |dir: &Path| -> Vec<Template> { detect(dir).iter().map(|d| d.0).collect() };
+        assert_eq!(
+            kinds(&project("laravel", &laravel)),
+            [Template::Php, Template::Node]
+        );
+        let mobile = project("mobile", &[("package.json", "{}"), ("Gemfile", "")]);
+        assert_eq!(kinds(&mobile), [Template::Node, Template::Ruby]);
+        std::fs::create_dir(mobile.join("config")).unwrap();
+        std::fs::write(mobile.join("config/application.rb"), "").unwrap();
+        assert_eq!(kinds(&mobile), [Template::Ruby, Template::Node]);
 
         let dir = project(
             "java",

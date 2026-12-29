@@ -3109,6 +3109,7 @@ dependencies = [
  "quick-xml",
  "runix-workflow",
  "serde",
+ "serde-saphyr",
  "serde_json",
  "toml",
 ]
@@ -3257,6 +3258,7 @@ dependencies = [
 name = "runix-security"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "base64 0.23.1",
  "cvss",
  "flate2",

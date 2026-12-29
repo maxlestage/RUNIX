@@ -3,7 +3,7 @@
 //! Istanbul, coverlet), Clover XML (PHPUnit, Istanbul), the XML of JaCoCo and the profile
 //! of `go test -coverprofile`. Lines: how many can run, how many ran.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
@@ -33,6 +33,9 @@ pub struct Coverage {
     /// lines without code, five that ran and two that did not. Not kept when it is too long.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ran: BTreeMap<String, String>,
+    /// The folder its files are named from, when the report says one (Cobertura).
+    #[serde(skip)]
+    pub from: Option<String>,
 }
 
 /// The lines of a file, written short.
@@ -225,15 +228,27 @@ impl Coverage {
     /// in it:
     /// each job has its own, and the same file is then the same one for all of them.
     pub fn inside(mut self, roots: &[&str]) -> Coverage {
-        let name = |path: String| {
-            let inside = crate::within(&path, roots).unwrap_or_else(|| path.replace('\\', "/"));
-            inside.trim_start_matches("./").to_owned()
-        };
+        let from = self.from.take();
+        self.renamed(|path| {
+            // `A.php`, of the sources in `/work/src`: when that is in the project too.
+            let from = from
+                .as_deref()
+                .map(|from| from.trim_end_matches(['/', '\\']));
+            let whole = from.map(|from| format!("{from}/{path}"));
+            let of_source = whole.and_then(|whole| crate::within(&whole, roots));
+            let inside = crate::within(path, roots).or(of_source);
+            let inside = inside.unwrap_or_else(|| path.replace('\\', "/"));
+            Some(inside.trim_start_matches("./").to_owned())
+        })
+    }
+
+    /// Its files under other names, for those that have one; two that get the same are one.
+    pub fn renamed(mut self, name: impl Fn(&str) -> Option<String>) -> Coverage {
         let mut ran = std::mem::take(&mut self.ran);
         let mut all = Coverage::default();
         for (path, covered, lines) in std::mem::take(&mut self.files) {
             let lines_of = ran.remove(&path);
-            let path = name(path);
+            let path = name(&path).unwrap_or(path);
             all.merge(Coverage {
                 ran: lines_of.map(|r| (path.clone(), r)).into_iter().collect(),
                 files: vec![(path, covered, lines)],
@@ -281,7 +296,9 @@ impl Coverage {
         Coverage {
             ran: BTreeMap::new(),
             files: self.files.clone(),
-            ..*self
+            covered: self.covered,
+            lines: self.lines,
+            from: None,
         }
     }
 }
@@ -380,6 +397,7 @@ pub fn parse_xml(xml: &str) -> Result<Coverage, String> {
     let mut root: Option<String> = None;
     let mut package = String::new();
     let mut current: Option<String> = None;
+    let (mut sources, mut in_source) = (BTreeSet::new(), false);
     // What names the file, whose end is that of its lines.
     let mut by = String::new();
     // In the methods of a class (Cobertura): its lines have those of the methods, and these
@@ -392,9 +410,15 @@ pub fn parse_xml(xml: &str) -> Result<Coverage, String> {
             Event::Empty(tag) => (tag, true),
             Event::End(tag) => {
                 methods &= tag.name().as_ref() != "methods";
+                in_source &= tag.name().as_ref() != "source";
                 if tag.name().as_ref() == by {
                     current = None;
                 }
+                continue;
+            }
+            Event::Text(text) if in_source => {
+                let source = text.xml10_content().trim().to_owned();
+                sources.extend(Some(source).filter(|s| !s.is_empty()));
                 continue;
             }
             Event::Eof => break,
@@ -428,6 +452,7 @@ pub fn parse_xml(xml: &str) -> Result<Coverage, String> {
                 by = name.to_owned();
             }
             "methods" => methods = !whole,
+            "source" => in_source = !whole,
             "line" if !methods => {
                 let Some(file) = &current else { continue };
                 // The line that names a method, which its report counts apart.
@@ -450,7 +475,11 @@ pub fn parse_xml(xml: &str) -> Result<Coverage, String> {
         }
     }
     match root.as_deref() {
-        Some("coverage" | "report") if !seen.is_empty() => Ok(Coverage::of(seen)),
+        Some("coverage" | "report") if !seen.is_empty() => Ok(Coverage {
+            // Of several, the report does not say which.
+            from: sources.pop_first().filter(|_| sources.is_empty()),
+            ..Coverage::of(seen)
+        }),
         Some("coverage" | "report") => Err("this coverage report has no line of a file".into()),
         _ => Err("no coverage report in this XML: Cobertura, Clover and JaCoCo are read".into()),
     }
@@ -510,6 +539,30 @@ mod tests {
     }
 
     /// As `go test -coverprofile` and vitest (Clover) wrote them, and JaCoCo writes it.
+    /// What PHPUnit writes for `src/A.php` of a project in `/work`.
+    #[test]
+    fn the_files_of_a_folder_of_sources() {
+        let of = |source: &str| {
+            format!(
+                "<coverage><sources>{source}</sources><packages><package><classes><class filename=\"A.php\"><lines><line number=\"5\" hits=\"1\"/></lines></class></classes></package></packages></coverage>"
+            )
+        };
+        for (source, path) in [
+            ("<source>/work/src</source>", "src/A.php"),
+            ("<source>/work/src/</source>", "src/A.php"),
+            ("<source>/work</source>", "A.php"),
+            // Elsewhere, or which one is not known.
+            ("<source>/ci/src</source>", "A.php"),
+            ("<source>.</source>", "A.php"),
+            ("<source>/work/a</source><source>/work/b</source>", "A.php"),
+            ("", "A.php"),
+        ] {
+            let c = parse(&of(source)).unwrap().inside(&["/work"]);
+            assert_eq!(c.files, [(path.to_owned(), 1, 1)], "{source}");
+            assert_eq!(c.ran.keys().next().unwrap(), path);
+        }
+    }
+
     #[test]
     fn go_clover_and_jacoco_reports() {
         let go = "mode: set\nexample.org/shop/shop.go:3.26,4.18 1 1\nexample.org/shop/shop.go:4.18,6.3 1 0\nexample.org/shop/shop.go:7.2,8.23 2 1\nexample.org/shop/sub/no.go:3.15,5.2 1 0\nexample.org/shop/sub/no.go:3.15,5.2 1 0\n";

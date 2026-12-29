@@ -1496,6 +1496,54 @@ fn a_job_that_covers_too_few_lines_fails() {
     assert_eq!(job.coverage.as_ref().unwrap().covered, 1);
 }
 
+/// Whatever a tool names them by, the files are those of the project: JaCoCo by their
+/// package, `go test` by their module; unless two of them may be it.
+#[test]
+fn the_files_of_a_coverage_are_those_of_the_project() {
+    let dir = project("coverage-places");
+    let write = |path: &str, text: &str| {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write("core/src/main/java/acme/Cart.java", "class Cart {}\n");
+    write("a/src/main/java/acme/Same.java", "");
+    write("b/src/main/java/acme/Same.java", "");
+    write("node_modules/x/acme/Cart.java", "");
+    write("go.mod", "module example.org/shop // the shop\n");
+    write("cart.go", "package shop\n");
+    write("tools/go.mod", "module example.org/shop/tools\n");
+    write("tools/cart.go", "package tools\n");
+    write(
+        "jacoco.xml",
+        "<report name=\"a\"><package name=\"acme\"><sourcefile name=\"Cart.java\"><line nr=\"1\" mi=\"0\" ci=\"3\"/></sourcefile><sourcefile name=\"Same.java\"><line nr=\"1\" mi=\"0\" ci=\"3\"/></sourcefile></package></report>",
+    );
+    write(
+        "cover.out",
+        "mode: set\nexample.org/shop/cart.go:1.1,1.9 1 1\nexample.org/shop/tools/cart.go:1.1,1.9 1 0\n",
+    );
+    let (report, _) = go(
+        &dir,
+        r#"jobs:
+  all: { runner: linux, steps: [checkout, { coverage: jacoco.xml }, { coverage: cover.out }] }
+"#,
+        |_| {},
+    );
+    let coverage = report.jobs[0].coverage.as_ref().unwrap();
+    let mut files: Vec<&str> = coverage.files.iter().map(|f| f.0.as_str()).collect();
+    files.sort();
+    assert_eq!(
+        files,
+        [
+            "acme/Same.java",
+            "cart.go",
+            "core/src/main/java/acme/Cart.java",
+            "tools/cart.go"
+        ]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// `measures:` reads what a job measured, after a failure too. A local run has nothing to
 /// compare it with: `worse_by` then fails nothing.
 #[test]

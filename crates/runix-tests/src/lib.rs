@@ -152,12 +152,14 @@ pub fn parse(text: &str) -> Result<Vec<TestCase>, String> {
 /// The tests of a JUnit XML report.
 pub fn parse_junit(xml: &str) -> Result<Vec<TestCase>, String> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
     // Those it is in, by their name and their file.
     let mut suites: Vec<(String, Option<String>)> = Vec::new();
     let mut cases = Vec::new();
     let mut current: Option<TestCase> = None;
-    let mut text_of_failure = false;
+    // What the test is said to be, with the message of the report, and the text that follows.
+    let mut said: Option<(Outcome, Option<String>)> = None;
+    let mut body = String::new();
+    let mut printing = false;
     loop {
         let event = reader.read_event().map_err(|e| {
             format!(
@@ -177,38 +179,44 @@ pub fn parse_junit(xml: &str) -> Result<Vec<TestCase>, String> {
             Event::Empty(tag) if tag.name().as_ref() == "testcase" => {
                 cases.push(case(&tag, &suites));
             }
-            Event::Start(tag) | Event::Empty(tag)
-                if matches!(tag.name().as_ref(), "failure" | "error") =>
-            {
-                if let Some(c) = current.as_mut() {
-                    c.outcome = Outcome::Failed;
-                    c.message = attribute(&tag, "message");
-                    text_of_failure = c.message.is_none();
+            Event::Start(tag) if current.is_some() && result(&tag).is_some() => {
+                said = result(&tag).map(|outcome| (outcome, attribute(&tag, "message")));
+                body.clear();
+            }
+            Event::Empty(tag) if result(&tag).is_some() => {
+                if let (Some(case), Some(outcome)) = (current.as_mut(), result(&tag)) {
+                    is(case, outcome, attribute(&tag, "message"), "");
                 }
             }
-            Event::Start(tag) | Event::Empty(tag) if tag.name().as_ref() == "skipped" => {
-                if let Some(c) = current.as_mut()
-                    && c.outcome != Outcome::Failed
-                {
-                    c.outcome = Outcome::Skipped;
-                    c.message = attribute(&tag, "message").filter(|m| !m.is_empty());
+            Event::End(tag) if matches!(tag.name().as_ref(), "failure" | "error" | "skipped") => {
+                if let (Some(case), Some((outcome, message))) = (current.as_mut(), said.take()) {
+                    is(case, outcome, message, &body);
                 }
             }
-            Event::Text(text) if text_of_failure => {
-                if let Some(c) = current.as_mut() {
-                    let raw = text.xml10_content();
-                    let body = quick_xml::escape::unescape(&raw)
-                        .map(|t| t.into_owned())
-                        .unwrap_or_else(|_| raw.into_owned());
-                    c.message = body.lines().next().map(str::to_owned);
+            // What it printed says more than CTest does: `Failed`.
+            Event::Start(tag) if tag.name().as_ref() == "system-out" => {
+                printing = (current.as_ref())
+                    .is_some_and(|c| c.outcome == Outcome::Failed && c.message.is_none());
+                body.clear();
+            }
+            Event::End(tag) if tag.name().as_ref() == "system-out" => {
+                if let Some(case) = current.as_mut().filter(|_| printing) {
+                    let last = body.lines().map(str::trim).rfind(|l| !l.is_empty());
+                    case.message = last.map(str::to_owned);
                 }
-                text_of_failure = false;
+                printing = false;
+            }
+            Event::Text(text) if printing || said.is_some() => body.push_str(&text.xml10_content()),
+            Event::CData(text) if printing || said.is_some() => {
+                body.push_str(&text.xml10_content());
+            }
+            Event::GeneralRef(entity) if printing || said.is_some() => {
+                let whole = format!("&{};", entity.xml10_content());
+                body.push_str(&quick_xml::escape::unescape(&whole).unwrap_or_default());
             }
             Event::End(tag) if tag.name().as_ref() == "testcase" => {
-                if let Some(c) = current.take() {
-                    cases.push(c);
-                }
-                text_of_failure = false;
+                cases.extend(current.take());
+                said = None;
             }
             Event::End(tag) if tag.name().as_ref() == "testsuite" => {
                 suites.pop();
@@ -220,9 +228,70 @@ pub fn parse_junit(xml: &str) -> Result<Vec<TestCase>, String> {
     Ok(cases)
 }
 
+/// What an element says its test is.
+fn result(tag: &BytesStart) -> Option<Outcome> {
+    match tag.name().as_ref() {
+        "failure" | "error" => Some(Outcome::Failed),
+        "skipped" => Some(Outcome::Skipped),
+        _ => None,
+    }
+}
+
+/// A test said to have failed, or to be skipped: the first failure tells why.
+fn is(case: &mut TestCase, outcome: Outcome, message: Option<String>, body: &str) {
+    if case.outcome == Outcome::Failed {
+        return;
+    }
+    case.outcome = outcome;
+    case.message = reason(case, message, body);
+}
+
+/// Why a test failed or was skipped: the message of the report, unless it says nothing
+/// (`Failed`, or what the tool cut with `...`); else the first line of the text that does.
+fn reason(case: &TestCase, message: Option<String>, body: &str) -> Option<String> {
+    let message = (message.map(|m| m.trim().to_owned())).filter(|m| !m.is_empty());
+    // The lines `go test` prints around what the test says.
+    let of_go = |text: &str| ["=== ", "--- "].iter().any(|start| text.starts_with(start));
+    let nothing = |text: &str| {
+        let word = text.trim().trim_end_matches(':').to_lowercase();
+        ["failed", "failure", "error", "skipped", "true"].contains(&&*word)
+    };
+    let told = |m: &String| !nothing(m) && !of_go(m) && !m.ends_with("...");
+    if message.as_ref().is_some_and(told) {
+        return message;
+    }
+    // A heading: the test itself (`ATest::testBad`, `test_bad(Minitest::Result) [a.rb:5]:`),
+    // or what Jest says of a file it cannot read.
+    let itself = format!("{}::{}", case.suite, case.name);
+    let heading = |line: &str| {
+        let after = line.strip_prefix(&*case.name);
+        line == itself || line.starts_with("● ") || after.is_some_and(|r| r.starts_with('('))
+    };
+    let text = [body, message.as_deref().filter(|m| of_go(m)).unwrap_or("")];
+    let mut lines = (text.iter().flat_map(|t| t.lines()))
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !nothing(l) && !of_go(l) && !heading(l));
+    let first = lines.next();
+    // `Expected: 1`, then `Actual: 2`.
+    let more = lines.next().filter(|l| l.starts_with("Actual:"));
+    match (first, more) {
+        (Some(first), Some(more)) => Some(format!("{first}\n{more}")),
+        (Some(first), None) => Some(first.to_owned()),
+        (None, _) => message.filter(|m| !nothing(m)),
+    }
+}
+
 fn case(tag: &BytesStart, suites: &[(String, Option<String>)]) -> TestCase {
     let class = attribute(tag, "classname").unwrap_or_default();
-    let suite = if class.is_empty() {
+    // Not run on purpose, for CTest and GoogleTest, that say it here alone.
+    let off = ["status", "result"].iter().any(|key| {
+        attribute(tag, key).is_some_and(|v| ["disabled", "notrun", "suppressed"].contains(&&*v))
+    });
+    let suite = if class == "test" && !suites.is_empty() {
+        // `node --test` gives this one to all: the names of its suites tell them apart.
+        let names: Vec<&str> = suites.iter().map(|s| s.0.as_str()).collect();
+        names.join(" > ")
+    } else if class.is_empty() {
         suites.last().map(|s| s.0.clone()).unwrap_or_default()
     } else {
         class
@@ -230,11 +299,21 @@ fn case(tag: &BytesStart, suites: &[(String, Option<String>)]) -> TestCase {
     let of_suite = || suites.iter().rev().find_map(|s| s.1.clone());
     let file = attribute(tag, "file").or_else(of_suite);
     let file = file.map(|f| f.replace('\\', "/").trim_start_matches("./").to_owned());
+    let file = file.filter(|f| !f.is_empty() && *f != suite);
+    // Surefire, of a class whose preparation failed: a test without a name.
+    let (suite, name) = match attribute(tag, "name").filter(|name| !name.is_empty()) {
+        Some(name) => (suite, name),
+        None => (String::new(), suite),
+    };
     TestCase {
-        file: file.filter(|f| !f.is_empty() && *f != suite),
+        file,
         suite,
-        name: attribute(tag, "name").unwrap_or_default(),
-        outcome: Outcome::Passed,
+        name,
+        outcome: if off {
+            Outcome::Skipped
+        } else {
+            Outcome::Passed
+        },
         duration: seconds(attribute(tag, "time")),
         message: None,
     }
@@ -1055,6 +1134,120 @@ mod tests {
     /// As pytest writes it, with an error written as text only.
     const PYTEST: &str = r#"<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite name="pytest" errors="1" failures="0" skipped="0" tests="2" time="0.5"><testcase classname="tests.test_app" name="test_index" time="0.004" /><testcase classname="tests.test_app" name="test_db" time="0.3"><error>ConnectionRefusedError: [Errno 111]
 more</error></testcase></testsuite></testsuites>"#;
+
+    /// Why a test failed or was skipped, as the tools really write it (cut): PHPUnit, Jest,
+    /// Minitest, gotestsum, Catch2, CTest, GoogleTest, Swift, node, Surefire.
+    #[test]
+    fn why_a_test_failed_whatever_the_tool() {
+        let of = |case: &str| {
+            let suites =
+                format!("<testsuites><testsuite name=\"S\">{case}</testsuite></testsuites>");
+            let cases = parse(&suites).unwrap();
+            assert_eq!(cases.len(), 1, "{case}");
+            let c = cases.into_iter().next().unwrap();
+            (c.outcome, c.key(), c.message.unwrap_or_default())
+        };
+        use Outcome::{Failed, Skipped};
+        for (case, outcome, key, why) in [
+            (
+                "<testcase name=\"testBad\" class=\"ATest\" classname=\"ATest\"><failure type=\"E\">ATest::testBad&#10;Failed asserting that two strings are identical.&#10;--- Expected&#10;</failure></testcase>",
+                Failed,
+                "ATest::testBad",
+                "Failed asserting that two strings are identical.",
+            ),
+            (
+                "<testcase classname=\"b\" name=\"b.js\"><error>  ● Test suite failed to run\n\n    cannot load &apos;x&apos; &lt;here&gt;\n\n    &gt; 1 | y</error></testcase>",
+                Failed,
+                "b::b.js",
+                "cannot load 'x' <here>",
+            ),
+            (
+                "<testcase name=\"test_bad\" classname=\"ATest\"><failure type=\"A\" message=\"Expected: 1...\">\nFailure:\ntest_bad(Minitest::Result) [test/a_test.rb:5]:\nExpected: 1\n  Actual: 2\n    </failure></testcase>",
+                Failed,
+                "ATest::test_bad",
+                "Expected: 1\nActual: 2",
+            ),
+            (
+                "<testcase classname=\"a\" name=\"TestBad\"><failure message=\"Failed\" type=\"\">=== RUN   TestBad&#xA;    a_test.go:4: got 1, want 2&#xA;--- FAIL: TestBad (0.00s)&#xA;</failure></testcase>",
+                Failed,
+                "a::TestBad",
+                "a_test.go:4: got 1, want 2",
+            ),
+            (
+                "<testcase classname=\"a\" name=\"TestSkip\"><skipped message=\"=== RUN   TestSkip&#xA;    a_test.go:5: later&#xA;--- SKIP: TestSkip (0.00s)&#xA;\"></skipped></testcase>",
+                Skipped,
+                "a::TestSkip",
+                "a_test.go:5: later",
+            ),
+            (
+                "<testcase classname=\"c.global\" name=\"throws\" status=\"run\"><error type=\"TEST_CASE\">\nFAILED:\nboom\nat c.cc:2\n</error></testcase>",
+                Failed,
+                "c.global::throws",
+                "boom",
+            ),
+            (
+                "<testcase name=\"bad\" classname=\"bad\" status=\"fail\"><failure message=\"Failed\"/><properties/><system-out>starting\noops\n</system-out></testcase>",
+                Failed,
+                "bad::bad",
+                "oops",
+            ),
+            (
+                "<testcase name=\"slow\" classname=\"slow\" status=\"fail\"><failure message=\"Timeout\"/><system-out>starting</system-out></testcase>",
+                Failed,
+                "slow::slow",
+                "Timeout",
+            ),
+            (
+                "<testcase name=\"off\" classname=\"off\" status=\"disabled\"><system-out>Disabled</system-out></testcase>",
+                Skipped,
+                "off::off",
+                "",
+            ),
+            (
+                "<testcase name=\"DISABLED_Later\" status=\"notrun\" result=\"suppressed\" classname=\"Math\" />",
+                Skipped,
+                "Math::DISABLED_Later",
+                "",
+            ),
+            (
+                "<testcase name=\"Fails\" classname=\"Math\"><failure message=\"g.cc:2&#x0A;why\" type=\"\"><![CDATA[g.cc:2\nwhy]]></failure><failure message=\"g.cc:9\" type=\"\"><![CDATA[g.cc:9]]></failure></testcase>",
+                Failed,
+                "Math::Fails",
+                "g.cc:2\nwhy",
+            ),
+            (
+                "<testcase name=\"cdata\" classname=\"Math\"><failure><![CDATA[a < b & c]]></failure></testcase>",
+                Failed,
+                "Math::cdata",
+                "a < b & c",
+            ),
+            (
+                "<testcase classname=\"A.Math\" name=\"off()\"><skipped>later</skipped></testcase>",
+                Skipped,
+                "A.Math::off()",
+                "later",
+            ),
+            (
+                "<testcase name=\"later\" classname=\"test\"><skipped type=\"skipped\" message=\"true\"/></testcase>",
+                Skipped,
+                "S::later",
+                "",
+            ),
+            (
+                "<testcase name=\"\" classname=\"BTest\" time=\"0.06\"><error message=\"no db\" type=\"E\"><![CDATA[E: no db]]></error></testcase>",
+                Failed,
+                "BTest",
+                "no db",
+            ),
+        ] {
+            let wanted = (outcome, key.to_owned(), why.to_owned());
+            assert_eq!(of(case), wanted, "{case}");
+        }
+        // The suites of `node --test`, whose tests are all of the class `test`.
+        let node = "<testsuites><testcase name=\"alone\" classname=\"test\"/><testsuite name=\"math\"><testcase name=\"ok\" classname=\"test\"/><testsuite name=\"deep\"><testcase name=\"ok\" classname=\"test\"/></testsuite></testsuite></testsuites>";
+        let keys: Vec<String> = parse(node).unwrap().iter().map(TestCase::key).collect();
+        assert_eq!(keys, ["test::alone", "math::ok", "math > deep::ok"]);
+    }
 
     #[test]
     fn junit_reports_are_read() {

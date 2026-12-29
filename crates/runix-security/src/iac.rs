@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use regex::Regex;
 use serde_json::Value;
 
-use crate::terraform;
 use crate::vulns::Severity;
+use crate::{charts, terraform};
 
 /// A setting found wrong.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +38,10 @@ pub struct Scan {
     pub compose: usize,
     /// The files of Terraform or OpenTofu.
     pub terraform: usize,
+    /// The charts of Helm, their objects being among the manifests.
+    pub charts: usize,
+    /// The charts that could not be written, by their folder, and why.
+    pub unread: Vec<(String, String)>,
 }
 
 /// The files of a project that are Dockerfiles, Kubernetes manifests, Compose files or
@@ -45,15 +49,44 @@ pub struct Scan {
 pub fn scan(root: &Path) -> Scan {
     let mut out = Scan::default();
     // The files of each module, together: one declares the variables of the others.
-    let mut modules: BTreeMap<PathBuf, Vec<(String, String)>> = BTreeMap::new();
-    for relative in crate::leaks::files(root) {
-        let path = root.join(&relative);
+    // With, for one in JSON, the line of each of those it was made into.
+    #[allow(clippy::type_complexity)]
+    let mut modules: BTreeMap<PathBuf, Vec<(String, String, Vec<usize>)>> = BTreeMap::new();
+    let files = crate::leaks::files(root);
+    let names: Vec<String> = (files.iter())
+        .map(|f| f.display().to_string().replace('\\', "/"))
+        .collect();
+    let mut written = Vec::new();
+    for folder in charts::of(&names) {
+        match charts::findings(root, &folder) {
+            Ok((findings, manifests)) => {
+                out.charts += 1;
+                out.manifests += manifests;
+                out.findings.extend(findings);
+                written.push(folder);
+            }
+            Err(why) => out.unread.push((folder, why)),
+        }
+    }
+    // Looked at as Helm writes them, and not once more as they are.
+    let of_chart = |name: &str| {
+        (written.iter()).any(|folder| {
+            (name.strip_prefix(folder.as_str())).is_some_and(|rest| {
+                ["templates/", "charts/"]
+                    .iter()
+                    .any(|d| rest.starts_with(d))
+            })
+        })
+    };
+    let kustomize = Kustomize::of(root, &names);
+    for (relative, whole) in files.iter().zip(&names) {
+        let path = root.join(relative);
         let name = relative
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let dockerfile = is_dockerfile(&name);
-        let yaml = name.ends_with(".yml") || name.ends_with(".yaml");
+        let yaml = (name.ends_with(".yml") || name.ends_with(".yaml")) && !of_chart(whole);
         let terraform = terraform::is_terraform(&name);
         // The modules and the providers it downloaded are not of the project.
         let brought = |c: std::path::Component<'_>| c.as_os_str() == ".terraform";
@@ -76,9 +109,14 @@ pub fn scan(root: &Path) -> Scan {
             out.findings.extend(dockerfile_findings(&file, &text));
         } else if terraform {
             let folder = relative.parent().unwrap_or(Path::new("")).to_owned();
-            modules.entry(folder).or_default().push((name, text));
+            let (text, lines) = match name.ends_with(".json") {
+                true => terraform::of_json(&name, &text),
+                false => (text, Vec::new()),
+            };
+            modules.entry(folder).or_default().push((name, text, lines));
         } else {
-            let (findings, manifests, compose) = yaml_findings(&file, &text);
+            let (mut findings, manifests, compose) = yaml_findings(&file, &text);
+            findings.retain(|finding| kustomize.leaves(whole, &text, finding));
             out.manifests += manifests;
             out.compose += usize::from(compose);
             out.findings.extend(findings);
@@ -86,10 +124,20 @@ pub fn scan(root: &Path) -> Scan {
     }
     for (folder, files) in &modules {
         out.terraform += files.len();
-        let scope = terraform::Scope::of(files.iter().map(|(n, t)| (n.as_str(), t.as_str())));
-        for (name, text) in files {
+        let scope = terraform::Scope::of(
+            files
+                .iter()
+                .map(|(n, t, _)| (n.trim_end_matches(".json"), t.as_str())),
+        );
+        for (name, text, lines) in files {
             let file = folder.join(name).display().to_string();
-            let found = terraform::findings_in(&file, text, &scope);
+            let kind = file.trim_end_matches(".json");
+            let mut found = terraform::findings_in(kind, text, &scope);
+            for finding in found.iter_mut().filter(|_| !lines.is_empty()) {
+                let from = lines.get(finding.line.saturating_sub(1));
+                finding.line = from.copied().unwrap_or(1);
+                finding.file.clone_from(&file);
+            }
             out.findings.extend(found);
         }
     }
@@ -100,6 +148,81 @@ pub fn scan(root: &Path) -> Scan {
             .then(a.line.cmp(&b.line))
     });
     out
+}
+
+/// What Kustomize makes of the manifests of a project: some are only pieces of an object,
+/// laid over the whole one, and the tags of some images are set apart.
+#[derive(Default)]
+struct Kustomize {
+    patches: HashSet<String>,
+    /// The images it gives a tag or a digest, by their name.
+    images: HashSet<String>,
+}
+
+impl Kustomize {
+    fn of(root: &Path, names: &[String]) -> Kustomize {
+        let mut out = Kustomize::default();
+        for name in names {
+            let (folder, file) = name.rsplit_once('/').unwrap_or(("", name));
+            if !["kustomization.yaml", "kustomization.yml", "Kustomization"].contains(&file) {
+                continue;
+            }
+            let text = std::fs::read_to_string(root.join(name)).unwrap_or_default();
+            let Ok(said) = serde_saphyr::from_str::<Value>(&text) else {
+                continue;
+            };
+            let list = |key: &str| said[key].as_array().cloned().unwrap_or_default();
+            let patches = (list("patches").into_iter())
+                .chain(list("patchesJson6902"))
+                .map(|patch| patch["path"].clone())
+                .chain(list("patchesStrategicMerge"));
+            for patch in patches {
+                // Or the patch itself, written there.
+                let path = patch.as_str().filter(|p| !p.contains('\n'));
+                out.patches.extend(path.and_then(|p| joined(folder, p)));
+            }
+            for image in list("images") {
+                let tag = image["newTag"].as_str().is_some_and(|tag| tag != "latest");
+                if let Some(name) = image["name"].as_str()
+                    && (tag || image["digest"].is_string())
+                {
+                    out.images.insert(name.to_owned());
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether a finding stays: nothing is said of what a piece of an object does not write,
+    /// nor of a tag set apart.
+    fn leaves(&self, file: &str, text: &str, finding: &Finding) -> bool {
+        let unwritten = match finding.rule {
+            "k8s-no-limits" | "k8s-writable-root" => true,
+            "k8s-root" => finding.severity == Severity::Medium,
+            "k8s-privilege-escalation" => !text.contains("allowPrivilegeEscalation: true"),
+            _ => false,
+        };
+        let tagged = || {
+            let image = finding.message.strip_prefix("image ")?;
+            let image = image.split(": no tag").next()?;
+            let name = image.strip_suffix(":latest").unwrap_or(image);
+            Some(self.images.contains(name))
+        };
+        !(unwritten && self.patches.contains(file))
+            && !(finding.rule == "k8s-latest" && tagged().unwrap_or(false))
+    }
+}
+
+/// A path said from a folder of the project, from its root; none out of it.
+fn joined(folder: &str, path: &str) -> Option<String> {
+    let mut parts: Vec<&str> = folder.split('/').filter(|p| !p.is_empty()).collect();
+    for part in path.split('/').filter(|p| !p.is_empty() && *p != ".") {
+        match part {
+            ".." => drop(parts.pop()?),
+            part => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
 }
 
 fn is_dockerfile(name: &str) -> bool {
@@ -348,7 +471,7 @@ pub fn dockerfile_findings(file: &str, text: &str) -> Vec<Finding> {
 }
 
 /// The documents of a YAML file, each with its first line.
-fn documents(text: &str) -> Vec<(usize, String)> {
+pub(crate) fn documents(text: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let mut start = 1;
     let mut current = String::new();

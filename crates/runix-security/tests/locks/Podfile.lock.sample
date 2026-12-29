@@ -1,0 +1,41 @@
+PODS:
+  - Alamofire (5.12.2)
+  - Mine (0.1.0):
+    - Alamofire
+  - SDWebImage/Core (5.19.0)
+  - SDWebImage/MapKit (5.19.0):
+    - SDWebImage/Core
+  - SwiftyJSON (5.0.1)
+
+DEPENDENCIES:
+  - Alamofire (~> 5.9)
+  - Mine (from `./Mine`)
+  - SDWebImage/MapKit (= 5.19.0)
+  - SwiftyJSON (from `https://github.com/SwiftyJSON/SwiftyJSON.git`, tag `5.0.1`)
+
+SPEC REPOS:
+  trunk:
+    - Alamofire
+    - SDWebImage
+
+EXTERNAL SOURCES:
+  Mine:
+    :path: "./Mine"
+  SwiftyJSON:
+    :git: https://github.com/SwiftyJSON/SwiftyJSON.git
+    :tag: 5.0.1
+
+CHECKOUT OPTIONS:
+  SwiftyJSON:
+    :git: https://github.com/SwiftyJSON/SwiftyJSON.git
+    :tag: 5.0.1
+
+SPEC CHECKSUMS:
+  Alamofire: c5f37d8f438dc1d7fd3ff767f2f80fd01ca381d7
+  Mine: d2b70db6728401746d7dcaa097acc17ab0c238fa
+  SDWebImage: 981fd7e860af070920f249fd092420006014c3eb
+  SwiftyJSON: 2f33a42c6fbc52764d96f13368585094bfd8aa5e
+
+PODFILE CHECKSUM: a2a7b2a72dfd81e2eb5bf6679ed07064e2e03654
+
+COCOAPODS: 1.17.0

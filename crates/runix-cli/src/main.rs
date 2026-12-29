@@ -203,7 +203,7 @@ enum Command {
     /// as serious as --fail-on: a step that blocks a release. A package known to be
     /// malicious fails at every level but never, and a vulnerability nobody rated at low.
     /// The lockfiles of its sub-folders are read too; one that RUNIX does not read
-    /// (Podfile.lock, conan.lock…) is named, and fails as well: nothing is known of its packages.
+    /// (Cartfile.resolved, the binary bun.lockb…) is named, and fails as well: nothing is known of its packages.
     /// With --image, those of the packages installed in a container image (Alpine, Debian,
     /// Ubuntu); with --sbom, those an SBOM lists.
     Vulns {
@@ -381,8 +381,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// The infrastructure as code of the project: its Dockerfiles, Kubernetes manifests
-    /// and Compose files, checked for privileged containers, the Docker socket, the
+    /// The infrastructure as code of the project: its Dockerfiles, Kubernetes manifests,
+    /// charts of Helm (written by the `helm` of the machine) and Compose files, checked for privileged containers, the Docker socket, the
     /// namespaces of the host, root, added capabilities, secrets written in them,
     /// scripts piped from the network and `latest` images; and its Terraform or OpenTofu
     /// files, for ports, storage and databases open to everyone, every right given, data
@@ -3840,8 +3840,19 @@ fn iac(project: &Path, fail_on: &str, sarif: Option<&Path>, json: bool, paint: &
     }
     let scan = runix_security::iac::scan(project);
     let plural = |n: usize| if n == 1 { "" } else { "s" };
+    for (chart, why) in &scan.unread {
+        let chart = match chart.trim_end_matches('/') {
+            "" => ".",
+            chart => chart,
+        };
+        eprintln!("{} chart {chart} not looked at: {why}", paint.err("–"));
+    }
+    let charts = match scan.charts {
+        0 => String::new(),
+        n => format!(" (those of {n} chart{} of Helm too)", plural(n)),
+    };
     let looked = format!(
-        "{} Dockerfile{}, {} Kubernetes object{}, {} Compose file{}, {} Terraform file{}",
+        "{} Dockerfile{}, {} Kubernetes object{}{charts}, {} Compose file{}, {} Terraform file{}",
         scan.dockerfiles,
         plural(scan.dockerfiles),
         scan.manifests,
@@ -4136,6 +4147,12 @@ struct RegistrySites {
     /// The registry of Elixir (or RUNIX_HEX_URL).
     #[arg(long)]
     hex: Option<String>,
+    /// That of the packages `jsr:` of Deno (or RUNIX_JSR_URL).
+    #[arg(long)]
+    jsr: Option<String>,
+    /// That of CocoaPods (or RUNIX_COCOAPODS_URL). A pod of another one is not asked there.
+    #[arg(long)]
+    cocoapods: Option<String>,
 }
 
 /// The packages of the lockfiles of `project`, looked up in their registries.
@@ -4156,6 +4173,8 @@ fn looked_up(
         packagist: of(sites.packagist, "RUNIX_PACKAGIST_URL", own.packagist),
         pub_dev: of(sites.pub_dev, "RUNIX_PUB_URL", own.pub_dev),
         hex: of(sites.hex, "RUNIX_HEX_URL", own.hex),
+        jsr: of(sites.jsr, "RUNIX_JSR_URL", own.jsr),
+        cocoapods: of(sites.cocoapods, "RUNIX_COCOAPODS_URL", own.cocoapods),
     };
     runix_security::outdated::outdated(&inventory.components, &registries)
 }
@@ -4542,6 +4561,8 @@ fn vulns(
             return ExitCode::FAILURE;
         }
     };
+    // None was asked about: that no flaw is known of them says nothing.
+    let nothing_asked = !components.is_empty() && uncovered.len() >= components.len();
     uncovered.extend(unidentified);
     let incomplete = threshold.is_some() && !allow_unread && !unread.is_empty();
     let now = std::time::SystemTime::now()
@@ -4647,21 +4668,32 @@ fn vulns(
             .filter(|f| !f.malicious && !f.informational && f.severity == Severity::Unknown)
             .count();
         let flaws = findings.len() - malicious;
-        println!(
-            "{mark} {}{flaws} vulnerabilit{}{} in {} packages ({origin})",
-            match malicious {
-                0 => String::new(),
-                1 => "1 malicious package, ".into(),
-                n => format!("{n} malicious packages, "),
-            },
-            if flaws == 1 { "y" } else { "ies" },
-            if unrated == 0 {
-                String::new()
-            } else {
-                format!(" ({unrated} not rated)")
-            },
-            components.len(),
-        );
+        if nothing_asked && findings.is_empty() {
+            println!(
+                "{} OSV knows no package of this kind: whether they have flaws is not known ({origin})",
+                if failing {
+                    mark
+                } else {
+                    paint.wrap("33", "–")
+                },
+            );
+        } else {
+            println!(
+                "{mark} {}{flaws} vulnerabilit{}{} in {} packages ({origin})",
+                match malicious {
+                    0 => String::new(),
+                    1 => "1 malicious package, ".into(),
+                    n => format!("{n} malicious packages, "),
+                },
+                if flaws == 1 { "y" } else { "ies" },
+                if unrated == 0 {
+                    String::new()
+                } else {
+                    format!(" ({unrated} not rated)")
+                },
+                components.len(),
+            );
+        }
     }
     if incomplete {
         eprintln!(
@@ -5572,6 +5604,23 @@ fn run_pipeline(
     code
 }
 
+/// `runix sbom | head`: once nobody reads what it prints, the command ends without a word,
+/// as the others do (with the code a shell gives those that a closed pipe stopped).
+fn ends_with_its_reader() {
+    let others = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let said = info.payload_as_str().unwrap_or_default();
+        // What `println!` says; its error by the codes of Unix and of Windows, whose words
+        // are those of the system.
+        let closed = ["(os error 32)", "(os error 109)", "(os error 232)"];
+        if said.starts_with("failed printing to stdout") && closed.iter().any(|e| said.ends_with(e))
+        {
+            std::process::exit(141);
+        }
+        others(info);
+    }));
+}
+
 fn main() -> ExitCode {
     // Run again by the sandbox of a job, to start one of its commands (Windows).
     if let Some(code) = runix_sandbox::launched() {
@@ -5583,6 +5632,18 @@ fn main() -> ExitCode {
     }
     let cli = Cli::parse();
     let paint = Paint::new();
+    // What runs jobs ends them, whether somebody still reads what it prints or not.
+    let runs = matches!(
+        &cli.command,
+        Command::Agent { .. }
+            | Command::Server { .. }
+            | Command::Pipeline {
+                command: PipelineCommand::Run { .. } | PipelineCommand::Retry { .. }
+            }
+    );
+    if !runs {
+        ends_with_its_reader();
+    }
     match cli.command {
         Command::Init { force, template } => init(force, template, &paint),
         Command::Validate { file, whole: false } => validate(&file, &paint),

@@ -142,6 +142,18 @@ const LONG: [Long; 8] = [
     },
 ];
 
+/// What some add to Apache 2.0, that SPDX has a name for: a right more, whole too.
+const EXCEPTIONS: [(&str, &str); 2] = [
+    (
+        "Swift-exception",
+        "As an exception, if you use this Software to compile your source code and portions of this Software are embedded into the binary product as a result, you may redistribute such product without providing attribution as would otherwise be required by Sections 4(a), 4(b) and 4(d) of the License.",
+    ),
+    (
+        "LLVM-exception",
+        "As an exception, if, as a result of your compiling your source code, portions of this Software are embedded into an Object form of such source code, you may redistribute such embedded portions in such Object form without complying with the conditions of Sections 4(a), 4(b) and 4(d) of the License. In addition, if you combine or link compiled forms of this Software with software that is licensed under the GPLv2 (Combined Software) and if a court of competent jurisdiction determines that the patent provision (Section 3), the indemnity provision (Section 9) or other Section of the License conflicts with the conditions of the GPLv2, you may retroactively and prospectively choose to deem waived or otherwise exclude such Section(s) of the License, but only in their entirety and only with respect to the Combined Software.",
+    ),
+];
+
 /// The words of a text, each with its line: in lower case, without punctuation. A lone
 /// letter or digit is none: the number of a clause, an article, the `c` of a copyright.
 fn words(text: &str) -> Vec<(usize, String)> {
@@ -237,20 +249,31 @@ pub(crate) fn licence(text: &str) -> Option<String> {
         words,
     };
     let mut found: Vec<&str> = Vec::new();
-    let mut place = |reading: &mut Reading, id: &'static str, (start, end): (usize, usize)| {
+    let place = |found: &mut Vec<&str>,
+                 reading: &mut Reading,
+                 id: &'static str,
+                 (start, end): (usize, usize)| {
         reading.known[start..end].fill(true);
         if !found.contains(&id) {
             found.push(id);
         }
     };
+    // First: the end of the licence would hold it otherwise, and it would not be told.
+    let mut exception = None;
+    for (id, words) in EXCEPTIONS {
+        if let Some((start, end)) = reading.short(words) {
+            reading.known[start..end].fill(true);
+            exception = Some(id);
+        }
+    }
     for licence in &LONG {
         while let Some(at) = reading.long(licence) {
-            place(&mut reading, licence.id, at);
+            place(&mut found, &mut reading, licence.id, at);
         }
     }
     for (id, licence) in SHORT {
         while let Some(at) = reading.short(licence) {
-            place(&mut reading, id, at);
+            place(&mut found, &mut reading, id, at);
         }
     }
     if found.is_empty() {
@@ -274,7 +297,17 @@ pub(crate) fn licence(text: &str) -> Option<String> {
         })
         .map(|(_, words)| words)
         .sum();
-    (beside <= BESIDE).then(|| found.join(" AND "))
+    // Of another licence, it is not known what it means.
+    let of_apache = found.contains(&"Apache-2.0");
+    (beside <= BESIDE && (exception.is_none() || of_apache)).then(|| {
+        let all: Vec<String> = (found.iter())
+            .map(|id| match exception {
+                Some(with) if *id == "Apache-2.0" => format!("{id} WITH {with}"),
+                _ => (*id).to_owned(),
+            })
+            .collect();
+        all.join(" AND ")
+    })
 }
 
 #[cfg(test)]
@@ -291,6 +324,24 @@ mod tests {
             "The {id} License\n\nCopyright (c) 2024-2026 Somebody and the others <me@example.com>\n\n{}\n",
             text.replace('…', "the name of Any Body, Inc. or its contributors")
         )
+    }
+
+    #[test]
+    fn an_exception_is_told_with_its_licence() {
+        // Without its appendix, as well as with it.
+        let (terms, _) = APACHE.split_once("APPENDIX").unwrap();
+        for apache in [APACHE, terms] {
+            for (id, text) in EXCEPTIONS {
+                let whole =
+                    format!("{apache}\n\n## Exception to the Apache 2.0 License: ##\n\n{text}\n");
+                let told = format!("Apache-2.0 WITH {id}");
+                assert_eq!(licence(&whole).as_deref(), Some(&*told));
+                // A word less, and it is another one.
+                let other = whole.replace("and 4(d) of the License", "of the License");
+                assert_ne!(licence(&other).as_deref(), Some(&*told));
+                assert_eq!(licence(&format!("{}\n{text}", short("MIT"))), None);
+            }
+        }
     }
 
     #[test]

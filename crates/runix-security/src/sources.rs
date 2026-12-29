@@ -23,7 +23,7 @@ const MOST_TEXT: u64 = 1024 * 1024;
 
 /// The most of the sources of a Python package that are downloaded for their licence, and
 /// what they may hold once unpacked.
-const MOST_SOURCES: u64 = 32 * 1024 * 1024;
+pub(crate) const MOST_SOURCES: u64 = 32 * 1024 * 1024;
 const MOST_UNPACKED: u64 = 512 * 1024 * 1024;
 
 /// What the tools of the project installed on this machine.
@@ -286,7 +286,7 @@ fn of_registry(c: &Component, url: &str) -> bool {
     }
 }
 
-fn get(agent: &ureq::Agent, url: &str) -> Result<Option<Value>, String> {
+pub(crate) fn get(agent: &ureq::Agent, url: &str) -> Result<Option<Value>, String> {
     let answer = crate::again::patiently(|| {
         agent
             .get(url)
@@ -296,6 +296,29 @@ fn get(agent: &ureq::Agent, url: &str) -> Result<Option<Value>, String> {
             .with_config()
             .limit(64 * 1024 * 1024)
             .read_json()
+    });
+    match answer {
+        Ok(body) => Ok(Some(body)),
+        Err(ureq::Error::StatusCode(404)) => Ok(None),
+        Err(e) => Err(format!("{url}: {e}")),
+    }
+}
+
+/// A file, whole; `None` when it is not there.
+pub(crate) fn get_bytes(
+    agent: &ureq::Agent,
+    url: &str,
+    most: u64,
+) -> Result<Option<Vec<u8>>, String> {
+    let answer = crate::again::patiently(|| {
+        agent
+            .get(url)
+            .header("User-Agent", crate::licenses::AGENT)
+            .call()?
+            .body_mut()
+            .with_config()
+            .limit(most)
+            .read_to_vec()
     });
     match answer {
         Ok(body) => Ok(Some(body)),
@@ -343,7 +366,8 @@ pub(crate) fn asked(agent: &ureq::Agent, sites: &Sites, c: &Component) -> Result
         // Their lockfiles do not say which repository they come from.
         "maven" => on_deps_dev(agent, sites, "maven", c)?,
         "nuget" => on_deps_dev(agent, sites, "nuget", c)?,
-        other => Err(format!("licences of {other} packages are not read")),
+        other => crate::registries::asked(agent, c)?
+            .unwrap_or_else(|| Err(format!("licences of {other} packages are not read"))),
     })
 }
 
@@ -405,31 +429,24 @@ fn in_sources(agent: &ureq::Agent, package: &Value) -> Result<Result<String, Str
     if sources.is_some_and(|f| f["size"].as_u64().is_some_and(|size| size > MOST_SOURCES)) {
         return Ok(Err("its sources are too large to look in".to_owned()));
     }
-    let bytes = crate::again::patiently(|| {
-        agent
-            .get(url)
-            .header("User-Agent", crate::licenses::AGENT)
-            .call()?
-            .body_mut()
-            .with_config()
-            .limit(MOST_SOURCES)
-            .read_to_vec()
-    })
-    .map_err(|e| format!("{url}: {e}"))?;
-    Ok(match archived(&bytes) {
+    let Some(bytes) = get_bytes(agent, url, MOST_SOURCES)? else {
+        return Err(format!("{url}: not there"));
+    };
+    Ok(match archived(&bytes, 1) {
         Ok(files) => named::of_files(&files),
         Err(e) => Err(format!("its sources cannot be read: {e}")),
     })
 }
 
-/// The licence files of an archive, in its only folder (`flask-3.0.0/LICENSE.rst`).
-fn archived(bytes: &[u8]) -> std::io::Result<Vec<(String, String)>> {
+/// The licence files of an archive, under so many `folders` (`flask-3.0.0/LICENSE.rst` is
+/// under one).
+pub(crate) fn archived(bytes: &[u8], folders: usize) -> std::io::Result<Vec<(String, String)>> {
     let unpacked = flate2::read::GzDecoder::new(bytes).take(MOST_UNPACKED);
     let mut files = Vec::new();
     for entry in tar::Archive::new(unpacked).entries()? {
         let entry = entry?;
         let path = entry.path()?.into_owned();
-        let mut parts = path.iter().filter(|part| *part != ".").skip(1);
+        let mut parts = path.iter().filter(|part| *part != ".").skip(folders);
         let (Some(name), None) = (parts.next(), parts.next()) else {
             continue;
         };

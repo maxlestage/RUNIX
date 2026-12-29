@@ -34,16 +34,25 @@ runix pipeline run
 `runix init` writes the workflow of the kind of project its files say: Rust
 (`Cargo.toml`), Node.js (`package.json`, with npm, pnpm, yarn or bun after its lockfile, and
 its `lint`, `test` and `build` scripts), Go (`go.mod`), Python (`pyproject.toml`,
-`requirements.txt`, `setup.py`: in a virtual environment, with pytest when the project
-names it, else unittest), Java (`pom.xml`, `build.gradle`), .NET (a solution, a project or
-`global.json`), Deno (`deno.json`), Rythme (`rythme.toml`), or
-steps to fill in when nothing says. The version of its language the project pins (`rust-toolchain.toml`,
+`requirements.txt`, `setup.py`, `Pipfile`: installed by uv, Poetry, pdm or Pipenv after its
+lockfile, else by pip in a virtual environment; with pytest, and the extra or the group
+that brings it, when the project uses it, else unittest), Java (`pom.xml`, `build.gradle`,
+`settings.gradle`), .NET (a solution, a project or `global.json`), Deno (`deno.json`), Ruby
+(`Gemfile`: RuboCop when it is there, then RSpec, the tests of Rails or those of Rake), PHP
+(`composer.json`: its `lint` and `test` scripts, else Pest or PHPUnit; the key of an
+application of Laravel made), Swift (`Package.swift`), Dart and Flutter (`pubspec.yaml`),
+Elixir (`mix.exs`), C and C++ (`CMakeLists.txt`), Rythme (`rythme.toml`), or
+steps to fill in when nothing says. It runs for the pushes to the default branch of the
+repository (`main` when Git does not say). A project without a test has a step that says
+so. The version of its language the project pins (`rust-toolchain.toml`,
 `.nvmrc` or `.node-version`, the `go` line of `go.mod`, `.python-version`, the release
 of a `pom.xml`, the SDK of `global.json` or the newest `net10.0` of the projects of .NET,
 `.deno-version`, the `packageManager` or `.bun-version` of Bun, the oldest Rythme that a
 `rythme.toml` asks for; else its line in `.tool-versions`) becomes the
-`toolchains:` of its jobs; nothing pinned, the tools of the
-machine. What its tool downloads is kept from one run to the next (`cache:`). `--template` chooses another kind, as `runix init` says when it finds several.
+`toolchains:` of its jobs; nothing pinned, or a language RUNIX does not install (Ruby, PHP,
+Swift, Dart, Elixir, C and C++), the tools of the machine. What its tool downloads is kept
+from one run to the next (`cache:`). `--template` chooses another kind, as `runix init` says
+when it finds several.
 
 Each job runs in its own working directory; the runs are kept in `.runix/runs/`:
 

@@ -59,7 +59,12 @@ impl Node {
             .filter(|(k, _, _)| k == kind)
             .map(|(_, _, node)| node.copy())
             .collect();
-        if let Some((line, Value::Array(list))) = self.attributes.get(kind) {
+        if let Some((line, value)) = self.attributes.get(kind) {
+            // In JSON, one alone is not in a list.
+            let list = match value {
+                Value::Array(list) => list.as_slice(),
+                one => std::slice::from_ref(one),
+            };
             let objects = list.iter().filter_map(Value::as_object);
             nodes.extend(objects.map(|object| {
                 Node {
@@ -466,9 +471,119 @@ fn holds(value: &Value, what: &Regex) -> bool {
 
 /// Is this file one of theirs: `main.tf`, `main.tofu`, `prod.tfvars`?
 pub(crate) fn is_terraform(name: &str) -> bool {
+    let name = name.strip_suffix(".json").unwrap_or(name);
     [".tf", ".tofu", ".tfvars"]
         .iter()
         .any(|e| name.ends_with(e))
+}
+
+/// A `*.tf.json`, or a `*.tfvars.json`, in the syntax of the others, of which JSON is only
+/// another writing; with the line of the file that each of its lines is from.
+pub(crate) fn of_json(name: &str, text: &str) -> (String, Vec<usize>) {
+    let Ok(Value::Object(all)) = serde_json::from_str::<Value>(text) else {
+        // Not of JSON: said as any other that cannot be read.
+        return ("not JSON {".to_owned(), vec![1]);
+    };
+    let mut out = Lines {
+        text: String::new(),
+        lines: Vec::new(),
+        from: text,
+    };
+    if name.ends_with(".tfvars.json") {
+        out.attributes(&all, 0);
+        return (out.text, out.lines);
+    }
+    let blocks = |value: &Value| -> Vec<Value> {
+        match value {
+            Value::Array(list) => list.clone(),
+            one => vec![one.clone()],
+        }
+    };
+    for (kind, value) in &all {
+        let at = out.find(kind, 0);
+        // How many names it has: `resource "TYPE" "NAME"`.
+        let labels = match kind.as_str() {
+            "resource" | "data" | "ephemeral" => 2,
+            "variable" | "output" | "module" | "provider" | "check" => 1,
+            "//" => {
+                out.comment(value, at);
+                continue;
+            }
+            _ => 0,
+        };
+        let mut found: Vec<(Vec<String>, usize, Value)> = (blocks(value).into_iter())
+            .map(|value| (Vec::new(), at, value))
+            .collect();
+        for _ in 0..labels {
+            found = (found.into_iter())
+                .flat_map(|(names, at, value)| {
+                    let object = value.as_object().cloned().unwrap_or_default();
+                    let inner: Vec<_> = (object.into_iter())
+                        .filter(|(name, _)| name != "//")
+                        .flat_map(|(name, value)| {
+                            let at = out.find(&name, at);
+                            let names: Vec<String> = names.iter().cloned().chain([name]).collect();
+                            (blocks(&value).into_iter()).map(move |v| (names.clone(), at, v))
+                        })
+                        .collect();
+                    inner
+                })
+                .collect();
+        }
+        for (names, at, value) in found {
+            let names: String = names
+                .iter()
+                .map(|n| format!(" {}", Value::from(&**n)))
+                .collect();
+            out.line(&format!("{kind}{names} {{"), at);
+            if let Value::Object(body) = &value {
+                out.attributes(body, at);
+            }
+            out.line("}", at);
+        }
+    }
+    (out.text, out.lines)
+}
+
+/// What is written of a file in JSON, line by line.
+struct Lines<'a> {
+    text: String,
+    lines: Vec<usize>,
+    from: &'a str,
+}
+
+impl Lines<'_> {
+    /// Where a name is, in bytes, from there on.
+    fn find(&self, name: &str, from: usize) -> usize {
+        let quoted = Value::from(name).to_string();
+        self.from[from..].find(&quoted).map_or(from, |at| from + at)
+    }
+
+    fn line(&mut self, text: &str, at: usize) {
+        self.text.push_str(text);
+        self.text.push('\n');
+        self.lines.push(self.from[..at].matches('\n').count() + 1);
+    }
+
+    fn comment(&mut self, value: &Value, at: usize) {
+        for line in value.as_str().unwrap_or_default().lines() {
+            self.line(&format!("# {line}"), at);
+        }
+    }
+
+    fn attributes(&mut self, body: &serde_json::Map<String, Value>, from: usize) {
+        for (key, value) in body {
+            let at = self.find(key, from);
+            if key == "//" {
+                self.comment(value, at);
+            } else if key
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+            {
+                self.line(&format!("{key} = {value}"), at);
+            }
+        }
+    }
 }
 
 /// `terraform.tfstate`, and what is kept of it.

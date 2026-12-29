@@ -142,7 +142,8 @@ plugin](workflow.md#sharing-a-plugin)).
 its root (`Cargo.lock`, `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`,
 `yarn.lock`, `bun.lock`, `deno.lock`, `uv.lock`, `poetry.lock`, `pdm.lock`, `pylock.toml`,
 `Pipfile.lock`, `go.mod`, `Gemfile.lock`, `gems.locked`, `composer.lock`,
-`packages.lock.json`, `gradle.lockfile`, `Package.resolved`, `pubspec.lock`, `mix.lock`),
+`packages.lock.json`, `gradle.lockfile`, `Package.resolved`, `pubspec.lock`, `mix.lock`,
+`rythme.lock`, `Podfile.lock`, `conan.lock`, `Chart.lock`),
 which it names, as it
 names on the error output those it does not hold (in sub-folders, or of tools it does not
 read): every third-party package, its exact version,
@@ -160,7 +161,7 @@ default, or `high`, `medium`, `low`, `never`). A package known to be malicious (
 id, of the OpenSSF) is said first and fails at every level but `never`; a vulnerability
 nobody rated fails at `low`; a crate said to be unmaintained is a notice, and fails at
 none. What it cannot answer about is never passed over: a lockfile it does not read
-(`Podfile.lock`, `conan.lock`, the binary `bun.lockb`…) is
+(`Cartfile.resolved`, `stack.yaml.lock`, the binary `bun.lockb`…) is
 named and fails too, unless `--allow-unread` is given, and the packages OSV does not cover
 (of a kind it does not know, or without a version) are counted and named. An npm package
 installed under another name is asked about by its own, and by the address it is
@@ -172,9 +173,11 @@ of JSR and the modules it takes from an address, of which a site that serves npm
 `esm.sh`, gives the package of npm; OSV does not cover the others), uv, Poetry (1 and 2), pdm 2, Pipenv, the standard
 one of Python (`pylock.toml`, `pylock.NAME.toml`), Go, Bundler, Composer (the packages of
 development included), NuGet (`packages.PROJECT.lock.json` too), Gradle, SwiftPM and Xcode,
-Dart and Mix: a `go.mod` of before Go 1.17, which names
+Dart, Mix, Rythme, CocoaPods, Conan 2 and Helm (OSV has no advisories for the packages
+of these last four, which are counted and named so): a `go.mod` of before Go 1.17, which names
 only a part of its modules, counts as one that is not read. The lockfile of Gradle holds
-no checksum: all its packages are counted as without one. A package locked at a commit or
+no checksum: all its packages are counted as without one, as are the charts of Helm and
+the pods of CocoaPods that are not at a commit. A package locked at a commit or
 on a branch, without a version, is counted among those OSV does not cover. A version of a format that is
 not known is an error that gives its number. RUNIX does not check that what is installed
 is what the lockfile says: their tools do, asked for what is locked (`cargo --locked`,
@@ -201,19 +204,26 @@ the registry of the package:
 | Go | the licence file of the module, in the module cache | deps.dev (`--deps-dev` or `RUNIX_DEPS_DEV_URL`) |
 | Composer | `composer.lock` | |
 | Bundler, Gradle, NuGet | | deps.dev |
+| Dart | | the licence file of the package, on pub.dev |
+| Mix | | hex.pm |
+| CocoaPods | | trunk.cocoapods.org; for a pod taken from a Git repository, as SwiftPM |
+| SwiftPM, `rythme.lock` | | the licence file at the commit locked, when the repository is on github.com |
+| Deno | as npm | npm packages as npm; the licence file of the package on jsr.io, or on deno.land |
 
-Those of SwiftPM, Dart and Mix are not looked up: they are told as unknown. Several
-licences that a gem names are taken as all applying, as nothing says that one may be
-chosen.
+Those of Conan and of Helm are not looked up: they are told as unknown. Several licences
+that a gem or a package of Hex names are taken as all applying, as nothing says that one
+may be chosen. The exceptions of Swift and of LLVM to Apache 2.0 are told with it
+(`Apache-2.0 WITH Swift-exception`).
 
 A package that names no licence, or one that may be several (`BSD License` on PyPI), is
 known by the text of its licence file, when it is word for word that of a common licence
 (MIT, BSD, ISC, Apache, MPL, GPL…) and holds nothing more: a licence with a condition
 added is told as unknown, never as the one it looks like. A package of another registry
 than the public one is not asked of it, nor a Go module that is private (`GOPRIVATE`,
-`GONOPROXY`), nor a gem of another source than rubygems.org: their names do not leave the
-machine. The lockfiles of Gradle and of NuGet do not say which repository a package is
-from: deps.dev is asked about all of them.
+`GONOPROXY`), nor a gem of another source than rubygems.org, nor a pod of a repository of
+descriptions of its own: their names do not leave the machine. The lockfiles of Gradle and
+of NuGet do not say which repository a package is from: deps.dev is asked about all of
+them.
 
 With `--deny` (licences refused) or `--allow` (the only ones accepted, a package without
 an SPDX licence then refused too), a package is refused when no way its expression allows
@@ -234,26 +244,33 @@ sparse index (`--crates-index` or `RUNIX_CRATES_INDEX`), yanked ones left out, a
 Ruby, Maven or NuGet, the version deps.dev gives as the latest (`--deps-dev` or
 `RUNIX_DEPS_DEV_URL`); for one of PHP, Dart or Elixir, that of Packagist (`--packagist`,
 `RUNIX_PACKAGIST_URL`), pub.dev (`--pub-dev`, `RUNIX_PUB_URL`) or hex.pm (`--hex`,
-`RUNIX_HEX_URL`). A pre-release is
+`RUNIX_HEX_URL`); for one of JSR or of CocoaPods, that of jsr.io (`--jsr`, `RUNIX_JSR_URL`)
+or of trunk.cocoapods.org (`--cocoapods`, `RUNIX_COCOAPODS_URL`). A pre-release is
 the latest only for a crate or an npm package already on one; a crate of a Git repository,
 a local npm package, one of another registry than the public one, a private Go module and
-the packages of SwiftPM are not looked up, and said so. Each package behind says how far (`major`,
+the packages of SwiftPM, Rythme, Conan and Helm are not looked up, and said so. Each package behind says how far (`major`,
 `minor`, `patch`: the first number that differs) and whether the update is breaking, out
 of the range of a caret requirement (`^1.2.3`, the default of Cargo and npm: another
 major, or another minor below 1.0.0). With `--fail-on any` (a package behind) or
 `--fail-on breaking`, the exit code is then 1.
 `runix risky` asks the same registries what makes the version in use a risk: high, a
-version yanked from crates.io (Cargo no longer resolves it) or a package, or a version of
+version yanked from crates.io or from JSR (Cargo and Deno no longer resolve it) or a package, or a version of
 it, its registry no longer has (deps.dev, which is no registry, may only be late: a
 package it does not know is said, not taken as gone); medium, a version its registry marks
 deprecated, with
 the message of its authors, a package of PHP abandoned, one of Dart discontinued or
-retracted, one of Elixir retired; low, an npm package that runs a script when installed
+retracted, one of Elixir retired, one of
+CocoaPods deprecated; low, an npm package that runs a script when installed
 (`preinstall`, `install`, `postinstall`, or a native build). The exit code is 1 when a
 risk is at `--fail-on` or above (`high` by default; `medium`, `low`, or `never`).
-`runix leaks` looks for credentials of
-known services (AWS, GitHub, GitLab, Slack, Stripe, npm, PyPI, SendGrid, Google API keys,
-private keys) in the files of the project, and with `--history` in every commit of
+`runix leaks` looks for the credentials of
+about fifty services, by the format each gives them and never by a guess: private keys;
+clouds (AWS, Google, Azure, Alibaba, DigitalOcean, Heroku, Fly.io, Cloudflare); forges and
+registries (GitHub, GitLab, npm, PyPI, crates.io, RubyGems, NuGet, Docker Hub, Hugging
+Face); Vault, Terraform Cloud, Pulumi, Doppler, Databricks, PlanetScale; Slack, Discord,
+Telegram, Twilio, SendGrid, Brevo, Mailchimp; Stripe, Shopify, Sentry, Grafana, Postman,
+Linear, Notion, Airtable, OpenAI; and the tokens of RUNIX. It reads the files of the
+project (up to 5 MiB each, texts only), and with `--history` every commit of
 every branch, with the commit that added each one; it never shows them whole, ignores a
 line marked `runix:allow`, and exits with 1 when it finds one. `runix dast URL` is the dynamic analysis of a running application, in a controlled
 environment (a preview, a staging, a container of the pipeline): only that origin is
@@ -278,7 +295,7 @@ capabilities (`ALL`, `SYS_ADMIN`, `NET_ADMIN`…), a secret written in `ENV`, `A
 tag or `latest`, `ADD` of a URL without `--checksum`, `sudo`, `chmod 777`, privilege
 escalation allowed, nothing that keeps a pod from root; low: no limits of memory or CPU,
 a writable root filesystem. And its Terraform and OpenTofu files (`*.tf`, `*.tofu`,
-`*.tfvars`). High: a port that administers a machine or holds data (SSH, RDP, Docker,
+`*.tfvars`, and the same in JSON, `*.tf.json`). High: a port that administers a machine or holds data (SSH, RDP, Docker,
 PostgreSQL, Redis…), or every port, open to the whole Internet (AWS, Google Cloud,
 Azure), a storage or a database anyone reaches, a role anyone has, a policy of every
 action on every resource, a secret written there (the default of a variable, `*.tfvars`,
@@ -286,9 +303,14 @@ what a store of secrets is given), a script from the network piped to a shell, a
 (`terraform.tfstate`) among the files of the project; medium: data kept or sent in clear,
 an old TLS, a module of no version, a file that cannot be read. A variable, or a local,
 is taken for its default, and for what `terraform.tfvars` gives; nothing is said of what is
-only known once applied, nor of the modules it downloaded (`.terraform`) and of
-`*.tf.json`. A file ignores a rule with a comment that names it
-(`# runix:allow k8s-privileged`); a template (Helm) is not read. Exit code 1 when a
+only known once applied, nor of the modules it downloaded (`.terraform`). The
+charts of Helm (a folder with a `Chart.yaml`) are looked at as `helm template` writes them
+with their own `values.yaml`, by the `helm` of the machine: each finding is at its
+template, and at the document of it; a chart that cannot be written (no `helm`, a
+dependency to fetch with `helm dependency build`, a value it requires) is said, and why.
+A patch of Kustomize, only a piece of an object, is not accused of what it leaves out, nor
+an image without a tag when a `kustomization.yaml` gives it one. A file ignores a rule with a comment that names it
+(`# runix:allow k8s-privileged`). Exit code 1 when a
 finding is at least as serious as `--fail-on` (`high` by default).
 `runix scripts` checks the scripts of the project: its shell scripts (`*.sh`, `*.bash`,
 or a `#!` of `sh`, `bash`, `dash`, `zsh`, `ksh`) and the `run:` steps of its workflows

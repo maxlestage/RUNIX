@@ -8,12 +8,16 @@
 //! `<modules>` of its `pom.xml`, at every level, named by their `artifactId`, with the
 //! modules of the reactor they depend on or inherit from) or a Python workspace of uv
 //! (the `[tool.uv.workspace]` members, named by their normalized project name, and the
-//! members among their dependencies, extras and dependency groups). From the files a change touches come the packages
-//! it changes, then, transitively, every package that depends on them.
+//! members among their dependencies, extras and dependency groups), the projects of a Gradle
+//! build or of a solution of .NET, or a workspace of Dart (see `builds`). From the files a
+//! change touches come the packages it changes, then, transitively, every package that
+//! depends on them.
 //!
 //! Conservative: when the impact of a change is uncertain (a file outside every
 //! package, a workspace manifest, a lockfile, the configuration of the CI, or no way
 //! to know what changed), **everything** is affected and the broader checks run.
+
+mod builds;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -35,7 +39,7 @@ pub struct Package {
 /// The packages of a repository and their dependencies.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Graph {
-    /// `cargo`, `npm`, `go`, `maven`, `uv`, or several.
+    /// `cargo`, `npm`, `go`, `maven`, `uv`, `gradle`, `dotnet`, `dart`, or several.
     pub kinds: Vec<String>,
     pub packages: Vec<Package>,
 }
@@ -643,6 +647,9 @@ pub fn detect(root: &Path) -> Result<Graph, String> {
     go(root, &mut graph)?;
     maven(root, &mut graph)?;
     uv(root, &mut graph)?;
+    builds::gradle(root, &mut graph)?;
+    builds::dotnet(root, &mut graph)?;
+    builds::dart(root, &mut graph)?;
     Ok(graph)
 }
 
@@ -659,6 +666,9 @@ fn uncertain(path: &str) -> bool {
                 | "go.work.sum"
                 | "pom.xml"
                 | "pyproject.toml"
+                | "pubspec.yaml"
+                | "gradlew"
+                | "gradlew.bat"
         ))
         || matches!(
             name,
@@ -672,7 +682,20 @@ fn uncertain(path: &str) -> bool {
                 | ".npmrc"
                 | "uv.lock"
                 | ".python-version"
+                | "settings.gradle"
+                | "settings.gradle.kts"
+                | "gradle.properties"
+                | "global.json"
+                | "pubspec.lock"
         )
+        // Of Gradle: the scripts that are of no project.
+        || (at_root && (name.ends_with(".gradle") || name.ends_with(".gradle.kts")))
+        || ["gradle/", "buildSrc/", "build-logic/"].iter().any(|d| path.starts_with(d))
+        // Of .NET: what it reads in every folder above a project.
+        || (name.starts_with("Directory.") && [".props", ".targets"].iter().any(|e| name.ends_with(e)))
+        || name.eq_ignore_ascii_case("nuget.config")
+        || name.ends_with(".sln")
+        || name.ends_with(".slnx")
         || path.starts_with(".runix/")
         || path.starts_with(".github/")
         || path.starts_with(".cargo/")
@@ -696,7 +719,9 @@ impl Graph {
             return Affected::everything("what changed is not known");
         };
         if self.packages.is_empty() {
-            return Affected::everything("no workspace (Cargo, npm, Go, Maven or uv) was found");
+            return Affected::everything(
+                "no workspace (Cargo, npm, Go, Maven, uv, Gradle, .NET or Dart) was found",
+            );
         }
         let mut direct = BTreeSet::new();
         for path in changed {
@@ -1178,6 +1203,199 @@ mod tests {
             theirs.sort();
             assert_eq!(ours, theirs, "{module}: {text}");
         }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Its packages: their name, their folder, what they depend on.
+    fn listed(graph: &Graph) -> Vec<(&str, &str, Vec<&str>)> {
+        (graph.packages.iter())
+            .map(|p| {
+                let deps = p.deps.iter().map(String::as_str).collect();
+                (p.name.as_str(), p.dir.as_str(), deps)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_gradle_build_as_gradle_itself_builds_it() {
+        let java = "plugins { `java-library` }\n";
+        let root = repo(
+            "gradle",
+            &[
+                (
+                    "settings.gradle.kts",
+                    "rootProject.name = \"acme\"\ninclude(\":core\", \"libs:api\")\ninclude(\n    \":tool\", // for all\n    \":web\",\n)\n",
+                ),
+                (
+                    "build.gradle.kts",
+                    "// project(\":web\") is no dependency\n",
+                ),
+                ("core/build.gradle.kts", java),
+                (
+                    "libs/api/build.gradle.kts",
+                    "plugins { `java-library` }\ndependencies { api(project(\":core\")) }\n",
+                ),
+                ("tool/build.gradle", "plugins { id 'java-library' }\n"),
+                (
+                    "web/build.gradle",
+                    "plugins { id 'java-library' }\ndependencies {\n  implementation project(path: ':libs:api')\n}\n",
+                ),
+            ],
+        );
+        let graph = detect(&root).unwrap();
+        assert_eq!(graph.kinds, ["gradle"]);
+        assert_eq!(
+            listed(&graph),
+            [
+                ("core", "core", vec![]),
+                ("libs", "libs", vec![]),
+                ("libs:api", "libs/api", vec!["core"]),
+                ("tool", "tool", vec![]),
+                ("web", "web", vec!["libs:api"]),
+            ]
+        );
+        for path in ["build.gradle.kts", "gradle/libs.versions.toml", "README.md"] {
+            let a = graph.affected(Some(&changed(&[path])));
+            assert!(a.all.is_some(), "{path}");
+        }
+        for name in ["core", "libs:api"] {
+            let file = format!("{}/src/main/java/A.java", name.replace(':', "/"));
+            let a = graph.affected(Some(&changed(&[&file])));
+            let ours: BTreeSet<String> = a.direct.union(&a.dependents).cloned().collect();
+            let task = format!(":{name}:buildDependents");
+            let out = std::process::Command::new("gradle")
+                .args(["--offline", "--no-daemon", "--dry-run", &task])
+                .current_dir(&root)
+                .output();
+            let Ok(out) = out else {
+                eprintln!("skipped: no gradle here");
+                break;
+            };
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success(),
+                "{text}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let theirs: BTreeSet<String> = (text.lines())
+                .filter_map(|l| {
+                    l.strip_prefix(':')?
+                        .strip_suffix(":buildDependents SKIPPED")
+                })
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(ours, theirs, "{name}: {text}");
+        }
+
+        // What every project is built with, and what is only known to Gradle.
+        fs::create_dir_all(root.join("buildSrc/src/main/kotlin")).unwrap();
+        let plugin = "dependencies { add(\"implementation\", project(\":tool\")) }\n";
+        fs::write(root.join("buildSrc/src/main/kotlin/a.gradle.kts"), plugin).unwrap();
+        let graph = detect(&root).unwrap();
+        let a = graph.affected(Some(&changed(&["tool/a.txt"])));
+        assert_eq!(a.dependents.len(), 4);
+        let settings = "listOf(\"core\").forEach { include(it) }\n";
+        fs::write(root.join("settings.gradle.kts"), settings).unwrap();
+        assert!(detect(&root).unwrap_err().contains("computed"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_solution_of_dotnet() {
+        let project = |body: &str| {
+            format!(
+                "\u{feff}<Project Sdk=\"Microsoft.NET.Sdk\">\n  <ItemGroup>\n    {body}\n  </ItemGroup>\n</Project>\n"
+            )
+        };
+        let root = repo(
+            "dotnet",
+            &[
+                ("Acme.slnx", "<Solution />"),
+                ("src/Core/Acme.Core.csproj", &project("")),
+                (
+                    "src/Api/Acme.Api.csproj",
+                    &project("<ProjectReference Include=\"..\\core\\Acme.Core.csproj\" />"),
+                ),
+                (
+                    "src/Cli/Acme.Cli.fsproj",
+                    &project("<Compile Include=\"..\\Api\\Shared\\*.fs\" />"),
+                ),
+                (
+                    "src/Other/Other.csproj",
+                    &project("<None Include=\"a.txt\" />"),
+                ),
+                (
+                    "tests/Api/Acme.Api.Tests.csproj",
+                    &project(
+                        "<ProjectReference Include=\"$(MSBuildThisFileDirectory)..\\..\\src\\Api\\Acme.Api.csproj;..\\..\\src\\Other\\Other.csproj\" />",
+                    ),
+                ),
+            ],
+        );
+        let graph = detect(&root).unwrap();
+        assert_eq!(graph.kinds, ["dotnet"]);
+        assert_eq!(
+            listed(&graph),
+            [
+                ("Acme.Api", "src/Api", vec!["Acme.Core"]),
+                ("Acme.Cli", "src/Cli", vec!["Acme.Api"]),
+                ("Acme.Core", "src/Core", vec![]),
+                ("Other", "src/Other", vec![]),
+                ("Acme.Api.Tests", "tests/Api", vec!["Acme.Api", "Other"]),
+            ]
+        );
+        let a = graph.affected(Some(&changed(&["src/Other/a.txt"])));
+        assert_eq!(a.dependents, BTreeSet::from(["Acme.Api.Tests".to_owned()]));
+        for path in ["src/Directory.Build.props", "Acme.slnx", "NuGet.Config"] {
+            let a = graph.affected(Some(&changed(&[path])));
+            assert!(a.all.is_some(), "{path}");
+        }
+        let odd = project("<ProjectReference Include=\"$(Root)Core.csproj\" />");
+        fs::write(root.join("src/Other/Other.csproj"), odd).unwrap();
+        assert!(detect(&root).unwrap_err().contains("only known to MSBuild"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_workspace_of_dart() {
+        let member = |name: &str, more: &str| {
+            format!("name: {name}\nenvironment:\n  sdk: ^3.6.0\nresolution: workspace\n{more}")
+        };
+        let root = repo(
+            "dart",
+            &[
+                (
+                    "pubspec.yaml",
+                    "name: _\nenvironment:\n  sdk: ^3.6.0\nworkspace:\n  - packages/core\n  - packages/app\n  - tool\n",
+                ),
+                ("packages/core/pubspec.yaml", &member("core", "")),
+                (
+                    "packages/app/pubspec.yaml",
+                    &member("app", "dependencies:\n  core: any\n  path: any\n"),
+                ),
+                (
+                    "tool/pubspec.yaml",
+                    &member("tool", "dev_dependencies:\n  app: any\n"),
+                ),
+            ],
+        );
+        let graph = detect(&root).unwrap();
+        assert_eq!(graph.kinds, ["dart"]);
+        let wanted = [
+            ("app", "packages/app", vec!["core"]),
+            ("core", "packages/core", vec![]),
+            ("tool", "tool", vec!["app"]),
+        ];
+        assert_eq!(listed(&graph), wanted);
+        let a = graph.affected(Some(&changed(&["packages/core/lib/a.dart"])));
+        assert_eq!(a.dependents.len(), 2);
+        assert!(
+            (graph.affected(Some(&changed(&["pubspec.lock"]))).all).is_some()
+                && (graph
+                    .affected(Some(&changed(&["analysis_options.yaml"])))
+                    .all)
+                    .is_some()
+        );
         let _ = fs::remove_dir_all(root);
     }
 

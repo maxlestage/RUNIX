@@ -11,6 +11,7 @@ use crate::formats::{
     encoded, field, npm, only_hash, purl_python, python_name, python_packages, sorted, split, text,
     unpinned, yaml,
 };
+use crate::others::place;
 use crate::{Component, integrity, purl_npm};
 
 fn json(file: &str, text: &str) -> Result<Value, String> {
@@ -831,15 +832,7 @@ pub fn swift_resolved(file: &str) -> Result<Vec<Component>, String> {
         let shown = version
             .or(revision)
             .ok_or_else(|| format!("Package.resolved: {name} is at no version"))?;
-        // `github.com/apple/swift-nio`, whatever the way to it: `git@github.com:apple/…`.
-        let place = address.map(|url| {
-            let url = url.split_once("://").map_or(url, |(_, rest)| rest);
-            let url = url.split_once('@').map_or(url, |(_, rest)| rest);
-            let url = url.trim_end_matches('/');
-            url.strip_suffix(".git")
-                .unwrap_or(url)
-                .replacen(':', "/", 1)
-        });
+        let place = address.map(place);
         let place = place.unwrap_or_else(|| name.to_owned());
         out.push(Component {
             ecosystem: "swift",

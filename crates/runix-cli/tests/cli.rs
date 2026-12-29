@@ -35,6 +35,28 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// `runix … | head`: ends without a word once nobody reads.
+#[test]
+fn a_command_ends_quietly_when_nobody_reads_it_any_more() {
+    let dir = folder("closed-pipe");
+    let packages: String = (0..5000)
+        .map(|n| format!("[[package]]\nname = \"p{n}\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"))
+        .collect();
+    std::fs::write(dir.join("Cargo.lock"), format!("version = 4\n{packages}")).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_runix"))
+        .arg("sbom")
+        .current_dir(&dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(command.stdout.take());
+    let out = command.wait_with_output().unwrap();
+    assert_eq!(text(&out.stderr), "");
+    assert_eq!(out.status.code(), Some(141));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn init_then_validate_then_inspect() {
     let dir = folder("cycle");
@@ -7031,6 +7053,89 @@ fn init_writes_the_workflow_of_the_language_of_the_project_and_it_runs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The kinds that say in their files how they are installed and tested.
+#[cfg(unix)]
+#[test]
+fn init_writes_what_the_lockfile_and_the_files_of_the_project_say() {
+    let run = |dir: &Path| {
+        let out = runix(dir, &["pipeline", "run", "--branch", "trunk"]);
+        let said = format!("{}{}", text(&out.stdout), text(&out.stderr));
+        (out.status.success(), said)
+    };
+    if ["cmake", "ctest", "c++"]
+        .iter()
+        .all(|t| has(t, "--version"))
+    {
+        let dir = folder("init-cmake");
+        // Its default branch is neither `main` nor `master`.
+        let git = Command::new("git")
+            .args(["init", "-q", "-b", "trunk"])
+            .current_dir(&dir)
+            .status();
+        assert!(git.unwrap().success());
+        let listed = "cmake_minimum_required(VERSION 3.16)\nproject(sum CXX)\nenable_testing()\nadd_executable(sum sum.cpp)\nadd_test(NAME sum COMMAND sum)\n";
+        std::fs::write(dir.join("CMakeLists.txt"), listed).unwrap();
+        std::fs::write(
+            dir.join("sum.cpp"),
+            "int main() { return 2 + 3 == 5 ? 0 : 1; }\n",
+        )
+        .unwrap();
+        let out = runix(&dir, &["init"]);
+        assert_eq!(
+            text(&out.stdout),
+            "✓ created .runix/pipeline.yml · cmake (CMakeLists.txt)\n"
+        );
+        let workflow = std::fs::read_to_string(dir.join(".runix/pipeline.yml")).unwrap();
+        assert!(workflow.contains("branches: [trunk]"), "{workflow}");
+        let (passed, said) = run(&dir);
+        assert!(passed && said.contains("100% tests passed"), "{said}");
+        std::fs::write(dir.join("sum.cpp"), "int main() { return 1; }\n").unwrap();
+        assert!(!run(&dir).0);
+        let _ = std::fs::remove_dir_all(&dir);
+    } else {
+        eprintln!("skipped: no cmake here");
+    }
+
+    if !has("python3", "--version") {
+        eprintln!("skipped: no python3 here");
+        return;
+    }
+    // pytest is in an extra: what installs the project alone does not bring it.
+    let dir = folder("init-uv");
+    let write = |file: &str, text: &str| std::fs::write(dir.join(file), text).unwrap();
+    write(
+        "pyproject.toml",
+        "[project]\nname = \"sum\"\nversion = \"0.1.0\"\nrequires-python = \">=3.10\"\n[project.optional-dependencies]\ntest = [\"pytest\"]\n",
+    );
+    write("test_sum.py", "def test_sum():\n    assert 2 + 3 == 5\n");
+    // As its developer does.
+    let ready = Command::new("sh")
+        .args(["-c", "python3 -m venv .uv && .uv/bin/python -m pip install -q uv && .uv/bin/uv lock -q && rm -r .uv"])
+        .current_dir(&dir)
+        .status();
+    if !ready.unwrap().success() {
+        eprintln!("skipped: PyPI is not reachable here");
+        return;
+    }
+    assert!(runix(&dir, &["init"]).status.success());
+    let workflow = std::fs::read_to_string(dir.join(".runix/pipeline.yml")).unwrap();
+    assert!(
+        workflow.contains("uv sync --locked --extra test"),
+        "{workflow}"
+    );
+    let (passed, said) = run(&dir);
+    assert!(passed && said.contains("1 passed"), "{said}");
+    // The lockfile is not that of the project any more.
+    let project = std::fs::read_to_string(dir.join("pyproject.toml")).unwrap();
+    write(
+        "pyproject.toml",
+        &project.replace("[\"pytest\"]", "[\"pytest\", \"six\"]"),
+    );
+    let (passed, said) = run(&dir);
+    assert!(!passed && said.contains("uv.lock"), "{said}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// With the last Rythme published, installed as a toolchain in the folder of the test.
 #[cfg(unix)]
 #[test]
@@ -8099,7 +8204,7 @@ fn risky_packages_yanked_deprecated_gone_or_running_scripts() {
     assert_eq!(
         text(&out.stdout),
         "✗ high · gone 1.0.0 · no longer in its registry\n\
-         ✗ high · serde 1.0.95 · yanked from crates.io\n\
+         ✗ high · serde 1.0.95 · yanked from its registry\n\
          ! medium · request 2.88.2 · deprecated: request has been deprecated\n\
          · low · esbuild 0.19.0 · runs a script when installed\n\
          ✗ 4 of 5 packages at risk: 2 high, 1 medium, 1 low\n"
@@ -8416,15 +8521,15 @@ fn a_project_read_in_part_is_not_a_clean_one() {
     )
     .unwrap();
     std::fs::create_dir_all(dir.join("api")).unwrap();
-    std::fs::write(dir.join("api/Podfile.lock"), "").unwrap();
+    std::fs::write(dir.join("api/Cartfile.resolved"), "").unwrap();
     let out = runix(&dir, &["vulns", "--osv", &osv]);
     assert!(!out.status.success());
     assert_eq!(
         text(&out.stdout),
-        "not read: api/Podfile.lock\n✗ 0 vulnerabilities in 1 packages (package-lock.json)\n"
+        "not read: api/Cartfile.resolved\n✗ 0 vulnerabilities in 1 packages (package-lock.json)\n"
     );
     assert!(
-        text(&out.stderr).contains("nothing is known of the packages of api/Podfile.lock"),
+        text(&out.stderr).contains("nothing is known of the packages of api/Cartfile.resolved"),
         "{}",
         text(&out.stderr)
     );
@@ -8433,14 +8538,14 @@ fn a_project_read_in_part_is_not_a_clean_one() {
         let args = [["vulns", "--osv", &osv].as_slice(), accepted].concat();
         let out = runix(&dir, &args);
         assert!(out.status.success(), "{}", text(&out.stderr));
-        assert!(text(&out.stdout).starts_with("not read: api/Podfile.lock\n✓"));
+        assert!(text(&out.stdout).starts_with("not read: api/Cartfile.resolved\n✓"));
     }
     // The SBOM of the project does not hold them, and says so beside it.
     let out = runix(&dir, &["sbom"]);
     assert!(out.status.success());
     assert!(serde_json::from_slice::<serde_json::Value>(&out.stdout).is_ok());
     assert!(
-        text(&out.stderr).contains("not in this SBOM: the packages of api/Podfile.lock"),
+        text(&out.stderr).contains("not in this SBOM: the packages of api/Cartfile.resolved"),
         "{}",
         text(&out.stderr)
     );
@@ -8449,7 +8554,7 @@ fn a_project_read_in_part_is_not_a_clean_one() {
     let out = runix(&dir, &["vulns", "--osv", &osv]);
     assert!(!out.status.success());
     assert!(
-        text(&out.stderr).contains("mix.lock), but api/Podfile.lock"),
+        text(&out.stderr).contains("Chart.lock), but api/Cartfile.resolved"),
         "{}",
         text(&out.stderr)
     );
@@ -8476,6 +8581,19 @@ fn the_packages_osv_does_not_cover_are_counted() {
         text(&out.stdout),
         "not covered by OSV: 2 packages (pkg:generic/openssl@1.0.1, zlib)\n\
          ✓ 0 vulnerabilities in 2 packages (bom.json: CycloneDX)\n"
+    );
+    // None of them: nothing is known, which is not the same as nothing wrong.
+    std::fs::write(
+        dir.join("conan.lock"),
+        r#"{ "version": "0.5", "requires": ["zlib/1.3.1#cac0f6daea04"] }"#,
+    )
+    .unwrap();
+    let out = runix(&dir, &["vulns", "--osv", &osv_of_chalk()]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout),
+        "not covered by OSV: 1 package (pkg:conan/zlib@1.3.1)\n\
+         – OSV knows no package of this kind: whether they have flaws is not known (conan.lock)\n"
     );
 }
 
