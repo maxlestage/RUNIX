@@ -8099,7 +8099,7 @@ fn risky_packages_yanked_deprecated_gone_or_running_scripts() {
     assert_eq!(
         text(&out.stdout),
         "✗ high · gone 1.0.0 · no longer in its registry\n\
-         ✗ high · serde 1.0.95 · yanked from crates.io\n\
+         ✗ high · serde 1.0.95 · yanked from its registry\n\
          ! medium · request 2.88.2 · deprecated: request has been deprecated\n\
          · low · esbuild 0.19.0 · runs a script when installed\n\
          ✗ 4 of 5 packages at risk: 2 high, 1 medium, 1 low\n"

@@ -4136,6 +4136,12 @@ struct RegistrySites {
     /// The registry of Elixir (or RUNIX_HEX_URL).
     #[arg(long)]
     hex: Option<String>,
+    /// That of the packages `jsr:` of Deno (or RUNIX_JSR_URL).
+    #[arg(long)]
+    jsr: Option<String>,
+    /// That of CocoaPods (or RUNIX_COCOAPODS_URL). A pod of another one is not asked there.
+    #[arg(long)]
+    cocoapods: Option<String>,
 }
 
 /// The packages of the lockfiles of `project`, looked up in their registries.
@@ -4156,6 +4162,8 @@ fn looked_up(
         packagist: of(sites.packagist, "RUNIX_PACKAGIST_URL", own.packagist),
         pub_dev: of(sites.pub_dev, "RUNIX_PUB_URL", own.pub_dev),
         hex: of(sites.hex, "RUNIX_HEX_URL", own.hex),
+        jsr: of(sites.jsr, "RUNIX_JSR_URL", own.jsr),
+        cocoapods: of(sites.cocoapods, "RUNIX_COCOAPODS_URL", own.cocoapods),
     };
     runix_security::outdated::outdated(&inventory.components, &registries)
 }

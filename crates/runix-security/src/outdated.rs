@@ -35,6 +35,10 @@ pub struct Registries {
     pub pub_dev: String,
     /// That of Elixir and Erlang.
     pub hex: String,
+    /// That of the packages `jsr:` of Deno.
+    pub jsr: String,
+    /// That of the public pods of CocoaPods.
+    pub cocoapods: String,
 }
 
 impl Default for Registries {
@@ -46,6 +50,8 @@ impl Default for Registries {
             packagist: crate::languages::PACKAGIST.into(),
             pub_dev: "https://pub.dev".into(),
             hex: "https://hex.pm".into(),
+            jsr: "https://jsr.io".into(),
+            cocoapods: "https://trunk.cocoapods.org".into(),
         }
     }
 }
@@ -90,7 +96,7 @@ pub struct Package {
 /// What makes the version of a package in use a risk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Risk {
-    /// Yanked from crates.io: its authors withdrew it.
+    /// Yanked from crates.io or from JSR: its authors withdrew it.
     Yanked,
     /// Its registry no longer has the package, or this version of it.
     Missing,
@@ -124,7 +130,7 @@ impl Risk {
     /// In a few words.
     pub fn describe(&self) -> String {
         match self {
-            Risk::Yanked => "yanked from crates.io".into(),
+            Risk::Yanked => "yanked from its registry".into(),
             Risk::Missing => "no longer in its registry".into(),
             Risk::Deprecated(why) => format!("deprecated: {why}"),
             Risk::InstallScript => "runs a script when installed".into(),

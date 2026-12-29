@@ -1,6 +1,7 @@
 //! What the registries of the languages whose versions are not all semantic publish of a
 //! package: its latest version, and what its authors say of the one in use. Python, Go,
-//! Ruby, Maven and NuGet are asked of deps.dev; PHP, Dart and Elixir of their registry.
+//! Ruby, Maven and NuGet are asked of deps.dev; PHP, Dart, Elixir, JSR and CocoaPods of
+//! their registry.
 
 use std::cmp::Ordering;
 
@@ -199,6 +200,40 @@ fn of_hex(package: &Value, version: &str) -> Published {
     }
 }
 
+fn of_jsr(package: &Value, version: &str) -> Published {
+    let risks = match &package["versions"][version] {
+        Value::Null => vec![Risk::Missing],
+        v if v["yanked"] == true => vec![Risk::Yanked],
+        _ => Vec::new(),
+    };
+    Published {
+        latest: package["latest"].as_str().map(str::to_owned),
+        risks,
+    }
+}
+
+/// A pod: all its versions, and the description of the one in use, that says whether it is
+/// deprecated.
+fn of_pod(pod: &Value, described: Option<&Value>, version: &str) -> Published {
+    let all =
+        || (pod["versions"].as_array().into_iter().flatten()).filter_map(|v| v["name"].as_str());
+    let mut risks = Vec::new();
+    if !all().any(|v| v == version) {
+        risks.push(Risk::Missing);
+    }
+    if let Some(described) = described {
+        if let Some(other) = described["deprecated_in_favor_of"].as_str() {
+            risks.push(Risk::Deprecated(format!("{other} is suggested")));
+        } else if described["deprecated"] == true {
+            risks.push(Risk::Deprecated("by its authors".to_owned()));
+        }
+    }
+    Published {
+        latest: latest(all()).map(str::to_owned),
+        risks,
+    }
+}
+
 /// Asks what is published of a package, with `get`; or why nothing is known of it.
 pub(crate) fn asked(
     get: impl Fn(&str) -> Result<Option<Value>, String>,
@@ -212,10 +247,12 @@ pub(crate) fn asked(
         "pub" => "pub.dev",
         "hex" => "hex.pm",
         "golang" | "maven" | "nuget" => "deps.dev",
+        "jsr" => "jsr.io",
+        "cocoapods" => "trunk.cocoapods.org",
         other => return Ok(Err(format!("{other} packages are not looked up"))),
     };
     // Its very name may be a secret, or that of another package there.
-    if c.from_elsewhere().is_some() {
+    if c.from_elsewhere().is_some() || c.ecosystem == "cocoapods" && c.source.is_some() {
         return Ok(Err(format!("not from {from}")));
     }
     if c.ecosystem == "golang" && is_private_module(&c.name) {
@@ -239,9 +276,15 @@ pub(crate) fn asked(
         "composer" => at(&registries.packagist, format!("p2/{}.json", c.name)),
         "pub" => at(&registries.pub_dev, format!("api/packages/{name}")),
         "hex" => at(&registries.hex, format!("api/packages/{name}")),
+        // `@std/path`, its own `/` kept.
+        "jsr" => at(&registries.jsr, format!("{}/meta.json", c.name)),
+        "cocoapods" => at(&registries.cocoapods, format!("api/v1/pods/{name}")),
         system => systems(system),
     };
-    let own = matches!(c.ecosystem, "composer" | "pub" | "hex");
+    let own = matches!(
+        c.ecosystem,
+        "composer" | "pub" | "hex" | "jsr" | "cocoapods"
+    );
     let Some(answer) = get(&url)? else {
         return Ok(match own {
             true => Ok(Published {
@@ -255,6 +298,11 @@ pub(crate) fn asked(
         "composer" => of_packagist(&c.name, &answer, &c.version),
         "pub" => of_pub(&answer, &c.version),
         "hex" => of_hex(&answer, &c.version),
+        "jsr" => of_jsr(&answer, &c.version),
+        "cocoapods" => {
+            let described = get(&format!("{url}/specs/{}", part(&c.version)))?;
+            of_pod(&answer, described.as_ref(), &c.version)
+        }
         _ => of_deps_dev(&answer, &c.version),
     }))
 }
@@ -294,6 +342,38 @@ mod tests {
         assert_eq!(behind("2.2.3", "2.2.3.1"), Some((Behind::Patch, false)));
         assert_eq!(behind("0.0.3", "0.0.4"), Some((Behind::Patch, true)));
         assert_eq!(behind("2.0", "1.9"), None);
+    }
+
+    #[test]
+    fn what_jsr_and_cocoapods_say() {
+        let path = json!({ "latest": "1.1.6", "versions": {
+            "1.1.6": {}, "0.224.0": { "yanked": true } } });
+        assert_eq!(of_jsr(&path, "0.224.0").risks, [Risk::Yanked]);
+        assert_eq!(of_jsr(&path, "9.0.0").risks, [Risk::Missing]);
+        let found = of_jsr(&path, "1.1.6");
+        assert_eq!(
+            (found.latest.as_deref(), &*found.risks),
+            (Some("1.1.6"), &[][..])
+        );
+
+        let pod = json!({ "versions": [
+            { "name": "4.0.1" }, { "name": "1.0RC1" }, { "name": "3.2.1" }, { "name": "5.0-beta" } ] });
+        let found = of_pod(
+            &pod,
+            Some(&json!({ "deprecated_in_favor_of": "Alamofire" })),
+            "3.2.1",
+        );
+        assert_eq!(found.latest.as_deref(), Some("4.0.1"));
+        assert_eq!(
+            found.risks,
+            [Risk::Deprecated("Alamofire is suggested".into())]
+        );
+        assert_eq!(of_pod(&pod, None, "3.0.0").risks, [Risk::Missing]);
+        let described = json!({ "deprecated": true });
+        assert_eq!(
+            of_pod(&pod, Some(&described), "4.0.1").risks,
+            [Risk::Deprecated("by its authors".into())]
+        );
     }
 
     #[test]

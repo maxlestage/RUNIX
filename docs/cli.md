@@ -244,21 +244,23 @@ sparse index (`--crates-index` or `RUNIX_CRATES_INDEX`), yanked ones left out, a
 Ruby, Maven or NuGet, the version deps.dev gives as the latest (`--deps-dev` or
 `RUNIX_DEPS_DEV_URL`); for one of PHP, Dart or Elixir, that of Packagist (`--packagist`,
 `RUNIX_PACKAGIST_URL`), pub.dev (`--pub-dev`, `RUNIX_PUB_URL`) or hex.pm (`--hex`,
-`RUNIX_HEX_URL`). A pre-release is
+`RUNIX_HEX_URL`); for one of JSR or of CocoaPods, that of jsr.io (`--jsr`, `RUNIX_JSR_URL`)
+or of trunk.cocoapods.org (`--cocoapods`, `RUNIX_COCOAPODS_URL`). A pre-release is
 the latest only for a crate or an npm package already on one; a crate of a Git repository,
 a local npm package, one of another registry than the public one, a private Go module and
-the packages of SwiftPM are not looked up, and said so. Each package behind says how far (`major`,
+the packages of SwiftPM, Rythme, Conan and Helm are not looked up, and said so. Each package behind says how far (`major`,
 `minor`, `patch`: the first number that differs) and whether the update is breaking, out
 of the range of a caret requirement (`^1.2.3`, the default of Cargo and npm: another
 major, or another minor below 1.0.0). With `--fail-on any` (a package behind) or
 `--fail-on breaking`, the exit code is then 1.
 `runix risky` asks the same registries what makes the version in use a risk: high, a
-version yanked from crates.io (Cargo no longer resolves it) or a package, or a version of
+version yanked from crates.io or from JSR (Cargo and Deno no longer resolve it) or a package, or a version of
 it, its registry no longer has (deps.dev, which is no registry, may only be late: a
 package it does not know is said, not taken as gone); medium, a version its registry marks
 deprecated, with
 the message of its authors, a package of PHP abandoned, one of Dart discontinued or
-retracted, one of Elixir retired; low, an npm package that runs a script when installed
+retracted, one of Elixir retired, one of
+CocoaPods deprecated; low, an npm package that runs a script when installed
 (`preinstall`, `install`, `postinstall`, or a native build). The exit code is 1 when a
 risk is at `--fail-on` or above (`high` by default; `medium`, `low`, or `never`).
 `runix leaks` looks for credentials of
