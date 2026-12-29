@@ -1,0 +1,36 @@
+version: 1
+project: greet
+pipeline:
+  name: main
+  trigger:
+    push: { branches: [main] }
+    pull_request: true
+  jobs:
+    lint:
+      runner: linux
+      cache: cargo
+      steps:
+        - checkout
+        - run: cargo fmt --all --check
+        - run: cargo clippy --all-targets -- -D warnings
+    tests:
+      runner: linux
+      cache: cargo
+      steps:
+        - checkout
+        - run: cargo test
+    build:
+      runner: linux
+      depends_on: [lint, tests]
+      cache: cargo
+      steps:
+        - checkout
+        - run: cargo build --release
+        - artifact: { upload: target/release/greet, name: greet }
+    # The very program the job before built, not another build of it.
+    try:
+      runner: linux
+      depends_on: [build]
+      steps:
+        - artifact: { download: greet }
+        - run: test "$(greet/greet Ada)" = "Hello, Ada!"

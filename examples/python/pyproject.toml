@@ -1,0 +1,11 @@
+[project]
+name = "basket"
+version = "0.1.0"
+requires-python = ">=3.12"
+
+[project.optional-dependencies]
+test = ["pytest>=8", "pytest-cov>=6"]
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"

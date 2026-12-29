@@ -257,3 +257,82 @@ fn a_job_shares_volumes_with_its_services() {
     assert_eq!(String::from_utf8_lossy(&left.stdout), "");
     assert_eq!(leftovers("sharing"), "");
 }
+
+/// Docker takes the connections of a port before anything listens on it, and PostgreSQL
+/// makes its database first: without `ready`, the steps wait for the port itself, of an
+/// image that has a `cat` to look at it or none.
+#[test]
+fn a_service_is_ready_once_it_listens() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = project("listens");
+    let bare = format!("runix-test-bare:{}", std::process::id());
+    std::fs::write(
+        dir.join("Dockerfile"),
+        format!(
+            r#"FROM {POSTGRES} AS alpine
+FROM scratch
+COPY --from=alpine /bin/busybox /busybox
+COPY --from=alpine /lib/ld-musl-* /lib/
+ENTRYPOINT ["/busybox", "sh", "-c", "/busybox sleep 3; exec /busybox nc -lk -p 8080 -e /busybox echo hello"]
+"#
+        ),
+    )
+    .unwrap();
+    let docker = |args: &[&str]| {
+        let mut command = std::process::Command::new("docker");
+        let out = command.args(args).current_dir(&dir).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    docker(&["pull", "--quiet", POSTGRES]);
+    docker(&["build", "--quiet", "--tag", &bare, "."]);
+    let services = format!(
+        r#"    services:
+      db: {{ image: {POSTGRES}, env: {{ POSTGRES_PASSWORD: runix-test, a.name-with.dots: "1" }}, ports: [5432] }}
+      bare: {{ image: "{bare}", ports: [8080] }}
+"#
+    );
+    let (report, lines) = go(
+        &dir,
+        &format!(
+            r#"jobs:
+  machine:
+    runner: linux
+{services}    steps:
+      - run: bash -c 'exec 3<>/dev/tcp/$RUNIX_SERVICE_BARE_HOST/$RUNIX_SERVICE_BARE_PORT; read word <&3; echo "machine $word"'
+  container:
+    runner: linux
+    container: {POSTGRES}
+{services}    steps:
+      - run: PGPASSWORD=runix-test psql -h db -U postgres -tAc "select 'sum ' || 42"
+      - run: echo "container $(nc bare 8080)"
+  shut:
+    runner: linux
+    container: {POSTGRES}
+    services:
+      db: {{ image: {POSTGRES}, env: {{ POSTGRES_PASSWORD: runix-test }}, ports: [5433], timeout: 3s }}
+    steps:
+      - run: echo should-not-run
+"#
+        ),
+    );
+    docker(&["image", "rm", "--force", &bare]);
+    let said = |line: &str| lines.iter().any(|l| l == line);
+    for line in ["machine hello", "sum 42", "container hello"] {
+        assert!(said(line), "{line}: {lines:#?}");
+    }
+    assert!(!said("should-not-run"), "{lines:#?}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("runix: service db not ready after ")
+                && l.ends_with("s: nothing listens on its port 5433")),
+        "{lines:#?}"
+    );
+    let passed = report.jobs.iter().filter(|j| j.status == Status::Passed);
+    assert_eq!(passed.count(), 2, "{lines:#?}");
+    for job in ["machine", "container", "shut"] {
+        assert_eq!(leftovers(job), "");
+    }
+}

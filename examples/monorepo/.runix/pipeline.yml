@@ -1,0 +1,31 @@
+version: 1
+project: shop
+pipeline:
+  name: main
+  trigger:
+    push: { branches: [main] }
+    pull_request: true
+  # `api` depends on `basket`, that depends on `prices`: a change to `basket` runs its job
+  # and that of `api`, not that of `prices`.
+  jobs:
+    prices:
+      runner: linux
+      packages: [prices]
+      cache: cargo
+      steps:
+        - checkout
+        - run: cargo test -p prices
+    basket:
+      runner: linux
+      packages: [basket]
+      cache: cargo
+      steps:
+        - checkout
+        - run: cargo test -p basket
+    api:
+      runner: linux
+      packages: [api]
+      cache: cargo
+      steps:
+        - checkout
+        - run: cargo test -p api

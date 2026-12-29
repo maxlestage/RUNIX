@@ -432,7 +432,10 @@ fn network() -> Result<Option<String>, String> {
 
 /// What a command of docker says once it ended; stopped when `over` says so. What runs in
 /// a container is what its image, or a step, put there: it may never end.
-fn answer(mut command: Command, over: &dyn Fn() -> bool) -> Result<std::process::Output, String> {
+pub(crate) fn answer(
+    mut command: Command,
+    over: &dyn Fn() -> bool,
+) -> Result<std::process::Output, String> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

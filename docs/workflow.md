@@ -763,7 +763,7 @@ Those RUNIX gives to every step:
 | `RUNIX_JOB`, `RUNIX_MATRIX_*` | the job, and the values of its matrix |
 | `RUNIX_WORKSPACE` | the folder it works in |
 | `RUNIX_ENV` | the file where a step gives [variables to the next ones](#from-one-step-to-the-next) |
-| `RUNIX_COMMIT` | the commit it runs at |
+| `RUNIX_COMMIT` | the commit it runs at; on your own machine, the one checked out, with what is not committed yet beside it |
 | `RUNIX_BRANCH`, `RUNIX_TAG` | the branch, or the tag, it runs for: not set when there is none (a tag has no branch) |
 | `RUNIX_EVENT` | what started it, as an `if:` sees it: `push`, `pull_request`, `tag`, `cron`… |
 | `RUNIX_PROJECT` | on a server, its repository, as `acme/app` |
@@ -1368,7 +1368,8 @@ its own network is within its reach unless its `network` is `none` or `restricte
 
 The services of a job start, on a network of their own, before its first step, and its
 steps start once each one is ready: its `ready` command succeeds in it or, without one,
-it runs and its ports accept connections. A service that stops or is not ready in time
+something listens on all its `ports` (not on its loopback only: a database that is being made
+does). One that listens before it can answer needs a `ready`. A service that stops or is not ready in time
 fails the job before its steps, with the last lines it wrote. Whatever the steps do, the
 services and their network are removed afterwards. Their disk is not limited: the `disk`
 of the job counts what the job writes, not what they do. A job whose `network` is `none`

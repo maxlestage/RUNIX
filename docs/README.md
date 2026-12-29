@@ -13,6 +13,7 @@ route of the API table is asked of a real server.
 | [Command line](cli.md) | Every `runix` command, with examples |
 | [API](api.md) | Every route of the server, who may call it, what is promised not to change, and the client for Rust programs |
 | [Operations](operations.md) | Running a server: database, files, upgrades, agents, cluster, observability, Cargo, npm, Python, RubyGems, NuGet, Maven, generic, release and container registries, limits and audit, recovery, RUNIX LAB |
+| [Examples](../examples/README.md) | Small projects in Rust, Node.js and Python, one with Docker and a monorepo, each with its workflow, run for real by the tests |
 
 ## Quick start, on one computer
 
@@ -50,7 +51,7 @@ of a `pom.xml`, the SDK of `global.json` or the newest `net10.0` of the projects
 `.deno-version`, the `packageManager` or `.bun-version` of Bun, the oldest Rythme that a
 `rythme.toml` asks for; else its line in `.tool-versions`) becomes the
 `toolchains:` of its jobs; nothing pinned, or a language RUNIX does not install (Ruby, PHP,
-Swift, Dart, Elixir, C and C++), the tools of the machine. What its tool downloads is kept
+Swift, Elixir, C and C++), the tools of the machine. What its tool downloads is kept
 from one run to the next (`cache:`). `--template` chooses another kind, as `runix init` says
 when it finds several.
 

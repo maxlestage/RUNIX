@@ -1828,13 +1828,23 @@ impl Place<'_> {
     }
 }
 
-/// The commit checked out in `project`, when Git says it plainly (a clone of an agent):
-/// read there, no command is run for it.
+/// The commit checked out in `project`: read there when Git says it plainly (a clone of an
+/// agent), else asked of Git (a branch, a folder further down).
 fn commit_of(project: &Path) -> Option<String> {
-    let head = fs::read_to_string(project.join(".git/HEAD")).ok()?;
-    let head = head.trim();
-    let whole = matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit());
-    whole.then(|| head.to_owned())
+    let whole = |head: &str| {
+        let head = head.trim();
+        let whole = matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit());
+        whole.then(|| head.to_owned())
+    };
+    let plain = fs::read_to_string(project.join(".git/HEAD")).ok();
+    plain.as_deref().and_then(whole).or_else(|| {
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+            .current_dir(project)
+            .output()
+            .ok()?;
+        whole(&String::from_utf8_lossy(&out.stdout))
+    })
 }
 
 /// The date of the commit of `project`, in seconds since 1970.
@@ -1987,7 +1997,7 @@ fn run_attempt(
         match services::Services::start(
             &job.services,
             &boxed,
-            job.container.is_some(),
+            job.container.as_deref(),
             &context.most,
             &volumes,
             &context.apart,

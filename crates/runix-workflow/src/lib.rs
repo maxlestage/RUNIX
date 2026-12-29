@@ -775,12 +775,13 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
             if service.ports.contains(&0) {
                 say("a port from 1 to 65535".into());
             }
+            // `discovery.type` of Elasticsearch: no shell reads them.
             for key in service.env.keys() {
                 let mut chars = key.chars();
                 let ok = matches!(chars.next(), Some('A'..='Z' | 'a'..='z' | '_'))
-                    && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+                    && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
                 if !ok {
-                    say(format!("env `{key}`: letters, digits and `_`"));
+                    say(format!("env `{key}`: letters, digits, `_`, `.` and `-`"));
                 }
             }
             if service
@@ -1560,7 +1561,7 @@ mod services {
                 "`--privileged` is not an image name",
             ),
             ("ports: [6379]", "ports: [0]", "a port from 1 to 65535"),
-            ("POSTGRES_PASSWORD:", "'BAD-KEY':", "env `BAD-KEY`"),
+            ("POSTGRES_PASSWORD:", "'BAD KEY':", "env `BAD KEY`"),
             ("timeout: 2m", "timeout: soon", "service `cache`: timeout"),
             (
                 "ready: pg_isready -U postgres",

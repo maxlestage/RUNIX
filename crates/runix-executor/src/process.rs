@@ -782,6 +782,14 @@ fn follow(
     heard: Option<&Mutex<String>>,
     asked: Asked,
 ) -> End {
+    // What came before it took all the time there was: asked to end only once started, it
+    // could do some of its work.
+    if output.cancelled() {
+        return End::Cancelled;
+    }
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return End::TimedOut;
+    }
     cmd.stdin(if input.is_some() {
         Stdio::piped()
     } else {

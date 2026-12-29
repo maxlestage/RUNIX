@@ -1,0 +1,26 @@
+version: 1
+project: slug
+pipeline:
+  name: main
+  trigger:
+    push: { branches: [main] }
+    pull_request: true
+  jobs:
+    # Once for each version, installed by RUNIX when the machine has another.
+    tests:
+      matrix:
+        node: [22, 24]
+      runner: linux
+      toolchains: { node: "${{ matrix.node }}" }
+      cache: npm
+      steps:
+        - checkout
+        - run: npm ci
+        - run: npm run lint
+        - run: >
+            node --test --experimental-test-coverage
+            --test-reporter=spec --test-reporter-destination=stdout
+            --test-reporter=junit --test-reporter-destination=junit.xml
+            --test-reporter=lcov --test-reporter-destination=lcov.info
+        - tests: junit.xml
+        - coverage: lcov.info

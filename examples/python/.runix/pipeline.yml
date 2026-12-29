@@ -1,0 +1,19 @@
+version: 1
+project: basket
+pipeline:
+  name: main
+  trigger:
+    push: { branches: [main] }
+    pull_request: true
+  jobs:
+    tests:
+      runner: linux
+      toolchains: { python: 3.14 }
+      cache: python
+      steps:
+        - checkout
+        - run: python3 -m venv .venv
+        - run: .venv/bin/python -m pip install --editable ".[test]"
+        - run: .venv/bin/python -m pytest --junitxml=junit.xml --cov=basket --cov-report=lcov:lcov.info
+        - tests: junit.xml
+        - coverage: lcov.info

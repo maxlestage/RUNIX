@@ -1,0 +1,32 @@
+version: 1
+project: shop
+pipeline:
+  name: main
+  trigger:
+    push: { branches: [main] }
+    pull_request: true
+  jobs:
+    # In a container, beside a database of its own, there only for this job.
+    schema:
+      runner: linux
+      container: postgres:18-alpine
+      services:
+        db:
+          image: postgres:18-alpine
+          env: { POSTGRES_PASSWORD: test, POSTGRES_DB: shop }
+          ports: [5432]
+          ready: pg_isready -U postgres -d shop -h 127.0.0.1
+      env: { PGPASSWORD: test }
+      steps:
+        - checkout
+        - run: psql -h "$RUNIX_SERVICE_DB_HOST" -U postgres -d shop --set ON_ERROR_STOP=1 -f schema.sql -f tests.sql
+    # On the machine, by its Docker.
+    image:
+      runner: linux
+      needs: [schema]
+      steps:
+        - checkout
+        - run: docker build --tag "shop-db:$RUNIX_COMMIT" .
+        - run: docker run --rm "shop-db:$RUNIX_COMMIT" postgres --version
+        - run: docker image rm "shop-db:$RUNIX_COMMIT"
+          when: always

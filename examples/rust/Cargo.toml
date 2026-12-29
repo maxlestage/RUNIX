@@ -1,0 +1,8 @@
+[package]
+name = "greet"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# An example of its own, not a member of the workspace around it.
+[workspace]
