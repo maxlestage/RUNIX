@@ -712,7 +712,7 @@ pub(crate) fn pull(
                 },
                 End::TimedOut => ": out of time: stopped".to_owned(),
                 End::Cancelled => ": cancelled: stopped".to_owned(),
-                End::Killed => String::new(),
+                End::Killed(_) => String::new(),
                 End::Error(e) => format!(": {e}"),
             };
             return Err(format!("cannot pull {image}{why}"));

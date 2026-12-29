@@ -147,6 +147,56 @@ fn independent_jobs_run_at_the_same_time() {
     );
 }
 
+/// What ended a step without an exit code is named.
+#[test]
+fn a_signal_and_a_folder_gone_are_said() {
+    let dir = project("signal");
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let sink = said.clone();
+    let (report, _) = go(
+        &dir,
+        r#"jobs:
+  signal:
+    runner: linux
+    steps:
+      - run: kill -SEGV $$
+  gone:
+    runner: linux
+    steps:
+      - run: rm -rf -- "$PWD"
+      - run: echo never
+"#,
+        |options| {
+            options.on_event = Arc::new(move |event| {
+                if let Event::Line { job, text, .. } = event {
+                    sink.lock().unwrap().push(format!("{job}: {text}"));
+                }
+            });
+        },
+    );
+    assert_eq!(
+        status(&report, "signal"),
+        &Status::Failed {
+            step: 1,
+            code: None
+        }
+    );
+    assert!(matches!(
+        status(&report, "gone"),
+        Status::Failed { step: 2, .. }
+    ));
+    let said = said.lock().unwrap().join("\n");
+    assert!(
+        said.contains("signal: stopped by signal 11 (SIGSEGV)"),
+        "{said}"
+    );
+    assert!(
+        said.contains("gone: cannot start: ")
+            && said.contains(" is not there any more: a step before removed it"),
+        "{said}"
+    );
+}
+
 #[test]
 fn a_job_out_of_time_is_stopped() {
     let dir = project("timeout");

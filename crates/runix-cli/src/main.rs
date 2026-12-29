@@ -5503,17 +5503,20 @@ fn run_pipeline(
             }
             Event::Started { .. } => {}
             Event::Line { job, stream, text } => {
-                let text = match stream {
-                    Stream::Runix => paint.dim(text),
-                    Stream::Stderr => paint.wrap("33", text),
-                    Stream::Stdout => text.clone(),
-                };
+                // A command of several lines is one entry.
+                let lines = text.trim_end_matches('\n').split('\n');
+                let lines = lines.map(|line| match stream {
+                    Stream::Runix => paint.dim(line),
+                    Stream::Stderr => paint.wrap("33", line),
+                    Stream::Stdout => line.to_owned(),
+                });
                 if ci.is_some() {
                     if let Ok(mut held) = held_by_print.lock() {
-                        held.entry(job.clone()).or_default().push(text);
+                        held.entry(job.clone()).or_default().extend(lines);
                     }
                 } else {
-                    println!("{} {text}", paint.dim(&format!("{job:<width$} │")));
+                    let job = paint.dim(&format!("{job:<width$} │"));
+                    lines.for_each(|line| println!("{job} {line}"));
                 }
             }
             Event::Finished(result) => {

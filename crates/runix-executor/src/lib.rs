@@ -3157,8 +3157,9 @@ fn ended(end: process::End, step: usize, output: &Output) -> Option<Attempt> {
                 code: Some(code),
             })
         }
-        process::End::Killed => {
-            output.line(Stream::Runix, "stopped by a signal");
+        process::End::Killed(by) => {
+            let by = process::signal(by);
+            output.line(Stream::Runix, &format!("stopped by {by}"));
             Some(Attempt::Failed { step, code: None })
         }
         process::End::TimedOut => {

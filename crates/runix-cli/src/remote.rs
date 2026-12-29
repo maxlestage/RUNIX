@@ -2588,10 +2588,12 @@ pub fn events(
                     job,
                     text,
                     ..
-                } => println!(
-                    "{} {text}",
-                    paint.dim(&format!("#{pipeline} {job:<width$} │"))
-                ),
+                } => {
+                    let job = paint.dim(&format!("#{pipeline} {job:<width$} │"));
+                    for line in text.trim_end_matches('\n').split('\n') {
+                        println!("{job} {line}");
+                    }
+                }
                 protocol::Event::Runner {
                     name,
                     online,

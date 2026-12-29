@@ -137,6 +137,21 @@ pub(crate) fn diagnose(
                 "Its command could not start ({}).",
                 why.trim_start_matches("cannot start: ")
             ));
+        } else if let Some(by) =
+            (segment.iter().rev()).find_map(|(_, t)| t.strip_prefix("stopped by signal "))
+        {
+            // As the shell that runs it would have said it; by name, since a Mac and Linux
+            // do not number them all the same.
+            let code = [
+                ("SIGKILL", 137),
+                ("SIGSEGV", 139),
+                ("SIGTERM", 143),
+                ("SIGINT", 130),
+            ];
+            match code.iter().find(|(name, _)| by.contains(name)) {
+                Some((_, code)) => hints.extend(meaning(*code, &segment, planned, usage)),
+                None => hints.push(format!("Stopped by signal {by}.")),
+            }
         } else if segment.iter().any(|(_, t)| t == "stopped by a signal") {
             hints.push("A signal stopped it: killed from outside, or out of memory.".to_owned());
         }
@@ -291,6 +306,27 @@ mod tests {
                 text: "sh: 1: cargo: not found".into()
             }]
         );
+    }
+
+    #[test]
+    fn a_signal_is_explained_by_its_name() {
+        let planned = job("jobs:\n  t:\n    runner: linux\n    steps:\n      - run: ./check\n");
+        // SIGBUS is 10 on a Mac, 7 on Linux.
+        for (said, hint) in [
+            ("stopped by signal 11 (SIGSEGV)", "Segmentation fault"),
+            ("stopped by signal 9 (SIGKILL)", "out of memory"),
+            ("stopped by signal 10 (SIGBUS)", "signal 10 (SIGBUS)"),
+            // By an agent of before.
+            ("stopped by a signal", "A signal stopped it"),
+        ] {
+            let log = [line(Stream::Runix, "$ ./check"), line(Stream::Runix, said)];
+            let failed = JobState::Done(Status::Failed {
+                step: 1,
+                code: None,
+            });
+            let d = diagnose(&planned, &failed, &log, None).unwrap();
+            assert!(d.hints[0].contains(hint), "{said}: {:?}", d.hints);
+        }
     }
 
     #[test]

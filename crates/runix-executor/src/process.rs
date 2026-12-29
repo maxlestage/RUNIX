@@ -15,13 +15,42 @@ use crate::{Output, Stream};
 /// How a command ended.
 pub enum End {
     Exited(i32),
-    /// Stopped by a signal.
-    Killed,
+    /// Stopped by this signal.
+    Killed(i32),
     TimedOut,
     /// Stopped because the job was cancelled.
     Cancelled,
     /// It could not start.
     Error(String),
+}
+
+/// `signal 11 (SIGSEGV)`.
+pub fn signal(number: i32) -> String {
+    #[cfg(unix)]
+    let name = [
+        (libc::SIGHUP, "SIGHUP"),
+        (libc::SIGINT, "SIGINT"),
+        (libc::SIGQUIT, "SIGQUIT"),
+        (libc::SIGILL, "SIGILL"),
+        (libc::SIGTRAP, "SIGTRAP"),
+        (libc::SIGABRT, "SIGABRT"),
+        (libc::SIGBUS, "SIGBUS"),
+        (libc::SIGFPE, "SIGFPE"),
+        (libc::SIGKILL, "SIGKILL"),
+        (libc::SIGSEGV, "SIGSEGV"),
+        (libc::SIGPIPE, "SIGPIPE"),
+        (libc::SIGALRM, "SIGALRM"),
+        (libc::SIGTERM, "SIGTERM"),
+        (libc::SIGXCPU, "SIGXCPU"),
+        (libc::SIGXFSZ, "SIGXFSZ"),
+        (libc::SIGSYS, "SIGSYS"),
+    ]
+    .iter()
+    .find(|(n, _)| *n == number)
+    .map(|(_, name)| format!(" ({name})"));
+    #[cfg(not(unix))]
+    let name: Option<String> = None;
+    format!("signal {number}{}", name.unwrap_or_default())
 }
 
 /// The shell a step runs in (`shell:` of its job).
@@ -606,7 +635,16 @@ fn follow(
     }
     let mut child = match cmd.spawn() {
         Ok(child) => child,
-        Err(e) => return End::Error(e.to_string()),
+        // The system says the same of a program and of a folder that are not there.
+        Err(e) => {
+            return End::Error(match cmd.get_current_dir() {
+                Some(dir) if !dir.is_dir() => format!(
+                    "{} is not there any more: a step before removed it",
+                    dir.display()
+                ),
+                _ => e.to_string(),
+            });
+        }
     };
     if let Some(sandbox) = sandbox {
         sandbox.track(child.id());
@@ -693,8 +731,8 @@ fn wait(
             Ok(Some((code, consumed))) => {
                 return (
                     match code {
-                        Some(code) => End::Exited(code),
-                        None => End::Killed,
+                        Ok(code) => End::Exited(code),
+                        Err(signal) => End::Killed(signal),
                     },
                     consumed,
                 );
@@ -718,12 +756,12 @@ fn wait(
 }
 
 /// The end of the command, once it ended (waiting for it when `block`): its exit code
-/// (none when a signal stopped it), and what it consumed, from `wait4`.
+/// (or the signal that stopped it), and what it consumed, from `wait4`.
 #[cfg(unix)]
 fn reap(
     child: &mut std::process::Child,
     block: bool,
-) -> std::io::Result<Option<(Option<i32>, Consumed)>> {
+) -> std::io::Result<Option<(Result<i32, i32>, Consumed)>> {
     let pid =
         libc::pid_t::try_from(child.id()).map_err(|_| std::io::Error::other("no such process"))?;
     let mut status: libc::c_int = 0;
@@ -746,7 +784,11 @@ fn reap(
         }
         break;
     }
-    let code = libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status));
+    let code = if libc::WIFEXITED(status) {
+        Ok(libc::WEXITSTATUS(status))
+    } else {
+        Err(libc::WTERMSIG(status))
+    };
     let millis = |t: libc::timeval| {
         u64::try_from(t.tv_sec).unwrap_or(0) * 1000 + u64::try_from(t.tv_usec).unwrap_or(0) / 1000
     };
@@ -764,19 +806,19 @@ fn reap(
 }
 
 /// The end of the command, once it ended (waiting for it when `block`): its exit code
-/// (none when a signal stopped it); what it consumed is not said here, but by the Job Object
+/// (or the signal that stopped it); what it consumed is not said here, but by the Job Object
 /// it is in ([`follow`]).
 #[cfg(not(unix))]
 fn reap(
     child: &mut std::process::Child,
     block: bool,
-) -> std::io::Result<Option<(Option<i32>, Consumed)>> {
+) -> std::io::Result<Option<(Result<i32, i32>, Consumed)>> {
     let status = if block {
         Some(child.wait()?)
     } else {
         child.try_wait()?
     };
-    Ok(status.map(|s| (s.code(), None)))
+    Ok(status.map(|s| (s.code().ok_or(0), None)))
 }
 
 #[cfg(test)]
