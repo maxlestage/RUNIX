@@ -111,6 +111,19 @@ pub fn podfile_lock(file: &str) -> Result<Vec<Component>, String> {
         let source = &lock["EXTERNAL SOURCES"][name];
         source[":path"].is_string() || source[":podspec"].is_string()
     };
+    // Where its description comes from, when it is not the public repository: another
+    // repository of descriptions, or an address of its own.
+    let described = |name: &str| -> Option<String> {
+        if let Some(at) = lock["EXTERNAL SOURCES"][name][":podspec"].as_str() {
+            return Some(at.to_owned());
+        }
+        let (repository, _) = (lock["SPEC REPOS"].as_object()?.iter())
+            .find(|(_, pods)| (pods.as_array().into_iter().flatten()).any(|pod| pod == name))?;
+        let public = ["github.com/cocoapods/specs", "cdn.cocoapods.org"];
+        let at = place(repository).to_lowercase();
+        let of_trunk = repository == "trunk" || public.contains(&at.trim_end_matches('/'));
+        (!of_trunk).then(|| repository.clone())
+    };
     let purl = |name: &str, version: &str| format!("pkg:cocoapods/{name}@{}", encoded(version));
     let out = (pods.iter())
         .filter(|(name, _)| !lock["EXTERNAL SOURCES"][name.as_str()][":path"].is_string())
@@ -123,10 +136,14 @@ pub fn podfile_lock(file: &str) -> Result<Vec<Component>, String> {
                 version: version.clone(),
                 purl: purl(name, version),
                 hash: None,
-                source: at[":git"].as_str().map(|url| {
-                    let at = commit.map(|c| format!("#{c}")).unwrap_or_default();
-                    format!("git+{url}{at}")
-                }),
+                source: match at[":git"].as_str() {
+                    Some(url) => {
+                        let at = commit.or(at[":tag"].as_str());
+                        let at = at.map(|at| format!("#{at}")).unwrap_or_default();
+                        Some(format!("git+{url}{at}"))
+                    }
+                    None => described(name),
+                },
                 depends_on: (needs.iter())
                     .filter(|need| *need != name && !of_project(need))
                     .filter_map(|need| Some(purl(need, &pods.get(need)?.0)))

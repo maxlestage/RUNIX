@@ -86,7 +86,7 @@ fn cocoapods() {
     );
     // At a tag, that may move.
     let json = of(&packages, "pkg:cocoapods/SwiftyJSON@5.0.1");
-    let from = "git+https://github.com/SwiftyJSON/SwiftyJSON.git";
+    let from = "git+https://github.com/SwiftyJSON/SwiftyJSON.git#5.0.1";
     assert!(json.unpinned && json.source.as_deref() == Some(from));
 
     let text = "PODS:\n  - A (1.0):\n    - B/Core (~> 2)\n    - Mine\n  - B/Core (2.1.0)\n  - Mine (0.1)\nEXTERNAL SOURCES:\n  Mine:\n    :path: \"../Mine\"\nCHECKOUT OPTIONS:\n  B:\n    :git: https://e.org/b.git\n    :commit: 0a1b\nCOCOAPODS: 1.16.2\n";

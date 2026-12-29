@@ -24,6 +24,7 @@ mod named;
 pub mod others;
 pub mod outdated;
 mod published;
+mod registries;
 pub mod scripts;
 mod sources;
 pub mod terraform;

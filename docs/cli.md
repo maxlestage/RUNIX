@@ -204,19 +204,26 @@ the registry of the package:
 | Go | the licence file of the module, in the module cache | deps.dev (`--deps-dev` or `RUNIX_DEPS_DEV_URL`) |
 | Composer | `composer.lock` | |
 | Bundler, Gradle, NuGet | | deps.dev |
+| Dart | | the licence file of the package, on pub.dev |
+| Mix | | hex.pm |
+| CocoaPods | | trunk.cocoapods.org; for a pod taken from a Git repository, as SwiftPM |
+| SwiftPM, `rythme.lock` | | the licence file at the commit locked, when the repository is on github.com |
+| Deno | as npm | npm packages as npm; the licence file of the package on jsr.io, or on deno.land |
 
-Those of SwiftPM, Dart and Mix are not looked up: they are told as unknown. Several
-licences that a gem names are taken as all applying, as nothing says that one may be
-chosen.
+Those of Conan and of Helm are not looked up: they are told as unknown. Several licences
+that a gem or a package of Hex names are taken as all applying, as nothing says that one
+may be chosen. The exceptions of Swift and of LLVM to Apache 2.0 are told with it
+(`Apache-2.0 WITH Swift-exception`).
 
 A package that names no licence, or one that may be several (`BSD License` on PyPI), is
 known by the text of its licence file, when it is word for word that of a common licence
 (MIT, BSD, ISC, Apache, MPL, GPL…) and holds nothing more: a licence with a condition
 added is told as unknown, never as the one it looks like. A package of another registry
 than the public one is not asked of it, nor a Go module that is private (`GOPRIVATE`,
-`GONOPROXY`), nor a gem of another source than rubygems.org: their names do not leave the
-machine. The lockfiles of Gradle and of NuGet do not say which repository a package is
-from: deps.dev is asked about all of them.
+`GONOPROXY`), nor a gem of another source than rubygems.org, nor a pod of a repository of
+descriptions of its own: their names do not leave the machine. The lockfiles of Gradle and
+of NuGet do not say which repository a package is from: deps.dev is asked about all of
+them.
 
 With `--deny` (licences refused) or `--allow` (the only ones accepted, a package without
 an SPDX licence then refused too), a package is refused when no way its expression allows
