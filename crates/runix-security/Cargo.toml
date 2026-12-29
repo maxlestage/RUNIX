@@ -19,6 +19,7 @@ hcl-edit = "0.10.3"
 serde_json = "1"
 serde-saphyr = "2"
 tar = "0.4"
+ruzstd = "0.9"
 toml = "1"
 url = "2"
 ureq = { version = "3", features = ["json"] }

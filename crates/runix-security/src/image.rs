@@ -2,8 +2,10 @@
 //! `docker image save` writes (an OCI layout, or the older Docker one), its layers laid
 //! one over the other as a container sees them (with their whiteouts), then the
 //! package database of its distribution: Alpine (`apk`), Debian or Ubuntu (`dpkg`,
-//! and the `status.d` of distroless images). Each package is named after its source
-//! package, the one the advisories of these distributions are about.
+//! and the `status.d` of distroless images), whose packages are named after their source
+//! package, the one the advisories of these distributions are about; Wolfi (`apk` too)
+//! and those of RPM (Red Hat, Rocky, Alma, SUSE, Azure Linux…), whose advisories name the
+//! packages themselves, their source, or both.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read};
@@ -11,7 +13,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::Component;
+use crate::{Component, Inventory, rpm};
 
 /// The distribution of an image, from its `os-release`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,6 +37,33 @@ pub struct Image {
     pub tags: Vec<String>,
 }
 
+impl Image {
+    /// Its packages as those of a project: `image` is what it was asked by, a name or an
+    /// archive, that stands for its name when it has none.
+    pub fn inventory(self, image: &str) -> Inventory {
+        let file = Path::new(image).file_name().map(|n| n.to_string_lossy());
+        let whole = match self.tags.into_iter().next() {
+            Some(tag) => tag,
+            None => file.map_or_else(|| image.to_owned(), |name| name.into_owned()),
+        };
+        // `quay.io:443/team/app:1.2`: what follows the last colon, unless it is a port.
+        let (name, version) = match whole.rsplit_once(':') {
+            Some((name, tag)) if !tag.contains('/') => (name.to_owned(), tag.to_owned()),
+            _ => (whole.clone(), "latest".to_owned()),
+        };
+        Inventory {
+            name,
+            version,
+            components: self.components,
+            lockfiles: vec![format!(
+                "{} {} ({image})",
+                self.distro.id, self.distro.version
+            )],
+            licenses: BTreeMap::new(),
+        }
+    }
+}
+
 /// A file of a layer that matters here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Content {
@@ -56,13 +85,25 @@ struct Layer {
 }
 
 fn wanted(path: &str) -> bool {
+    let rpm = || {
+        let name = rpm::FOLDERS.iter().find_map(|f| path.strip_prefix(f))?;
+        let name = name.strip_suffix("-wal").unwrap_or(name);
+        Some(rpm::NAMES.contains(&name))
+    };
     matches!(
         path,
-        "lib/apk/db/installed" | "var/lib/dpkg/status" | "etc/os-release" | "usr/lib/os-release"
-    ) || path
-        .strip_prefix("var/lib/dpkg/status.d/")
-        .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+        "var/lib/dpkg/status" | "etc/os-release" | "usr/lib/os-release" | RPM_MANIFEST
+    ) || APK.contains(&path)
+        || rpm().unwrap_or(false)
+        || path
+            .strip_prefix("var/lib/dpkg/status.d/")
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
 }
+
+/// Where apk keeps its database: the newer place first.
+const APK: [&str; 2] = ["usr/lib/apk/db/installed", "lib/apk/db/installed"];
+/// What the images of Azure Linux without a package manager have in place of a database.
+const RPM_MANIFEST: &str = "var/lib/rpmmanifest/container-manifest-2";
 
 /// A path of an archive, without `./` nor `/` in front nor at the end.
 fn clean(path: &str) -> String {
@@ -79,7 +120,7 @@ fn clean(path: &str) -> String {
     path.to_owned()
 }
 
-/// The files that matter of one layer (a tar, compressed with gzip or not).
+/// The files that matter of one layer (a tar, compressed with gzip, zstd or not).
 fn layer(reader: impl Read) -> Result<Layer, String> {
     let mut reader = BufReader::new(reader);
     let head = reader.fill_buf().map_err(|e| e.to_string())?;
@@ -88,7 +129,8 @@ fn layer(reader: impl Read) -> Result<Layer, String> {
         return read_layer(flate2::read::GzDecoder::new(reader));
     }
     if magic == [0x28, 0xb5, 0x2f, 0xfd] {
-        return Err("a layer compressed with zstd: not read (gzip or none is)".into());
+        let plain = ruzstd::decoding::StreamingDecoder::new(reader).map_err(|e| e.to_string())?;
+        return read_layer(plain);
     }
     read_layer(reader)
 }
@@ -243,6 +285,25 @@ pub fn apk_installed(text: &str) -> Vec<(String, String)> {
     out.into_iter().collect()
 }
 
+/// The packages of an apk database, each with its source, for the distributions whose
+/// advisories name either.
+fn apk_packages(text: &str) -> Vec<rpm::Package> {
+    let mut out = Vec::new();
+    for block in text.split("\n\n") {
+        let field = |key: &str| block.lines().find_map(|line| line.strip_prefix(key));
+        let (Some(name), Some(version)) = (field("P:"), field("V:")) else {
+            continue;
+        };
+        out.push(rpm::Package {
+            name: name.to_owned(),
+            version: version.to_owned(),
+            source: (field("o:").unwrap_or(name).to_owned(), version.to_owned()),
+            ..rpm::Package::default()
+        });
+    }
+    out
+}
+
 /// The installed packages of a dpkg status file, as (source package, version): the
 /// package's `Source:` (with its own version when it gives one), or the package itself.
 pub fn dpkg_status(text: &str) -> Vec<(String, String)> {
@@ -286,7 +347,7 @@ pub fn dpkg_status(text: &str) -> Vec<(String, String)> {
 }
 
 /// A part of a package URL, with what it may not hold as such encoded.
-fn encode(text: &str) -> String {
+pub(crate) fn encode(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
         if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '~') {
@@ -304,7 +365,10 @@ fn encode(text: &str) -> String {
 /// The package URL of a package of a distribution:
 /// `pkg:apk/alpine/busybox@1.37.0-r18?distro=alpine-3.22.2`.
 pub fn purl(distro: &Distro, name: &str, version: &str) -> String {
-    let kind = if distro.id == "alpine" { "apk" } else { "deb" };
+    let kind = match distro.id.as_str() {
+        "alpine" => "apk",
+        _ => "deb",
+    };
     format!(
         "pkg:{kind}/{}/{}@{}?distro={}-{}",
         distro.id,
@@ -315,17 +379,127 @@ pub fn purl(distro: &Distro, name: &str, version: &str) -> String {
     )
 }
 
+/// The package URL of a package that says which source it was made of:
+/// `pkg:rpm/rocky/openssl-libs@3.0.7-24.el9?distro=rocky-9.3&epoch=1&upstream=openssl-3.0.7-24.el9.src.rpm`.
+fn purl_with_source(kind: &str, distro: &Distro, package: &rpm::Package) -> String {
+    let (epoch, version) = match package.version.split_once(':') {
+        Some((epoch, version)) => (Some(epoch), version),
+        None => (None, package.version.as_str()),
+    };
+    let mut out = format!(
+        "pkg:{kind}/{}/{}@{}?distro={}",
+        encode(&distro.id.to_lowercase()),
+        encode(&package.name),
+        encode(version),
+        encode(&distro.id)
+    );
+    if !distro.version.is_empty() {
+        out.push_str(&format!("-{}", encode(&distro.version)));
+    }
+    if let Some(epoch) = epoch {
+        out.push_str(&format!("&epoch={epoch}"));
+    }
+    if let Some(module) = &package.module {
+        out.push_str(&format!("&rpmmod={}", encode(module)));
+    }
+    let (name, version) = &package.source;
+    let version = version.split_once(':').map_or(version.as_str(), |v| v.1);
+    let source = match kind {
+        "rpm" => format!("{name}-{version}.src.rpm"),
+        _ => name.clone(),
+    };
+    out + "&upstream=" + &encode(&source)
+}
+
+/// The packages RPM installed, wherever and however it keeps them.
+fn rpm_packages(files: &BTreeMap<String, Content>) -> Result<Vec<rpm::Package>, String> {
+    if let Some(text) = read(files, RPM_MANIFEST) {
+        return Ok(rpm::manifest(&String::from_utf8_lossy(&text)));
+    }
+    for folder in rpm::FOLDERS {
+        for name in rpm::NAMES {
+            let path = format!("{folder}{name}");
+            if let Some(database) = read(files, &path) {
+                let wal = read(files, &format!("{path}-wal"));
+                return rpm::packages(&database, wal.as_deref());
+            }
+        }
+    }
+    Err("no RPM database in the image (usr/lib/sysimage/rpm, var/lib/rpm)".into())
+}
+
+/// The distributions whose packages RPM installs, by the start of their id.
+const OF_RPM: [&str; 16] = [
+    "rhel",
+    "centos",
+    "rocky",
+    "almalinux",
+    "fedora",
+    "ol",
+    "amzn",
+    "opensuse",
+    "sles",
+    "sle_",
+    "sl-micro",
+    "azurelinux",
+    "mariner",
+    "openeuler",
+    "mageia",
+    "photon",
+];
+/// Those of apk whose advisories name the packages and not only their sources.
+const OF_APK: [&str; 3] = ["wolfi", "chainguard", "minimos"];
+
 /// What an image is made of, from the files of its layers, laid in order.
 fn inventory(layers: &[Layer], tags: Vec<String>) -> Result<Image, String> {
     let files = merge(layers);
     let release = read(&files, "etc/os-release")
         .or_else(|| read(&files, "usr/lib/os-release"))
         .ok_or("no os-release in the image (etc/os-release, usr/lib/os-release)")?;
-    let distro = os_release(&String::from_utf8_lossy(&release))
-        .ok_or("an os-release without ID in the image")?;
+    let release = String::from_utf8_lossy(&release);
+    let mut distro = os_release(&release).ok_or("an os-release without ID in the image")?;
+    // `24.03 (LTS-SP1)`: the version alone does not say which.
+    if distro.id == "openEuler"
+        && let Some((_, kind)) = distro.name.split_once('(')
+    {
+        distro.version = format!("{}-{}", distro.version, kind.trim_end_matches(')'));
+    }
+    let id = distro.id.to_lowercase();
+    let with_source = if OF_RPM.iter().any(|start| id.starts_with(start)) {
+        Some(("rpm", rpm_packages(&files)?))
+    } else if OF_APK.contains(&id.as_str()) {
+        let db = (APK.iter().find_map(|path| read(&files, path)))
+            .ok_or("no apk database in the image")?;
+        Some(("apk", apk_packages(&String::from_utf8_lossy(&db))))
+    } else {
+        None
+    };
+    if let Some((kind, packages)) = with_source {
+        let mut components: Vec<Component> = (packages.into_iter())
+            .map(|package| Component {
+                ecosystem: kind,
+                purl: purl_with_source(kind, &distro, &package),
+                name: package.name,
+                version: package.version,
+                hash: None,
+                source: None,
+                depends_on: Vec::new(),
+                unpinned: false,
+            })
+            .collect();
+        components.sort_by(|a, b| a.purl.cmp(&b.purl));
+        // The same for two architectures.
+        components.dedup_by(|a, b| a.purl == b.purl);
+        return Ok(Image {
+            distro,
+            components,
+            layers: layers.len(),
+            tags,
+        });
+    }
     let packages = match distro.id.as_str() {
         "alpine" => {
-            let db = read(&files, "lib/apk/db/installed")
+            let db = (APK.iter().find_map(|path| read(&files, path)))
                 .ok_or("no apk database in the image (lib/apk/db/installed)")?;
             apk_installed(&String::from_utf8_lossy(&db))
         }
@@ -348,7 +522,7 @@ fn inventory(layers: &[Layer], tags: Vec<String>) -> Result<Image, String> {
         }
         _ => {
             return Err(format!(
-                "the packages of {} are not read (those of Alpine, Debian and Ubuntu are)",
+                "the packages of {} are not read (those of Alpine, Wolfi, Debian, Ubuntu and the distributions of RPM are)",
                 distro.name
             ));
         }
@@ -525,6 +699,17 @@ mod tests {
             }
         }
         builder.into_inner().unwrap()
+    }
+
+    #[test]
+    fn a_layer_compressed_with_zstd() {
+        let plain = tar(&[("etc/os-release", "ID=wolfi\n"), ("usr/bin/bash", "binary")]);
+        let level = ruzstd::encoding::CompressionLevel::Fastest;
+        let packed = ruzstd::encoding::compress_to_vec(&plain[..], level);
+        assert!(packed.len() < plain.len());
+        let read = layer(&packed[..]).unwrap();
+        assert_eq!(read.files, layer(&plain[..]).unwrap().files);
+        assert_eq!(read.files.len(), 1);
     }
 
     #[test]

@@ -179,11 +179,16 @@ enum Command {
     },
     /// The software bill of materials of the project, from its lockfiles (Cargo.lock,
     /// package-lock.json): every third-party package, its exact version, package URL,
-    /// checksum and dependencies, as CycloneDX 1.6 or SPDX 2.3 (JSON).
+    /// checksum and dependencies, as CycloneDX 1.6 or SPDX 2.3 (JSON). With --image,
+    /// that of the packages of the distribution of a container image.
     Sbom {
         /// The project.
         #[arg(default_value = ".")]
         project: PathBuf,
+        /// A container image instead: an archive of `docker image save`, or an image
+        /// of the local Docker (saved first).
+        #[arg(long, conflicts_with_all = ["project", "licenses"])]
+        image: Option<String>,
         /// cyclonedx or spdx.
         #[arg(long, default_value = "cyclonedx")]
         format: String,
@@ -204,8 +209,8 @@ enum Command {
     /// malicious fails at every level but never, and a vulnerability nobody rated at low.
     /// The lockfiles of its sub-folders are read too; one that RUNIX does not read
     /// (Cartfile.resolved, the binary bun.lockb…) is named, and fails as well: nothing is known of its packages.
-    /// With --image, those of the packages installed in a container image (Alpine, Debian,
-    /// Ubuntu); with --sbom, those an SBOM lists.
+    /// With --image, those of the packages installed in a container image (Alpine, Wolfi,
+    /// Debian, Ubuntu, Red Hat, Rocky, Alma, SUSE, Azure Linux…); with --sbom, those an SBOM lists.
     Vulns {
         /// The project.
         #[arg(default_value = ".")]
@@ -4792,12 +4797,17 @@ impl LicenceSites {
 /// `runix sbom`. `licenses`: looked up, from these sites, and written in the SBOM.
 fn sbom(
     project: &Path,
+    image: Option<&str>,
     format: &str,
     output: Option<&Path>,
     licenses: Option<LicenceSites>,
     paint: &Paint,
 ) -> ExitCode {
-    let mut inventory = match runix_security::inventory(project) {
+    let inventory = match image {
+        Some(image) => image_packages(image).map(|found| found.inventory(image)),
+        None => runix_security::inventory(project),
+    };
+    let mut inventory = match inventory {
         Ok(i) => i,
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
@@ -6297,12 +6307,14 @@ fn main() -> ExitCode {
         }
         Command::Sbom {
             project,
+            image,
             format,
             output,
             licenses,
             sites,
         } => sbom(
             &project,
+            image.as_deref(),
             &format,
             output.as_deref(),
             licenses.then_some(sites),

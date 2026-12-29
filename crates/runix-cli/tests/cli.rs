@@ -1496,6 +1496,132 @@ fn osv_of_alpine(asked: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>
     })
 }
 
+/// An image of the RPM family, whose database is one the real `rpm` wrote: its SBOM, and
+/// its flaws, asked for by the names of the packages and of their source.
+#[test]
+fn an_image_whose_packages_rpm_installed() {
+    let dir = folder("image-rpm");
+    let database = {
+        let mut out = Vec::new();
+        let packed = include_bytes!("../../runix-security/tests/rpm/rpmdb.sqlite.gz");
+        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&packed[..]), &mut out)
+            .unwrap();
+        out
+    };
+    let archive = |files: &[(&str, &[u8])]| {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, data) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            builder.append_data(&mut header, path, *data).unwrap();
+        }
+        builder.into_inner().unwrap()
+    };
+    let image = |id: &str, version: &str, tag: &str| {
+        let release = format!("ID=\"{id}\"\nVERSION_ID=\"{version}\"\n");
+        let layer = archive(&[
+            ("etc/os-release", release.as_bytes()),
+            ("var/lib/rpm/rpmdb.sqlite", &database),
+        ]);
+        let manifest = format!(r#"[{{"RepoTags":["{tag}"],"Layers":["layer.tar"]}}]"#);
+        let whole = archive(&[
+            ("manifest.json", manifest.as_bytes()),
+            ("layer.tar", &layer),
+        ]);
+        std::fs::write(dir.join(format!("{id}.tar")), whole).unwrap();
+    };
+    image("rocky", "9.3", "quay.io/team/app:1.2");
+    image("fedora", "41", "app:fedora");
+
+    // Three advisories: one that names the source, about another stream of its module; one
+    // that names a package, and is not rated; the same again, under another id.
+    let osv = stand_in(|path, body| {
+        let of = |id: &str, title: &str, name: &str| {
+            serde_json::json!({
+                "id": id,
+                "summary": title,
+                "upstream": ["CVE-2026-1"],
+                "affected": [{
+                    "package": { "ecosystem": "Rocky Linux:9", "name": name },
+                    "ranges": [{ "type": "ECOSYSTEM", "events": [{ "introduced": "0" }, { "fixed": "2:2.12-1.el9" }] }],
+                }],
+            })
+        };
+        let answer = match path {
+            "/v1/querybatch" => {
+                let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+                let results: Vec<serde_json::Value> = (body["queries"].as_array().unwrap().iter())
+                    .map(|q| {
+                        assert_eq!(q["package"]["ecosystem"], "Rocky Linux:9");
+                        match (q["package"]["name"].as_str(), q["version"].as_str()) {
+                            (Some("greeting"), Some("1:2.10-3.el9")) => {
+                                serde_json::json!({ "vulns": [{ "id": "RLSA-3" }] })
+                            }
+                            (Some("greeting-libs"), Some("1:2.10-3.el9")) => {
+                                serde_json::json!({ "vulns": [{ "id": "RLSA-1" }, { "id": "RLSA-2" }] })
+                            }
+                            _ => serde_json::json!({}),
+                        }
+                    })
+                    .collect();
+                serde_json::json!({ "results": results })
+            }
+            "/v1/vulns/RLSA-1" => of("RLSA-1", "greeting:2 security update", "greeting-libs"),
+            "/v1/vulns/RLSA-2" => of("RLSA-2", "greeting:2 security update", "greeting-libs"),
+            "/v1/vulns/RLSA-3" => of("RLSA-3", "greeting:3 security update", "greeting"),
+            "/v1/vulns/CVE-2026-1" => serde_json::json!({
+                "id": "CVE-2026-1",
+                "severity": [{ "type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H" }],
+            }),
+            _ => return (404, serde_json::json!({})),
+        };
+        (200, answer)
+    });
+    let out = runix(&dir, &["vulns", "--image", "rocky.tar", "--osv", &osv]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let greeting = "pkg:rpm/rocky/greeting@2.10-3.el9?distro=rocky-9.3&epoch=1&rpmmod=greeting%3A2&upstream=greeting-2.10-3.el9.src.rpm";
+    assert!(
+        text.contains(&format!(
+            "critical {greeting} RLSA-1 CVE-2026-1 greeting:2 security update · fixed in 2:2.12-1.el9"
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "✗ 1 vulnerability in 3 packages (rocky.tar: quay.io/team/app:1.2, rocky 9.3)"
+        ),
+        "{text}"
+    );
+
+    // Its SBOM gives the same.
+    let out = runix(
+        &dir,
+        &["sbom", "--image", "rocky.tar", "--output", "bom.json"],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let bom: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("bom.json")).unwrap()).unwrap();
+    let subject = &bom["metadata"]["component"];
+    assert_eq!(subject["name"], "quay.io/team/app");
+    assert_eq!(subject["version"], "1.2");
+    assert_eq!(bom["components"].as_array().unwrap().len(), 3);
+    assert_eq!(bom["components"][1]["purl"], greeting);
+    let out = runix(&dir, &["vulns", "--sbom", "bom.json", "--osv", &osv]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("✗ 1 vulnerability in 3 packages"), "{text}");
+
+    // Of a distribution OSV has no advisories for, that is said.
+    let out = runix(&dir, &["vulns", "--image", "fedora.tar", "--osv", &osv]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("not covered by OSV: 3 packages"), "{text}");
+    assert!(
+        text.contains("whether they have flaws is not known"),
+        "{text}"
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn the_vulnerabilities_of_a_container_image() {
