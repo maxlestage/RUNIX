@@ -513,6 +513,12 @@ impl Agent {
             )))
         } else if let Some(why) = self.disk_full() {
             Some(Refused::Why(format!("{}: {why}", self.name)))
+        } else if let Some(quarantine) = &self.settings.quarantine {
+            Some(Refused::Why(format!(
+                "{}: {}",
+                self.name,
+                quarantine.said()
+            )))
         } else if self.paused {
             Some(Refused::Why(format!("{}: paused", self.name)))
         } else {
@@ -1932,6 +1938,10 @@ fn routes(server: Server) -> Router {
         .route("/api/v1/runner-groups/{name}/pause", post(groups::pause))
         .route("/api/v1/runner-groups/{name}/resume", post(groups::resume))
         .route("/api/v1/agents/{agent}/pause", post(runners::pause))
+        .route(
+            "/api/v1/agents/{agent}/quarantine",
+            post(runners::quarantine),
+        )
         .route("/api/v1/agents/{agent}/log", get(runners::log))
         .route("/api/v1/system/log", get(system::log))
         .route("/api/v1/agents/{agent}/resume", post(runners::resume))
@@ -2130,6 +2140,7 @@ fn routes(server: Server) -> Router {
         .route("/pipelines/{pipeline}/jobs/{job}", get(ui::job))
         .route("/agents/{agent}", get(ui::agent))
         .route("/agents/{agent}/pause", post(ui::agent_pause))
+        .route("/agents/{agent}/quarantine", post(ui::agent_quarantine))
         .route("/agents/{agent}/resume", post(ui::agent_resume))
         .route("/system", get(ui::system))
         .route("/notifications", get(ui::notifications))
@@ -3985,6 +3996,7 @@ async fn hand_out(
     if inner.agents[me].running.len() >= inner.agents[me].capacity
         || inner.sidelined(me)
         || inner.agents[me].paused
+        || inner.agents[me].settings.quarantine.is_some()
         || inner.agents[me].noncompliant.is_some()
     {
         return None;
@@ -4778,7 +4790,7 @@ async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish)
             gave(&p.plan.jobs[job], &mut p.jobs[job], status, result.outputs);
         // A job that failed or ran out of time keeps what tells why: only the
         // artifacts its plan keeps after a failure (`when: failure` or `always`),
-        // whatever the agent sends.
+        // and those its scripts asked for, which its plan does not name.
         let failed =
             !simulated && matches!(status, Status::Failed { .. } | Status::TimedOut { .. });
         let artifacts = if failed {
@@ -4799,9 +4811,15 @@ async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish)
                     _ => None,
                 })
                 .collect();
+            let planned = |name: &str| {
+                let mut actions = p.plan.jobs[job].actions.iter();
+                actions.any(|action| {
+                    matches!(action, runix_workflow::Action::Artifact { name: n, .. } if n == name)
+                })
+            };
             let (kept, refused): (Vec<_>, Vec<_>) = artifacts
                 .into_iter()
-                .partition(|a| diagnostic.contains(&a.name.as_str()));
+                .partition(|a| diagnostic.contains(&a.name.as_str()) || !planned(&a.name));
             for artifact in refused {
                 p.jobs[job].log.push(Line::now(
                     Stream::Runix,
@@ -6282,6 +6300,7 @@ pub(crate) fn agent_view(a: &Agent, taken: runix_scheduler::Taken) -> AgentView 
         capabilities: a.profile.capabilities.clone(),
         organisations: a.organisations.clone(),
         paused: a.paused,
+        quarantine: a.settings.quarantine.clone(),
         noncompliant: a.noncompliant.clone(),
         machine: a.machine.clone(),
         presence: a.online_periods(epoch_millis(SystemTime::now())),

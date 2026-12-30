@@ -63,6 +63,7 @@ runix pipeline inspect --here
 runix pipeline run
 runix pipeline run --branch main --event push --approve deploy --jobs 4
 runix pipeline run --since main
+runix pipeline run ios
 runix pipeline run --peers peers.yml
 runix pipeline list
 runix pipeline retry
@@ -396,6 +397,7 @@ runix agent run --server http://ci.example.org:7878 --work /var/lib/runix-agent
 runix agent list --server http://ci.example.org:7878
 runix agent show mac-mini --server http://ci.example.org:7878
 runix agent pause mac-mini --server http://ci.example.org:7878
+runix agent quarantine mac-mini --reason "an unknown process" --server http://ci.example.org:7878
 runix agent logs mac-mini --server http://ci.example.org:7878 --timestamps
 runix agent resume mac-mini --server http://ci.example.org:7878
 runix agent set mac-mini --tags gpu --organisations acme --capacity 1 --server http://ci.example.org:7878
@@ -419,6 +421,7 @@ runix advise --server http://127.0.0.1:7878 --project acme/app --branch main --j
 runix efficiency --server http://127.0.0.1:7878 --since 7d
 runix efficiency --server http://127.0.0.1:7878 --since 2026-11-01 --rate linux=0.008 --rate macos=0.08
 runix cache --server http://127.0.0.1:7878 --since 7d
+runix cache explain 12 --server http://127.0.0.1:7878
 runix cache list --server http://127.0.0.1:7878 --repository https://github.com/acme/app.git
 runix cache delete --server http://127.0.0.1:7878 --repository https://github.com/acme/app.git --branch feature
 runix analytics --server http://127.0.0.1:7878 --since 7d --against previous
@@ -507,6 +510,7 @@ runix artifacts verify --pipeline 12 --job build --artifact dist --key server.pu
 runix artifacts download --pipeline 12 --job build --server http://127.0.0.1:7878
 runix artifact download --pipeline 12 --job build --artifact dist --to downloads --json --server http://127.0.0.1:7878
 runix artifacts archive --pipeline 12 --output release.tar.gz --server http://127.0.0.1:7878
+runix artifacts upload dist --name app-1.2
 runix artifacts download --latest --artifact dist --branch main --server http://127.0.0.1:7878
 ```
 
@@ -550,6 +554,10 @@ pipeline, the job, the artifact, its files and size, the project, the branch, th
 commit, and whether the server signed it; narrowed by `--project`, `--branch`,
 `--pipeline` (its name) and `--name` (of the artifact), a page at a time (`--page`,
 `--per-page`), or as the server answers it (`--json`).
+
+`runix artifact upload` is for the script of a step: it keeps files or folders of the
+workspace as artifacts of the job ([Artifacts a script
+keeps](workflow.md#artifacts-a-script-keeps)).
 
 `runix artifacts download` (or `runix artifact download`) fetches the artifacts a job
 kept, or the one `--artifact` names: each file goes to `DIR/ARTIFACT/PATH` (`--to`, the
@@ -692,6 +700,11 @@ invalidated the caches the most. For a job of 3 runs or more reused in fewer tha
 it says what keeps it from being reused: the file that changes the most, steps that are
 not the same from one run to the next, machines that never ran it. Each job keeps the
 decision of its cache in the database: the report survives a restart.
+
+`runix cache explain 12` says what the cache decided for each job of a pipeline that keeps
+one, and why: reused (the result of which run, from this machine or another one, and the
+time that saved), or run (the same causes, with the input files that changed). `--json`
+gives the same, each job with its `cause`.
 
 `runix cache list` shows the folders jobs keep (`cache: cargo`, or `directories`) that
 the server holds, by repository, branch and job: their key, size, the machine that kept
@@ -945,6 +958,7 @@ runix env set production --server http://127.0.0.1:7878 --files dist --deploy 'i
 runix env list --server http://127.0.0.1:7878
 runix env show production --server http://127.0.0.1:7878
 runix deploy 1.2.0 --to staging --server http://127.0.0.1:7878 --wait
+runix deploy 1.2.0 --env production --server http://127.0.0.1:7878
 runix env approve 4 --server http://127.0.0.1:7878
 runix env cancel 4 --server http://127.0.0.1:7878
 runix env rollback production --server http://127.0.0.1:7878

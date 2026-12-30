@@ -678,7 +678,7 @@ pub fn pipeline(props: &str) -> Node {
                         return vec![
                             p().attr("data-kind", "info")
                                 .child(span().text("0.0s"))
-                                .child(span().text("$ runix pipeline run --watch"))
+                                .child(span().text("$ runix pipeline run"))
                                 .into(),
                         ];
                     }
@@ -704,7 +704,7 @@ pub const SESSION: [(bool, &str); 14] = [
     (false, "✓ created .runix/pipeline.yml"),
     (true, "runix validate"),
     (false, "✓ workflow valid · 10 jobs · 6 stages · DAG acyclic"),
-    (true, "runix pipeline run --watch"),
+    (true, "runix pipeline run"),
     (
         false,
         "▸ #1042 queued → scheduler picked linux-arm64-07 (warm cache)",
@@ -713,7 +713,7 @@ pub const SESSION: [(bool, &str); 14] = [
     (false, "✓ pipeline succeeded · sbom + signature attached"),
     (true, "runix cache inspect"),
     (false, "✓ 3 tasks reused · inputs unchanged · key 9f2c41…"),
-    (true, "runix deploy --env production --strategy canary"),
+    (true, "runix deploy 1.4.0 --env production"),
     (false, "▸ waiting for approval (security-admin)…"),
     (false, "✓ canary 10% → 50% → 100% · health checks green"),
     (true, "runix doctor"),
@@ -1933,7 +1933,7 @@ pub const AGENT_JOB: [(&str, u32); 5] = [
     ("xcodebuild build", 16),
     ("xcodebuild test · iPhone 17", 16),
     ("xcodebuild archive", 12),
-    ("runix artifact upload", 6),
+    ("runix artifact upload build/App.xcarchive", 6),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

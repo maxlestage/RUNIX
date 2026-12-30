@@ -19,6 +19,7 @@ use runix_runner::phases::Phase;
 use runix_runner::protocol::{self, JobState, PipelineView};
 
 use crate::levels::Level;
+use crate::runners::Turn;
 use crate::{Inner, Shared, hash, same, secret, view};
 
 /// How long a session lasts.
@@ -1741,7 +1742,7 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
         let online = inner
             .agents
             .iter()
-            .filter(|a| a.online && !a.paused)
+            .filter(|a| a.online && !a.on_pause())
             .count();
         let unavailable = inner.agents.len() - online;
         stat(&mut body, "ok", &online.to_string(), "agents online");
@@ -1870,7 +1871,9 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
                     ("off", "offline")
                 },
             );
-            if a.on_pause() {
+            if a.settings.quarantine.is_some() {
+                badge(&mut body, ("bad", "quarantine"));
+            } else if a.on_pause() {
                 badge(&mut body, ("off", "paused"));
             }
             if a.profile.machine.execution == "simulated" {
@@ -2804,7 +2807,9 @@ pub(crate) async fn agent(
             ("off", "offline")
         },
     );
-    if a.on_pause() {
+    if a.settings.quarantine.is_some() {
+        badge(&mut body, ("bad", "quarantine"));
+    } else if a.on_pause() {
         badge(&mut body, ("off", "paused"));
     }
     let m = &a.profile.machine;
@@ -2831,7 +2836,19 @@ pub(crate) async fn agent(
         .noncompliant
         .as_ref()
         .map(|why| format!("it does not comply with the policies: {why}"));
-    for why in [compliant, a.disk_full(), clock].into_iter().flatten() {
+    let quarantine = a.settings.quarantine.as_ref().map(|q| {
+        let since = crate::epoch_millis(std::time::SystemTime::now()).saturating_sub(q.since);
+        format!(
+            "it was put {} (by {}, {} ago)",
+            q.said(),
+            q.by,
+            protocol::ago(since / 1000)
+        )
+    });
+    for why in [quarantine, compliant, a.disk_full(), clock]
+        .into_iter()
+        .flatten()
+    {
         let _ = write!(body, "<p class=\"why\">{}</p>", esc(&why));
     }
     let tools: Vec<String> = a
@@ -2854,7 +2871,13 @@ pub(crate) async fn agent(
             tools.join("</li><li>")
         );
     }
-    let (action, label, then) = if a.paused {
+    let (action, label, then) = if a.settings.quarantine.is_some() {
+        (
+            "resume",
+            "Resume",
+            "Its jobs were taken from it, and it takes no other until it is resumed.",
+        )
+    } else if a.paused {
         (
             "resume",
             "Resume",
@@ -2872,6 +2895,13 @@ pub(crate) async fn agent(
         "<form class=\"actions\" method=\"post\" action=\"/agents/{}/{action}\"><button>{label}</button><p class=\"meta\">{then}</p></form>",
         esc(&a.id)
     );
+    if a.settings.quarantine.is_none() {
+        let _ = write!(
+            body,
+            "<form class=\"actions\" method=\"post\" action=\"/agents/{}/quarantine\"><label>Reason<input name=\"reason\" maxlength=\"500\"></label><button>Quarantine</button><p class=\"meta\">The jobs it runs are stopped at once and go back to the queue; it takes no other until it is resumed.</p></form>",
+            esc(&a.id)
+        );
+    }
     if let Some(group) = a.paused_group() {
         let _ = write!(
             body,
@@ -2902,7 +2932,17 @@ pub(crate) async fn agent_pause(
     headers: HeaderMap,
     Path(agent): Path<String>,
 ) -> Response {
-    agent_turned(&server, &headers, &agent, true).await
+    agent_turned(&server, &headers, &agent, Turn::Pause).await
+}
+
+/// Puts it in quarantine, for the reason given.
+pub(crate) async fn agent_quarantine(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(agent): Path<String>,
+    Form(asked): Form<protocol::SetQuarantine>,
+) -> Response {
+    agent_turned(&server, &headers, &agent, Turn::Quarantine(asked.reason)).await
 }
 
 /// Resumes it.
@@ -2911,15 +2951,15 @@ pub(crate) async fn agent_resume(
     headers: HeaderMap,
     Path(agent): Path<String>,
 ) -> Response {
-    agent_turned(&server, &headers, &agent, false).await
+    agent_turned(&server, &headers, &agent, Turn::Resume).await
 }
 
-async fn agent_turned(server: &Shared, headers: &HeaderMap, agent: &str, paused: bool) -> Response {
+async fn agent_turned(server: &Shared, headers: &HeaderMap, agent: &str, to: Turn) -> Response {
     let mut inner = server.inner.lock().await;
     let Some(who) = session(server, &mut inner, headers) else {
         return to_login();
     };
-    match crate::runners::turn(server, &mut inner, &who, agent, paused).await {
+    match crate::runners::turn(server, &mut inner, &who, agent, to).await {
         Ok(i) => Redirect::to(&format!("/agents/{}", inner.agents[i].id)).into_response(),
         Err(crate::Refusal(StatusCode::NOT_FOUND, _)) => not_found("No such agent"),
         Err(refusal) => refusal.into_response(),

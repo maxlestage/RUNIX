@@ -109,8 +109,8 @@ enum Command {
     },
     /// Check a workflow: its format, its jobs, its dependencies.
     Validate {
-        /// The workflow file.
-        #[arg(default_value = DEFAULT_FILE)]
+        /// The workflow file, or the name of one in .runix: `ios` for .runix/ios.yml.
+        #[arg(default_value = DEFAULT_FILE, value_parser = workflow_file)]
         file: PathBuf,
         /// Print it as the servers read it: its text, then those of the files it includes.
         #[arg(long)]
@@ -183,7 +183,7 @@ enum Command {
         command: JobCommand,
     },
     /// The agent of this machine (also: runner).
-    #[command(visible_alias = "runner")]
+    #[command(visible_alias = "runner", alias = "machine")]
     Agent {
         #[command(subcommand)]
         command: AgentCommand,
@@ -869,8 +869,9 @@ enum Command {
     Deploy {
         /// The version of the release.
         version: String,
-        /// The environment.
-        #[arg(long)]
+        /// The environment, which says how: at once, rolling, blue/green or canary
+        /// (`runix env set ENV --strategy canary`).
+        #[arg(long, visible_alias = "env")]
         to: String,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
@@ -1368,6 +1369,18 @@ enum ServerCommand {
 
 #[derive(Subcommand)]
 pub(crate) enum ArtifactsCommand {
+    /// Inside a job, from the script of one of its steps: keeps a file or a folder as an
+    /// artifact of the job, once the step ends, as the step `artifact:` of the workflow
+    /// does. It writes `NAME=PATH` in the file `$RUNIX_ARTIFACTS`, which a script can do
+    /// itself where the command `runix` is not there (a container).
+    Upload {
+        /// The files or the folders, each an artifact.
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// The name of the artifact (that of the file or the folder by default).
+        #[arg(long)]
+        name: Option<String>,
+    },
     /// The artifacts the jobs kept, the newest pipeline first: pipeline, job, name,
     /// files, size, project, branch, commit.
     List {
@@ -3131,7 +3144,22 @@ pub(crate) enum AgentCommand {
         #[arg(long)]
         token: Option<String>,
     },
-    /// Resume an agent paused: it takes jobs again.
+    /// Put an agent of a server in quarantine, one that looks compromised or broken: the jobs
+    /// it runs are stopped at once and go back to the queue, and it takes no other, over
+    /// its restarts and those of the server, until it is resumed. Its history stays
+    /// (`runix agent show`)
+    Quarantine {
+        /// Its id (agent-3), or its name.
+        agent: String,
+        /// Why: shown with it, and with the jobs that wait for it.
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Resume an agent paused, or in quarantine: it takes jobs again.
     Resume {
         /// Its id (agent-3), or its name.
         agent: String,
@@ -3400,8 +3428,8 @@ enum CacheCommand {
     /// which input files changed, an expired result, its artifacts gone); then the
     /// entries of jobs the workflow no longer has. Nothing runs, nothing changes.
     Inspect {
-        /// The workflow file.
-        #[arg(default_value = DEFAULT_FILE)]
+        /// The workflow file, or the name of one in .runix: `ios` for .runix/ios.yml.
+        #[arg(default_value = DEFAULT_FILE, value_parser = workflow_file)]
         file: PathBuf,
         /// The branch (by default, the current Git branch).
         #[arg(long)]
@@ -3412,6 +3440,23 @@ enum CacheCommand {
         /// What would start it.
         #[arg(long, default_value = "manual")]
         event: String,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// What the cache decided for each job of a pipeline of a server, and why: reused
+    /// (the result of which run, from this machine or another, the time that saved), or
+    /// run (no earlier result, its steps or which input files changed, an expired
+    /// result, its artifacts gone).
+    Explain {
+        /// The pipeline.
+        pipeline: u64,
+        /// The server, e.g. http://127.0.0.1:7878.
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: Option<String>,
+        /// The token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
         /// As JSON.
         #[arg(long)]
         json: bool,
@@ -3488,8 +3533,8 @@ enum PipelineCommand {
     /// the folders they keep from one run to the next (`cache: cargo`, or
     /// `directories`), and the ones its conditions skip.
     Inspect {
-        /// The workflow file.
-        #[arg(default_value = DEFAULT_FILE)]
+        /// The workflow file, or the name of one in .runix: `ios` for .runix/ios.yml.
+        #[arg(default_value = DEFAULT_FILE, value_parser = workflow_file)]
         file: PathBuf,
         /// The branch the pipeline runs for.
         #[arg(long)]
@@ -3514,8 +3559,8 @@ enum PipelineCommand {
     /// Run the pipeline on this machine: each job in its own working directory, logs in
     /// .runix/runs/. Exit code: 0 passed (or hybrid), 1 failed, 3 waiting for an approval.
     Run {
-        /// The workflow file.
-        #[arg(default_value = DEFAULT_FILE)]
+        /// The workflow file, or the name of one in .runix: `ios` for .runix/ios.yml.
+        #[arg(default_value = DEFAULT_FILE, value_parser = workflow_file)]
         file: PathBuf,
         /// The branch the pipeline runs for (by default, the current Git branch).
         #[arg(long)]
@@ -3550,8 +3595,8 @@ enum PipelineCommand {
     /// Send the pipeline to a RUNIX server, which hands its jobs to the agents of the
     /// machines that can run them. The source is this repository at its current commit.
     Submit {
-        /// The workflow file.
-        #[arg(default_value = DEFAULT_FILE)]
+        /// The workflow file, or the name of one in .runix: `ios` for .runix/ios.yml.
+        #[arg(default_value = DEFAULT_FILE, value_parser = workflow_file)]
         file: PathBuf,
         /// The server, e.g. http://127.0.0.1:7878.
         #[arg(long, default_value = profile::server(), required = profile::required())]
@@ -3615,8 +3660,8 @@ enum PipelineCommand {
     /// whole would take. Nothing is queued, nothing runs. Exit code 1 when something
     /// would stop it.
     Simulate {
-        /// The workflow file.
-        #[arg(default_value = DEFAULT_FILE)]
+        /// The workflow file, or the name of one in .runix: `ios` for .runix/ios.yml.
+        #[arg(default_value = DEFAULT_FILE, value_parser = workflow_file)]
         file: PathBuf,
         /// The server, e.g. http://127.0.0.1:7878.
         #[arg(long, default_value = profile::server(), required = profile::required())]
@@ -3892,6 +3937,22 @@ pub(crate) fn plural(n: usize, word: &str) -> String {
     } else {
         format!("{n} {word}s")
     }
+}
+
+/// The workflow file `said` on the command line: a name alone, when no file has it, is
+/// that of a workflow of the project, `ios` for `.runix/ios.yml`.
+fn workflow_file(said: &str) -> Result<PathBuf, std::convert::Infallible> {
+    let file = PathBuf::from(said);
+    let alone = file.extension().is_none() && file.components().count() == 1;
+    if alone && !file.exists() {
+        for extension in ["yml", "yaml"] {
+            let named = Path::new(".runix").join(said).with_extension(extension);
+            if named.is_file() {
+                return Ok(named);
+            }
+        }
+    }
+    Ok(file)
 }
 
 /// Reads and checks a workflow, or prints why it cannot.
@@ -5532,6 +5593,60 @@ struct Start {
 
 /// `runix cache inspect`: what the cache of this project would decide for each job of
 /// the plan now, and the entries no job of it has any more.
+/// Asks, from a step of a job, for `paths` to be kept as artifacts: each one's name, and
+/// where it is in the workspace.
+fn upload(paths: &[PathBuf], name: Option<&str>) -> Result<Vec<(String, String)>, String> {
+    let variable = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    let (Some(file), Some(workspace)) = (variable("RUNIX_ARTIFACTS"), variable("RUNIX_WORKSPACE"))
+    else {
+        return Err("no job here: a step of a job keeps its artifacts, by its script".into());
+    };
+    if name.is_some() && paths.len() > 1 {
+        return Err("--name names one artifact: give one path, their folder for example".into());
+    }
+    let workspace = PathBuf::from(workspace);
+    let workspace = workspace
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", workspace.display()))?;
+    let mut kept = Vec::new();
+    for path in paths {
+        let shown = path.display();
+        let whole = path.canonicalize().map_err(|e| format!("{shown}: {e}"))?;
+        let inside = whole
+            .strip_prefix(&workspace)
+            .map_err(|_| format!("{shown} is not in the workspace of the job"))?;
+        let text = |path: &std::ffi::OsStr| {
+            let text = path.to_str().filter(|t| !t.contains(['\n', '\r']));
+            text.map(str::to_owned)
+                .ok_or_else(|| format!("{shown}: a name that is no text is not kept"))
+        };
+        let of = match (name, inside.file_name()) {
+            (Some(name), _) => name.to_owned(),
+            (None, Some(name)) => text(name)?,
+            (None, None) => return Err("the whole workspace: say its name (--name)".into()),
+        };
+        if of.contains(['=', '\n', '\r']) || runix_executor::slug(&of).is_empty() {
+            return Err(format!("`{of}` cannot be the name of an artifact (--name)"));
+        }
+        let mut at = text(inside.as_os_str())?;
+        if cfg!(windows) {
+            at = at.replace('\\', "/");
+        }
+        if at.is_empty() {
+            at.push('.');
+        }
+        kept.push((of, at));
+    }
+    let lines: String = kept.iter().map(|(n, p)| format!("{n}={p}\n")).collect();
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, lines.as_bytes()))
+        .map_err(|e| format!("{}: {e}", Path::new(&file).display()))?;
+    Ok(kept)
+}
+
 fn inspect_cache(plan: &runix_workflow::Plan, json: bool, paint: &Paint) -> ExitCode {
     let project = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let cache = runix_cache::Cache::of(&project);
@@ -6269,6 +6384,7 @@ fn main() -> ExitCode {
                 command @ (AgentCommand::List { .. }
                 | AgentCommand::Show { .. }
                 | AgentCommand::Pause { .. }
+                | AgentCommand::Quarantine { .. }
                 | AgentCommand::Resume { .. }
                 | AgentCommand::Revoke { .. }),
         } => remote::agents(command, &paint),
@@ -6622,6 +6738,23 @@ fn main() -> ExitCode {
         Command::Artifacts {
             command: ArtifactsCommand::Collect { server, token },
         } => remote::collect(&server, token, &paint),
+        Command::Artifacts {
+            command: ArtifactsCommand::Upload { paths, name },
+        } => match upload(&paths, name.as_deref()) {
+            Ok(kept) => {
+                for (name, path) in kept {
+                    println!(
+                        "{} {path} kept as {name}, once the step ends",
+                        paint.ok("✓")
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{} {e}", paint.err("✗"));
+                ExitCode::FAILURE
+            }
+        },
         Command::Artifacts {
             command:
                 ArtifactsCommand::Provenance {
@@ -7017,7 +7150,22 @@ fn main() -> ExitCode {
             &paint,
         ),
         Command::Cache {
-            command: Some(CacheCommand::List { .. } | CacheCommand::Delete { .. }),
+            command:
+                Some(CacheCommand::Explain {
+                    pipeline,
+                    server: Some(server),
+                    token,
+                    json,
+                }),
+            ..
+        } => remote::explain_cache(&server, token, pipeline, json, &paint),
+        Command::Cache {
+            command:
+                Some(
+                    CacheCommand::Explain { .. }
+                    | CacheCommand::List { .. }
+                    | CacheCommand::Delete { .. },
+                ),
             ..
         } => {
             eprintln!("{} --server is needed", paint.err("✗"));

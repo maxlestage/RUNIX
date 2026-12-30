@@ -76,10 +76,12 @@ fn manages(route: &str) -> bool {
         route,
         "/api/v1/agents/{agent}"
             | "/api/v1/agents/{agent}/pause"
+            | "/api/v1/agents/{agent}/quarantine"
             | "/api/v1/agents/{agent}/resume"
             | "/api/v1/agents/{agent}/log"
             | "/agents/{agent}"
             | "/agents/{agent}/pause"
+            | "/agents/{agent}/quarantine"
             | "/agents/{agent}/resume"
             | protocol::RUNNER_GROUPS
             | "/api/v1/runner-groups/{name}"

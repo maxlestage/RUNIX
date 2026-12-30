@@ -318,8 +318,8 @@ jobs:
       execution: real
       pool: mac-native
     steps:
-      - run: xcodebuild archive
-      - run: runix artifact upload"#;
+      - run: xcodebuild archive -archivePath build/App.xcarchive
+      - run: runix artifact upload build/App.xcarchive"#;
 
 /// The pools of machines: name, kind, what it is for.
 pub const POOLS: [(&str, Need, L); 7] = [

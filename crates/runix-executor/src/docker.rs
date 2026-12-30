@@ -1586,29 +1586,34 @@ impl Container {
         told(&looked(asked, Duration::from_secs(10))?)
     }
 
-    /// The variables the step that ended gives to those after it ([`crate::handed`]):
-    /// what it wrote, no longer there then.
+    /// What the step that ended wrote for RUNIX ([`crate::handed`]), no longer there then:
+    /// the variables, and the artifacts.
     pub(crate) fn handed(
         &self,
         deadline: Option<Instant>,
         output: &Output,
-    ) -> Result<Vec<u8>, String> {
-        let file = crate::handed::FILE;
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let (file, uploads) = (crate::handed::FILE, crate::handed::UPLOADS);
         let most = crate::handed::MOST + 1;
         let mut exec = docker();
         exec.args(["exec", "--workdir", WORKSPACE, &self.name, "sh", "-c"])
             .arg(format!(
-                "if [ -f {file} ]; then head -c {most} {file} && rm -f {file}; fi"
+                "take() {{ if [ -f $1 ]; then head -c {most} $1 && rm -f $1; fi; }}; take {file} && printf '\\000' && take {uploads}"
             ));
         let began = Instant::now();
         let out = answer(exec, &|| {
             over(deadline, output) || began.elapsed() >= KILL_WAIT
         })?;
-        if out.status.success() {
-            Ok(out.stdout)
-        } else {
-            Err(reason(&out))
+        if !out.status.success() {
+            return Err(reason(&out));
         }
+        // The last one is ours; another is that of a file that is no text, and refused.
+        let between = out.stdout.iter().rposition(|b| *b == 0);
+        let between = between.ok_or("what the step wrote for the next ones is cut")?;
+        Ok((
+            out.stdout[..between].to_vec(),
+            out.stdout[between + 1..].to_vec(),
+        ))
     }
 
     /// Puts in the workspace what `make` writes, a tar archive, given to the user of the

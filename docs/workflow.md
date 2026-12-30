@@ -763,6 +763,7 @@ Those RUNIX gives to every step:
 | `RUNIX_JOB`, `RUNIX_MATRIX_*` | the job, and the values of its matrix |
 | `RUNIX_WORKSPACE` | the folder it works in |
 | `RUNIX_ENV` | the file where a step gives [variables to the next ones](#from-one-step-to-the-next) |
+| `RUNIX_ARTIFACTS` | the file where a step names [the files it wants kept](#artifacts-a-script-keeps) |
 | `RUNIX_COMMIT` | the commit it runs at; on your own machine, the one checked out, with what is not committed yet beside it |
 | `RUNIX_BRANCH`, `RUNIX_TAG` | the branch, or the tag, it runs for: not set when there is none (a tag has no branch) |
 | `RUNIX_EVENT` | what started it, as an `if:` sees it: `push`, `pull_request`, `tag`, `cron`… |
@@ -1732,8 +1733,8 @@ A job that failed keeps only the artifacts that tell why: those whose step says
 `when: failure` (kept only then) or `when: always`; the others, kept before the failure
 or not, are not. On a server, they are sent and kept as those of a job that passed
 (signed, expiring, in the archive of the pipeline), and the log of the job says so; the
-server takes from a failed job only the artifacts its plan keeps after a failure,
-whatever the agent sends. An artifact that cannot be kept after the failure is said in
+server takes from a failed job only the artifacts its plan keeps after a failure, and
+those [its scripts asked for](#artifacts-a-script-keeps). An artifact that cannot be kept after the failure is said in
 the log; the job still fails at its first failure.
 
 ```yaml
@@ -1746,6 +1747,33 @@ jobs:
       - artifact: { upload: target/debug/deps, name: binaries }
       - artifact: { upload: test-output.txt, name: test-output, when: failure }
 ```
+
+### Artifacts a script keeps
+
+A script sometimes knows better than its workflow what it made: the name of a version, a
+trace only a failure leaves. It has it kept as an artifact of the job by itself:
+
+```yaml
+jobs:
+  archive:
+    runner: macos
+    steps:
+      - checkout
+      - run: |
+          xcodebuild archive -scheme App -archivePath build/App.xcarchive
+          runix artifact upload build/App.xcarchive
+          runix artifact upload --name symbols build/dSYMs
+```
+
+`runix artifact upload` takes files and folders of the workspace, each an artifact with its
+name (`--name` gives another). It writes a line `NAME=PATH` in the file `$RUNIX_ARTIFACTS`,
+the path from the workspace, which a script can do itself where there is no command `runix`,
+as in a container: `echo "app=build/app" >> "$RUNIX_ARTIFACTS"`. The files are kept when the
+step ends, whether it passed or not: what a step that failed kept stays, to tell why. A path
+that does not exist, or out of the workspace, fails the step; an artifact kept again under
+the same name replaces the first. They are then artifacts like the others (downloaded,
+signed, expired after the retention of the server). A job that depends on this one
+[downloads](#from-one-job-to-another) only those a step `artifact:` names.
 
 ### Levels of the lines of a log
 

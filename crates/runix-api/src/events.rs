@@ -289,7 +289,7 @@ async fn changes(server: &Shared, who: &Identity, asked: &Asked, sent: &mut Sent
                 agent: view.id.clone(),
                 name: view.name,
                 online: view.online,
-                paused: view.paused || view.group_paused,
+                paused: view.paused || view.group_paused || view.quarantine.is_some(),
                 running: view.running,
                 capacity: view.capacity,
                 machine: view.machine,

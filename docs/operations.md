@@ -650,6 +650,15 @@ it ran go back to the queue, whatever their retry. Paused and revoked stay so ov
 restart of the server, and the audit trail keeps each of these actions: who did it, and to
 which agent.
 
+A machine that looks compromised, or broken, is put aside at once:
+`runix agent quarantine mac-mini --reason "an unknown process"`. The jobs it runs are
+stopped and go back to the queue, whatever their retry; nothing it says of them counts any
+more; and it takes no other, over its restarts and those of the server, until
+`runix agent resume mac-mini`. It stays registered, so that `runix agent show` and
+`runix agent logs` tell what it ran, and the jobs that only it could run say why they wait.
+What it sent before stays: `runix cache list` names the machine that kept each folder, for
+`runix cache delete`; a pipeline it took part in is replayed with `runix pipeline replay`.
+
 #### What a machine becomes while its agent runs
 
 - **Its tools.** The agent looks at Docker again every 30 seconds at most (as often as

@@ -720,6 +720,85 @@ fn a_runner_paused_takes_no_job_and_one_revoked_is_refused() {
 }
 
 #[test]
+fn a_runner_in_quarantine_loses_its_jobs_at_once_and_says_why() {
+    let server = start();
+    let a = register(&server, "a", 1, &[]).unwrap();
+    let first = submit(&server, "https://github.com/acme/api.git");
+    let job = a.next().unwrap().expect("the job");
+    a.lines(
+        job.task,
+        &[protocol::Line::now(
+            runix_executor::Stream::Stdout,
+            "it began",
+        )],
+    )
+    .unwrap();
+
+    let quarantine = |body: &str| {
+        let mut r = http()
+            .post(format!("{server}{}/a/quarantine", protocol::AGENTS))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send(body)
+            .unwrap();
+        (r.status().as_u16(), r.body_mut().read_to_string().unwrap())
+    };
+    assert_eq!(quarantine("{").0, 400);
+    let long = serde_json::json!({ "reason": "x".repeat(501) }).to_string();
+    assert_eq!(quarantine(&long).0, 400);
+    let (status, body) = quarantine(r#"{"reason":"it  mines\ncoins"}"#);
+    assert_eq!(status, 200, "{body}");
+    let view: AgentView = serde_json::from_str(&body).unwrap();
+    let set = view.quarantine.expect("in quarantine");
+    // On one line, whatever was typed.
+    assert_eq!(set.reason.as_deref(), Some("it mines coins"));
+    assert_eq!((view.running, view.paused), (0, false));
+
+    // Its job is in the queue again, though its workflow asks for no retry; what the agent
+    // says of it counts no more, and its next heartbeat tells it to stop it.
+    let view: PipelineView = get(&server, &format!("/api/v1/pipelines/{first}"));
+    assert_eq!(view.jobs[0].state, protocol::JobState::Queued);
+    assert_eq!(
+        waiting(&server, first).as_deref(),
+        Some("a: in quarantine: it mines coins")
+    );
+    assert_eq!(
+        a.heartbeat(vec![job.task], None).unwrap().lost,
+        [job.task],
+        "it is not told to stop"
+    );
+    assert!(a.next().unwrap().is_none());
+
+    // Said again without a reason, it is there since the first time.
+    let (status, body) = quarantine("");
+    assert_eq!(status, 200);
+    let view: AgentView = serde_json::from_str(&body).unwrap();
+    let again = view.quarantine.unwrap();
+    assert_eq!((again.reason, again.since), (None, set.since));
+
+    // Paused and resumed as any other: resuming ends both.
+    assert_eq!(manage(&server, TOKEN, "a", "pause").0, 200);
+    let (_, body) = manage(&server, TOKEN, "a", "resume");
+    let view: AgentView = serde_json::from_str(&body).unwrap();
+    assert!(!view.paused && view.quarantine.is_none());
+    let again = a.next().unwrap().expect("the job, once resumed");
+    assert_eq!((again.task, again.attempt), (job.task, 2));
+    let said = http()
+        .get(format!("{server}/api/v1/pipelines/{first}/jobs/0/log"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_to_string()
+        .unwrap();
+    assert!(
+        said.contains(
+            "agent a was put in quarantine: it mines coins: the job goes back to the queue"
+        ),
+        "{said}"
+    );
+}
+
+#[test]
 fn a_runner_paused_or_revoked_stays_so_over_a_restart() {
     let postgres = match runix_db::scratch::Postgres::start() {
         Ok(p) => p,
@@ -739,10 +818,11 @@ fn a_runner_paused_or_revoked_stays_so_over_a_restart() {
     let c = register(&server, "c", 1, &[]).unwrap();
     assert_eq!(manage(&server, TOKEN, "a", "pause").0, 200);
     assert_eq!(manage(&server, TOKEN, "b", "revoke").0, 200);
+    assert_eq!(manage(&server, TOKEN, "c", "quarantine").0, 200);
     drop(first);
 
     // Another server on the same database: a still paused and reserved, b still refused,
-    // c as it was; a new agent does not take the number of one before it.
+    // c still in quarantine; a new agent does not take the number of one before it.
     let (address, _second) = start_at(Some(&postgres.url));
     let server = format!("http://{address}");
     let agents: Vec<AgentView> = get(&server, protocol::AGENTS);
@@ -767,6 +847,13 @@ fn a_runner_paused_or_revoked_stays_so_over_a_restart() {
             ),
             ("agent-3", "c", false, Vec::new(), Vec::new()),
         ]
+    );
+    assert_eq!(
+        agents
+            .iter()
+            .map(|a| a.quarantine.is_some())
+            .collect::<Vec<_>>(),
+        [false, true]
     );
     let mut refused = http()
         .post(format!("{server}{}", protocol::NEXT))

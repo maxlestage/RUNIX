@@ -2085,12 +2085,15 @@ fn run_attempt(
         };
     }
     let (workspace, handed) = if container.is_some() {
-        let file = format!("{}/{}", docker::WORKSPACE, handed::FILE);
-        (docker::WORKSPACE.to_owned(), file)
+        let file = |name: &str| format!("{}/{name}", docker::WORKSPACE);
+        let files = [file(handed::FILE), file(handed::UPLOADS)];
+        (docker::WORKSPACE.to_owned(), files)
     } else {
-        let file = workdir.join(handed::FILE);
-        (workdir.display().to_string(), file.display().to_string())
+        let file = |name: &str| workdir.join(name).display().to_string();
+        let files = [file(handed::FILE), file(handed::UPLOADS)];
+        (workdir.display().to_string(), files)
     };
+    let [handed, uploads] = handed;
     let mut env: Vec<(String, String)> = vec![
         // What tools ask to know that nobody watches: no question, no watch mode, the
         // lockfile as it is.
@@ -2101,6 +2104,7 @@ fn run_attempt(
         ("RUNIX_JOB".into(), job.id.clone()),
         ("RUNIX_WORKSPACE".into(), workspace),
         ("RUNIX_ENV".into(), handed),
+        ("RUNIX_ARTIFACTS".into(), uploads),
         (leftovers::ATTEMPT.into(), name),
     ];
     if let Some(commit) = commit_of(&context.project) {
@@ -2258,6 +2262,9 @@ fn run_attempt(
         held,
         deadline,
         output,
+        job,
+        context,
+        container: container.as_ref(),
     };
     for (index, action) in job.actions.iter().enumerate() {
         let step = index + 1;
@@ -2416,7 +2423,7 @@ fn run_attempt(
                     }
                 };
                 let failed = ended(end, step, output);
-                let failed = take_handed(&mut env, job, step, failed, &container, &stage);
+                let failed = take_handed(&mut env, &mut artifacts, step, failed, &stage);
                 if let Some(failed) = failed {
                     // The first failure is the one of the job.
                     result.get_or_insert(failed);
@@ -2501,7 +2508,7 @@ fn run_attempt(
                     }
                 };
                 let failed = ended(end, step, output);
-                let failed = take_handed(&mut env, job, step, failed, &container, &stage);
+                let failed = take_handed(&mut env, &mut artifacts, step, failed, &stage);
                 if let Some(failed) = failed {
                     result = Some(failed);
                     continue;
@@ -2969,29 +2976,10 @@ fn run_attempt(
                 }
             }
             Action::Artifact { upload, name, .. } => {
-                output.line(
-                    Stream::Runix,
-                    &format!("$ artifact upload {upload} as {name}"),
-                );
-                // From a container, the files are copied out first.
-                let kept = match &container {
-                    Some(c) => safe_relative(upload).and_then(|relative| {
-                        let out = workdir.join(".runix-out");
-                        copied_out(c, upload, &out, relative)?;
-                        keep_artifact(&out, upload, held, job, name, context, output)
-                    }),
-                    None => keep_artifact(&workdir, upload, held, job, name, context, output),
-                };
-                match kept {
+                match stage.keep(upload, name) {
                     Ok(artifact) => {
-                        output.line(
-                            Stream::Runix,
-                            &format!(
-                                "{} files kept in {}",
-                                artifact.files.len(),
-                                artifact.dir.display()
-                            ),
-                        );
+                        // One of the same name kept while it ran is this one now.
+                        artifacts.retain(|(a, _): &(Artifact, When)| a.dir != artifact.dir);
                         artifacts.push((artifact, when));
                     }
                     // After a failure, the failure stays that of its step.
@@ -3307,31 +3295,104 @@ struct Stage<'a> {
     held: bool,
     deadline: Option<Instant>,
     output: &'a Output,
+    job: &'a PlannedJob,
+    context: &'a RunContext,
+    container: Option<&'a docker::Container>,
 }
 
-/// Gives to the steps after `step` the variables it wrote for them ([`handed`]), whether
-/// it passed or not: how it ended, failed too when they cannot be read.
+impl Stage<'_> {
+    /// Keeps a file or a folder of the workspace as the artifact `name`.
+    fn keep(&self, upload: &str, name: &str) -> Result<Artifact, String> {
+        let (job, context, output) = (self.job, self.context, self.output);
+        output.line(
+            Stream::Runix,
+            &format!("$ artifact upload {upload} as {name}"),
+        );
+        // From a container, the files are copied out first.
+        let artifact = match self.container {
+            Some(c) => {
+                let relative = safe_relative(upload)?;
+                let out = self.workdir.join(".runix-out");
+                copied_out(c, upload, &out, relative)?;
+                keep_artifact(&out, upload, self.held, job, name, context, output)?
+            }
+            None => keep_artifact(self.workdir, upload, self.held, job, name, context, output)?,
+        };
+        output.line(
+            Stream::Runix,
+            &format!(
+                "{} files kept in {}",
+                artifact.files.len(),
+                artifact.dir.display()
+            ),
+        );
+        Ok(artifact)
+    }
+}
+
+/// Gives to the steps after `step` the variables it wrote for them ([`handed`]), and keeps
+/// the artifacts it asked for, whether it passed or not: how it ended, failed too when
+/// they cannot be read or kept.
 fn take_handed(
     env: &mut Vec<(String, String)>,
-    job: &PlannedJob,
+    artifacts: &mut Vec<(Artifact, When)>,
     step: usize,
     end: Option<Attempt>,
-    container: &Option<docker::Container>,
     on: &Stage<'_>,
 ) -> Option<Attempt> {
-    // Nobody after it, or no time for them.
+    let job = on.job;
+    // No time for them.
     let over = matches!(
         end,
         Some(Attempt::TimedOut { .. } | Attempt::Cancelled { .. })
     );
-    let last = step >= job.actions.len();
-    if (last && job.outputs.is_empty()) || over {
+    if over {
         return end;
     }
-    let read = match container {
+    let taken = match on.container {
         Some(c) => c.handed(on.deadline, on.output),
-        None => handed::take(on.workdir, on.held),
+        None => handed::take(on.workdir, handed::FILE, on.held)
+            .and_then(|v| Ok((v, handed::take(on.workdir, handed::UPLOADS, on.held)?))),
     };
+    let (read, uploads) = match taken {
+        Ok((variables, uploads)) => (Ok(variables), uploads),
+        Err(e) => (Err(e), Vec::new()),
+    };
+    // Nobody after it to give them to.
+    let last = step >= job.actions.len();
+    let end = if last && job.outputs.is_empty() && read.is_ok() {
+        end
+    } else {
+        give_handed(env, (step, last), end, read, on)
+    };
+    let kept = handed::uploads(&uploads).and_then(|asked| {
+        for (name, path) in asked {
+            let artifact = on.keep(&path, &name)?;
+            artifacts.retain(|(a, _)| a.dir != artifact.dir);
+            // What a step that failed kept tells why.
+            artifacts.push((artifact, When::Always));
+        }
+        Ok(())
+    });
+    match kept {
+        Ok(()) => end,
+        Err(e) => {
+            on.output
+                .line(Stream::Runix, &format!("artifact failed: {e}"));
+            Some(end.unwrap_or(Attempt::Failed { step, code: None }))
+        }
+    }
+}
+
+/// The variables a step wrote, given to the next ones.
+fn give_handed(
+    env: &mut Vec<(String, String)>,
+    (step, last): (usize, bool),
+    end: Option<Attempt>,
+    read: Result<Vec<u8>, String>,
+    on: &Stage<'_>,
+) -> Option<Attempt> {
+    let job = on.job;
     // It says why already, as when its container was stopped.
     if read.is_err() && end.is_some() {
         return end;

@@ -5688,6 +5688,7 @@ pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
         command,
         C::List { json: true, .. } | C::Show { json: true, .. }
     );
+    let mut reason = None;
     let (server, token, agent, action) = match command {
         C::List { server, token, .. } => (server, token, None, ""),
         C::Show {
@@ -5701,6 +5702,15 @@ pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
             server,
             token,
         } => (server, token, Some(agent), "pause"),
+        C::Quarantine {
+            agent,
+            reason: why,
+            server,
+            token,
+        } => {
+            reason = why;
+            (server, token, Some(agent), "quarantine")
+        }
         C::Resume {
             agent,
             server,
@@ -5749,7 +5759,7 @@ pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
         (Some(agent), action) => api
             .post(
                 &format!("{}/{agent}/{action}", protocol::AGENTS),
-                &serde_json::json!({}),
+                &protocol::SetQuarantine { reason },
             )
             .and_then(parse::<protocol::AgentView>)
             .map(|a| println!("{} {}", paint.ok("✓"), agent_line(&a))),
@@ -5824,6 +5834,9 @@ fn agent_line(a: &protocol::AgentView) -> String {
             "clock {} that of the server",
             protocol::clock_said(clock)
         ));
+    }
+    if let Some(quarantine) = &a.quarantine {
+        state.push(quarantine.said());
     }
     if a.paused {
         state.push("paused".into());
@@ -8152,6 +8165,94 @@ pub fn caches(
         );
     }
     cache_table(&caches, paint);
+    ExitCode::SUCCESS
+}
+
+/// `runix cache explain PIPELINE --server …`: what the cache decided for each of its
+/// jobs, and why.
+pub fn explain_cache(
+    server: &str,
+    token: Option<String>,
+    pipeline: u64,
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
+    use runix_runner::efficiency::human;
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let view = calls
+        .get(&protocol::brief(pipeline))
+        .and_then(parse::<protocol::PipelineView>);
+    let view = match view {
+        Ok(view) => view,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let decided = |j: &&protocol::JobView| j.cache.is_some();
+    if json {
+        let jobs: Vec<serde_json::Value> = view
+            .jobs
+            .iter()
+            .filter(decided)
+            .filter_map(|j| {
+                let note = j.cache.as_ref()?;
+                Some(serde_json::json!({
+                    "job": j.id,
+                    "agent": j.agent,
+                    "reused": note.reused.is_some(),
+                    "run": note.reused,
+                    "shared": note.shared,
+                    "saved_ms": note.saved_ms,
+                    "cause": note.miss.as_ref().map(|c| c.kind()),
+                    "why": note.miss.as_ref().map(|c| c.explain()),
+                }))
+            })
+            .collect();
+        let said = serde_json::json!({ "pipeline": pipeline, "jobs": jobs });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&said).unwrap_or_default()
+        );
+        return ExitCode::SUCCESS;
+    }
+    let mut saved = 0;
+    for job in view.jobs.iter().filter(decided) {
+        let Some(note) = &job.cache else { continue };
+        match (&note.reused, &note.miss) {
+            (Some(run), _) => {
+                saved += note.saved_ms;
+                println!(
+                    "{} {} · reused: the result of run #{run}{}, saved {}",
+                    paint.ok("✓"),
+                    job.id,
+                    if note.shared {
+                        " of another machine"
+                    } else {
+                        ""
+                    },
+                    human(note.saved_ms)
+                );
+            }
+            (None, Some(cause)) => println!(
+                "{} {} · ran: {}",
+                paint.wrap("33", "↻"),
+                job.id,
+                cause.explain()
+            ),
+            (None, None) => {}
+        }
+    }
+    let without = view.jobs.iter().filter(|j| j.cache.is_none()).count();
+    if without > 0 {
+        println!(
+            "· {}: no `cache:` in its workflow, or it did not start",
+            crate::plural(without, "other job")
+        );
+    }
+    println!("pipeline #{pipeline} · {} saved", human(saved));
     ExitCode::SUCCESS
 }
 

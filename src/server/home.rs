@@ -622,7 +622,7 @@ fn cache(ctx: &Ctx<'_>) -> Element {
                             .child(span())
                             .child(span())
                             .child(span())
-                            .child(em().text("runix cache explain #1042")),
+                            .child(em().text("runix cache explain 1042")),
                     )
                     .child(ul().class("explainer__list").children(CACHE_LINES.iter().enumerate().map(
                         |(i, (task, hit, reason))| {

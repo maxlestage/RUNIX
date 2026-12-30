@@ -1891,6 +1891,83 @@ fn what_a_job_measured_is_read() {
     }
 }
 
+/// A script knows better than its workflow what it made: it has it kept, even when it fails.
+#[cfg(unix)]
+#[test]
+fn a_step_has_its_own_files_kept_as_artifacts() {
+    let dir = project("uploads");
+    let os = std::env::consts::OS;
+    let (report, lines) = go(
+        &dir,
+        &format!(
+            r#"jobs:
+  build:
+    runner: {os}
+    steps:
+      - run: |
+          mkdir out && echo 1 > out/app
+          echo "app-1.2=out" >> "$RUNIX_ARTIFACTS"
+          echo "notes=out/app" >> "$RUNIX_ARTIFACTS"
+      - run: test ! -e "$RUNIX_ARTIFACTS" && echo 2 > out/app
+      - artifact: {{ upload: out, name: app-1.2 }}
+  broken:
+    runner: {os}
+    steps:
+      - run: |
+          echo why > trace
+          echo "trace=trace" >> "$RUNIX_ARTIFACTS"
+          exit 3
+  outside:
+    runner: {os}
+    steps:
+      - run: echo "all=../.." >> "$RUNIX_ARTIFACTS"
+      - run: echo unreached
+  missing:
+    runner: {os}
+    steps:
+      - run: echo "gone=nowhere" >> "$RUNIX_ARTIFACTS"
+"#
+        ),
+        |_| {},
+    );
+    let job = |id: &str| report.jobs.iter().find(|j| j.id == id).unwrap();
+    let kept = |id: &str| -> Vec<(String, String)> {
+        let of = job(id).artifacts.iter();
+        of.map(|a| {
+            let file = a.dir.join(&a.files[0].0);
+            (a.name.clone(), std::fs::read_to_string(file).unwrap())
+        })
+        .collect()
+    };
+    let pair = |n: &str, c: &str| (n.to_owned(), c.to_owned());
+    // The last one of a name is the one kept.
+    assert_eq!(
+        kept("build"),
+        [pair("notes", "1\n"), pair("app-1.2", "2\n")],
+        "{lines:?}"
+    );
+    assert_eq!(job("build").status, Status::Passed);
+    assert_eq!(
+        job("broken").status,
+        Status::Failed {
+            step: 1,
+            code: Some(3)
+        }
+    );
+    assert_eq!(kept("broken"), [pair("trace", "why\n")]);
+    for id in ["outside", "missing"] {
+        assert_eq!(
+            job(id).status,
+            Status::Failed {
+                step: 1,
+                code: None
+            },
+            "{id}: {lines:?}"
+        );
+        assert!(job(id).artifacts.is_empty());
+    }
+}
+
 /// Each step is a process of its own: what it writes in `$RUNIX_ENV` is given to those
 /// after it, of the same job, whether it passed or not.
 #[test]

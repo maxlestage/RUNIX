@@ -587,3 +587,51 @@ fn a_simulated_job_waits_for_a_machine_that_only_gets_none_for_now() {
     stop.store(true, Ordering::Relaxed);
     played.join().unwrap().unwrap();
 }
+
+/// Not a fault: the quarantine of a real machine, by whoever manages it.
+#[test]
+#[cfg(unix)]
+fn a_machine_put_in_quarantine_stops_what_it_runs() {
+    let server = start(false, Duration::from_secs(30));
+    let source = project("repo-aside");
+    let machine = agent(&server, "machine-aside");
+    let os = std::env::consts::OS;
+    let begun_at = temp("aside").join("pid");
+    let id = submit(
+        &server,
+        &format!(
+            "jobs:\n  build:\n    runner: {os}\n    steps:\n      - run: echo $$ > {0}.part && mv {0}.part {0} && sleep 600\n",
+            begun_at.display()
+        ),
+        &source,
+    );
+    let begun = Instant::now();
+    while !begun_at.exists() {
+        assert!(begun.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let pid = std::fs::read_to_string(&begun_at).unwrap();
+    let r = http()
+        .post(format!(
+            "{server}{}/machine-aside/quarantine",
+            protocol::AGENTS
+        ))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_empty()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let begun = Instant::now();
+    let runs = || {
+        let there = Command::new("kill").args(["-0", pid.trim()]).output();
+        there.unwrap().status.success()
+    };
+    while runs() {
+        assert!(begun.elapsed() < Duration::from_secs(20), "it still runs");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let v: PipelineView = get(&server, &protocol::pipeline(id));
+    assert_eq!(v.jobs[0].state, JobState::Queued);
+    let why = v.jobs[0].waiting.clone().unwrap_or_default();
+    assert!(why.contains("machine-aside: in quarantine"), "{why}");
+    machine.leaves();
+}

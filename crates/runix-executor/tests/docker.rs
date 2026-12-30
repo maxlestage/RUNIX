@@ -450,6 +450,28 @@ fn the_variables_of_a_job_reach_its_container() {
     assert_eq!(leftover_containers("vars"), "");
 }
 
+/// There is no command `runix` there: the script names its files itself.
+#[test]
+fn a_script_in_a_container_has_its_files_kept() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = project("uploads");
+    let (report, lines) = go(
+        &dir,
+        &format!(
+            "jobs:\n  made:\n    runner: linux\n    container: {IMAGE}\n    steps:\n      - run: |\n          mkdir -p out/lib && echo one > out/app && echo two > out/lib/so\n          echo \"app-1.2=out\" >> \"$RUNIX_ARTIFACTS\"\n          echo \"NEXT=yes\" >> \"$RUNIX_ENV\"\n      - run: test \"$NEXT\" = yes && test ! -e \"$RUNIX_ARTIFACTS\"\n"
+        ),
+    );
+    assert_eq!(report.outcome, Outcome::Passed, "{lines:#?}");
+    let kept = &report.jobs[0].artifacts[0];
+    assert_eq!(kept.name, "app-1.2");
+    assert_eq!(
+        std::fs::read_to_string(kept.dir.join("lib/so")).unwrap(),
+        "two\n"
+    );
+}
+
 /// What the kernel says to the container of a job of what ran in it.
 #[test]
 fn what_a_container_consumed_is_measured() {

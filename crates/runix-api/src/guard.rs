@@ -192,8 +192,10 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
         (
             "POST",
             "/api/v1/agents/{agent}/pause"
+            | "/api/v1/agents/{agent}/quarantine"
             | "/api/v1/agents/{agent}/resume"
             | "/agents/{agent}/pause"
+            | "/agents/{agent}/quarantine"
             | "/agents/{agent}/resume",
         ) => (format!("agent.{last}"), on("agent")),
         ("PUT", "/api/v1/agents/{agent}") => ("agent.set".to_owned(), on("agent")),

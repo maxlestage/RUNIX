@@ -99,6 +99,11 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
             projects: None,
             group: Some("macs".into()),
             capacity: Some(1),
+            quarantine: Some(runix_runner::protocol::Quarantine {
+                reason: Some("it answers strangely".into()),
+                by: "ops".into(),
+                since: 1_700_000_000_000,
+            }),
         },
     };
     db.save_agent(&agent).await.unwrap();

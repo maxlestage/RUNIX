@@ -127,6 +127,7 @@ fn repeats(method: &Method, route: &str) -> bool {
             // The faults of the lab end with the server that had them.
             | protocol::FAULTS
             | "/api/v1/agents/{agent}/pause"
+            | "/api/v1/agents/{agent}/quarantine"
             | "/api/v1/agents/{agent}/resume"
             | "/api/v1/runner-groups/{name}/pause"
             | "/api/v1/runner-groups/{name}/resume"

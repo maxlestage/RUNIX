@@ -184,9 +184,9 @@ impl Agent {
             .map(|g| g.name.as_str())
     }
 
-    /// It takes no new job: it is paused, or its group is.
+    /// It takes no new job: it is paused or in quarantine, or its group is paused.
     pub(crate) fn on_pause(&self) -> bool {
-        self.paused || self.paused_group().is_some()
+        self.paused || self.settings.quarantine.is_some() || self.paused_group().is_some()
     }
 
     /// Whether `who`, who manages runners, manages this one: all of them, or those reserved

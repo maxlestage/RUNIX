@@ -83,6 +83,7 @@
     "POST /api/v1/agents/register": "anyone",
     "POST /api/v1/agents/renew": "agent",
     "POST /api/v1/agents/{agent}/pause": "token",
+    "POST /api/v1/agents/{agent}/quarantine": "token",
     "POST /api/v1/agents/{agent}/resume": "token",
     "POST /api/v1/alerts/{id}/acknowledge": "token",
     "POST /api/v1/artifacts/collect": "token",

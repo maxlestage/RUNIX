@@ -2357,6 +2357,10 @@ pub struct AgentView {
     /// It takes no new job (`runix agent pause`); it finishes those it runs.
     #[serde(default)]
     pub paused: bool,
+    /// It is in quarantine (`runix agent quarantine`): its jobs were taken from it, and it
+    /// gets no other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine: Option<Quarantine>,
     /// Why it is not compliant with the policies of the server, when it is not: it is
     /// given no job until it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2402,6 +2406,39 @@ pub struct AgentSettings {
     /// The most jobs it is given at once: never above what its machine offers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity: Option<usize>,
+    /// It is in quarantine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine: Option<Quarantine>,
+}
+
+/// A machine set aside at once: its jobs were taken from it, and it gets no other until
+/// it is resumed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Quarantine {
+    /// Why, as told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Who put it there.
+    pub by: String,
+    /// Since when (milliseconds since 1970).
+    pub since: u64,
+}
+
+impl Quarantine {
+    /// `in quarantine: it looks compromised`.
+    pub fn said(&self) -> String {
+        match &self.reason {
+            Some(why) => format!("in quarantine: {why}"),
+            None => "in quarantine".into(),
+        }
+    }
+}
+
+/// `POST` of `/api/v1/agents/{agent}/quarantine`; the body may be left out.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetQuarantine {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// `PUT` of an agent (`/api/v1/agents/{agent}`): only the fields it names change; `null`

@@ -9,7 +9,10 @@
 //! END
 //! ```
 //!
-//! The file is in the workspace, where a step may write wherever it runs. It is read,
+//! In the same way, it has its files kept as artifacts by writing `NAME=PATH` a line in the
+//! file `$RUNIX_ARTIFACTS` names, which is what `runix artifacts upload` does.
+//!
+//! Each file is in the workspace, where a step may write wherever it runs. It is read,
 //! then removed, once the step ended: it is there only for who writes it, and no step
 //! finds it in what it packs.
 
@@ -21,26 +24,29 @@ use crate::inside;
 /// Its name, in the workspace.
 pub(crate) const FILE: &str = ".runix-env";
 
+/// That of the artifacts.
+pub(crate) const UPLOADS: &str = ".runix-artifacts";
+
 /// The most a step gives, in bytes: a command is given no more than about twice that in
 /// one variable.
 pub(crate) const MOST: usize = 64 * 1024;
 
-/// What the step that ended wrote in the workspace `workdir`, which is then removed;
-/// nothing when it wrote none.
-pub(crate) fn take(workdir: &Path, held: bool) -> Result<Vec<u8>, String> {
-    let path = workdir.join(FILE);
+/// What the step that ended wrote in that file (`name`) of the workspace `workdir`, which
+/// is then removed; nothing when it wrote none.
+pub(crate) fn take(workdir: &Path, name: &str, held: bool) -> Result<Vec<u8>, String> {
+    let path = workdir.join(name);
     match path.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("`{FILE}`: {e}")),
+        Err(e) => return Err(format!("`{name}`: {e}")),
         Ok(_) => {}
     }
     let mut bytes = Vec::new();
-    let read = inside::open(workdir, Path::new(FILE), held).and_then(|file| {
+    let read = inside::open(workdir, Path::new(name), held).and_then(|file| {
         file.take(MOST as u64 + 1)
             .read_to_end(&mut bytes)
-            .map_err(|e| format!("`{FILE}`: {e}"))
+            .map_err(|e| format!("`{name}`: {e}"))
     });
-    let removed = std::fs::remove_file(&path).map_err(|e| format!("`{FILE}`: {e}"));
+    let removed = std::fs::remove_file(&path).map_err(|e| format!("`{name}`: {e}"));
     read.and(removed).map(|()| bytes)
 }
 
@@ -124,12 +130,47 @@ pub(crate) fn read(bytes: &[u8], secrets: &[String]) -> Result<Vec<(String, Stri
     Ok(variables)
 }
 
+/// The artifacts `bytes` ask for, in their order: the name of each, and the file or the
+/// folder it is made of.
+pub(crate) fn uploads(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
+    if bytes.len() > MOST {
+        return Err(format!("it holds more than {} KB", MOST / 1024));
+    }
+    let mut artifacts: Vec<(String, String)> = Vec::new();
+    for (at, line) in text(bytes)?.lines().enumerate() {
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (name, path) = line
+            .split_once('=')
+            .map(|(name, path)| (name.trim(), path.trim()))
+            .filter(|(name, path)| !crate::slug(name).is_empty() && !path.is_empty())
+            .ok_or_else(|| format!("line {} is not NAME=PATH", at + 1))?;
+        artifacts.push((name.to_owned(), path.to_owned()));
+    }
+    Ok(artifacts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn of(text: &str) -> Result<Vec<(String, String)>, String> {
         read(text.as_bytes(), &["TOKEN".into()])
+    }
+
+    #[test]
+    fn the_artifacts_asked_for_are_read_a_line_each() {
+        let of = |text: &str| uploads(text.as_bytes());
+        assert_eq!(
+            of("app=out\n\n# not this\nthe report = a=b.html\r\n").unwrap(),
+            pairs(&[("app", "out"), ("the report", "a=b.html")])
+        );
+        assert!(of("").unwrap().is_empty());
+        for wrong in ["out", "=out", "app=", "app= ", "--=out"] {
+            assert!(of(wrong).unwrap_err().contains("line 1"), "{wrong}");
+        }
+        assert!(of(&"a=b\n".repeat(20_000)).unwrap_err().contains("64 KB"));
     }
 
     fn pairs(of: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -195,16 +236,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let workspace = dir.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
-        assert_eq!(take(&workspace, true), Ok(Vec::new()));
+        assert_eq!(take(&workspace, FILE, true), Ok(Vec::new()));
         std::fs::write(workspace.join(FILE), "A=1\n").unwrap();
-        assert_eq!(take(&workspace, true), Ok(b"A=1\n".to_vec()));
-        assert_eq!(take(&workspace, true), Ok(Vec::new()));
+        assert_eq!(take(&workspace, FILE, true), Ok(b"A=1\n".to_vec()));
+        assert_eq!(take(&workspace, FILE, true), Ok(Vec::new()));
 
         std::fs::write(dir.join("other"), "KEY=of the machine\n").unwrap();
         std::os::unix::fs::symlink(dir.join("other"), workspace.join(FILE)).unwrap();
-        assert!(take(&workspace, true).is_err());
+        assert!(take(&workspace, FILE, true).is_err());
         // The link is removed, not what it led to.
-        assert_eq!(take(&workspace, true), Ok(Vec::new()));
+        assert_eq!(take(&workspace, FILE, true), Ok(Vec::new()));
         assert!(dir.join("other").exists());
         let _ = std::fs::remove_dir_all(dir);
     }
