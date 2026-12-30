@@ -64,6 +64,26 @@ web-sys = { version = "0.3", features = [
 [dev-dependencies]
 runix-workflow = { path = "crates/runix-workflow" }
 
+# What reads every byte of what is downloaded, stored and compared: as it is written, a debug
+# build spends most of its time there, and the tests wait for it.
+[profile.dev.package.crc32fast]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.lzma-rust2]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.zlib-rs]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
