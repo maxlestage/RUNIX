@@ -205,6 +205,7 @@ jobs:
       cancel-in-progress: true
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
+    # Each step runs whatever failed before it: a Mac is waited for long, and says all.
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -216,23 +217,29 @@ jobs:
       - name: runix agent status
         run: cargo run -p runix-cli -- agent status
       - name: The sandbox of a job on a Mac (no network, what it leaves running)
+        if: ${{ !cancelled() }}
         run: cargo test -p runix-sandbox -p runix-executor --lib --test sandbox -- --nocapture
       - name: A job kept apart from its Mac finds no way out
+        if: ${{ !cancelled() }}
         run: cargo test -p runix-sandbox --test apart -- --nocapture
       - name: A job signs with the certificate of its secrets, in a keychain of its own
+        if: ${{ !cancelled() }}
         run: cargo test -p runix-executor --test signing -- --nocapture
       - name: A server gives the agent the jobs of its architecture
+        if: ${{ !cancelled() }}
         env:
           RUNIX_REQUIRE_ARCH: arm64
         run: cargo test -p runix-cli --test arch -- --nocapture
       - name: The toolchains of a lock written elsewhere, installed on a Mac
+        if: ${{ !cancelled() }}
         run: |
           cargo test -p runix-toolchains --lib --test lock -- --nocapture
           cargo test -p runix-toolchains --test install what_a_job_installs -- --nocapture
       - name: The agent installed as a LaunchAgent
+        if: ${{ !cancelled() }}
         run: cargo test -p runix-cli --bin runix service && cargo test -p runix-cli --test install
       - name: A server hands real jobs to the agent of a Mac
-        # Whatever fails first, the others run: a Mac is waited for long, and says all.
+        if: ${{ !cancelled() }}
         run: cargo test --no-fail-fast -p runix-api -p runix-runner -- --skip a_mac_agent_runs_xctest_on_a_real_ios_simulator --skip a_mac_agent_tests_every_platform_of_apple
 
   # The platforms of Apple, shared between two Macs: a Mac of GitHub holds one simulator

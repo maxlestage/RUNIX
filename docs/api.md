@@ -384,6 +384,8 @@ In `/api/v1/pipelines/{pipeline}/jobs/{job}/…`, `{job}` is the id of the job i
 | `GET` | `/manifest.webmanifest` | none | What makes the interface an application of the phone |
 | `GET` | `/icons/{name}` | none | Its icons (`icon-192.png`, `icon-512.png`, `icon-maskable-512.png`, `apple-touch-icon.png`) |
 | `GET` | `/environments` | web session | The environments, the version each runs, their journal; for whoever deploys, the versions each takes now |
+| `GET` | `/incidents/{id}` | web session | An incident: what happened, and who is on it |
+| `POST` | `/incidents/{id}/{action}` | web session (`deploy`) | `acknowledge` or `resolve` it, with a `note` or not |
 | `GET` | `/environments/{name}/deploy` | web session | Asks once more before the deployment of `?version=` |
 | `POST` | `/environments/{name}/deploy` | web session (`deploy`) | Deploy that `version` there |
 | `GET` | `/environments/{name}/{action}` | web session | `rollback`: asks once more, and says to which version |

@@ -373,10 +373,6 @@ impl Before {
     /// Each part ends with a zero, which no path holds.
     fn read(file: &Path) -> Option<Before> {
         use std::os::unix::ffi::OsStringExt;
-        let seen = std::fs::metadata(file).and_then(|m| m.modified()).ok()?;
-        if seen.elapsed().is_ok_and(|age| age > HOLDS) {
-            return None;
-        }
         let text = std::fs::read(file).ok()?;
         let mut parts = text.strip_suffix(b"\0")?.split(|b| *b == 0);
         let since: u64 = std::str::from_utf8(parts.next()?).ok()?.parse().ok()?;
@@ -386,6 +382,13 @@ impl Before {
                 .map(|p| PathBuf::from(OsString::from_vec(p.to_vec())))
                 .collect(),
         })
+    }
+
+    /// Whether what an agent that was killed left in `file` says nothing any more.
+    fn old(file: &Path) -> bool {
+        let seen = std::fs::metadata(file).and_then(|m| m.modified()).ok();
+        seen.and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age > HOLDS)
     }
 
     fn write(&self, file: &Path) -> std::io::Result<()> {
@@ -554,14 +557,8 @@ mod imp {
             held.lock_shared().ok()?;
         }
         // Alone, and there is one: it was left by an agent that did not end.
-        match Before::read(&before) {
-            Some(_) => {
-                let now = std::fs::FileTimes::new().set_modified(SystemTime::now());
-                let _ = lock(&before).and_then(|f| f.set_times(now));
-            }
-            None => {
-                let _ = Before::look(&NAMED.map(PathBuf::from)).write(&before);
-            }
+        if (alone && Before::old(&before)) || Before::read(&before).is_none() {
+            let _ = Before::look(&NAMED.map(PathBuf::from)).write(&before);
         }
         if alone {
             held.lock_shared().ok()?;
@@ -595,6 +592,10 @@ mod imp {
             let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
             if running.0 == 0 {
                 running.1 = first();
+            }
+            // Its date is that of the last job that began.
+            if let Some((_, before)) = kept() {
+                let _ = lock(&before).and_then(|f| f.set_modified(SystemTime::now()));
             }
             running.0 += 1;
             Turn
@@ -1076,8 +1077,9 @@ mod tests {
         let old_file = std::fs::File::options().write(true).open(&file).unwrap();
         let long_ago = SystemTime::now() - HOLDS - Duration::from_secs(1);
         old_file.set_modified(long_ago).unwrap();
-        assert_eq!(Before::read(&file), None);
+        assert!(Before::old(&file));
         std::fs::write(&file, "12").unwrap();
+        assert!(!Before::old(&file));
         assert_eq!(Before::read(&file), None);
         std::fs::remove_file(&file).unwrap();
         // The clock of the files is a little behind.
@@ -1096,6 +1098,10 @@ mod tests {
         write("listens.lock");
         write("other.lock");
         drop(std::os::unix::net::UnixListener::bind(root.join("left")).unwrap());
+        // A program that another test starts at this moment holds it until it runs.
+        while std::os::unix::net::UnixStream::connect(root.join("left")).is_ok() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         // A folder with one that answers in it, as `tmux` has.
         std::fs::create_dir_all(root.join("tmux/0")).unwrap();
         let inside = std::os::unix::net::UnixListener::bind(root.join("tmux/0/s")).unwrap();

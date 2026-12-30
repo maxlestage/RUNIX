@@ -1207,6 +1207,16 @@ pub(crate) async fn environments(State(server): State<Shared>, headers: HeaderMa
             body.push_str("</li>");
         }
         body.push_str("</ul>");
+        let incidents = inner.incidents.iter().rev();
+        for i in incidents.filter(|i| i.is_open() && i.environment == env.name) {
+            let _ = write!(
+                body,
+                "<p class=\"row\"><a href=\"/incidents/{0}\">Incident #{0}</a> ",
+                i.id
+            );
+            badge(&mut body, incident_badge(i.state));
+            body.push_str("</p>");
+        }
         if deploys {
             commands(&mut body, &inner, env);
         }
@@ -1219,6 +1229,93 @@ pub(crate) async fn environments(State(server): State<Shared>, headers: HeaderMa
         true,
         &body,
     )
+}
+
+fn incident_badge(state: runix_deploy::IncidentState) -> (&'static str, &'static str) {
+    use runix_deploy::IncidentState as S;
+    let class = match state {
+        S::Open => "bad",
+        S::Acknowledged => "wait",
+        S::Resolved => "ok",
+    };
+    (class, state.name())
+}
+
+/// An incident: what happened, and who is on it.
+pub(crate) async fn incident(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> Response {
+    use runix_deploy::IncidentState as S;
+    let mut inner = server.inner.lock().await;
+    let Some(who) = session(&server, &mut inner, &headers) else {
+        return to_login();
+    };
+    let Some(i) = inner.incidents.iter().find(|i| i.id == id) else {
+        return not_found("No such incident");
+    };
+    let mut body = format!(
+        "<a class=\"back\" href=\"/environments\">← Deployments</a><div class=\"row\"><h1>Incident #{id}</h1>"
+    );
+    badge(&mut body, incident_badge(i.state));
+    let _ = write!(
+        body,
+        "</div><p class=\"sub\">On {}: {} did not go{}.</p><ul class=\"list\">",
+        esc(&i.environment),
+        esc(&i.version),
+        (i.from.as_ref()).map_or(String::new(), |from| format!(", in place of {}", esc(from)))
+    );
+    for e in &i.timeline {
+        let _ = write!(
+            body,
+            "<li class=\"card\"><p>{}</p><p class=\"meta\">{}{}</p></li>",
+            esc(&e.what),
+            esc(&crate::guard::iso8601(e.at)),
+            (e.by.as_ref()).map_or(String::new(), |by| format!(" · {}", esc(by)))
+        );
+    }
+    body.push_str("</ul>");
+    if i.is_open() && who.role.can(runix_auth::Permission::Deploy) {
+        let _ = write!(
+            body,
+            "<form class=\"fields\" method=\"post\" action=\"/incidents/{id}/resolve\"><label>A note, if any<input name=\"note\" maxlength=\"500\" autocomplete=\"off\"></label><div class=\"row\"><button>Resolved</button>{}</div></form>",
+            if i.state == S::Open {
+                format!(
+                    "<button class=\"quiet\" formaction=\"/incidents/{id}/acknowledge\">I am on it</button>"
+                )
+            } else {
+                String::new()
+            }
+        );
+    }
+    page(StatusCode::OK, "Incident", false, true, &body)
+}
+
+/// The person signed in is on an incident, or resolves it.
+pub(crate) async fn incident_settle(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path((id, action)): Path<(u64, String)>,
+    Form(said): Form<runix_deploy::IncidentNote>,
+) -> Response {
+    let mut inner = server.inner.lock().await;
+    let Some(who) = session(&server, &mut inner, &headers) else {
+        return to_login();
+    };
+    let resolve = match action.as_str() {
+        "acknowledge" => false,
+        "resolve" => true,
+        _ => return not_found("No such action"),
+    };
+    let settled = crate::deploys::settle(&mut inner, id, resolve, said.note, &who.name);
+    server.persist(&mut inner).await;
+    let back = format!("/incidents/{id}");
+    match settled {
+        Ok(_) => Redirect::to(&back).into_response(),
+        Err(crate::Refusal(StatusCode::NOT_FOUND, _)) => not_found("No such incident"),
+        Err(refusal) => refused(refusal, &back),
+    }
 }
 
 /// What is asked of an environment: the form of its page.

@@ -330,7 +330,7 @@ fn events(
                     event: "incident",
                     title,
                     text,
-                    link: link("/environments".into()),
+                    link: link(format!("/incidents/{}", i.id)),
                     pipeline: None,
                     branch: None,
                     environment: Some(i.environment.clone()),

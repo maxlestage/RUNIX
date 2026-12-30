@@ -170,7 +170,9 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
         ("POST", "/api/v1/environments/{name}/{action}" | "/environments/{name}/{action}") => {
             (format!("environment.{last}"), on("environment"))
         }
-        ("POST", "/api/v1/incidents/{id}/{action}") => (format!("incident.{last}"), on("incident")),
+        ("POST", "/api/v1/incidents/{id}/{action}" | "/incidents/{id}/{action}") => {
+            (format!("incident.{last}"), on("incident"))
+        }
         ("POST", "/api/v1/alerts/{id}/acknowledge" | "/alerts/{id}/acknowledge") => {
             (format!("alert.{last}"), on("alert"))
         }

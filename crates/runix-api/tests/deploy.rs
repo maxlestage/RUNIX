@@ -988,6 +988,38 @@ esac
         web(&owner, "/environments/none/deploy?version=1.1.0", None).0,
         404
     );
+    // An incident is taken, then resolved, from its page, where its environment leads.
+    let open = |environment: &str| {
+        let list: Vec<Incident> = api.get(protocol::INCIDENTS);
+        (list.into_iter()).find(|i| i.environment == environment && i.is_open())
+    };
+    let one = open("colours").unwrap();
+    let place = format!("/incidents/{}", one.id);
+    assert!(card(&owner).contains(&format!("<a href=\"{place}\">Incident #{}</a>", one.id)));
+    let (_, html, ..) = web(&owner, &place, None);
+    assert!(
+        html.contains("On colours: 2.0.0-bad did not go, in place of 1.0.0."),
+        "{html}"
+    );
+    assert!(
+        html.contains("I am on it") && html.contains(">Resolved<"),
+        "{html}"
+    );
+    let taken = format!("{place}/acknowledge");
+    let sent = web(&owner, &taken, Some(&[("note", "<b>looking</b>")]));
+    assert_eq!((sent.0, sent.2.as_str()), (303, place.as_str()));
+    let (_, html, ..) = web(&owner, &place, None);
+    assert!(
+        html.contains("acknowledged: &lt;b&gt;looking&lt;/b&gt;"),
+        "{html}"
+    );
+    assert!(!html.contains("I am on it"), "{html}");
+    assert_eq!(web(&owner, &taken, Some(&[("note", "")])).0, 409);
+    assert_eq!(web(&owner, "/incidents/999", None).0, 404);
+    assert_eq!(
+        web(&owner, "/incidents/999/resolve", Some(&[("note", "")])).0,
+        404
+    );
     // Whoever only reads is offered nothing, and may do nothing.
     let (code, body) = api.post(
         protocol::TOKENS,
@@ -1005,6 +1037,15 @@ esac
     assert_eq!(code, 403);
     assert!(html.contains("<h1>Not done</h1>"), "{html}");
     assert_eq!(latest().0, 4);
+    assert!(
+        !web(&viewer, &place, None)
+            .1
+            .contains("<input name=\"note\"")
+    );
+    let resolved = format!("{place}/resolve");
+    assert_eq!(web(&viewer, &resolved, Some(&[("note", "")])).0, 403);
+    assert_eq!(web(&owner, &resolved, Some(&[("note", "")])).0, 303);
+    assert!(open("colours").is_none() && !card(&owner).contains("/incidents/"));
 
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();

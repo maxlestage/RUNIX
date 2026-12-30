@@ -2158,6 +2158,8 @@ fn routes(server: Server) -> Router {
             get(ui::environment_turn_sure).post(ui::environment_turn),
         )
         .route("/deployments/{id}/{action}", post(ui::deployment_decide))
+        .route("/incidents/{id}", get(ui::incident))
+        .route("/incidents/{id}/{action}", post(ui::incident_settle))
         .route("/releases", get(ui::releases))
         .route("/releases/{version}", get(ui::release))
         .route("/releases/{version}/SHA256SUMS", get(ui::release_sums))

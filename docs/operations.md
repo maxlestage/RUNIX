@@ -1784,7 +1784,8 @@ not: on the page `/notifications`, "Notify this device", ticking what it is told
 events above). A message shows the title and the text of the event; touching it opens
 its page, where a job is approved, after signing in if need be. The pages command too what
 the role of their reader allows: a pipeline is paused, resumed or cancelled, a version
-deployed, an environment rolled back or locked (`/environments`). The interface installs
+deployed, an environment rolled back or locked (`/environments`), an incident taken, then
+resolved. The interface installs
 as an application (the menu of the browser, "Install" or "Add to Home screen"); on an
 iPhone or an iPad that comes first, the browser takes no notifications otherwise.
 
