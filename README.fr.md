@@ -19,7 +19,7 @@ cycle de vie d'un logiciel : du commit à la compilation, aux tests, à la sécu
 artefacts et au déploiement. Une alternative indépendante à GitHub Actions et GitLab CI,
 avec une architecture distribuée, des runners autonomes et une interface professionnelle.
 
-Le projet est en développement : chacune des douze phases de sa feuille de route est en cours, de même que les phases 13 (résilience du serveur), 14 (sécurité des runners) et 15 (cache distribué), les premières de RUNIX 2.0 ; les phases 16 à 20 (flotte de machines, builds reproductibles et supply chain, observabilité et haute disponibilité, intelligence du moteur, écosystème) sont prévues ensuite, avec les tests à réussir avant de la dire prête pour la production. Ce dépôt contient **la plateforme**,
+Le projet est en développement : chacune des vingt phases de sa feuille de route est en cours, les huit dernières étant RUNIX 2.0, qui la rend prête pour la production : résilience du serveur, sécurité des runners, cache distribué, flotte de machines, builds reproductibles et supply chain, observabilité et haute disponibilité, intelligence du moteur, écosystème, avec les tests à réussir avant de la dire telle. Ce dépôt contient **la plateforme**,
 une crate par composant, et **son site de présentation** : ce qu'est RUNIX, ses vingt-neuf modules, son laboratoire de simulation, son architecture et sa feuille
 de route.
 
@@ -226,7 +226,7 @@ Trois workflows GitHub font le travail. Rien ne demande un ordinateur.
 | Workflow | Quand | Fait |
 |---|---|---|
 | [`ci.yml`](.github/workflows/ci.yml) | à chaque push | formatage, Clippy (serveur et WebAssembly), tests (ceux d'isolation à nouveau en root), export statique ; quand tout est vert, **fusionne la branche dans `master`** (sauf les branches nommées `wip/...`), puis lance les deux déploiements |
-| [`pages.yml`](.github/workflows/pages.yml) | à la main seulement | exporte le site et le publie sur GitHub Pages |
+| [`pages.yml`](.github/workflows/pages.yml) | après chaque fusion, à chaque push sur `master`, à la main | exporte le site et le publie sur GitHub Pages |
 | [`heroku.yml`](.github/workflows/heroku.yml) | après chaque fusion, à chaque push sur `master`, à la main | déploie `master` sur Heroku par l'API de la plateforme Heroku |
 
 Deux réglages à faire une fois, dans l'application GitHub ou le site mobile :

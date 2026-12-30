@@ -19,7 +19,7 @@ piece of software: from the commit to the build, the tests, the security checks,
 artifacts and the deployment. An independent alternative to GitHub Actions and GitLab
 CI, with a distributed architecture, autonomous runners and a professional interface.
 
-The project is in development: each of the twelve phases of its roadmap is under way, as are phases 13 (server resilience), 14 (runner security) and 15 (a distributed cache), the first of RUNIX 2.0; phases 16 to 20 (the fleet of machines, reproducible builds and supply chain, observability and high availability, the intelligence of the engine, the ecosystem) are planned next, with the tests it must pass before it is called ready for production. This repository holds **the platform**,
+The project is in development: each of the twenty phases of its roadmap is under way, the last eight being RUNIX 2.0, which makes it ready for production: server resilience, runner security, a distributed cache, the fleet of machines, reproducible builds and supply chain, observability and high availability, the intelligence of the engine, the ecosystem, with the tests it must pass before it is called so. This repository holds **the platform**,
 one crate per component, and **its presentation website**: what RUNIX is, its twenty-nine modules, its simulation lab, its architecture and its roadmap.
 
 ## The platform
@@ -250,7 +250,7 @@ Three GitHub workflows do the work. Nothing needs a computer.
 | Workflow | When | Does |
 |---|---|---|
 | [`ci.yml`](.github/workflows/ci.yml) | every push | formatting, Clippy (server and WebAssembly), tests (those of isolation again as root), static export; when everything is green, **merges the branch into `master`** (except branches named `wip/...`), then starts the two deployments |
-| [`pages.yml`](.github/workflows/pages.yml) | by hand only | exports the site and publishes it on GitHub Pages |
+| [`pages.yml`](.github/workflows/pages.yml) | after each merge, on every push to `master`, by hand | exports the site and publishes it on GitHub Pages |
 | [`heroku.yml`](.github/workflows/heroku.yml) | after each merge, pushes to `master`, by hand | deploys `master` to Heroku through the Heroku Platform API |
 
 Two settings to make once, in the GitHub app or the mobile website:

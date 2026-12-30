@@ -479,7 +479,7 @@ fn runners(ctx: &Ctx<'_>) -> Element {
             .child(div().class("grid grid--3 pool").children(RUNNER_TARGETS.iter().enumerate().map(
                 |(i, (os, arch, first))| {
                     div()
-                        .class(if *first { "runner spot" } else { "runner runner--later spot" })
+                        .class("runner spot")
                         .attr("data-reveal", "")
                         .style(format!("--d:{}ms;--i:{i}", (i % 3) * 70))
                         .child(
@@ -500,7 +500,7 @@ fn runners(ctx: &Ctx<'_>) -> Element {
                         .child(span().class("runner__tag").text(if *first {
                             t(L("Priority", "Prioritaire", "Prioritario"))
                         } else {
-                            t(L("Planned", "Souhaité", "Previsto"))
+                            t(L("Supported", "Pris en charge", "Compatible"))
                         }))
                 },
             )))

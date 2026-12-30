@@ -1119,11 +1119,8 @@ pub const GROUPS: [Group; 6] = [
                     same("Git releases"),
                     same("Maven"),
                     same("RubyGems"),
-                    L(
-                        "Planned: NuGet, Helm",
-                        "À prévoir : NuGet, Helm",
-                        "Previstos: NuGet, Helm",
-                    ),
+                    same("NuGet"),
+                    same("Helm"),
                 ],
             },
             Module {

@@ -346,10 +346,6 @@ const PARTS: &str = r##"
 .meter[data-kind="ram"] i{background:var(--teal);animation-duration:7s}
 .meter[data-kind="disk"] i{background:var(--blue);animation-duration:11s}
 .runner__tag{font:500 11px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--green)}
-.runner--later{border-style:dashed}
-.runner--later .runner__led{background:var(--dim);animation:none}
-.runner--later .meter i{opacity:.3;animation-play-state:paused}
-.runner--later .runner__tag{color:var(--muted)}
 .cmds{list-style:none;margin:0;padding:8px}
 .cmds li{display:flex;align-items:center;gap:10px;padding:5px 5px 5px 12px;border-radius:12px;font:500 13px var(--mono);transition:background .2s}
 .cmds li:hover{background:rgba(255,255,255,.03)}
