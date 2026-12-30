@@ -727,7 +727,14 @@ pub(crate) fn pull(
                 End::Killed(_) => String::new(),
                 End::Error(e) => format!(": {e}"),
             };
-            return Err(format!("cannot pull {image}{why}"));
+            // Of the catalogue of RUNIX: on no registry, but where each has built it.
+            let ours = image
+                .strip_prefix("runix-linux-")
+                .map_or(String::new(), |i| {
+                    let name = i.split([':', '@']).next().unwrap_or(i);
+                    format!("; `runix images build {name}` makes it on this machine")
+                });
+            return Err(format!("cannot pull {image}{why}{ours}"));
         }
         new(image, output);
     }
@@ -1359,6 +1366,8 @@ impl Container {
             .arg(WAIT_FOR_STEPS);
         let started = run.output().map_err(|e| e.to_string())?;
         if !started.status.success() {
+            // Made, though it does not start.
+            remove(name);
             return Err(format!(
                 "cannot start a container of {image}: {}",
                 reason(&started)
@@ -1744,12 +1753,17 @@ fn size(bytes: u64) -> String {
 impl Drop for Container {
     fn drop(&mut self) {
         self.disk.take();
-        let _ = docker()
-            .args(["rm", "--force", "--volumes", &self.name])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        remove(&self.name);
     }
+}
+
+/// Removes a container, with the volumes of its image.
+fn remove(name: &str) {
+    let _ = docker()
+        .args(["rm", "--force", "--volumes", name])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 #[cfg(test)]

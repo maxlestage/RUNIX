@@ -81,7 +81,8 @@ fn go_with(workflow: &str, mut options: Options) -> (Report, Vec<String>) {
 /// time: each one only looks at the containers of its own jobs.
 fn leftover_containers(job: &str) -> String {
     let out = Command::new("docker")
-        .args(["ps", "--all", "--quiet", "--filter", "label=runix=job"])
+        .args(["ps", "--all", "--quiet"])
+        .args(["--filter", "label=runix"])
         .args(["--filter", &format!("name=-{job}-")])
         .output()
         .unwrap();
@@ -226,12 +227,13 @@ fn a_container_that_writes_beyond_its_disk_is_stopped() {
       disk: 10MB
     steps:
       - run: head -c 4000000 /dev/zero > small && sleep 2 && echo within
-      - run: head -c 50000000 /dev/zero > big && sleep 30 && echo never
+      - run: head -c 50000000 /dev/zero > big && sleep 600 && echo never
       - run: echo not-run
 "#
         ),
     );
-    assert!(started.elapsed() < Duration::from_secs(25), "{lines:#?}");
+    // Well before its end, however slow the Docker of a machine at work is.
+    assert!(started.elapsed() < Duration::from_secs(300), "{lines:#?}");
     assert_eq!(report.outcome, Outcome::Failed, "{lines:#?}");
     assert!(
         lines.contains(
@@ -735,14 +737,21 @@ fn a_container_out_of_time_puts_things_in_order_before_it_is_stopped() {
     std::fs::write(dir.join("deaf.sh"), DEAF).unwrap();
     // The time to pull it counts in that of the job.
     image_is_here();
-    let job = |name: &str| {
+    let job = |name: &str, time: u64| {
         format!(
-            "  {name}:\n    runner: linux\n    container: {IMAGE}\n    timeout: 20s\n    steps:\n      - checkout\n      - run: |\n          sh {name}.sh\n          echo never\n"
+            "  {name}:\n    runner: linux\n    container: {IMAGE}\n    timeout: {time}s\n    steps:\n      - checkout\n      - run: |\n          sh {name}.sh\n          echo never\n"
         )
     };
     let killed = "runix: asked to end, it still ran 10 s later: killed";
     for name in ["tidy", "deaf"] {
-        let (report, lines) = go(&dir, &format!("jobs:\n{}", job(name)));
+        let run = |time: u64| go(&dir, &format!("jobs:\n{}", job(name, time)));
+        // Out of time before its script began (a Docker that took it all to start it), it
+        // says nothing of how it is stopped: more time.
+        let (report, lines) = [20, 60]
+            .into_iter()
+            .map(run)
+            .find(|(_, lines)| lines.iter().any(|l| l == "begins"))
+            .unwrap_or_else(|| run(180));
         let said = |line: &str| lines.iter().any(|l| l == line);
         assert_eq!(
             report.jobs[0].status,
@@ -922,7 +931,10 @@ fn the_containers_of_a_job_have_the_runtime_of_the_machine() {
             "service idle: cannot start alpine:3: ",
         ),
     ] {
-        let (status, lines) = go_by(name, "io.containerd.nothing.v1", workflow);
+        let workflow = workflow.replace("  a:\n", "  shimless:\n");
+        let (status, lines) = go_by(name, "io.containerd.nothing.v1", &workflow);
+        // Made, though they did not start.
+        assert_eq!(leftover_containers("shimless"), "");
         assert!(
             matches!(status, Status::Failed { .. }),
             "{status:?} {lines:#?}"

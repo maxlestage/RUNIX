@@ -56,6 +56,7 @@ mod bench;
 mod docs;
 mod doctor;
 mod host;
+mod images;
 mod included;
 mod interrupt;
 mod kubernetes;
@@ -892,6 +893,14 @@ enum Command {
         graph: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// The catalogue of the Linux images of RUNIX, each ready for one kind of job (Rust,
+    /// Node.js, Python, Go, Java, C++, .NET, Swift, tests, security…): built here, on the
+    /// official images, for the `container:` of a job and for the machines of a lab.
+    #[command(visible_alias = "image")]
+    Images {
+        #[command(subcommand)]
+        command: ImagesCommand,
     },
     /// RUNIX LAB: a whole CI on this computer, to try, to break and to measure.
     Lab {
@@ -2133,9 +2142,10 @@ pub(crate) enum LabCommand {
         /// The address of its server (127.0.0.1:7878 by default).
         #[arg(long)]
         listen: Option<String>,
-        /// Make its Linux machines containers of this image (the `agent` one of RUNIX's
-        /// Dockerfile): a new one for each job.
-        #[arg(long, value_name = "IMAGE")]
+        /// Make its Linux machines containers of this image, one of the catalogue
+        /// (`runix images list`; runix-linux-base by default) or yours, with `runix`: a
+        /// new one for each job.
+        #[arg(long, value_name = "IMAGE", num_args = 0..=1, default_missing_value = images::DEFAULT)]
         docker: Option<String>,
         /// The processors a container gets at most.
         #[arg(long)]
@@ -3417,6 +3427,48 @@ enum ToolchainsCommand {
         /// As JSON.
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ImagesCommand {
+    /// The images, what each holds, and which are built here.
+    List {
+        /// Before their names: that of your registry, `registry.example.org/ci/`.
+        #[arg(long, default_value = "")]
+        prefix: String,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Builds images with the Docker of this machine: `runix-linux-rust` for `rust`. The
+    /// proxies and the certificates of this machine (SSL_CERT_FILE) serve what it
+    /// downloads, and are not kept in them.
+    Build {
+        /// Their names: base, rust, node, python, go, java, cpp, dotnet, swift, docker,
+        /// security, test, heavy, minimal.
+        names: Vec<String>,
+        /// All of them.
+        #[arg(long, conflicts_with = "names")]
+        all: bool,
+        /// Before their names: that of your registry, `registry.example.org/ci/`.
+        #[arg(long, default_value = "")]
+        prefix: String,
+        /// The `runix` for Linux they hold (this very program by default, where it is
+        /// one of Linux).
+        #[arg(long, value_name = "FILE")]
+        program: Option<PathBuf>,
+        /// Take the official images again, though they are here.
+        #[arg(long)]
+        pull: bool,
+        /// Push each to its registry once built.
+        #[arg(long, requires = "prefix")]
+        push: bool,
+    },
+    /// The Dockerfile of an image, to make one of yours from it.
+    Dockerfile {
+        /// Its name.
+        name: String,
     },
 }
 
@@ -5895,7 +5947,7 @@ fn run_pipeline(
                         said.push(format!("workspace {}", size(disk)));
                     }
                     if let (Some(received), Some(sent)) = (usage.received, usage.sent)
-                        && received + sent > 0
+                        && received + sent >= 100_000
                     {
                         said.push(format!("network {} in, {} out", size(received), size(sent)));
                     }
@@ -6615,6 +6667,28 @@ fn main() -> ExitCode {
                 &words, job, ms, code, percent, duration, &server, token, &paint,
             )
         }
+        Command::Images { command } => match command {
+            ImagesCommand::List { prefix, json } => images::list(&prefix, json, &paint),
+            ImagesCommand::Dockerfile { name } => images::dockerfile(&name, &paint),
+            ImagesCommand::Build {
+                names,
+                all,
+                prefix,
+                program,
+                pull,
+                push,
+            } => images::build(
+                &images::Build {
+                    names,
+                    all,
+                    prefix,
+                    program,
+                    pull,
+                    push,
+                },
+                &paint,
+            ),
+        },
         Command::Lab { command } => match command {
             LabCommand::Start {
                 mode,

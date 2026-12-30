@@ -1232,12 +1232,26 @@ and a token it cannot guess. Elsewhere, the output is the one of a terminal.
 runix pipeline run --branch "$GITHUB_REF_NAME"
 ```
 
+## Images
+
+```sh
+# the Linux images of RUNIX, one for each kind of job, built here on the official ones
+runix images list
+runix images build rust node
+runix images build --all --prefix registry.example.org/ci/ --push
+runix images dockerfile rust > Dockerfile
+```
+
+[What each holds](operations.md#the-linux-images), for the `container:` of a job and the
+machines of a lab.
+
 ## RUNIX LAB
 
 ```sh
 # a server and its machines, in the background, on this computer
 runix lab start
 runix lab start --mode custom --machine linux=4 --machine macos=2
+runix lab start --docker runix-linux-rust --cpus 2 --memory 4g
 runix lab status
 runix lab inspect linux-01
 runix lab scale linux --count 6

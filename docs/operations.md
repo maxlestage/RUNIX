@@ -2494,10 +2494,11 @@ where its token is. Without a word more, it starts the lab that was stopped, as 
   simulated, as is a machine profile file; `this` is this computer itself, whatever it is.
   `runix lab scale linux --count 6` changes it while the lab runs: a machine taken away
   ends its job first.
-- **Its Linux machines** are agents of this computer, or, with `--docker runix-agent`,
-  containers of that image (`docker build --target agent -t runix-agent .` in the sources
-  of RUNIX), a new one for each job, held to `--cpus` and `--memory`. On a Mac or on
-  Windows, only containers are real Linux machines.
+- **Its Linux machines** are agents of this computer, or, with `--docker`, containers, a
+  new one for each job, held to `--cpus` and `--memory`: of `runix-linux-base`, built the
+  first time, or of another of [the images](#the-linux-images)
+  (`--docker runix-linux-heavy`), or of yours, with `runix`. On a Mac or on Windows, only
+  containers are real Linux machines.
 - **Its state** is in memory, or in the PostgreSQL of `--database`. A machine, or the
   server, that ends by itself is started again; `runix lab status` says how many times,
   and ends with exit code 1 when the lab is stopped or lacks a machine. When what holds
@@ -2506,6 +2507,48 @@ where its token is. Without a word more, it starts the lab that was stopped, as 
   `%LOCALAPPDATA%\RUNIX\lab` on Windows), or the one of `--dir`: several labs live side
   by side, each on its `--listen` (port 0: a free one, kept). `runix lab reset` forgets the
   pipelines, `runix lab destroy` removes everything the lab made.
+
+### The Linux images
+
+`runix images list` names fourteen images, each a machine ready for one kind of job:
+
+| Image | What it holds |
+|---|---|
+| `runix-linux-base` | System tools, a shell, Git, what tells why something fails (`strace`, `dig`, `jq`…) |
+| `runix-linux-rust` | Rust, Cargo, rustfmt, Clippy, a C compiler |
+| `runix-linux-node` | Node.js, npm, pnpm, Yarn |
+| `runix-linux-python` | Python, pip, uv, Poetry, pytest, Ruff |
+| `runix-linux-go` | Go, a C compiler for cgo |
+| `runix-linux-java` | Java (Temurin), Maven, Gradle |
+| `runix-linux-cpp` | C, C++, CMake, Ninja, ccache, gdb |
+| `runix-linux-dotnet` | The .NET SDK |
+| `runix-linux-swift` | Swift for Linux, SwiftPM |
+| `runix-linux-docker` | The commands of Docker, Buildx and Compose; the Docker is the one given to it |
+| `runix-linux-security` | The scanners of RUNIX, ShellCheck, OpenSSL |
+| `runix-linux-test` | Chromium and Firefox without a screen, Xvfb, clients of PostgreSQL, MySQL, Redis and SQLite, bats, ab |
+| `runix-linux-heavy` | Rust, Clang, lld, mold, ccache, CMake, Ninja, protoc |
+| `runix-linux-minimal` | Git and `runix` alone |
+
+`runix images build rust node` builds them with the Docker of this machine, each on the
+official image of its tools (`--pull` takes it again): they are on no registry, so nobody
+else decides what is in yours. `--prefix registry.example.org/ci/ --push` gives them to
+your agents; `runix images dockerfile rust` prints the Dockerfile, to make one of yours. Their
+user is not root (`runix`, 10001). A job runs in one by its name:
+
+```yaml
+jobs:
+  build:
+    runner: linux
+    container: runix-linux-rust
+    steps:
+      - checkout
+      - run: cargo test
+```
+
+They hold `runix`: this very program where it is one of Linux; elsewhere, or when it needs
+a C library newer than theirs, the one of `--program` (a server gives it at
+`/install/runix-linux-x86_64`). The proxies of this machine and its certificates
+(`SSL_CERT_FILE`) serve what the build downloads, and are not kept in the images.
 
 ### Scenarios
 

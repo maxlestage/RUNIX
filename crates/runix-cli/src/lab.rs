@@ -513,8 +513,7 @@ impl Lab {
             && self.machines.iter().any(|m| m.kind == "linux")
         {
             return Err(format!(
-                "a Linux machine is real: on this computer ({}), a container, with --docker IMAGE \
-                 (docker build --target agent -t runix-agent . in the sources of RUNIX); \
+                "a Linux machine is real: on this computer ({}), a container, with --docker; \
                  linux-small and the others are simulated, `this` is this computer itself",
                 std::env::consts::OS
             ));
@@ -556,6 +555,9 @@ pub fn start(dir: Option<PathBuf>, asked: Start, paint: &Paint) -> ExitCode {
             let before = home.lab()?;
             let again = before.is_some() && asked.is_empty();
             let lab = asked.lab(before)?;
+            if let Some(image) = &lab.docker {
+                crate::images::ready(image)?;
+            }
             own_folder(&home.0)?;
             if !home.at("token").exists() {
                 secret(&home.at("token"), &random(24)?)?;

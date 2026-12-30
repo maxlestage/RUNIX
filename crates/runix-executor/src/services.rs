@@ -245,6 +245,8 @@ impl Services {
             }
         }
         let env = service.env.iter().map(|(k, v)| (k.clone(), v.clone()));
+        // Made, it may not start: removed all the same.
+        self.containers.push(name.clone());
         let started = docker::with_env(run, env, &[&service.image]).map_err(|e| e.to_string())?;
         if !started.status.success() {
             return Err(format!(
@@ -254,7 +256,6 @@ impl Services {
                 reason(&started)
             ));
         }
-        self.containers.push(name.clone());
         if (apart.runtime.as_deref()).is_some_and(docker::names_itself) {
             let address = docker::address(&name, &self.network)
                 .map_err(|e| format!("service {}: {e}", service.name))?;
