@@ -487,6 +487,19 @@ impl Leadership {
 #[derive(Clone, Debug)]
 pub struct Db {
     pool: PgPool,
+    /// Until when it is not reached, by a fault of the lab: in milliseconds since 1970.
+    lost: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// Whether a fault of the lab hides the database now.
+fn is_lost(until: &std::sync::atomic::AtomicU64) -> bool {
+    let until = until.load(std::sync::atomic::Ordering::Relaxed);
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis())
+    };
+    until > 0 && u128::from(until) > now()
 }
 
 fn int(n: impl TryInto<i64>) -> i64 {
@@ -566,8 +579,24 @@ impl Db {
     /// Connects, and brings the schema up to date.
     pub async fn connect(url: &str) -> Result<Db, Error> {
         let options: PgConnectOptions = url.parse()?;
+        let lost = std::sync::Arc::<std::sync::atomic::AtomicU64>::default();
+        let (held, new) = (lost.clone(), lost.clone());
         let pool = PgPoolOptions::new()
             .max_connections(8)
+            // Lost by a fault of the lab: as when nothing listens there any more.
+            .before_acquire(move |_, _| {
+                let there = !is_lost(&held);
+                Box::pin(async move { Ok(there) })
+            })
+            .after_connect(move |_, _| {
+                let lost = is_lost(&new);
+                Box::pin(async move {
+                    if lost {
+                        return Err(Error::Io(std::io::ErrorKind::ConnectionRefused.into()));
+                    }
+                    Ok(())
+                })
+            })
             .acquire_timeout(std::time::Duration::from_secs(10))
             .connect_with(options.application_name(APPLICATION))
             .await?;
@@ -581,9 +610,15 @@ impl Db {
             )),
             done => {
                 done?;
-                Ok(Db { pool })
+                Ok(Db { pool, lost })
             }
         }
+    }
+
+    /// A fault of the lab: the database is not reached until then (milliseconds since 1970;
+    /// 0: it is there).
+    pub fn lose(&self, until: u64) {
+        self.lost.store(until, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Connects, leaving the schema as it is (to back it up before an upgrade).
@@ -593,7 +628,10 @@ impl Db {
             .acquire_timeout(std::time::Duration::from_secs(10))
             .connect(url)
             .await?;
-        Ok(Db { pool })
+        Ok(Db {
+            pool,
+            lost: Default::default(),
+        })
     }
 
     pub async fn save_agent(&self, agent: &AgentRow) -> Result<(), Error> {

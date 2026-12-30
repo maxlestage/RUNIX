@@ -77,6 +77,7 @@ fn fault(
             target: target.map(str::to_owned),
             ms,
             code,
+            percent: None,
             duration: None,
         })
         .unwrap()
@@ -156,10 +157,9 @@ fn log(server: &str, id: u64) -> String {
         .unwrap()
 }
 
-#[test]
-fn injected_faults_have_real_effects_and_clear_away() {
-    let server = start(true, Duration::from_secs(2));
-    let repo = temp("repo");
+/// A project of one commit.
+fn project(name: &str) -> Source {
+    let repo = temp(name);
     let git = |args: &[&str]| {
         let out = Command::new("git")
             .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
@@ -174,10 +174,95 @@ fn injected_faults_have_real_effects_and_clear_away() {
     git(&["init", "--quiet"]);
     git(&["add", "."]);
     git(&["commit", "--quiet", "-m", "app"]);
-    let source = Source {
+    Source {
         repository: repo.display().to_string(),
         revision: git(&["rev-parse", "HEAD"]),
+    }
+}
+
+/// A real agent of the server, in this process.
+struct Machine {
+    stop: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<Result<(), runix_runner::Error>>,
+}
+
+impl Machine {
+    fn leaves(self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.thread.join().unwrap().unwrap();
+    }
+}
+
+fn agent(server: &str, name: &str) -> Machine {
+    let work = temp(name);
+    let config = runix_runner::Config {
+        projects: Vec::new(),
+        server: server.to_owned(),
+        token: TOKEN.into(),
+        name: name.into(),
+        capacity: 1,
+        work: work.clone(),
+        poll: Duration::from_millis(50),
+        keep: false,
+        organisations: Vec::new(),
     };
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread = {
+        let stop = stop.clone();
+        let profile = runix_runner_agent::detect(&work);
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let begun = Instant::now();
+    while !get::<Vec<AgentView>>(server, protocol::AGENTS)
+        .iter()
+        .any(|a| a.name == name && a.online)
+    {
+        assert!(begun.elapsed() < Duration::from_secs(30), "{name}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Machine { stop, thread }
+}
+
+/// A fault in full: the answer, and what it says.
+fn inject(server: &str, request: &FaultRequest) -> (u16, String) {
+    let mut r = http()
+        .post(format!("{server}{}", protocol::FAULTS))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(request)
+        .unwrap();
+    (
+        r.status().as_u16(),
+        r.body_mut().read_to_string().unwrap_or_default(),
+    )
+}
+
+fn request(kind: FaultKind, target: Option<&str>) -> FaultRequest {
+    FaultRequest {
+        kind,
+        target: target.map(str::to_owned),
+        ms: None,
+        code: None,
+        percent: None,
+        duration: None,
+    }
+}
+
+/// What the server answers to a path: its status, or that the connection was cut.
+fn asked(server: &str, path: &str) -> Result<u16, String> {
+    let mut r = http()
+        .get(format!("{server}{path}"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .map_err(|e| e.to_string())?;
+    let status = r.status().as_u16();
+    r.body_mut().read_to_vec().map_err(|e| e.to_string())?;
+    Ok(status)
+}
+
+#[test]
+fn injected_faults_have_real_effects_and_clear_away() {
+    let server = start(true, Duration::from_secs(2));
+    let source = project("repo");
     let os = std::env::consts::OS;
     let workflow = |job: &str| {
         format!(
@@ -185,24 +270,7 @@ fn injected_faults_have_real_effects_and_clear_away() {
         )
     };
 
-    let work = temp("work");
-    let stop = Arc::new(AtomicBool::new(false));
-    let agent = {
-        let config = runix_runner::Config {
-            projects: Vec::new(),
-            server: server.clone(),
-            token: TOKEN.into(),
-            name: "machine-a".into(),
-            capacity: 1,
-            work: work.clone(),
-            poll: Duration::from_millis(50),
-            keep: false,
-            organisations: Vec::new(),
-        };
-        let profile = runix_runner_agent::detect(&work);
-        let stop = stop.clone();
-        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
-    };
+    let machine = agent(&server, "machine-a");
 
     // A job that fails, with the exit code asked for.
     assert_eq!(
@@ -287,8 +355,7 @@ fn injected_faults_have_real_effects_and_clear_away() {
     let agents: Vec<AgentView> = get(&server, protocol::AGENTS);
     assert!(agents[0].online);
 
-    stop.store(true, Ordering::Relaxed);
-    agent.join().unwrap().unwrap();
+    machine.leaves();
 }
 
 #[test]
@@ -301,4 +368,222 @@ fn a_server_without_the_lab_refuses_every_fault() {
         fault(&lab, FaultKind::MachineOffline, None, None, None),
         400
     );
+}
+
+#[test]
+fn a_service_taken_away_takes_nothing_else_with_it() {
+    let server = start(true, Duration::from_secs(30));
+    let there = |path: &str| asked(&server, path);
+    let caches = protocol::CACHES;
+    let paths = [
+        ("/api/v1/blobs/00", FaultKind::StorageUnavailable),
+        (caches, FaultKind::CacheUnavailable),
+        ("/v2/", FaultKind::RegistryUnavailable),
+    ];
+    for (path, kind) in &paths {
+        assert_eq!(fault(&server, *kind, None, None, None), 201);
+        for (other, its) in &paths {
+            let is = there(other).unwrap();
+            assert_eq!(is == 503, its == kind, "{path}: {other} answers {is}");
+        }
+        assert_eq!(there(protocol::PIPELINES), Ok(200));
+        clear(&server);
+        assert_ne!(there(path), Ok(503));
+    }
+
+    // The whole API: what clears the faults still answers.
+    fault(&server, FaultKind::ApiFailure, None, None, None);
+    assert_eq!(there(protocol::PIPELINES), Ok(503));
+    assert_eq!(there(protocol::FAULTS), Ok(200));
+    clear(&server);
+
+    // Some of the requests, and one in two at that.
+    let some = FaultRequest {
+        percent: Some(50),
+        ..request(FaultKind::ApiFailure, None)
+    };
+    assert_eq!(inject(&server, &some).0, 201);
+    let lost = (0..200)
+        .filter(|_| there(protocol::PIPELINES) == Ok(503))
+        .count();
+    assert!((50..150).contains(&lost), "{lost} of 200");
+    clear(&server);
+
+    // The network loses everything: a cut connection, never a wrong answer.
+    let all = FaultRequest {
+        percent: Some(100),
+        ..request(FaultKind::NetworkLoss, None)
+    };
+    assert_eq!(inject(&server, &all).0, 201);
+    assert!(there(protocol::PIPELINES).is_err());
+    clear(&server);
+    assert_eq!(there(protocol::PIPELINES), Ok(200));
+
+    // It ends by itself.
+    let short = FaultRequest {
+        duration: Some("1s".into()),
+        ..request(FaultKind::ApiFailure, None)
+    };
+    assert_eq!(inject(&server, &short).0, 201);
+    let begun = Instant::now();
+    while there(protocol::PIPELINES) != Ok(200) {
+        assert!(begun.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // What means nothing is refused, with why.
+    let none = FaultRequest {
+        percent: Some(0),
+        ..request(FaultKind::NetworkLoss, None)
+    };
+    assert_eq!(inject(&server, &none).0, 400);
+    let (status, said) = inject(
+        &server,
+        &request(FaultKind::MachineQuarantine, Some("nobody")),
+    );
+    assert_eq!((status, said.contains("no agent nobody")), (404, true));
+    let (status, said) = inject(&server, &request(FaultKind::DatabaseUnavailable, None));
+    assert_eq!((status, said.contains("in memory")), (409, true), "{said}");
+}
+
+#[test]
+#[cfg(unix)]
+fn each_job_fault_ends_as_the_real_thing_does() {
+    let server = start(true, Duration::from_secs(30));
+    let source = project("repo-jobs");
+    let machine = agent(&server, "machine-jobs");
+    let os = std::env::consts::OS;
+    let workflow = |script: &str| {
+        format!("jobs:\n  test:\n    runner: {os}\n    steps:\n      - run: {script}\n")
+    };
+    for (kind, code, said) in [
+        // Killed, as by the system: it has no exit code of its own.
+        (FaultKind::JobOutOfMemory, None, "SIGKILL"),
+        (FaultKind::JobPermissionDenied, Some(126), "may not"),
+        (FaultKind::JobDiskFull, Some(1), "disk of this job is full"),
+    ] {
+        fault(&server, kind, Some("test"), None, None);
+        let v = finished(&server, submit(&server, &workflow("echo ran"), &source));
+        let log = log(&server, v.id);
+        assert_eq!(
+            v.jobs[0].state,
+            JobState::Done(Status::Failed { step: 1, code }),
+            "{kind:?}: {log}"
+        );
+        assert!(log.contains(said) && !log.contains("ran\n"), "{log}");
+        clear(&server);
+    }
+
+    // Without network: what goes through a proxy finds none.
+    fault(&server, FaultKind::JobOffline, Some("test"), None, None);
+    let v = finished(
+        &server,
+        submit(
+            &server,
+            &workflow("echo \"through $https_proxy, but <$no_proxy>\""),
+            &source,
+        ),
+    );
+    assert_eq!(v.jobs[0].state, JobState::Done(Status::Passed));
+    let said = log(&server, v.id);
+    assert!(
+        said.contains("through http://127.0.0.1:9, but <>") && said.contains("downloads nothing"),
+        "{said}"
+    );
+    machine.leaves();
+}
+
+#[test]
+fn a_machine_in_quarantine_gives_its_job_to_another_one() {
+    let server = start(true, Duration::from_secs(30));
+    let source = project("repo-quarantine");
+    let first = agent(&server, "machine-first");
+    let os = std::env::consts::OS;
+    let id = submit(
+        &server,
+        &format!(
+            "jobs:\n  build:\n    runner: {os}\n    retry: {{ max: 2, on: [runner_lost] }}\n    steps:\n      - run: sleep 3\n"
+        ),
+        &source,
+    );
+    let begun = Instant::now();
+    loop {
+        let v: PipelineView = get(&server, &protocol::pipeline(id));
+        if v.jobs[0].state == JobState::Running {
+            break;
+        }
+        assert!(begun.elapsed() < Duration::from_secs(30), "{v:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let second = agent(&server, "machine-second");
+    let (status, _) = inject(
+        &server,
+        &request(FaultKind::MachineQuarantine, Some("machine-first")),
+    );
+    assert_eq!(status, 201);
+    let v = finished(&server, id);
+    assert_eq!(v.jobs[0].state, JobState::Done(Status::Passed));
+    assert_eq!(v.jobs[0].agent.as_deref(), Some("machine-second"));
+    assert_eq!(v.jobs[0].attempts, 2);
+    let said = log(&server, id);
+    assert!(said.contains("is in quarantine"), "{said}");
+    first.leaves();
+    second.leaves();
+}
+
+#[test]
+fn a_simulated_job_waits_for_a_machine_that_only_gets_none_for_now() {
+    let server = start(true, Duration::from_secs(30));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut mac = runix_simulator::built_in("mac-mini").unwrap();
+    mac.machine.name = "mac-01".into();
+    let settings = runix_simulator::Settings {
+        step: Duration::ZERO,
+        ..Default::default()
+    };
+    let config = runix_runner::Config {
+        projects: Vec::new(),
+        server: server.clone(),
+        token: TOKEN.into(),
+        name: "mac-01".into(),
+        capacity: 1,
+        work: temp("mac-01"),
+        poll: Duration::from_millis(50),
+        keep: false,
+        organisations: Vec::new(),
+    };
+    let played = {
+        let stop = stop.clone();
+        let play = runix_simulator::player(settings);
+        std::thread::spawn(move || {
+            runix_runner::serve_as(&config, &mac, None, &stop, &|_| {}, play)
+        })
+    };
+    let begun = Instant::now();
+    while get::<Vec<AgentView>>(&server, protocol::AGENTS).is_empty() {
+        assert!(begun.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    fault(
+        &server,
+        FaultKind::MachineUnhealthy,
+        Some("mac-01"),
+        None,
+        None,
+    );
+    let id = submit(
+        &server,
+        "jobs:\n  ios:\n    machine: { os: macos, execution: simulated }\n    steps:\n      - run: xcodebuild\n",
+        &project("repo-mac"),
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    let v: PipelineView = get(&server, &protocol::pipeline(id));
+    assert_eq!(v.jobs[0].state, JobState::Queued, "{v:?}");
+    assert!(v.jobs[0].waiting.is_some());
+    clear(&server);
+    let v = finished(&server, id);
+    assert_eq!(v.jobs[0].state, JobState::Done(Status::Simulated));
+    assert!(log(&server, id).contains("$ xcodebuild"));
+    stop.store(true, Ordering::Relaxed);
+    played.join().unwrap().unwrap();
 }

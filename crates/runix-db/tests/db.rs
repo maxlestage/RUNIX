@@ -1577,3 +1577,21 @@ fn the_migrations_only_add_so_that_an_older_leader_goes_on() {
     }
     assert!(seen >= 18, "{seen}");
 }
+
+#[tokio::test]
+async fn a_database_lost_by_a_fault_refuses_at_once_and_comes_back() {
+    let Some(postgres) = database() else { return };
+    let db = Db::connect(&postgres.url).await.unwrap();
+    assert!(db.agents().await.is_ok());
+    db.lose(u64::MAX);
+    let begun = std::time::Instant::now();
+    assert!(db.agents().await.is_err());
+    // As a network cut, not as a query that hangs for ever.
+    assert!(begun.elapsed() < std::time::Duration::from_secs(40));
+    db.lose(0);
+    assert!(db.agents().await.is_ok());
+    // And by itself, once its time is over.
+    db.lose(runix_runner::protocol::now_millis() + 300);
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(db.agents().await.is_ok());
+}

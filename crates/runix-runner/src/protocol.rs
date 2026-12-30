@@ -492,6 +492,10 @@ pub struct Heartbeat {
     /// It stops: it is given no other job, and none is kept for it to come back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopping: bool,
+    /// It has just started again: it runs nothing of what it ran before, but what
+    /// `running` says.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restarted: bool,
     /// The jobs it was stopped in the middle of: another machine may take them now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub given_back: Vec<Task>,
@@ -1947,7 +1951,53 @@ pub enum FaultKind {
     JobFail,
     /// The artifact store refuses every file.
     DiskFull,
+    /// An agent is taken out: its jobs are taken from it, and it gets none.
+    MachineQuarantine,
+    /// `percent` of the requests are cut: half of them before the server hears of them,
+    /// half once it did what they ask, their answer lost.
+    NetworkLoss,
+    /// The jobs of that name are killed, as the kernel does of what takes all the memory.
+    JobOutOfMemory,
+    /// The jobs of that name run what they may not.
+    JobPermissionDenied,
+    /// The jobs of that name find their disk full.
+    JobDiskFull,
+    /// The jobs of that name download nothing: their proxy is nobody.
+    JobOffline,
+    /// The artifacts are neither taken nor given.
+    StorageUnavailable,
+    /// The folders jobs keep are neither taken nor given.
+    CacheUnavailable,
+    /// The package registry answers nothing.
+    RegistryUnavailable,
+    /// The database is not reached.
+    DatabaseUnavailable,
+    /// `percent` of the answers are an error of the server.
+    ApiFailure,
+    /// No job is given to any machine.
+    SchedulerStopped,
 }
+
+impl FaultKind {
+    /// Whether it is about one machine, that it names.
+    pub fn of_a_machine(self) -> bool {
+        use FaultKind::*;
+        matches!(self, MachineOffline | MachineUnhealthy | MachineQuarantine)
+    }
+
+    /// Whether it is about the jobs of a name.
+    pub fn of_a_job(self) -> bool {
+        use FaultKind::*;
+        matches!(
+            self,
+            JobTimeout | JobFail | JobOutOfMemory | JobPermissionDenied | JobDiskFull | JobOffline
+        )
+    }
+}
+
+/// What the step that a fault puts first in a job begins with: a simulated machine, which
+/// runs nothing, knows it by that.
+pub const FAULT_STEP: &str = "echo 'RUNIX LAB: fault injected: ";
 
 /// A fault to inject.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1962,6 +2012,9 @@ pub struct FaultRequest {
     /// The exit code of a failing job.
     #[serde(default)]
     pub code: Option<i32>,
+    /// The share of the requests it touches, from 1 to 100.
+    #[serde(default)]
+    pub percent: Option<u8>,
     /// How long it lasts (`30s`, `5m`); until cleared when absent.
     #[serde(default)]
     pub duration: Option<String>,
@@ -1975,6 +2028,8 @@ pub struct Fault {
     pub target: Option<String>,
     pub ms: Option<u64>,
     pub code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<u8>,
     /// Since when, and until when (seconds since 1970).
     pub since: u64,
     pub until: Option<u64>,

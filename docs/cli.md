@@ -1221,14 +1221,34 @@ runix pipeline run --branch "$GITHUB_REF_NAME"
 ## RUNIX LAB
 
 ```sh
-runix lab fault machine offline mac-mini --server http://127.0.0.1:7878 --duration 30s
-runix lab fault network latency --ms 500 --server http://127.0.0.1:7878
-runix lab fault job fail --job test --code 42 --server http://127.0.0.1:7878
+# a server and its machines, in the background, on this computer
+runix lab start
+runix lab start --mode custom --machine linux=4 --machine macos=2
+runix lab status
+runix lab inspect linux-01
+runix lab scale linux --count 6
+runix lab logs linux-01
+runix lab stop
+runix lab restart
+runix lab reset --yes
+runix lab destroy --yes
+
+# what goes wrong, played, and what RUNIX does of it checked
+runix lab scenario list
+runix lab scenario run machine-lost api-outage
+runix lab scenario run all --json
+
+# one fault: on the lab that runs here, or on a server started with --lab
+runix lab fault machine offline linux-02 --duration 30s
+runix lab fault network loss --percent 20
+runix lab fault job fail --job test --code 42
 runix lab fault storage disk-full --server http://127.0.0.1:7878
-runix lab fault list --server http://127.0.0.1:7878
-runix lab fault clear --server http://127.0.0.1:7878
+runix lab fault list
+runix lab fault clear
+
 runix lab benchmark scheduler
 runix lab benchmark pipeline --pipelines 100 --jobs 1000 --machines 50
 ```
 
-Faults are refused by a server not started with `--lab`.
+[Operations](operations.md#runix-lab) says what each fault does. Faults are refused by a
+server not started with `--lab`.

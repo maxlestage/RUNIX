@@ -6100,6 +6100,81 @@ fn a_submit_that_cannot_reach_its_server_is_sent_again_with_the_same_key() {
     assert!(started.elapsed() >= std::time::Duration::from_secs(3));
 }
 
+/// A server that is there, but not ready, then whose answer is cut: neither is the end of it.
+#[test]
+fn a_submit_refused_for_now_or_whose_answer_is_cut_is_sent_again() {
+    use std::io::{BufRead, Read, Write};
+    let dir = folder("submit-not-now");
+    let app = dir.join("app");
+    std::fs::create_dir_all(app.join(".runix")).unwrap();
+    std::fs::write(
+        app.join(".runix/pipeline.yml"),
+        "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: echo built\n",
+    )
+    .unwrap();
+    for args in [
+        &["init", "--quiet"][..],
+        &["add", "."],
+        &["commit", "--quiet", "-m", "pipeline"],
+    ] {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&app)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let served = std::thread::spawn(move || {
+        let mut keys = Vec::new();
+        for answer in [
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 28\r\n",
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n",
+        ] {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(&stream);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let line = line.trim().to_ascii_lowercase();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(n) = line.strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+                if let Some(key) = line.strip_prefix("idempotency-key:") {
+                    keys.push(key.trim().to_owned());
+                }
+            }
+            std::io::copy(&mut reader.take(length), &mut std::io::sink()).unwrap();
+            // The 200 announces a body that never comes.
+            (&stream)
+                .write_all(format!("{answer}Connection: close\r\n\r\n").as_bytes())
+                .unwrap();
+        }
+        keys
+    });
+    let out = bin()
+        .args(["pipeline", "submit", "--server", &server])
+        .current_dir(&app)
+        .env("NO_COLOR", "1")
+        .env("RUNIX_TOKEN", "a-token-0123456789")
+        .output()
+        .unwrap();
+    let said = text(&out.stdout) + &text(&out.stderr);
+    let keys = served.join().unwrap();
+    assert!(said.contains("is not available (503"), "{said}");
+    assert!(said.contains("is cut"), "{said}");
+    // One key for the three; and a refusal is the end of it.
+    assert!(keys.len() == 3 && keys.iter().all(|k| *k == keys[0]));
+    assert_eq!(out.status.code(), Some(1), "{said}");
+}
+
 #[test]
 fn a_submit_begun_before_the_server_stopped_says_what_is_not_known() {
     use std::io::{BufRead, Read, Write};

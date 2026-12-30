@@ -2464,10 +2464,77 @@ runix audit --server http://127.0.0.1:7878 --since 2026-11-01 --until 2026-12-01
 
 ## RUNIX LAB
 
-A whole CI infrastructure on one computer: real Linux containers, simulated machines
-(`runix simulator run --profile mac-mini`, `mac-pro`, `arm`, or a profile file) that take
-only the jobs marked `execution: simulated`, faults with real effects on a server
-started with `--lab`, and benchmarks of the real code.
+A whole CI infrastructure on one computer: a server, real Linux agents, simulated
+machines that take only the jobs marked `execution: simulated`, faults with real effects,
+and benchmarks of the real code.
+
+```sh
+runix lab start
+runix lab status
+runix lab scenario run all
+runix lab stop
+```
+
+`runix lab start` leaves them in the background, and prints the address of the server and
+where its token is. Without a word more, it starts the lab that was stopped, as it was.
+
+- **Its size**: `--mode tiny` (2 machines), `developer` (6, the first time), `standard`
+  (16), `large` (50), `stress` (120), or `custom`; `--machine KIND=COUNT` adds to it, or
+  makes it up. `linux` is a real agent, as many as this computer can hold; `macos`,
+  `macos-pro`, `macos-intel`, `linux-arm64` and `linux-tiny` to `linux-heavy` are
+  simulated, as is a machine profile file; `this` is this computer itself, whatever it is.
+  `runix lab scale linux --count 6` changes it while the lab runs: a machine taken away
+  ends its job first.
+- **Its Linux machines** are agents of this computer, or, with `--docker runix-agent`,
+  containers of that image (`docker build --target agent -t runix-agent .` in the sources
+  of RUNIX), a new one for each job, held to `--cpus` and `--memory`. On a Mac or on
+  Windows, only containers are real Linux machines.
+- **Its state** is in memory, or in the PostgreSQL of `--database`. A machine, or the
+  server, that ends by itself is started again; `runix lab status` says how many times,
+  and ends with exit code 1 when the lab is stopped or lacks a machine. When what holds
+  the lab is killed, everything it started ends with it.
+- **Its folder** is `~/.local/state/runix/lab` (`~/.runix/lab` on a Mac,
+  `%LOCALAPPDATA%\RUNIX\lab` on Windows), or the one of `--dir`: several labs live side
+  by side, each on its `--listen` (port 0: a free one, kept). `runix lab reset` forgets the
+  pipelines, `runix lab destroy` removes everything the lab made.
+
+### Scenarios
+
+`runix lab scenario run` plays what goes wrong in a CI infrastructure on the lab that
+runs, with a project of its own, and checks what RUNIX must do of it; exit code 1 when it
+does not. `runix lab scenario list` names them: a machine lost in the middle of a job, a
+quarantine, half of the machines cut off, a network that loses one request in five, an API,
+a storage or a database out of reach, every Mac missing, jobs that fail in every way, a
+pipeline cancelled, 40 at once, the server killed. One the lab has no means for is
+*skipped*, and says why (`server-lost` and `database-outage` need `--database`).
+
+### Faults
+
+Each is a command, easy to script and to replay, on the lab that runs here or, with
+`--server`, on any server started with `--lab`. It lasts until `runix lab fault clear`, or
+for `--duration 30s`.
+
+| Fault | What happens |
+|---|---|
+| `machine offline NAME` | Its connections are cut: it is counted lost, and its jobs run elsewhere, or fail |
+| `machine unhealthy NAME` | It gets no new job, and ends those it has |
+| `machine quarantine NAME` | It gets no new job, and those it has go to another one |
+| `machine crash NAME` | Killed, as when its power is cut, then started again (`--duration`: later); on the lab of this computer |
+| `machine reboot NAME` | The same, down for 10 seconds |
+| `network latency --ms 500` | Every answer of the server comes late |
+| `network loss --percent 20` | That share of the requests ends in a cut connection, before the server saw it or after |
+| `network partition NAME…` | These machines are offline, together |
+| `job fail --job NAME --code 42` | The job ends with that exit code |
+| `job timeout`, `job oom`, `job disk-full`, `job denied` | The job runs out of time, is killed as by a lack of memory, fills its disk, runs what it may not |
+| `job offline --job NAME` | What the job downloads through a proxy is refused: the usual tools obey, a program that looks at no proxy does not |
+| `storage disk-full` | New artifacts are refused |
+| `storage unavailable`, `cache unavailable`, `registry unavailable` | The artifacts, the caches, the packages answer 503 |
+| `database unavailable` | The server does not reach its PostgreSQL |
+| `api failure --percent 30` | That share of the requests (all by default) is answered 503 |
+| `scheduler stopped` | No machine gets a job; those that run go on |
+| `server crash` | The server is killed, then started again; on the lab of this computer |
+
+The parts can be started by hand as well, on several computers:
 
 ```sh
 runix server --lab --listen 127.0.0.1:7878

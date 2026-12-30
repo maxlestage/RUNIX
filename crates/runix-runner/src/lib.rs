@@ -1927,6 +1927,8 @@ fn serve_agent(
         renew_at = None;
     }
     let mut registered = registered;
+    // Until its server knows that what it ran before runs no more.
+    let mut restarted = resumed.is_some();
     // The jobs it took.
     let mut taken = 0usize;
     // A heartbeat well within the time after which the server counts the agent as lost.
@@ -2296,6 +2298,7 @@ fn serve_agent(
                     log: log.clone(),
                     // Said as soon as it is known: it takes no other job.
                     stopping,
+                    restarted,
                     given_back: handed.clone(),
                     at: Some(protocol::now_millis()),
                     tools: news.clone(),
@@ -2314,6 +2317,7 @@ fn serve_agent(
                     lines.drain(..over);
                 }
                 let protocol::Beat { cancel, lost } = beat?;
+                restarted = false;
                 handed.clear();
                 if let Some(looking) = &mut looking {
                     looking.told(news);

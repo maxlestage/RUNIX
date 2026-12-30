@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use runix_executor::{JobResult, Status, Stream};
-use runix_runner::protocol::{Assignment, Line};
+use runix_runner::protocol::{Assignment, FAULT_STEP, Line};
 use runix_runner_agent::{Capability, Machine, Profile};
 use runix_workflow::Action;
 use serde::Deserialize;
@@ -155,7 +155,17 @@ pub fn parse_profile(text: &str) -> Result<Profile, String> {
 }
 
 /// The built-in profiles, by name, from the hardware profiles of RUNIX LAB.
-pub const BUILT_IN: [&str; 3] = ["mac-mini", "mac-pro", "arm"];
+pub const BUILT_IN: [&str; 9] = [
+    "mac-mini",
+    "mac-pro",
+    "mac-intel",
+    "arm",
+    "tiny",
+    "small",
+    "medium",
+    "large",
+    "heavy",
+];
 
 pub fn built_in(name: &str) -> Option<Profile> {
     let (title, os, version, arch, cpu, memory, caps): (&str, &str, &str, &str, u32, &str, &str) =
@@ -187,6 +197,25 @@ pub fn built_in(name: &str) -> Option<Profile> {
                 "16GB",
                 "[git, docker]",
             ),
+            "mac-intel" => (
+                "mac-intel-simulator",
+                "macOS",
+                "15.5",
+                "x86_64",
+                8,
+                "16GB",
+                "[swift, xcode, ios, xctest]",
+            ),
+            "tiny" | "small" | "medium" | "large" | "heavy" => {
+                let (title, cpu, memory) = match name {
+                    "tiny" => ("tiny-simulator", 2, "2GB"),
+                    "small" => ("small-simulator", 2, "4GB"),
+                    "medium" => ("medium-simulator", 4, "8GB"),
+                    "large" => ("large-simulator", 8, "16GB"),
+                    _ => ("heavy-simulator", 16, "32GB"),
+                };
+                (title, "Linux", "", "x86_64", cpu, memory, "[git, docker]")
+            }
             _ => return None,
         };
     parse_profile(&format!(
@@ -227,6 +256,29 @@ fn draw(settings: &Settings, job: &str, attempt: u32) -> f64 {
     (n >> 11) as f64 / (1u64 << 53) as f64
 }
 
+/// The result of a job played: it left nothing.
+fn ended(job: &runix_workflow::PlannedJob, status: Status, started: Instant) -> JobResult {
+    JobResult {
+        id: job.id.clone(),
+        status,
+        attempts: 1,
+        duration: started.elapsed(),
+        log: None,
+        artifacts: Vec::new(),
+        tests: Vec::new(),
+        coverage: None,
+        findings: None,
+        mutants: None,
+        outputs: Default::default(),
+        measures: None,
+        cache: None,
+        usage: None,
+        toolchains: Vec::new(),
+        images: Vec::new(),
+        clean: false,
+    }
+}
+
 /// Plays a job: every step logged as simulated, a failure where the settings say so.
 pub fn play(
     settings: &Settings,
@@ -263,30 +315,31 @@ pub fn play(
         std::thread::sleep(settings.step);
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             say(format!("cancelled: step {step} is not played"));
-            return JobResult {
-                id: job.id.clone(),
-                status: Status::Cancelled(format!("cancelled during step {step}")),
-                attempts: 1,
-                duration: started.elapsed(),
-                log: None,
-                artifacts: Vec::new(),
-                tests: Vec::new(),
-                coverage: None,
-                findings: None,
-                mutants: None,
-                outputs: Default::default(),
-                measures: None,
-                cache: None,
-                usage: None,
-                toolchains: Vec::new(),
-                images: Vec::new(),
-                clean: false,
-            };
+            return ended(
+                job,
+                Status::Cancelled(format!("cancelled during step {step}")),
+                started,
+            );
         }
         match action {
             Action::Builtin { name } => say(format!("$ {name}")),
             Action::Run { command, .. } => {
                 say(format!("$ {command}"));
+                if let Some(fault) = command.strip_prefix(FAULT_STEP) {
+                    // As a real machine would end, without running it.
+                    let code = fault.split_once("exit code ").map(|(_, rest)| {
+                        let digits = rest.find(|c: char| !c.is_ascii_digit());
+                        rest[..digits.unwrap_or(rest.len())].parse().unwrap_or(1)
+                    });
+                    let status = match code {
+                        Some(code) => Status::Failed {
+                            step,
+                            code: Some(code),
+                        },
+                        None => Status::TimedOut { step },
+                    };
+                    return ended(job, status, started);
+                }
                 // On a simulated Mac, what the Apple tools would answer.
                 if let Some(machine) = settings
                     .machine
@@ -305,28 +358,14 @@ pub fn play(
                         }
                         if ran.code != 0 {
                             say(format!("exit code {} (simulated)", ran.code));
-                            return JobResult {
-                                id: job.id.clone(),
-                                status: Status::Failed {
+                            return ended(
+                                job,
+                                Status::Failed {
                                     step,
                                     code: Some(ran.code),
                                 },
-                                attempts: 1,
-                                duration: started.elapsed(),
-                                log: None,
-                                artifacts: Vec::new(),
-                                tests: Vec::new(),
-                                coverage: None,
-                                findings: None,
-                                mutants: None,
-                                outputs: Default::default(),
-                                measures: None,
-                                cache: None,
-                                usage: None,
-                                toolchains: Vec::new(),
-                                images: Vec::new(),
-                                clean: false,
-                            };
+                                started,
+                            );
                         }
                     }
                 }
@@ -372,53 +411,21 @@ pub fn play(
             let code = 1
                 + (draw(settings, &format!("{}#code", job.id), assignment.attempt) * 125.0) as i32;
             say(format!("exit code {code} (simulated failure)"));
-            return JobResult {
-                id: job.id.clone(),
-                status: Status::Failed {
+            return ended(
+                job,
+                Status::Failed {
                     step,
                     code: Some(code),
                 },
-                attempts: 1,
-                duration: started.elapsed(),
-                log: None,
-                artifacts: Vec::new(),
-                tests: Vec::new(),
-                coverage: None,
-                findings: None,
-                mutants: None,
-                outputs: Default::default(),
-                measures: None,
-                cache: None,
-                usage: None,
-                toolchains: Vec::new(),
-                images: Vec::new(),
-                clean: false,
-            };
+                started,
+            );
         }
     }
     say(format!(
         "done in {:.1}s (simulated)",
         started.elapsed().as_secs_f64()
     ));
-    JobResult {
-        id: job.id.clone(),
-        status: Status::Simulated,
-        attempts: 1,
-        duration: started.elapsed(),
-        log: None,
-        artifacts: Vec::new(),
-        tests: Vec::new(),
-        coverage: None,
-        findings: None,
-        mutants: None,
-        outputs: Default::default(),
-        measures: None,
-        cache: None,
-        usage: None,
-        toolchains: Vec::new(),
-        images: Vec::new(),
-        clean: false,
-    }
+    ended(job, Status::Simulated, started)
 }
 
 /// The way a simulated agent plays the jobs, for [`runix_runner::serve_with`].
@@ -529,6 +536,44 @@ mod tests {
         let lines = lines.into_inner().unwrap();
         assert!(lines.iter().all(|l| l.text.starts_with(MARK)), "{lines:?}");
         assert!(lines.iter().any(|l| l.text == "[simulated] $ swift test"));
+    }
+
+    #[test]
+    fn an_injected_fault_ends_a_simulated_job_as_told() {
+        let settings = Settings {
+            step: Duration::ZERO,
+            ..Settings::default()
+        };
+        for (said, status) in [
+            (
+                "this job fails with exit code 42'; exit 42",
+                Status::Failed {
+                    step: 1,
+                    code: Some(42),
+                },
+            ),
+            (
+                "this job runs out of time'; sleep 600",
+                Status::TimedOut { step: 1 },
+            ),
+        ] {
+            let mut given = assignment("ios");
+            given.job.actions.insert(
+                0,
+                Action::Run {
+                    name: None,
+                    command: format!("{FAULT_STEP}{said}"),
+                    with: Default::default(),
+                    when: Default::default(),
+                },
+            );
+            let lines = Mutex::new(Vec::new());
+            let result = play(&settings, &given, &lines, &Default::default());
+            assert_eq!(result.status, status);
+            // Nothing after it is played.
+            let lines = lines.into_inner().unwrap();
+            assert!(!lines.iter().any(|l| l.text.contains("swift")), "{lines:?}");
+        }
     }
 
     #[test]

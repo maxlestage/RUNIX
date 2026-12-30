@@ -142,7 +142,8 @@ fn every_command_is_documented_here() {
     fn leaves(command: &clap::Command, path: Vec<String>, out: &mut Vec<Vec<String>>) {
         let subcommands: Vec<&clap::Command> = command
             .get_subcommands()
-            .filter(|c| c.get_name() != "help")
+            // Hidden: runix runs it by itself.
+            .filter(|c| c.get_name() != "help" && !c.is_hide_set())
             .collect();
         if subcommands.is_empty() {
             out.push(path);

@@ -128,6 +128,9 @@ pub(crate) async fn simulate(
                 )),
                 None,
             ),
+            Placement::Nowhere(why) if sim && crate::held_back(planned, agents) => {
+                (Some(format!("waits: {}", why.join("; "))), None)
+            }
             Placement::Nowhere(_) if sim => (
                 Some(
                     "no simulated machine of this kind: marked simulated without being played"

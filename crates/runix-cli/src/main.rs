@@ -59,11 +59,13 @@ mod host;
 mod included;
 mod interrupt;
 mod kubernetes;
+mod lab;
 mod lock;
 mod logfile;
 mod plugin;
 mod profile;
 mod remote;
+mod scenario;
 mod service;
 mod socket;
 mod starter;
@@ -890,7 +892,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// RUNIX LAB, on a server started with --lab.
+    /// RUNIX LAB: a whole CI on this computer, to try, to break and to measure.
     Lab {
         #[command(subcommand)]
         command: LabCommand,
@@ -1535,7 +1537,8 @@ pub(crate) enum SimulatorCommand {
         /// The server, e.g. http://127.0.0.1:7878.
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
-        /// A built-in profile (mac-mini, mac-pro, arm) or a machine profile file.
+        /// A built-in profile (mac-mini, mac-pro, mac-intel, arm, tiny, small, medium, large,
+        /// heavy) or a machine profile file.
         #[arg(long, default_value = "mac-mini")]
         profile: String,
         /// The registration token (better: RUNIX_TOKEN).
@@ -2100,6 +2103,134 @@ pub(crate) enum EnvCommand {
 
 #[derive(Subcommand)]
 pub(crate) enum LabCommand {
+    /// Start a whole CI on this computer, in the background: a server, real Linux agents
+    /// and simulated machines. The lab there was, when nothing is said of it.
+    Start {
+        /// Its size: tiny (2 machines), developer (6), standard (16), large (50), stress
+        /// (120), or custom (those of --machine only). The Linux machines are real, up to
+        /// what this computer can hold; the others are simulated.
+        #[arg(long, value_enum)]
+        mode: Option<lab::Mode>,
+        /// How many machines of a kind, as KIND=COUNT, repeatable: linux (real), macos,
+        /// macos-pro, macos-intel, linux-arm64, linux-tiny, linux-small, linux-medium,
+        /// linux-large, linux-heavy (simulated), this (this computer itself), or a machine
+        /// profile file.
+        #[arg(long = "machine", value_name = "KIND=COUNT")]
+        machines: Vec<String>,
+        /// The address of its server (127.0.0.1:7878 by default).
+        #[arg(long)]
+        listen: Option<String>,
+        /// Make its Linux machines containers of this image (the `agent` one of RUNIX's
+        /// Dockerfile): a new one for each job.
+        #[arg(long, value_name = "IMAGE")]
+        docker: Option<String>,
+        /// The processors a container gets at most.
+        #[arg(long)]
+        cpus: Option<String>,
+        /// The memory a container gets at most (2g).
+        #[arg(long)]
+        memory: Option<String>,
+        /// The PostgreSQL its server keeps its state in: in memory otherwise.
+        #[arg(long)]
+        database: Option<String>,
+        /// How long a step of a simulated job takes, in milliseconds (200 by default).
+        #[arg(long)]
+        step_ms: Option<u64>,
+        /// The share of the simulated jobs that fail, from 0 to 1.
+        #[arg(long)]
+        failure_rate: Option<f64>,
+        /// The same seed, the same failures.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// The folder of the lab (one of this user otherwise).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Stop the lab; `start` starts it again as it was.
+    Stop {
+        /// The folder of the lab (one of this user otherwise).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Stop the lab and start it again.
+    Restart {
+        /// The folder of the lab (one of this user otherwise).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// The lab, its machines, what it runs and the faults in force. Exit code 1 when it is
+    /// stopped or a machine is missing.
+    Status {
+        #[arg(long)]
+        json: bool,
+        /// The folder of the lab (one of this user otherwise).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// How the lab is made, or one of its machines: what it can do, what it ran, what it
+    /// uses.
+    Inspect {
+        machine: Option<String>,
+        /// The folder of the lab (one of this user otherwise).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Change how many machines of a kind there are, while it runs or not.
+    Scale {
+        /// A kind of machine, as for `start --machine`.
+        kind: String,
+        #[arg(long)]
+        count: usize,
+        /// The folder of the lab (one of this user otherwise).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// What the server says, or the controller, or a machine.
+    Logs {
+        /// server, controller, or the name of a machine.
+        #[arg(default_value = "server")]
+        of: String,
+        /// How many of the last lines.
+        #[arg(long, default_value_t = 100)]
+        lines: usize,
+        /// Go on with what comes next.
+        #[arg(long, short)]
+        follow: bool,
+        /// The folder of the lab (one of this user otherwise).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Make the lab as new: its machines stay, its pipelines, artifacts and logs go.
+    Reset {
+        /// Do not ask first.
+        #[arg(long, short)]
+        yes: bool,
+        /// The folder of the lab (one of this user otherwise).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Stop the lab and remove everything it made.
+    Destroy {
+        /// Do not ask first.
+        #[arg(long, short)]
+        yes: bool,
+        /// The folder of the lab (one of this user otherwise).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// What goes wrong in a CI infrastructure, played on the lab that runs here, and what
+    /// RUNIX must do of it checked.
+    Scenario {
+        #[command(subcommand)]
+        command: ScenarioCommand,
+    },
+    /// What `start` leaves in the background.
+    #[command(hide = true)]
+    Control {
+        /// The folder of the lab (one of this user otherwise).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
     /// RUNIX under load, against the real code (a real server in this process, real
     /// agents through its API): scheduler, queue, pipeline, api, machine. The report
     /// (throughput, median, p95 and p99 latency, memory, CPU, failures, saturation) is
@@ -2121,9 +2252,11 @@ pub(crate) enum LabCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Inject a fault, with real effects: `machine offline NAME`, `machine unhealthy
-    /// NAME`, `network latency`, `job timeout --job NAME`, `job fail --job NAME`,
-    /// `storage disk-full`; or `clear`, `list`.
+    /// Inject a fault, with real effects: `machine offline|unhealthy|quarantine|crash|reboot
+    /// NAME`, `network latency|loss`, `network partition NAME...`, `job
+    /// fail|timeout|oom|denied|disk-full|offline --job NAME`, `storage
+    /// disk-full|unavailable`, `cache unavailable`, `registry unavailable`, `database
+    /// unavailable`, `api failure`, `scheduler stopped`, `server crash`; or `clear`, `list`.
     Fault {
         words: Vec<String>,
         /// The job of a job fault (its name, or its id in a matrix).
@@ -2135,13 +2268,40 @@ pub(crate) enum LabCommand {
         /// The exit code of a failing job.
         #[arg(long)]
         code: Option<i32>,
+        /// The share of the requests that `network loss` (20) and `api failure` (100) touch.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
+        percent: Option<u8>,
         /// How long it lasts (30s, 5m); until cleared otherwise.
         #[arg(long)]
         duration: Option<String>,
-        #[arg(long, default_value = profile::server(), required = profile::required())]
-        server: String,
+        /// The server (started with --lab); the lab that runs here otherwise.
+        #[arg(long)]
+        server: Option<String>,
+        /// The folder of the lab that runs here (that of this user otherwise).
+        #[arg(long, conflicts_with = "server")]
+        dir: Option<PathBuf>,
         #[arg(long)]
         token: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ScenarioCommand {
+    /// The scenarios there are.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Play some of them, or `all`, one after the other. Exit code 1 when RUNIX did not do
+    /// what it must in one.
+    Run {
+        #[arg(required = true)]
+        names: Vec<String>,
+        #[arg(long)]
+        json: bool,
+        /// The folder of the lab (one of this user otherwise).
+        #[arg(long)]
+        dir: Option<PathBuf>,
     },
 }
 
@@ -5796,13 +5956,19 @@ fn main() -> ExitCode {
     if let Some(code) = service::hosted() {
         return code;
     }
-    let cli = Cli::parse();
+    let cli = match lab::child() {
+        Some(told) => Cli::parse_from(told),
+        None => Cli::parse(),
+    };
     let paint = Paint::new();
     // What runs jobs ends them, whether somebody still reads what it prints or not.
     let runs = matches!(
         &cli.command,
         Command::Agent { .. }
             | Command::Server { .. }
+            | Command::Lab {
+                command: LabCommand::Control { .. }
+            }
             | Command::Pipeline {
                 command: PipelineCommand::Run { .. } | PipelineCommand::Retry { .. }
             }
@@ -6292,11 +6458,96 @@ fn main() -> ExitCode {
                     job,
                     ms,
                     code,
+                    percent,
                     duration,
                     server,
+                    dir,
                     token,
                 },
-        } => remote::lab_fault(&words, job, ms, code, duration, &server, token, &paint),
+        } => {
+            // What only the controller of a lab does: it started them.
+            let what: Vec<&str> = words.iter().map(String::as_str).collect();
+            let crash = match what.as_slice() {
+                ["machine", how @ ("crash" | "reboot"), name] => Some((*how, *name)),
+                ["server", "crash"] => Some(("crash", "server")),
+                _ => None,
+            };
+            if let Some((how, name)) = crash {
+                return lab::crash(dir, name, how == "reboot", duration.as_deref(), &paint);
+            }
+            let named = dir.is_some();
+            let (server, token) = match (server, lab::here(dir)) {
+                (Some(server), _) => (server, token),
+                (None, Some((server, its))) => (server, token.or(Some(its))),
+                (None, None) => match profile::server() {
+                    Some(server) if !named => (server.to_owned(), token),
+                    _ => {
+                        eprintln!(
+                            "{} no lab runs here: runix lab start, or --server",
+                            paint.err("✗")
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                },
+            };
+            remote::lab_fault(
+                &words, job, ms, code, percent, duration, &server, token, &paint,
+            )
+        }
+        Command::Lab { command } => match command {
+            LabCommand::Start {
+                mode,
+                machines,
+                listen,
+                docker,
+                cpus,
+                memory,
+                database,
+                step_ms,
+                failure_rate,
+                seed,
+                dir,
+            } => lab::start(
+                dir,
+                lab::Start {
+                    mode,
+                    machines,
+                    listen,
+                    docker,
+                    cpus,
+                    memory,
+                    database,
+                    step_ms,
+                    failure_rate,
+                    seed,
+                },
+                &paint,
+            ),
+            LabCommand::Stop { dir } => lab::stop(dir, &paint),
+            LabCommand::Restart { dir } => lab::restart(dir, &paint),
+            LabCommand::Status { json, dir } => lab::status(dir, json, &paint),
+            LabCommand::Inspect { machine, dir } => lab::inspect(dir, machine.as_deref(), &paint),
+            LabCommand::Scale { kind, count, dir } => lab::scale(dir, &kind, count, &paint),
+            LabCommand::Logs {
+                of,
+                lines,
+                follow,
+                dir,
+            } => lab::logs(dir, &of, lines, follow, &paint),
+            LabCommand::Reset { yes, dir } => lab::reset(dir, yes, &paint),
+            LabCommand::Destroy { yes, dir } => lab::destroy(dir, yes, &paint),
+            LabCommand::Scenario {
+                command: ScenarioCommand::List { json },
+            } => {
+                scenario::list(json);
+                ExitCode::SUCCESS
+            }
+            LabCommand::Scenario {
+                command: ScenarioCommand::Run { names, json, dir },
+            } => lab::play(dir, &names, json, &paint),
+            LabCommand::Control { dir } => lab::control(dir, &paint),
+            LabCommand::Benchmark { .. } | LabCommand::Fault { .. } => unreachable!(),
+        },
         Command::Affected { since, graph, json } => affected_report(&since, graph, json, &paint),
         Command::Env { command } => remote::env(command, &paint),
         Command::Deploy {

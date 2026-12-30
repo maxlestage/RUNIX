@@ -1376,32 +1376,50 @@ fn send(
         .as_bytes(),
     );
     let mut tries = 0;
-    let response = loop {
+    // How many times it is sent, and why it is not enough: a server that is there, and says
+    // it is not ready or is cut as it answers, comes back sooner or later.
+    let mut again = |most: u32, why: &str| {
         tries += 1;
-        let response = http()
+        if tries < most {
+            println!(
+                "{} {why}: sent again, with the same Idempotency-Key",
+                paint.wrap("33", "!")
+            );
+            std::thread::sleep(Duration::from_secs(1 << (tries - 1)));
+        }
+        tries < most
+    };
+    let (response, submitted) = loop {
+        let mut response = http()
             .post(format!("{server}{}", path))
             .header("Authorization", format!("Bearer {token}"))
             .header("Idempotency-Key", &key)
             .send_json(request);
-        match response {
-            Err(e) if tries < SUBMIT_TRIES => {
-                println!(
-                    "{} cannot reach {server} ({e}): sent again, with the same Idempotency-Key",
-                    paint.wrap("33", "!")
-                );
-                std::thread::sleep(Duration::from_secs(1 << (tries - 1)));
-            }
-            response => break response,
+        let (most, why) = match &mut response {
+            Err(e) => (SUBMIT_TRIES, format!("cannot reach {server} ({e})")),
+            Ok(r) if r.status() == 200 => match r.body_mut().read_json::<Submitted>() {
+                Ok(submitted) => break (response, Some(submitted)),
+                Err(e) => (AWAY_TRIES, format!("the answer of {server} is cut ({e})")),
+            },
+            Ok(r) if matches!(r.status().as_u16(), 429 | 502..=504) => (
+                AWAY_TRIES,
+                format!("{server} is not available ({})", r.status()),
+            ),
+            Ok(_) => break (response, None),
+        };
+        if !again(most, &why) {
+            break (response, None);
         }
     };
     let submitted: Submitted = match response {
-        Ok(mut r) if r.status() == 200 => match r.body_mut().read_json() {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("{} {e}", paint.err("✗"));
-                return ExitCode::FAILURE;
-            }
-        },
+        _ if let Some(submitted) = submitted => submitted,
+        Ok(r) if r.status() == 200 => {
+            eprintln!(
+                "{} the answer of {server} is cut each time: `runix pipeline list --server {server}` tells whether it is there",
+                paint.err("✗")
+            );
+            return ExitCode::FAILURE;
+        }
         Ok(mut r) => {
             let status = r.status();
             let text = runix_runner::refusal(&mut r);
@@ -1437,6 +1455,9 @@ fn send(
 /// How many times `runix pipeline submit` sends its request when the server cannot be
 /// reached: after 1 s, then 2 s.
 const SUBMIT_TRIES: u32 = 3;
+
+/// The same, of a server that is there and not available now: 15 s in all.
+const AWAY_TRIES: u32 = 5;
 
 /// How long a server that does not answer is asked again, by who waits for a pipeline.
 const AWAY: Duration = Duration::from_secs(300);
@@ -4925,7 +4946,7 @@ impl Calls {
         )
     }
 
-    fn post<B: serde::Serialize>(&self, path: &str, body: &B) -> Result<String, String> {
+    pub(crate) fn post<B: serde::Serialize>(&self, path: &str, body: &B) -> Result<String, String> {
         self.answer(
             http()
                 .post(format!("{}{path}", self.server))
@@ -4945,7 +4966,7 @@ impl Calls {
 }
 
 impl Calls {
-    fn delete(&self, path: &str) -> Result<String, String> {
+    pub(crate) fn delete(&self, path: &str) -> Result<String, String> {
         self.answer(
             http()
                 .delete(format!("{}{path}", self.server))
@@ -5710,58 +5731,7 @@ pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
                 }
             }),
         (Some(agent), "show") if json => api.get(&protocol::agent(&agent)).and_then(print_json),
-        (Some(agent), "show") => api
-            .get(&protocol::agent(&agent))
-            .and_then(parse::<protocol::AgentDetail>)
-            .map(|d| {
-                println!("{}", agent_line(&d.agent));
-                let tools: Vec<String> = d
-                    .agent
-                    .capabilities
-                    .iter()
-                    .filter(|c| c.available)
-                    .map(|c| format!("{} ({})", c.name, c.detail))
-                    .collect();
-                if !tools.is_empty() {
-                    println!("tools: {}", tools.join(", "));
-                }
-                let t = &d.totals;
-                println!(
-                    "{} job(s): {} passed, {} failed, {} other, {} running · ran {}",
-                    t.jobs,
-                    t.passed,
-                    t.failed,
-                    t.other,
-                    t.running,
-                    spent(t.busy)
-                );
-                if d.jobs.is_empty() {
-                    println!("no job run");
-                }
-                for j in &d.jobs {
-                    let word = state_word(&j.state);
-                    let state = match &j.state {
-                        protocol::JobState::Done(s) if s.is_failure() => paint.err(word),
-                        protocol::JobState::Done(Status::Passed) => paint.ok(word),
-                        _ => word.to_owned(),
-                    };
-                    let ran = match (j.started_at, j.ended_at) {
-                        (Some(from), Some(to)) => format!(" · {}", spent(to.saturating_sub(from))),
-                        _ => String::new(),
-                    };
-                    println!(
-                        "  #{} {} · {} · {state}{ran}{}",
-                        j.pipeline,
-                        j.pipeline_name,
-                        j.job_id,
-                        if j.attempts > 1 {
-                            format!(" · attempt {}", j.attempts)
-                        } else {
-                            String::new()
-                        }
-                    );
-                }
-            }),
+        (Some(agent), "show") => agent_shown(&api, &agent, paint),
         (Some(agent), "revoke") => api
             .delete(&format!("{}/{agent}", protocol::AGENTS))
             .and_then(parse::<protocol::AgentView>)
@@ -5785,6 +5755,61 @@ pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
             .map(|a| println!("{} {}", paint.ok("✓"), agent_line(&a))),
     };
     done(result, paint)
+}
+
+/// `runix agent show`: an agent, its tools and the jobs it ran.
+pub(crate) fn agent_shown(api: &Calls, agent: &str, paint: &Paint) -> Result<(), String> {
+    api.get(&protocol::agent(agent))
+        .and_then(parse::<protocol::AgentDetail>)
+        .map(|d| {
+            println!("{}", agent_line(&d.agent));
+            let tools: Vec<String> = d
+                .agent
+                .capabilities
+                .iter()
+                .filter(|c| c.available)
+                .map(|c| format!("{} ({})", c.name, c.detail))
+                .collect();
+            if !tools.is_empty() {
+                println!("tools: {}", tools.join(", "));
+            }
+            let t = &d.totals;
+            println!(
+                "{} job(s): {} passed, {} failed, {} other, {} running · ran {}",
+                t.jobs,
+                t.passed,
+                t.failed,
+                t.other,
+                t.running,
+                spent(t.busy)
+            );
+            if d.jobs.is_empty() {
+                println!("no job run");
+            }
+            for j in &d.jobs {
+                let word = state_word(&j.state);
+                let state = match &j.state {
+                    protocol::JobState::Done(s) if s.is_failure() => paint.err(word),
+                    protocol::JobState::Done(Status::Passed) => paint.ok(word),
+                    _ => word.to_owned(),
+                };
+                let ran = match (j.started_at, j.ended_at) {
+                    (Some(from), Some(to)) => format!(" · {}", spent(to.saturating_sub(from))),
+                    _ => String::new(),
+                };
+                println!(
+                    "  #{} {} · {} · {state}{ran}{}",
+                    j.pipeline,
+                    j.pipeline_name,
+                    j.job_id,
+                    if j.attempts > 1 {
+                        format!(" · attempt {}", j.attempts)
+                    } else {
+                        String::new()
+                    }
+                );
+            }
+        })
 }
 
 /// An agent, on one line.
@@ -7014,6 +7039,31 @@ pub fn deploy(
     }
 }
 
+/// The faults there are, as they are asked for.
+const FAULTS_SAID: &str = "  machine offline|unhealthy|quarantine|crash|reboot NAME
+  network latency [--ms 500] · network loss [--percent 20] · network partition NAME...
+  job fail [--code 1]|timeout|oom|denied|disk-full|offline --job NAME
+  storage disk-full|unavailable · cache unavailable · registry unavailable
+  database unavailable · api failure [--percent 100] · scheduler stopped · server crash
+  clear · list
+(--duration 30s: it ends by itself)";
+
+/// A fault in force, on one line.
+pub(crate) fn fault_line(f: &protocol::Fault) -> String {
+    format!(
+        "#{} {:?}{}{}{}{}",
+        f.id,
+        f.kind,
+        f.target
+            .as_ref()
+            .map(|t| format!(" {t}"))
+            .unwrap_or_default(),
+        f.ms.map(|m| format!(" {m} ms")).unwrap_or_default(),
+        f.code.map(|c| format!(" exit {c}")).unwrap_or_default(),
+        f.percent.map(|p| format!(" {p} %")).unwrap_or_default()
+    )
+}
+
 /// `runix lab fault …`, as RUNIX LAB writes it: `machine offline NAME`, `machine
 /// unhealthy NAME`, `network latency`, `job timeout --job NAME`, `job fail --job NAME`,
 /// `storage disk-full`, `clear`, `list`.
@@ -7023,6 +7073,7 @@ pub fn lab_fault(
     job: Option<String>,
     ms: Option<u64>,
     code: Option<i32>,
+    percent: Option<u8>,
     duration: Option<String>,
     server: &str,
     token: Option<String>,
@@ -7038,6 +7089,7 @@ pub fn lab_fault(
         target,
         ms,
         code,
+        percent,
         duration: duration.clone(),
     };
     let request = match words.as_slice() {
@@ -7062,14 +7114,7 @@ pub fn lab_fault(
                             println!("no fault");
                         }
                         for f in list {
-                            println!(
-                                "#{} {:?}{}{}{}",
-                                f.id,
-                                f.kind,
-                                f.target.map(|t| format!(" {t}")).unwrap_or_default(),
-                                f.ms.map(|m| format!(" {m} ms")).unwrap_or_default(),
-                                f.code.map(|c| format!(" exit {c}")).unwrap_or_default()
-                            );
+                            println!("{}", fault_line(&f));
                         }
                     }),
                 paint,
@@ -7081,11 +7126,32 @@ pub fn lab_fault(
         ["job", "timeout"] => request(K::JobTimeout, job.clone()),
         ["job", "fail"] => request(K::JobFail, job.clone()),
         ["storage", "disk-full"] => request(K::DiskFull, None),
+        ["machine", "quarantine", name] => request(K::MachineQuarantine, Some(name.to_string())),
+        ["network", "partition", names @ ..] if !names.is_empty() => {
+            // Each on its own: what is on the other side is not heard.
+            let result = names.iter().try_for_each(|name| {
+                api.post(
+                    protocol::FAULTS,
+                    &request(K::MachineOffline, Some(name.to_string())),
+                )
+                .and_then(parse::<protocol::Fault>)
+                .map(|f| println!("{} {}", paint.wrap("33", "⚡"), fault_line(&f)))
+            });
+            return done(result, paint);
+        }
+        ["network", "loss"] => request(K::NetworkLoss, None),
+        ["job", "oom"] => request(K::JobOutOfMemory, job.clone()),
+        ["job", "denied"] => request(K::JobPermissionDenied, job.clone()),
+        ["job", "disk-full"] => request(K::JobDiskFull, job.clone()),
+        ["job", "offline"] => request(K::JobOffline, job.clone()),
+        ["storage", "unavailable"] => request(K::StorageUnavailable, None),
+        ["cache", "unavailable"] => request(K::CacheUnavailable, None),
+        ["registry", "unavailable"] => request(K::RegistryUnavailable, None),
+        ["database", "unavailable"] => request(K::DatabaseUnavailable, None),
+        ["api", "failure"] => request(K::ApiFailure, None),
+        ["scheduler", "stopped"] => request(K::SchedulerStopped, None),
         _ => {
-            eprintln!(
-                "{} a fault is: machine offline NAME · machine unhealthy NAME · network latency [--ms 500] · job timeout --job NAME · job fail --job NAME [--code 1] · storage disk-full · clear · list (with --duration 30s to end by itself)",
-                paint.err("✗")
-            );
+            eprintln!("{} a fault is one of:\n{FAULTS_SAID}", paint.err("✗"));
             return ExitCode::FAILURE;
         }
     };

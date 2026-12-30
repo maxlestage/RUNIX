@@ -20,6 +20,7 @@ runix-cache = { path = "../runix-cache" }
 tokio = { version = "1", features = ["rt-multi-thread", "net"] }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4.6.12"
+getrandom = "0.4"
 rpassword = "8"
 semver = "1"
 toml = "1.2.3"

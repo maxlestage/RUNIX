@@ -2335,7 +2335,7 @@ fn routes(server: Server) -> Router {
         ))
         .layer(axum::middleware::from_fn_with_state(
             server.clone(),
-            lab::latency,
+            lab::disturbed,
         ))
         .layer(axum::middleware::from_fn_with_state(
             server.clone(),
@@ -3144,8 +3144,9 @@ impl Inner {
     }
 
     /// The jobs given to agent `me` that its heartbeat does not list (`running`): after
-    /// [`ORPHAN_AFTER`] heartbeats in a row, orphans, given back.
-    fn orphans(&mut self, me: usize, running: &[Task]) {
+    /// [`ORPHAN_AFTER`] heartbeats in a row, orphans, given back; at once when it has just
+    /// started again (`restarted`), as nothing of before runs any more.
+    fn orphans(&mut self, me: usize, running: &[Task], restarted: bool) {
         let agent = &mut self.agents[me];
         let given = agent.running.clone();
         agent.unseen.retain(|task, _| given.contains(task));
@@ -3157,7 +3158,7 @@ impl Inner {
             }
             let count = agent.unseen.entry(task).or_insert(0);
             *count += 1;
-            if *count >= ORPHAN_AFTER {
+            if restarted || *count >= ORPHAN_AFTER {
                 agent.unseen.remove(&task);
                 agent.running.retain(|t| *t != task);
                 orphans.push(task);
@@ -3188,8 +3189,9 @@ impl Inner {
     }
 
     /// The jobs agent `me` was stopped in the middle of, by who looks after its machine:
-    /// given back at once, not once it was not heard from for long.
-    fn given_back(&mut self, me: usize, tasks: &[Task]) {
+    /// given back at once, not once it was not heard from for long. `why`: what became of
+    /// it (`was stopped`).
+    fn given_back(&mut self, me: usize, tasks: &[Task], why: &str) {
         let name = self.agents[me].name.clone();
         for &task in tasks {
             let before = self.agents[me].running.len();
@@ -3199,9 +3201,9 @@ impl Inner {
             }
             self.news = true;
             self.agents[me].unseen.remove(&task);
-            let why = format!("agent {name} was stopped before it started it");
-            if !self.never_started(task, format!("{why}: the job goes back to the queue")) {
-                self.give_back(task, &format!("agent {name} was stopped"));
+            let early = format!("agent {name} {why} before it started it");
+            if !self.never_started(task, format!("{early}: the job goes back to the queue")) {
+                self.give_back(task, &format!("agent {name} {why}"));
             }
         }
     }
@@ -3322,8 +3324,11 @@ impl Inner {
                         Placement::Wait(reason) | Placement::NoRoom(reason) => Some(reason),
                         // No simulated machine of this kind: the job is marked simulated
                         // without being played, as it always was (not when one is
-                        // reserved to other organisations).
-                        Placement::Nowhere(_) if simulation && !held => {
+                        // reserved to other organisations, nor when it is there and only
+                        // gets no job for now).
+                        Placement::Nowhere(_)
+                            if simulation && !held && !held_back(planned, &machines.1) =>
+                        {
                             let job = &mut pipeline.jobs[i];
                             job.state = JobState::Done(Status::Simulated);
                             job.log.push(Line::now(Stream::Runix, "[simulated] no simulated machine of this kind is registered: marked simulated without being played"));
@@ -3754,6 +3759,15 @@ async fn registered(server: &Shared, headers: &HeaderMap, request: Register) -> 
 /// orphan: one may cross the answer that gave it the job.
 const ORPHAN_AFTER: u32 = 3;
 
+/// Whether one of these machines, there and able to run the job, only gets none for now.
+/// (Those it could go to were looked at before.)
+fn held_back(job: &runix_workflow::PlannedJob, agents: &[&Agent]) -> bool {
+    let need = Need::cloned(job);
+    let able = |a: &&&Agent| a.online && !a.stopped;
+    let mut able = agents.iter().filter(able);
+    able.any(|a| runix_scheduler::fits(&need, &a.profile).is_ok())
+}
+
 /// How many times a job is given again though no agent ever said a word of it.
 const UNHEARD_OF: u32 = 3;
 
@@ -3850,7 +3864,7 @@ async fn heartbeat(
             // jobs that would have gone to it go to the others.
             inner.news |= inner.agents[me].stopped != beat.stopping;
             inner.agents[me].stopped = beat.stopping;
-            inner.given_back(me, &beat.given_back);
+            inner.given_back(me, &beat.given_back, "was stopped");
             if beat.stopping {
                 server.waits.end(inner.agents[me].seq);
             }
@@ -3862,7 +3876,7 @@ async fn heartbeat(
                 }
             }
             // The jobs given to it that it no longer runs: orphans, given back.
-            inner.orphans(me, &beat.running);
+            inner.orphans(me, &beat.running, beat.restarted);
             server.persist_quietly(&mut inner).await;
             // The jobs it runs that were cancelled since: it stops them.
             let cancel: Vec<Task> = inner.agents[me]
@@ -6214,7 +6228,7 @@ pub(crate) fn log_type(how: Rendering) -> &'static str {
 }
 
 /// Milliseconds since 1970, as `2026-12-06T08:40:01.123Z`.
-pub(crate) fn instant(ms: u64) -> String {
+pub fn instant(ms: u64) -> String {
     let seconds = guard::iso8601(ms / 1000);
     format!("{}.{:03}Z", seconds.trim_end_matches('Z'), ms % 1000)
 }
