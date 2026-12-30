@@ -6,7 +6,8 @@
 //!
 //! The audit trail has a retention of its own: the actions older than it are removed
 //! at each collection; and what is kept of the address of each action (all of it, a
-//! network, or nothing) is set by the server.
+//! network, or nothing) is set by the server. The pipelines and their logs too
+//! ([`crate::keeping`]).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Weak;
@@ -37,6 +38,11 @@ pub struct Retention {
     pub grace: Duration,
     /// How long the actions of the audit trail are kept; forever when `None`.
     pub audit: Option<Duration>,
+    /// How long the pipelines are kept once they ended; forever when `None`.
+    pub pipelines: Option<Duration>,
+    /// How long the logs of the jobs are kept once their pipeline ended; as long as it when
+    /// `None`.
+    pub logs: Option<Duration>,
     /// What the audit trail keeps of the address of each action.
     pub audit_addresses: crate::guard::Addresses,
     /// How long an archive of folders (`cache: { directories }`) is kept once no job
@@ -60,6 +66,8 @@ impl Default for Retention {
             every: Duration::from_secs(600),
             grace: Duration::from_secs(3600),
             audit: None,
+            pipelines: None,
+            logs: None,
             audit_addresses: crate::guard::Addresses::Full,
             cache_keep: Some(Duration::from_secs(30 * 86_400)),
             cache_quota: None,
@@ -285,6 +293,7 @@ pub(crate) async fn collect(server: &Server) -> Collection {
         leaving.extend(over.await.unwrap_or_default());
     }
     let expired = drop_all(server, &leaving).await;
+    let gone = crate::keeping::collect(server).await;
     let (written, mut live, lists) = {
         let mut guard = server.inner.lock().await;
         let inner = &mut *guard;
@@ -347,6 +356,8 @@ pub(crate) async fn collect(server: &Server) -> Collection {
         deleted_files,
         freed_bytes,
         audit_removed: crate::guard::expire(server, retention.audit).await,
+        pipelines_removed: gone.pipelines,
+        logs_removed: gone.logs,
     }
 }
 
@@ -371,6 +382,13 @@ pub(crate) fn schedule(server: Weak<Server>) {
                     done.expired.len(),
                     done.deleted_files,
                     done.freed_bytes
+                );
+            }
+            if done.pipelines_removed > 0 || done.logs_removed > 0 {
+                tracing::info!(
+                    "{} old pipelines and {} old logs removed",
+                    done.pipelines_removed,
+                    done.logs_removed
                 );
             }
         }

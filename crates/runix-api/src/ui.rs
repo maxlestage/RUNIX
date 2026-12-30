@@ -1919,6 +1919,13 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
     page(StatusCode::OK, "Pipelines", running, true, &body)
 }
 
+fn no_pipeline(inner: &Inner, id: u64) -> Response {
+    if inner.had(id) {
+        return not_found(&format!("Pipeline #{id} is not kept any more"));
+    }
+    not_found("No such pipeline")
+}
+
 pub(crate) fn not_found(what: &str) -> Response {
     page(
         StatusCode::NOT_FOUND,
@@ -2077,7 +2084,7 @@ pub(crate) async fn pipeline(
             )
         })
     else {
-        return not_found("No such pipeline");
+        return no_pipeline(&inner, id);
     };
     // The page is written from these, without keeping everyone waiting.
     let pair = crate::replay::Pair::find(&inner, id);
@@ -2679,7 +2686,7 @@ pub(crate) async fn pipeline_log_text(
         return to_login();
     }
     let Some(p) = inner.pipelines.iter().find(|p| p.id == id) else {
-        return not_found("No such pipeline");
+        return no_pipeline(&inner, id);
     };
     let how = match asked.rendering() {
         Ok(how) => how,
@@ -2980,7 +2987,7 @@ pub(crate) async fn job(
     server.bring_log(id, index).await;
     let inner = server.inner.lock().await;
     let Some(p) = inner.pipelines.iter().find(|p| p.id == id) else {
-        return not_found("No such pipeline");
+        return no_pipeline(&inner, id);
     };
     let (Some(planned), Some(job)) = (p.plan.jobs.get(index), p.jobs.get(index)) else {
         return not_found("No such job");

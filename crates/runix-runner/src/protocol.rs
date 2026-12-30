@@ -1551,6 +1551,12 @@ pub struct Collection {
     /// The actions of the audit trail older than its retention, removed.
     #[serde(default)]
     pub audit_removed: u64,
+    /// The pipelines older than their retention, removed.
+    #[serde(default)]
+    pub pipelines_removed: u64,
+    /// The jobs whose log was older than the retention of the logs, removed.
+    #[serde(default)]
+    pub logs_removed: u64,
 }
 
 /// `GET`: the audit trail, the newest first; `?limit=N&since=S&until=U&actor=A&action=X`

@@ -48,6 +48,20 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   deletes the files no artifact references any more, except those received or asked
   about in the last hour (an agent may be about to report them), and those half received
   that nothing was written to for an hour (the server was killed as they came).
+- **Retention of the pipelines and of their logs**: they are kept forever, unless
+  `--pipeline-retention 365d` and `--log-retention 90d` say how long after the end of the
+  pipeline (a day or more). Past the second, the lines of the logs go and one says so; the
+  time each step took, the results of the tests and the rest stay. Past the first, the pipeline goes, with all it holds: its page
+  says that it is not kept any more, and its number is never given again. What still
+  serves stays, however old: the pipeline of a release; the one that deployed what an
+  environment runs, and the last that tried; the last of each branch and of each
+  workflow, and the last that passed (where a webhook tells of the branches, those of a
+  branch deleted go like the others); one that has artifacts (`--artifact-retention`,
+  `expire_in:`); one that another kept replays. The histories (`runix measures`, the costs,
+  the reports) cover the pipelines kept. The caches and the usual durations of the jobs have a life
+  of their own. It is done with the collection of the artifacts, every ten minutes, a few at
+  a time; the disk PostgreSQL gets back is reused by it (`VACUUM FULL` gives it back to the
+  system).
 - **Agents** are lost after `--offline-after` seconds without a request (30 by default);
   their jobs go back to the queue when their `retry` allows it (`runner_lost`), or fail.
   Stopping an agent (`runix agent stop`, its machine shut down, `docker stop`, Ctrl-C) ends

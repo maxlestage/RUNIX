@@ -55,6 +55,8 @@ pub struct ServerOptions {
     pub cache_retention: String,
     pub cache_quota: Option<String>,
     pub audit_retention: String,
+    pub pipeline_retention: String,
+    pub log_retention: String,
     pub audit_addresses: String,
     pub otlp_endpoint: Option<String>,
     pub require_sbom: bool,
@@ -222,6 +224,8 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         cache_retention,
         cache_quota,
         audit_retention,
+        pipeline_retention,
+        log_retention,
         audit_addresses,
         trusted_proxies,
         otlp_endpoint,
@@ -547,6 +551,14 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
             }
         }
     };
+    let pipeline_retention = match kept_for("--pipeline-retention", &pipeline_retention, paint) {
+        Ok(keep) => keep,
+        Err(code) => return code,
+    };
+    let log_retention = match kept_for("--log-retention", &log_retention, paint) {
+        Ok(keep) => keep,
+        Err(code) => return code,
+    };
     let Some(audit_addresses) = runix_api::Addresses::parse(&audit_addresses) else {
         eprintln!("{} --audit-addresses: full, masked or none", paint.err("✗"));
         return ExitCode::FAILURE;
@@ -555,6 +567,8 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         keep,
         quota,
         audit,
+        pipelines: pipeline_retention,
+        logs: log_retention,
         audit_addresses,
         cache_keep,
         cache_quota,
@@ -3461,6 +3475,21 @@ pub fn debug(
     }
 }
 
+/// How long the pipelines, or the logs, are kept: a day or more, for what was just asked
+/// not to go before its answer is read; forever for `never`.
+fn kept_for(option: &str, value: &str, paint: &Paint) -> Result<Option<Duration>, ExitCode> {
+    if value == "never" {
+        return Ok(None);
+    }
+    let why = match runix_workflow::units::parse_duration(value) {
+        Ok(seconds) if seconds >= 86_400 => return Ok(Some(Duration::from_secs(seconds))),
+        Ok(_) => "a day (1d) or more".to_owned(),
+        Err(e) => e.to_string(),
+    };
+    eprintln!("{} {option}: {why}", paint.err("✗"));
+    Err(ExitCode::FAILURE)
+}
+
 /// `runix artifacts collect --server …`.
 pub fn collect(server: &str, token: Option<String>, paint: &Paint) -> ExitCode {
     let Some(calls) = calls(server, token, paint) else {
@@ -3483,6 +3512,15 @@ pub fn collect(server: &str, token: Option<String>, paint: &Paint) -> ExitCode {
                 if done.deleted_files == 1 { "" } else { "s" },
                 done.freed_bytes
             );
+            for (n, what) in [
+                (done.pipelines_removed, "old pipeline"),
+                (done.logs_removed, "old log"),
+            ] {
+                if n > 0 {
+                    let s = if n == 1 { "" } else { "s" };
+                    println!("{} {n} {what}{s} removed", paint.ok("✓"));
+                }
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {

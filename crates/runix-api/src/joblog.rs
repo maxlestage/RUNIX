@@ -156,6 +156,9 @@ struct Said {
     /// The time each step took, and the end of the job they were timed with.
     steps: Arc<Vec<StepTime>>,
     ended: Option<u64>,
+    /// Its lines were not kept any longer: one says so in their place.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    forgotten: bool,
 }
 
 impl Said {
@@ -166,6 +169,7 @@ impl Said {
                 .any(|l| l.stream == Stream::Runix && l.text.starts_with(crate::LEAKED)),
             steps: phases::steps(lines, ended).into(),
             ended,
+            forgotten: false,
         }
     }
 }
@@ -195,7 +199,12 @@ impl Log {
     }
 
     pub(crate) fn push(&mut self, line: Line) {
-        self.said.take();
+        // What the server adds to a log not kept any longer says nothing of its steps; a job
+        // run again does.
+        let aside = line.stream == Stream::Runix && !line.text.starts_with("$ ");
+        if !(aside && self.is_forgotten()) {
+            self.said.take();
+        }
         self.told = false;
         self.rest.push(line);
     }
@@ -252,7 +261,7 @@ impl Log {
             return;
         }
         // Read while it is open, now that its end is known.
-        if self.said.get().is_some_and(|said| said.ended != ended) {
+        if (self.said.get()).is_some_and(|said| said.ended != ended && !said.forgotten) {
             self.said.take();
         }
         self.said(ended);
@@ -290,6 +299,32 @@ impl Log {
         }
         let said = serde_json::to_value(self.said.get()?).ok()?;
         Some((self.packed.as_ref()?.lines, said))
+    }
+
+    /// Whether its lines were not kept any longer.
+    pub(crate) fn is_forgotten(&self) -> bool {
+        self.said.get().is_some_and(|said| said.forgotten)
+    }
+
+    /// What is still to be known of it once its lines are gone.
+    pub(crate) fn last_words(&self, ended: Option<u64>) -> serde_json::Value {
+        let said = Said {
+            forgotten: true,
+            ..self.said(ended)
+        };
+        serde_json::to_value(said).unwrap_or_default()
+    }
+
+    /// Its lines are not kept any longer: `line` is there instead, as in the database.
+    pub(crate) fn forget(&mut self, line: Packed, said: &serde_json::Value, place: Option<Place>) {
+        *self = Log {
+            packed: Some(Closed::new(line, place)),
+            rest: Vec::new(),
+            told: true,
+            said: Said::deserialize(said)
+                .map(OnceLock::from)
+                .unwrap_or_default(),
+        };
     }
 
     /// The database has what is known of its first `lines` lines.
@@ -387,6 +422,43 @@ mod tests {
         let more: Vec<Line> = (0..99).map(line).collect();
         log.pack(Packed::of(&more).unwrap(), Some(9_500), None);
         assert_eq!(log.lines().as_ref(), &all[..]);
+    }
+
+    #[test]
+    fn a_log_not_kept_any_longer_still_tells_what_was_read_of_it() {
+        let mut log = Log::default();
+        let runix = |text: String| Line {
+            stream: Stream::Runix,
+            text,
+            at: Some(2_000),
+        };
+        let all = [
+            step("make", 1_000),
+            runix(format!("{} a token", crate::LEAKED)),
+            line(3),
+        ];
+        all.iter().cloned().for_each(|l| log.push(l));
+        log.pack(Packed::of(&all).unwrap(), Some(4_000), None);
+        assert!(!log.is_forgotten());
+        let said = log.last_words(Some(4_000));
+        let gone = runix("not kept any more".into());
+        log.forget(
+            Packed::of(std::slice::from_ref(&gone)).unwrap(),
+            &said,
+            None,
+        );
+        assert!(log.is_forgotten() && log.leaked());
+        assert_eq!(log.lines().as_ref(), std::slice::from_ref(&gone));
+        assert_eq!(log.steps(Some(4_000))[0].ms, 3_000);
+        // What the server says of its artifacts since does not bring it back; a job run again
+        // does.
+        log.push(runix("artifact dist expired".into()));
+        assert!(log.is_forgotten() && log.leaked());
+        log.pack(Packed::of(&log.lines()).unwrap(), Some(4_000), None);
+        assert!(log.is_forgotten() && log.len() == 2);
+        log.push(step("make", 5_000));
+        assert!(!log.is_forgotten());
+        assert_eq!(log.steps(Some(6_000))[0].ms, 1_000);
     }
 
     #[test]

@@ -999,6 +999,15 @@ enum Command {
         /// (they are then kept forever).
         #[arg(long, default_value = "never")]
         audit_retention: String,
+        /// How long the pipelines are kept once they ended, with all they hold: 365d, 90d… (a
+        /// day or more), or `never` (they are then kept forever). Those that still serve
+        /// stay: of a release, of what an environment runs, the last of each branch.
+        #[arg(long, default_value = "never")]
+        pipeline_retention: String,
+        /// How long the logs of the jobs are kept once their pipeline ended: 90d… (a day or
+        /// more), or `never` (they are then kept as long as it).
+        #[arg(long, default_value = "never")]
+        log_retention: String,
         /// A backup of the server itself in this folder, every --backup-every, while it
         /// runs: its database and its files, as `runix backup`, checked once written
         /// (`runix restore --check`). On another disk, it survives this one. Needs a
@@ -7538,6 +7547,8 @@ fn main() -> ExitCode {
             cache_retention,
             cache_quota,
             audit_retention,
+            pipeline_retention,
+            log_retention,
             audit_addresses,
             trusted_proxies,
             backup_dir,
@@ -7623,6 +7634,8 @@ fn main() -> ExitCode {
                 cache_retention,
                 cache_quota,
                 audit_retention,
+                pipeline_retention,
+                log_retention,
                 audit_addresses,
                 trusted_proxies,
                 backup_dir,

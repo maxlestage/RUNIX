@@ -47,6 +47,7 @@ mod includes;
 mod install;
 mod invitations;
 mod joblog;
+mod keeping;
 mod keys;
 mod lab;
 mod levels;
@@ -5835,7 +5836,7 @@ async fn pipeline(
     server.persist_quietly(&mut inner).await;
     match inner.pipelines.iter().find(|p| p.id == id) {
         Some(p) => Json(rebuild::view(&inner, p, how.brief)).into_response(),
-        None => refuse(StatusCode::NOT_FOUND, "no such pipeline").into_response(),
+        None => inner.no_pipeline(id).into_response(),
     }
 }
 
@@ -6037,7 +6038,7 @@ async fn pipeline_coverage(
     let reports: Vec<_> = {
         let inner = server.inner.lock().await;
         let Some(p) = inner.pipelines.iter().find(|p| p.id == id) else {
-            return refuse(StatusCode::NOT_FOUND, "no such pipeline").into_response();
+            return inner.no_pipeline(id).into_response();
         };
         p.jobs.iter().filter_map(|j| j.coverage.clone()).collect()
     };
@@ -6055,8 +6056,9 @@ async fn pipeline_log(
         return refusal.into_response();
     }
     let mut inner = server.inner.lock().await;
+    let absent = inner.no_pipeline(id);
     let Some(p) = inner.pipeline(id) else {
-        return refuse(StatusCode::NOT_FOUND, "no such pipeline").into_response();
+        return absent.into_response();
     };
     let how = match asked.rendering() {
         Ok(how) => how,

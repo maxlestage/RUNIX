@@ -923,6 +923,56 @@ impl Db {
             .transpose()
     }
 
+    /// The logs of these jobs of a pipeline are not kept any longer: `line` is there instead,
+    /// and what is still known of each.
+    pub async fn forget_logs(
+        &self,
+        pipeline: u64,
+        line: &Packed,
+        jobs: &[(usize, serde_json::Value)],
+    ) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+        for (index, said) in jobs {
+            for sql in [
+                "DELETE FROM job_lines WHERE pipeline = $1 AND index = $2",
+                "DELETE FROM job_chunks WHERE pipeline = $1 AND index = $2",
+            ] {
+                sqlx::query(sql)
+                    .bind(int(pipeline))
+                    .bind(int32(*index))
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            sqlx::query(
+                "INSERT INTO job_logs (pipeline, index, lines, raw, data, said)
+                 VALUES ($1, $2, $3, $4, $5, jsonb_build_object('lines', $3::int, 'said', $6::jsonb))
+                 ON CONFLICT (pipeline, index) DO UPDATE
+                 SET lines = $3, raw = $4, data = $5, said = EXCLUDED.said",
+            )
+            .bind(int(pipeline))
+            .bind(int32(*index))
+            .bind(int32(line.lines))
+            .bind(int(line.raw))
+            .bind(line.data.as_deref().unwrap_or_default())
+            .bind(said)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Removes these pipelines, their jobs and their logs. None that another one, not among
+    /// them, replays.
+    pub async fn delete_pipelines(&self, ids: &[u64]) -> Result<(), Error> {
+        let ids: Vec<i64> = ids.iter().map(|&id| int(id)).collect();
+        sqlx::query("DELETE FROM pipelines WHERE id = ANY($1)")
+            .bind(ids)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Notes what was found in the log of job `index`, packed up to `lines`: it is not read
     /// again to know that.
     pub async fn say_log(
