@@ -938,11 +938,7 @@ fn a_private_repository_over_ssh_is_read_and_cloned_with_its_deploy_key() {
         // Where sshd separates its privileges, when it runs as root.
         let _ = std::fs::create_dir_all("/run/sshd");
     }
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = runix_db::scratch::address().port();
     std::fs::write(
         dir.join("sshd.conf"),
         format!(

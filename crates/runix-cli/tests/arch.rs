@@ -162,11 +162,7 @@ fn a_job_runs_on_the_architecture_it_names() {
                 .current_dir(&app),
         );
     }
-    let listen = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .to_string();
+    let listen = runix_db::scratch::address().to_string();
     let url = format!("http://{listen}");
     let _server = Running(
         runix(&home)

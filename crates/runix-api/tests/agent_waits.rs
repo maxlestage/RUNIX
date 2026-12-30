@@ -21,10 +21,7 @@ fn temp(name: &str) -> PathBuf {
 #[test]
 fn an_agent_waits_for_a_server_that_starts_after_it() {
     // An address where nothing listens yet.
-    let address = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let address = runix_db::scratch::address();
     let server = format!("http://{address}");
 
     let work = temp("work");

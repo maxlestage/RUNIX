@@ -55,11 +55,7 @@ impl Fleet {
         let _ = std::fs::remove_dir_all(&dir);
         let mut fleet = Fleet {
             dir: Folder(dir),
-            listen: std::net::TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .to_string(),
+            listen: runix_db::scratch::address().to_string(),
             server: None,
         };
         let app = fleet.path("app");

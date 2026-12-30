@@ -141,11 +141,7 @@ fn a_server_killed_twice_during_a_pipeline_loses_nothing_and_runs_nothing_twice(
     // The same port all along: another program may take it before the server does, and then
     // it is another one.
     let (listen, first) = loop {
-        let listen = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .to_string();
+        let listen = runix_db::scratch::address().to_string();
         match try_serve(&listen, &postgres.url, &data) {
             Ok(first) => break (listen, first),
             Err(said) => assert!(said.contains("in use"), "the server ended: {said}"),

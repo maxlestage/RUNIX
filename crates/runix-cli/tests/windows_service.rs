@@ -371,11 +371,7 @@ fn a_windows_machine_is_an_agent_in_one_command_then_a_server() {
     assert!(!ok && text.contains("no agent is installed here"), "{text}");
 
     // The server, as a service: it answers, and leaves its folder.
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = runix_db::scratch::address().port();
     let listen = format!("127.0.0.1:{port}");
     passes(
         runix(&["server", "install", "--listen", &listen, "--start"])

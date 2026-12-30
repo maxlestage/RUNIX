@@ -165,11 +165,7 @@ fn a_database_is_upgraded_after_its_backup() {
     // A real server says who it is to PostgreSQL: an upgrade sees it. (The agent of
     // the test, with no real profile, is not one a server would load.)
     postgres.psql("DELETE FROM agents").unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = runix_db::scratch::address().port();
     let mut server = Command::new(env!("CARGO_BIN_EXE_runix"))
         .args(["server", "--listen", &format!("127.0.0.1:{port}"), "--data"])
         .arg(root.join("server-data"))

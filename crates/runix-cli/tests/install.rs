@@ -938,11 +938,7 @@ fn a_machine_that_changes_stays_the_agent_it_was_paused_or_revoked() {
 #[test]
 fn an_installed_server_serves() {
     let home = folder("server-home");
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = runix_db::scratch::address().port();
     let listen = format!("127.0.0.1:{port}");
     let postgres = runix_db::scratch::Postgres::start().ok();
 

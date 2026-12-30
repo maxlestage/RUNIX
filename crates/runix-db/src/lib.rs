@@ -3040,7 +3040,28 @@ pub async fn inspect(url: &str) -> Result<(String, Vec<i64>), Error> {
 }
 
 pub mod scratch {
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener};
     use std::process::Command;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// An address of this machine nothing listens on, for a program a test starts. One the
+    /// system chooses (port 0) and that is let go may be given at once to another test, or
+    /// to a connection: these are below those it chooses, and each is given once.
+    pub fn address() -> SocketAddr {
+        static GIVEN: AtomicU32 = AtomicU32::new(0);
+        const FIRST: u32 = 20_000;
+        const PORTS: u32 = 12_000;
+        // Tests of several programs run at once: each begins at its own place.
+        let place = std::process::id().wrapping_mul(64);
+        for _ in 0..PORTS {
+            let port = FIRST + place.wrapping_add(GIVEN.fetch_add(1, Ordering::Relaxed)) % PORTS;
+            let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port as u16));
+            if TcpListener::bind(address).is_ok() {
+                return address;
+            }
+        }
+        panic!("every port from {FIRST} on is taken");
+    }
 
     pub struct Postgres {
         container: String,

@@ -57,9 +57,7 @@ fn a_file_too_large_for_the_disk_of_the_server_is_told_and_leaves_nothing() {
         return eprintln!("skipped: no file system can be mounted here: {can:?}");
     }
     let runix = env!("CARGO_BIN_EXE_runix");
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = port.local_addr().unwrap();
-    drop(port);
+    let address = runix_db::scratch::address();
     let server = format!("http://{address}");
     let said = std::fs::File::create(dir.0.join("server.log")).unwrap();
     let serve = format!(

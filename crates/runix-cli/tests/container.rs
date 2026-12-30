@@ -147,11 +147,7 @@ fn the_image_runs_a_server_and_an_agent() {
     let (ok, said) = docker(&["run", "--rm", &image, "--version"]);
     assert!(ok && said.starts_with("runix "), "{said}");
 
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = runix_db::scratch::address().port();
     let address = format!("http://127.0.0.1:{port}");
     server(&image, &first, &volume, &postgres.url, port);
     agents(&address);

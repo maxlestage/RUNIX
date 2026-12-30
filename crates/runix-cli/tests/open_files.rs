@@ -35,11 +35,7 @@ fn a_server_holds_more_connections_than_the_limit_it_was_started_with() {
     let dir = std::env::temp_dir().join(format!("runix-open-files-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = runix_db::scratch::address().port();
     let listen = format!("127.0.0.1:{port}");
     let _server = Server(
         Command::new("sh")

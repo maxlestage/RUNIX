@@ -1573,11 +1573,7 @@ fn servers_are_deployed_through_ssh() {
     let mut ports = Vec::new();
     let mut servers = Sshd(Vec::new());
     for _ in 0..2 {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = runix_db::scratch::address().port();
         let config = dir.join(format!("sshd-{port}.conf"));
         std::fs::write(
             &config,

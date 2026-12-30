@@ -72,11 +72,7 @@ fn a_server_that_stops_lets_go_of_the_agents_that_wait() {
     let dir = folder.0.as_path();
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).unwrap();
-    let listen = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .to_string();
+    let listen = runix_db::scratch::address().to_string();
     let server = format!("http://{listen}");
     // An agent may say nothing for long: its requests wait as long as they accept to.
     let serve = [

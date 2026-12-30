@@ -79,11 +79,7 @@ fn project(name: &str, workflow: impl Fn(&Path) -> String) -> (Folder, PathBuf, 
 
 /// An address of this machine nothing listens on.
 fn address() -> String {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .to_string()
+    runix_db::scratch::address().to_string()
 }
 
 /// A server on `listen`, with a database if any, once it answers.

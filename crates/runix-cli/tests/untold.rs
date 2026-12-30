@@ -247,11 +247,7 @@ fn world(name: &str, command: &str) -> Option<World> {
     let sha = git(&app, &["rev-parse", "HEAD"]);
 
     let (address, forge) = forge();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = runix_db::scratch::address().port();
     let listen = format!("127.0.0.1:{port}");
     let server = format!("http://{listen}");
     Some(World {
