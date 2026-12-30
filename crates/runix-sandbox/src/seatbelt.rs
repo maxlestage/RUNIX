@@ -101,13 +101,17 @@ const SHIMS: &[(&str, &str)] = &[
         r#"#!/bin/sh
 # From RUNIX: what this job builds stays in its own home, and the sandbox it is in holds
 # the packages of its project too.
-builds= given=
+builds= given= packages=
 for argument in "$@"; do
     case $argument in
-    -scheme | -xctestrun | -testProductsPath) builds=1 ;;
+    -scheme) builds=1 packages=${packages:-1} ;;
+    -resolvePackageDependencies) packages=${packages:-1} ;;
+    -xctestrun | -testProductsPath) builds=1 ;;
     -derivedDataPath) given=1 ;;
+    -packageCachePath) packages=0 ;;
     esac
 done
+[ "${packages:-0}" = 0 ] || set -- -packageCachePath "$HOME/Library/Caches/org.swift.swiftpm" "$@"
 if [ -n "$builds" ]; then
     set -- "$@" -IDEPackageSupportDisableManifestSandbox=YES \
         -IDEPackageSupportDisablePluginExecutionSandbox=YES
@@ -506,8 +510,9 @@ mod imp {
     use std::os::unix::fs::DirBuilderExt;
     use std::process::{Command, Stdio};
     use std::sync::Mutex;
+    use std::time::Instant;
 
-    use super::{Before, Path, PathBuf, Seen, SystemTime, through};
+    use super::{Before, Duration, Path, PathBuf, Seen, SystemTime, through};
     use crate::view::{View, remove};
 
     /// What Apple's own tools keep in the temporary folders of the system from one run
@@ -693,8 +698,41 @@ mod imp {
         }
     }
 
+    /// Has Apple's commands (`cc`, `git`, `swift`…) find the real ones, which they keep in a
+    /// file ([`XCRUN`]) that a job only reads: for one that is not in it yet, each command of
+    /// a job would look again, and complain in its log that it cannot write there.
+    fn warm() {
+        const AGAIN: Duration = Duration::from_secs(3600);
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        let Ok(mut last) = LAST.lock() else { return };
+        if last.is_some_and(|at| at.elapsed() < AGAIN) {
+            return;
+        }
+        let quiet = |program: &str, args: &[&str]| {
+            let mut command = Command::new(program);
+            command.args(args).stdin(Stdio::null());
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+            command.status().is_ok_and(|status| status.success())
+        };
+        // Without these tools, `cc` opens a window that offers to install them.
+        if quiet("/usr/bin/xcode-select", &["-p"]) {
+            for tool in [
+                "cc", "c++", "clang", "clang++", "swift", "swiftc", "git", "make", "ld", "ar",
+            ] {
+                quiet(&format!("/usr/bin/{tool}"), &["--version"]);
+                quiet("/usr/bin/xcrun", &[tool, "--version"]);
+            }
+            for shown in ["--show-sdk-path", "--show-sdk-platform-path"] {
+                quiet("/usr/bin/xcrun", &[shown]);
+                quiet("/usr/bin/xcrun", &["--sdk", "macosx", shown]);
+            }
+        }
+        *last = Some(Instant::now());
+    }
+
     impl Apart {
         pub(crate) fn new(name: &str, view: &View) -> Result<Apart, String> {
+            warm();
             // Before what is there is looked at, to be hidden.
             let turn = Turn::take();
             let real = |path: &PathBuf| std::fs::canonicalize(path).ok();
@@ -915,6 +953,11 @@ mod imp {
         /// Lets the job read `file`, where it is hidden (the script of one of its steps).
         pub(crate) fn allow(&self, file: &Path) -> Result<(), String> {
             self.show(file, |seen| &mut seen.read)
+        }
+
+        /// The home it has instead of that of its user.
+        pub(crate) fn home(&self) -> PathBuf {
+            self.root.join("home")
         }
 
         /// Lets the job read and write what is in `folder`, made for it.
@@ -1166,16 +1209,35 @@ mod tests {
             String::from_utf8(out.stdout).unwrap()
         };
         assert_eq!(said("xcodebuild", &["-version"]), "-version|");
+        let cache = "-packageCachePath|/a job/Library/Caches/org.swift.swiftpm|";
         let held = "-IDEPackageSupportDisableManifestSandbox=YES|-IDEPackageSupportDisablePluginExecutionSandbox=YES|";
         assert_eq!(
             said("xcodebuild", &["-scheme", "My App", "test"]),
             format!(
-                "-derivedDataPath|/a job/Library/Developer/Xcode/DerivedData|-scheme|My App|test|{held}"
+                "-derivedDataPath|/a job/Library/Developer/Xcode/DerivedData|{cache}-scheme|My App|test|{held}"
             )
         );
         assert_eq!(
             said("xcodebuild", &["-scheme", "A", "-derivedDataPath", "out"]),
-            format!("-scheme|A|-derivedDataPath|out|{held}")
+            format!("{cache}-scheme|A|-derivedDataPath|out|{held}")
+        );
+        assert_eq!(
+            said(
+                "xcodebuild",
+                &[
+                    "-packageCachePath",
+                    "own",
+                    "-scheme",
+                    "A",
+                    "-derivedDataPath",
+                    "out"
+                ]
+            ),
+            format!("-packageCachePath|own|-scheme|A|-derivedDataPath|out|{held}")
+        );
+        assert_eq!(
+            said("xcodebuild", &["-resolvePackageDependencies"]),
+            format!("{cache}-resolvePackageDependencies|")
         );
         assert_eq!(said("swift", &["a file.swift"]), "a file.swift|");
         assert_eq!(

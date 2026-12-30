@@ -140,7 +140,7 @@ impl Signing {
         this.identity = found.swap_remove(best);
         let mut searched = vec![this.keychain.clone()];
         searched.extend(keychains()?);
-        search(&searched)?;
+        search(&searched, None)?;
         for name in &asked.profiles {
             let profile = bytes(name)?;
             let (id, title) = this.profile(&profile).map_err(|e| format!("{name}: {e}"))?;
@@ -188,6 +188,21 @@ impl Signing {
             }
         }
         Ok((id, title))
+    }
+
+    /// Has the tools of Apple find its keychain in a job whose home is `home`: which ones they
+    /// search is kept there, by user but for `HOME`.
+    pub(crate) fn searched_in(&self, home: &Path) -> Result<(), String> {
+        let kept = home.join("Library/Preferences");
+        std::fs::create_dir_all(&kept).map_err(|e| format!("{}: {e}", kept.display()))?;
+        let _alone = alone()?;
+        let before = keychains()?;
+        let done = search(std::slice::from_ref(&self.keychain), Some(home));
+        // Those of the user stay as they are, whatever this macOS makes of `HOME`.
+        if keychains()? != before {
+            search(&before, None)?;
+        }
+        done
     }
 
     /// Where its keychain is, alone.
@@ -275,7 +290,7 @@ fn remove(folder: &Path) {
         && searched.contains(&keychain)
     {
         searched.retain(|k| *k != keychain);
-        let _ = search(&searched);
+        let _ = search(&searched, None);
     }
     let _ = std::fs::remove_dir_all(folder);
 }
@@ -400,9 +415,13 @@ fn keychains() -> Result<Vec<PathBuf>, String> {
     Ok(paths(&ask(&["list-keychains", "-d", "user"], None)?))
 }
 
-/// Has them search these.
-fn search(keychains: &[PathBuf]) -> Result<(), String> {
-    let out = Command::new("/usr/bin/security")
+/// Has them search these, for who has that `home` when it is not that of the user.
+fn search(keychains: &[PathBuf], home: Option<&Path>) -> Result<(), String> {
+    let mut command = Command::new("/usr/bin/security");
+    if let Some(home) = home {
+        command.env("HOME", home);
+    }
+    let out = command
         .args(["list-keychains", "-d", "user", "-s"])
         .args(keychains)
         .stdin(Stdio::null())

@@ -187,12 +187,16 @@ fn a_job_kept_apart_on_a_mac_finds_no_way_out() {
     let mut broken = Vec::new();
     let mut works = |script: &str, says: &str| {
         let (passed, said) = run(script);
-        if !passed || !said.contains(says) {
+        // Nor does Apple's `xcrun` complain at each command: what it keeps is there already.
+        if !passed || !said.contains(says) || said.contains("couldn't create cache file") {
             broken.push(format!("{script}: {said}"));
         }
     };
     works("pwd && echo built > app && cat app", "built");
-    works("ls -A ~ | wc -l && echo kept > ~/.state", "0");
+    works(
+        "ls -A ~ | grep -vx Library | wc -l && echo kept > ~/.state",
+        "0",
+    );
     works(
         "cat ~/.state && test \"$HOME\" != \"$(dscl . -read /Users/$(id -un) NFSHomeDirectory | cut -d' ' -f2)\"",
         "kept",
@@ -245,6 +249,11 @@ fn a_job_kept_apart_on_a_mac_finds_no_way_out() {
         "cd pack && xcodebuild -scheme pack -destination platform=macOS build",
         "BUILD SUCCEEDED",
     );
+    // Only read when the one above fails: whether Foundation told of the home of the job
+    // is what it takes.
+    run(
+        "cd pack && CFFIXED_USER_HOME=\"$HOME\" xcodebuild -scheme pack -destination platform=macOS -derivedDataPath other build | tail -5",
+    );
     works("ls ~/Library/Developer/Xcode/DerivedData", "pack-");
     works(
         "codesign --force --sign - a && codesign --verify a && echo signed",
@@ -255,7 +264,7 @@ fn a_job_kept_apart_on_a_mac_finds_no_way_out() {
         "spoke",
     );
     works(
-        "perl -MIO::Socket::UNIX -e '$s = IO::Socket::UNIX->new(Listen => 1, Local => \"s\") or die $!; IO::Socket::UNIX->new(Peer => \"s\") or die $!; print \"spoke\\n\"'",
+        "perl -MIO::Socket::UNIX -e '$s = IO::Socket::UNIX->new(Listen => 1, Local => \"listens\") or die $!; IO::Socket::UNIX->new(Peer => \"listens\") or die $!; print \"spoke\\n\"'",
         "spoke",
     );
     works("dscacheutil -q host -a name localhost", "127.0.0.1");

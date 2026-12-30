@@ -191,12 +191,13 @@ fn a_job_signs_with_the_certificate_of_its_secrets_and_leaves_nothing() {
     signing: { certificate: APPLE_CERTIFICATE, password: APPLE_PASSWORD, profiles: [APPLE_PROFILE] }
     steps:
       - run: test -z \"$APPLE_CERTIFICATE$APPLE_PASSWORD$APPLE_PROFILE\" && echo not given
+      - run: security list-keychains -d user && security find-identity
       - run: |
           echo 'int main(void) { return 0; }' | cc -x c - -o tool
           codesign --force --sign \"$RUNIX_SIGNING_IDENTITY\" tool
           codesign --display --verbose=2 tool 2>&1
           codesign --verify --verbose tool && ./tool && echo signed
-      - run: security list-keychains -d user && ls \"$RUNIX_SIGNING_KEYCHAIN\"
+      - run: ls \"$RUNIX_SIGNING_KEYCHAIN\"
       - run: ls \"HOME_OF_USER/Library/MobileDevice/Provisioning Profiles\" \"HOME_OF_USER/Library/Developer/Xcode/UserData/Provisioning Profiles\"
 ";
     // Kept apart, a job has another `HOME`.

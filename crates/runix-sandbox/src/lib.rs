@@ -654,6 +654,15 @@ impl Sandbox {
         Ok(())
     }
 
+    /// The home a job kept apart on macOS has instead of that of its user. Elsewhere, none:
+    /// it is one inside of its view only.
+    pub fn home(&self) -> Option<std::path::PathBuf> {
+        #[cfg(target_os = "macos")]
+        return self.apart.as_ref().map(|apart| apart.home());
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
+
     /// Whether its commands are started by a launcher, only to cut their network through
     /// a user namespace: where there is one. The process that makes that namespace must
     /// be one its user may look into, and until it is another program it is a copy of
