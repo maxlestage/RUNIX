@@ -2969,6 +2969,44 @@ fn whole(home: &Path, tool: &Path) -> Option<PathBuf> {
     .then(|| home.join(parent))
 }
 
+/// Brings the source of a job into a folder that does not exist yet, as an agent does before
+/// it runs the job, for one that only reads it.
+pub fn fetch(
+    assignment: &Assignment,
+    into: &Path,
+    within: Duration,
+    cancel: &Arc<AtomicBool>,
+    client: &Client,
+) -> Result<(), String> {
+    let deadline = Some(Instant::now() + within);
+    if let Some(folder) = into.parent() {
+        std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    }
+    let from_server = |path: &Path| {
+        let client = client.until(cancel, deadline);
+        (client.source(assignment.task, path)).map_err(|e| e.to_string())
+    };
+    let attempt = format!(
+        "read-{}{}",
+        std::process::id(),
+        runix_executor::leftovers::tag()
+    );
+    source::clone(
+        assignment,
+        &attempt,
+        into,
+        deadline,
+        cancel,
+        &|_, _| {},
+        &from_server,
+    )
+    .map_err(|(end, why)| match end {
+        End::TimedOut => format!("its source takes more than {} s to come", within.as_secs()),
+        End::Cancelled => "cancelled".into(),
+        _ => why,
+    })
+}
+
 /// Runs a job handed by the server: a fresh clone of the source at the revision, then
 /// the executor.
 #[allow(clippy::too_many_arguments)]

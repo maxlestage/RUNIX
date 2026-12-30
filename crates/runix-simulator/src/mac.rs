@@ -7,6 +7,8 @@
 
 use runix_runner_agent::Profile;
 
+use crate::apple::{self, Work};
+
 /// What a command of the shell did, in the simulation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ran {
@@ -126,13 +128,35 @@ fn tests(draw: &dyn Fn(&str) -> f64, command: &str) -> u32 {
     12 + (draw(command) * 180.0) as u32
 }
 
-/// The simulation of one command, or `None` when it is not an Apple tool.
-pub fn run(command: &str, profile: &Profile, draw: &dyn Fn(&str) -> f64) -> Option<Ran> {
-    let args = words(command);
+/// The words of a command from its tool on: without the variables set before it, nor the
+/// `xcrun` that looks for it.
+pub fn tool(command: &str) -> Vec<String> {
+    let mut args = words(command);
+    let before = args.iter().take_while(|a| apple::assigned(a)).count();
+    args.drain(..before);
+    if args.first().is_some_and(|a| a == "xcrun")
+        && args
+            .get(1)
+            .is_some_and(|a| a == "xcodebuild" || a == "swift")
+    {
+        args.remove(0);
+    }
+    args
+}
+
+/// The simulation of one command, or `None` when it is not an Apple tool; `work`: the
+/// project it runs in, when it was read.
+pub fn run(
+    command: &str,
+    profile: &Profile,
+    draw: &dyn Fn(&str) -> f64,
+    work: Option<&Work>,
+) -> Option<Ran> {
+    let args = tool(command);
     let (tool, rest) = args.split_first()?;
     match tool.as_str() {
-        "swift" => Some(swift(rest, profile, draw, command)),
-        "xcodebuild" => Some(xcodebuild(rest, profile, draw, command)),
+        "swift" => Some(swift(rest, profile, draw, command, work)),
+        "xcodebuild" => Some(xcodebuild(rest, profile, draw, command, work)),
         "xcrun" => xcrun(rest, profile),
         "codesign" => Some(Ran::ok(vec![
             "codesign: signing simulated: no identity was used, nothing was signed".into(),
@@ -141,7 +165,36 @@ pub fn run(command: &str, profile: &Profile, draw: &dyn Fn(&str) -> f64) -> Opti
     }
 }
 
-fn swift(args: &[String], profile: &Profile, draw: &dyn Fn(&str) -> f64, command: &str) -> Ran {
+/// What a check of the project gives: what it says, or a refusal, which is only said when
+/// a command before may have made what is missing.
+fn asked<'a, T: Default>(
+    work: Option<&'a Work>,
+    lines: &mut Vec<String>,
+    check: impl FnOnce(&'a Work) -> Result<T, Ran>,
+) -> Result<T, Ran> {
+    let Some(work) = work else {
+        return Ok(T::default());
+    };
+    match check(work) {
+        Err(refused) if !work.certain => {
+            lines.push(
+                "the source alone would be refused; a command before may have made what it lacks:"
+                    .into(),
+            );
+            lines.extend(refused.lines.into_iter().map(|l| format!("    {l}")));
+            Ok(T::default())
+        }
+        other => other,
+    }
+}
+
+fn swift(
+    args: &[String],
+    profile: &Profile,
+    draw: &dyn Fn(&str) -> f64,
+    command: &str,
+    work: Option<&Work>,
+) -> Ran {
     if !profile.has("swift") {
         return Ran::error(
             127,
@@ -153,17 +206,24 @@ fn swift(args: &[String], profile: &Profile, draw: &dyn Fn(&str) -> f64, command
             "Swift version 6.2 (simulated)".into(),
             format!("Target: {}-apple-macosx", profile.machine.architecture),
         ]),
-        Some("build") => Ran::ok(vec![
-            "Building for debugging...".into(),
-            "Build complete! (simulated, nothing compiled)".into(),
-        ]),
-        Some("test") => {
-            let n = tests(draw, command);
-            Ran::ok(vec![
-                "Building for debugging...".into(),
-                "Test Suite 'All tests' started (simulated)".into(),
-                format!("Executed {n} tests, with 0 failures (0 unexpected) (simulated)"),
-            ])
+        Some(what @ ("build" | "test")) => {
+            let mut lines = Vec::new();
+            let (said, counted) = match asked(work, &mut lines, |w| w.package(args)) {
+                Ok(checked) => checked,
+                Err(refused) => return refused,
+            };
+            lines.extend(said);
+            lines.push("Building for debugging...".into());
+            if what == "build" {
+                lines.push("Build complete! (simulated, nothing compiled)".into());
+            } else {
+                let n = counted.unwrap_or_else(|| tests(draw, command));
+                lines.push("Test Suite 'All tests' started (simulated)".into());
+                lines.push(format!(
+                    "Executed {n} tests, with 0 failures (0 unexpected) (simulated)"
+                ));
+            }
+            Ran::ok(lines)
         }
         Some(other) => Ran::ok(vec![format!("swift {other}: simulated")]),
         None => Ran::error(64, "swift: missing subcommand".into()),
@@ -175,6 +235,7 @@ fn xcodebuild(
     profile: &Profile,
     draw: &dyn Fn(&str) -> f64,
     command: &str,
+    work: Option<&Work>,
 ) -> Ran {
     if !profile.has("xcode") {
         return Ran::error(
@@ -201,17 +262,33 @@ fn xcodebuild(
                 "xcodebuild: error: -exportArchive requires -archivePath".into(),
             );
         };
-        if option(args, "-exportOptionsPlist").is_none() {
+        let Some(options) = option(args, "-exportOptionsPlist") else {
             return Ran::error(
                 64,
                 "xcodebuild: error: -exportArchive requires -exportOptionsPlist".into(),
             );
+        };
+        let mut lines = Vec::new();
+        match asked(work, &mut lines, |w| w.export(options)) {
+            Ok(said) => lines.extend(said),
+            Err(refused) => return refused,
         }
         let to = option(args, "-exportPath").unwrap_or(".");
-        return Ran::ok(vec![
-            format!("Exported {archive} to: {to} (simulated: no IPA was written)"),
-            "** EXPORT SUCCEEDED ** (simulated)".into(),
-        ]);
+        lines.push(format!(
+            "Exported {archive} to: {to} (simulated: no IPA was written)"
+        ));
+        lines.push("** EXPORT SUCCEEDED ** (simulated)".into());
+        return Ran::ok(lines);
+    }
+    let mut checked = Vec::new();
+    let opened = match asked(work, &mut checked, |w| w.open(args)) {
+        Ok(opened) => opened,
+        Err(refused) => return refused,
+    };
+    if args.iter().any(|a| a == "-list")
+        && let (Some(work), Some(opened)) = (work, &opened)
+    {
+        return work.list(opened);
     }
     let Some(scheme) = option(args, "-scheme") else {
         return Ran::error(
@@ -279,17 +356,36 @@ fn xcodebuild(
             )
         })
         .collect();
-    let mut lines = vec![format!(
-        "Command line invocation (simulated): xcodebuild, scheme {scheme}"
-    )];
-    for action in if actions.is_empty() {
+    let actions = if actions.is_empty() {
         vec!["build"]
     } else {
         actions
-    } {
+    };
+    let mut lines = vec![format!(
+        "Command line invocation (simulated): xcodebuild, scheme {scheme}"
+    )];
+    lines.append(&mut checked);
+    let mut counted = None;
+    if let Some(opened) = &opened {
+        let of = |w: &Work| w.check(opened, scheme, &actions, args);
+        match asked(work, &mut lines, of) {
+            Ok((said, count)) => {
+                lines.extend(said);
+                counted = count;
+            }
+            Err(refused) => {
+                lines.extend(refused.lines);
+                return Ran {
+                    lines,
+                    code: refused.code,
+                };
+            }
+        }
+    }
+    for action in actions {
         match action {
             "test" | "test-without-building" => {
-                let n = tests(draw, command);
+                let n = counted.unwrap_or_else(|| tests(draw, command));
                 lines.push("Testing started (simulated)".into());
                 lines.push(format!(
                     "Executed {n} tests, with 0 failures (0 unexpected) (simulated)"
@@ -370,7 +466,7 @@ mod tests {
     }
 
     fn sim(command: &str) -> Ran {
-        run(command, &mac(), &|_| 0.5).unwrap()
+        run(command, &mac(), &|_| 0.5, None).unwrap()
     }
 
     #[test]
@@ -449,13 +545,14 @@ mod tests {
         );
         assert!(sim("xcrun altool --upload-app -f App.ipa").lines[0].contains("nothing was sent"));
         assert_eq!(sim("swift test").code, 0);
-        assert!(run("cargo test", &mac(), &|_| 0.5).is_none());
+        assert!(run("cargo test", &mac(), &|_| 0.5, None).is_none());
         // A machine with every SDK.
         let pro = crate::built_in("mac-pro").unwrap();
         let ran = run(
             "xcodebuild test -scheme Watch -destination 'platform=watchOS Simulator,name=Apple Watch Series 10 (46mm)'",
             &pro,
             &|_| 0.0,
+            None,
         )
         .unwrap();
         assert_eq!(ran.code, 0, "{ran:?}");

@@ -57,6 +57,7 @@ p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa"
 tar = "0.4"
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
 serde = { version = "1", features = ["derive"] }
+runix-apple = { path = "../runix-apple" }
 runix-plugin = { path = "../runix-plugin" }
 runix-simulator = { path = "../runix-simulator" }
 sha2 = "0.11"

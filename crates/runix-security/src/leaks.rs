@@ -364,7 +364,7 @@ fn named(name: &[u8]) -> PathBuf {
 
 /// The files of a project: those Git knows or would add, in a repository; all of them
 /// otherwise.
-pub(crate) fn files(root: &Path) -> Vec<PathBuf> {
+pub fn files(root: &Path) -> Vec<PathBuf> {
     let listed = Command::new("git")
         .args([
             "ls-files",

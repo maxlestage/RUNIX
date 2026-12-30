@@ -1616,8 +1616,8 @@ jobs:
 ```
 
 RUNIX has its own scanners for what is around the code: `runix iac` (Dockerfiles,
-Kubernetes, Compose, Terraform), `runix scripts`, `runix leaks` (secrets) and `runix dast`
-(an application that runs). `--sarif FILE` gives their findings the same place, beside
+Kubernetes, Compose, Terraform), `runix apple` (Xcode projects, read on Linux too),
+`runix scripts`, `runix leaks` (secrets) and `runix dast` (an application that runs). `--sarif FILE` gives their findings the same place, beside
 those of the other tools:
 
 ```yaml
@@ -1966,8 +1966,21 @@ jobs:
       execution: simulated
       pool: mac-native
     steps:
+      - checkout
       - run: xcodebuild -scheme App -sdk iphonesimulator build
 ```
+
+After a `checkout`, a simulated Mac fetches the project and reads it, as `runix apple`
+does, without running anything of it: `xcodebuild` and `swift` are then answered from it.
+A project, a workspace, a scheme or an `-exportOptionsPlist` that is not there fails the
+job with the exit code of the real tool, as do a file missing from a target that is
+built, a scheme with nothing to test, an archive without a team or a profile to sign it,
+an export method Xcode does not know; the number of tests said is the one written in the
+sources. The log goes through each of them: inspection of the project, dependencies,
+configuration, build, tests, signing, export. What a command before may have made
+(`pod install`, a script) is not refused but told, `xcodegen generate` is known, and a
+project that cannot be fetched within a minute is said not to be checked. Nothing is
+compiled nor signed: a pass there says that nothing visible stops the build, no more.
 
 ## Monorepos
 

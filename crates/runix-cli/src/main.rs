@@ -49,6 +49,7 @@ macro_rules! eprintln {
     ($($what:tt)*) => { $crate::warned(format_args!("{}\n", format_args!($($what)*))) };
 }
 
+mod apple;
 mod ask;
 mod backup;
 mod bench;
@@ -433,6 +434,33 @@ enum Command {
         /// critical, high, medium, low, or never.
         #[arg(long, default_value = "high")]
         fail_on: String,
+        /// Also written to this file in SARIF, for a `sarif:` step (or another tool): the
+        /// server keeps them, and shows them.
+        #[arg(long, value_name = "FILE")]
+        sarif: Option<PathBuf>,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// The Apple projects of the folder, read and checked without a Mac: Xcode projects
+    /// and workspaces, projects of XcodeGen, Swift packages. Says their targets, minimum
+    /// versions, identifiers, signing, schemes and packages, then what is wrong: files
+    /// that are not there, settings, identifiers, versions, signing, entitlements,
+    /// Info.plist and the sentences the system asks for, privacy manifest, icons,
+    /// translations, schemes, packages of no fixed version. They are checks of RUNIX:
+    /// only Xcode compiles and signs. A file ignores a rule with a comment
+    /// `runix:allow RULE`. Exit code 1 when one is at least as serious as --fail-on.
+    Apple {
+        /// The project.
+        #[arg(default_value = ".")]
+        project: PathBuf,
+        /// critical, high, medium, low, or never.
+        #[arg(long, default_value = "high")]
+        fail_on: String,
+        /// A rule to leave out, for what Xcode writes itself and takes no comment;
+        /// repeatable.
+        #[arg(long, value_name = "RULE")]
+        allow: Vec<String>,
         /// Also written to this file in SARIF, for a `sarif:` step (or another tool): the
         /// server keeps them, and shows them.
         #[arg(long, value_name = "FILE")]
@@ -4249,6 +4277,56 @@ fn iac(project: &Path, fail_on: &str, sarif: Option<&Path>, json: bool, paint: &
     findings(&scan.findings, threshold, &looked, json, paint)
 }
 
+/// `runix apple`.
+fn apple_projects(
+    project: &Path,
+    fail_on: &str,
+    allow: &[String],
+    sarif: Option<&Path>,
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(threshold) = threshold_of(fail_on, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let scan = match apple::scan(project, allow) {
+        Ok(scan) => scan,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let told = scan.findings.iter().map(|f| {
+        let message = match f.place.as_str() {
+            "" => f.message.clone(),
+            place => format!("{} ({place})", f.message),
+        };
+        reported("runix apple", f.severity, f.rule, message, &f.file, f.line)
+    });
+    if let Err(e) = write_sarif(sarif, "runix apple", told.collect()) {
+        eprintln!("{} {e}", paint.err("✗"));
+        return ExitCode::FAILURE;
+    }
+    if json {
+        let mut whole = scan.json();
+        whole["findings"] = serde_json::Value::Array(listed(&scan.findings));
+        println!("{whole}");
+        let failing = threshold.is_some_and(|t| scan.findings.iter().any(|f| f.severity >= t));
+        return match failing {
+            true => ExitCode::FAILURE,
+            false => ExitCode::SUCCESS,
+        };
+    }
+    apple::told(&scan, paint);
+    findings(
+        &scan.findings,
+        threshold,
+        &apple::looked(&scan),
+        false,
+        paint,
+    )
+}
+
 /// `runix scripts`.
 fn scripts(
     project: &Path,
@@ -4309,6 +4387,17 @@ fn threshold_of(fail_on: &str, paint: &Paint) -> Option<Option<runix_security::v
     }
 }
 
+/// Findings, for a program.
+fn listed(found: &[runix_security::iac::Finding]) -> Vec<serde_json::Value> {
+    let one = |f: &runix_security::iac::Finding| {
+        serde_json::json!({
+            "rule": f.rule, "severity": f.severity.name(), "file": f.file,
+            "line": f.line, "place": f.place, "message": f.message,
+        })
+    };
+    found.iter().map(one).collect()
+}
+
 /// Findings in files, as text or JSON, and whether one is at the threshold.
 fn findings(
     found: &[runix_security::iac::Finding],
@@ -4320,16 +4409,7 @@ fn findings(
     use runix_security::vulns::Severity;
     let failing = threshold.is_some_and(|t| found.iter().any(|f| f.severity >= t));
     if json {
-        let list: Vec<serde_json::Value> = found
-            .iter()
-            .map(|f| {
-                serde_json::json!({
-                    "rule": f.rule, "severity": f.severity.name(), "file": f.file,
-                    "line": f.line, "place": f.place, "message": f.message,
-                })
-            })
-            .collect();
-        println!("{}", serde_json::Value::Array(list));
+        println!("{}", serde_json::Value::Array(listed(found)));
     } else {
         for f in found {
             let label = f.severity.name();
@@ -4343,7 +4423,10 @@ fn findings(
                 f.file,
                 f.line,
                 f.rule,
-                paint.dim(&format!("({})", f.place)),
+                match f.place.as_str() {
+                    "" => paint.dim("–"),
+                    place => paint.dim(&format!("({place})")),
+                },
                 f.message
             );
         }
@@ -7059,6 +7142,13 @@ fn main() -> ExitCode {
             sarif,
             json,
         } => iac(&project, &fail_on, sarif.as_deref(), json, &paint),
+        Command::Apple {
+            project,
+            fail_on,
+            allow,
+            sarif,
+            json,
+        } => apple_projects(&project, &fail_on, &allow, sarif.as_deref(), json, &paint),
         Command::Scripts {
             project,
             fail_on,

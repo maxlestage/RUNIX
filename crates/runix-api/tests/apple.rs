@@ -531,6 +531,185 @@ fn the_macs_of_the_ci_share_every_job_of_apple() {
     assert_eq!(shared, all);
 }
 
+/// A project whose settings come from files that include others, name others, and depend on
+/// the SDK.
+const LAYERS: &[(&str, &str)] = &[
+    (
+        "Layers/project.yml",
+        r#"name: Layers
+options:
+  bundleIdPrefix: dev.runix
+  deploymentTarget: { iOS: "16.4" }
+configs: { Debug: debug, Beta: release, Release: release }
+configFiles: { Debug: Config/Debug.xcconfig, Beta: Config/Base.xcconfig, Release: Config/Base.xcconfig }
+settings:
+  base: { SWIFT_VERSION: "5.0", GENERATE_INFOPLIST_FILE: YES, RUNIX_SUFFIX: .project }
+targets:
+  Layers:
+    type: application
+    platform: iOS
+    sources: [Code]
+    dependencies: [{ target: Side }]
+    configFiles: { Beta: Config/Beta.xcconfig }
+    settings:
+      base: { PRODUCT_BUNDLE_IDENTIFIER: "$(RUNIX_BASE).app$(RUNIX_SUFFIX)", RUNIX_LIST: "$(inherited) three" }
+  Side:
+    type: app-extension
+    platform: iOS
+    sources: [Side]
+    settings:
+      base: { PRODUCT_BUNDLE_IDENTIFIER: "$(RUNIX_BASE).app$(RUNIX_SUFFIX).side", INFOPLIST_KEY_CFBundleDisplayName: "${TARGET_NAME:lower}" }
+schemes:
+  Everything:
+    build: { targets: { Layers: all } }
+    run: { config: Debug }
+    archive: { config: Beta }
+"#,
+    ),
+    (
+        "Layers/Config/Base.xcconfig",
+        "// Those of every configuration.\n#include? \"Absent.xcconfig\"\nRUNIX_BASE = dev.runix.layers\nRUNIX_SUFFIX = .base // the project says another\nRUNIX_LIST = one\nMARKETING_VERSION = 2.$(RUNIX_MINOR:default=4)\nRUNIX_WHERE = anywhere\nRUNIX_WHERE[sdk=iphoneos*] = device\n",
+    ),
+    (
+        "Layers/Config/Debug.xcconfig",
+        "#include \"Base.xcconfig\"\nRUNIX_LIST = $(inherited) two\nRUNIX_MINOR = 9\n",
+    ),
+    (
+        "Layers/Config/Beta.xcconfig",
+        "RUNIX_SUFFIX = .beta\nRUNIX_LIST = $(inherited) beta\n",
+    ),
+    (
+        "Layers/Code/App.swift",
+        "import SwiftUI\n@main struct Layers: App { var body: some Scene { WindowGroup { Text(\"\") } } }\n",
+    ),
+    (
+        "Layers/Side/Side.swift",
+        "import Foundation\nfinal class Side: NSObject {}\n",
+    ),
+];
+
+/// What RUNIX reads in a project without Xcode is what Xcode says of it: its targets,
+/// configurations and schemes, and the settings of each target in each configuration.
+#[test]
+fn a_project_is_read_as_xcode_reads_it() {
+    let required = std::env::var("RUNIX_REQUIRE_APPLE").is_ok();
+    let has = |tool: &str, arg: &str| {
+        let out = Command::new(tool).arg(arg).output();
+        out.is_ok_and(|out| out.status.success())
+    };
+    if !(cfg!(target_os = "macos") && has("xcodebuild", "-version") && has("xcodegen", "--version"))
+    {
+        assert!(!required, "no Xcode or no XcodeGen on this Mac");
+        eprintln!("skipped: no Xcode with XcodeGen here");
+        return;
+    }
+    let root = temp("read");
+    write(&root, APP);
+    write(&root, LAYERS);
+    for folder in ["Demo", "Layers"] {
+        let made = Command::new("xcodegen")
+            .arg("generate")
+            .current_dir(root.join(folder))
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+    let xcode = |folder: &str, args: &[&str]| -> serde_json::Value {
+        let out = Command::new("xcodebuild")
+            .args(args)
+            .arg("-json")
+            .current_dir(root.join(folder))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let read = runix_apple::scan(&root);
+    let wrong: Vec<_> = (read.findings.iter())
+        .filter(|f| f.severity >= runix_apple::Severity::High)
+        .collect();
+    assert!(wrong.is_empty(), "Xcode builds these: {wrong:?}");
+    let names = |of: &serde_json::Value| -> std::collections::BTreeSet<String> {
+        let of = of.as_array().unwrap().iter();
+        of.map(|n| n.as_str().unwrap().to_owned()).collect()
+    };
+    let mut different = Vec::new();
+    for (folder, name) in [("Demo", "RunixDemo"), ("Layers", "Layers")] {
+        let bundle = format!("{name}.xcodeproj");
+        let path = Path::new(folder).join(&bundle);
+        let ours = read.projects.iter().find(|p| p.path == path).unwrap();
+        let theirs = &xcode(folder, &["-list", "-project", &bundle])["project"];
+        assert_eq!(
+            ours.targets
+                .iter()
+                .map(|t| t.name.clone())
+                .collect::<std::collections::BTreeSet<_>>(),
+            names(&theirs["targets"])
+        );
+        assert_eq!(
+            ours.configurations
+                .iter()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
+            names(&theirs["configurations"])
+        );
+        let schemes = read.schemes.iter().filter(|s| s.holder == path);
+        let schemes: std::collections::BTreeSet<_> =
+            schemes.map(|s| s.scheme.name.clone()).collect();
+        assert_eq!(schemes, names(&theirs["schemes"]));
+        for target in &ours.targets {
+            for configuration in &ours.configurations {
+                let theirs = xcode(
+                    folder,
+                    &[
+                        "-showBuildSettings",
+                        "-project",
+                        &bundle,
+                        "-target",
+                        &target.name,
+                        "-configuration",
+                        configuration,
+                    ],
+                );
+                let theirs = &theirs[0]["buildSettings"];
+                let sdk = theirs["PLATFORM_NAME"].as_str().unwrap();
+                let settings = &target.configuration(configuration).unwrap().settings;
+                for key in [
+                    "PRODUCT_NAME",
+                    "PRODUCT_BUNDLE_IDENTIFIER",
+                    "SWIFT_VERSION",
+                    "IPHONEOS_DEPLOYMENT_TARGET",
+                    "MACOSX_DEPLOYMENT_TARGET",
+                    "MARKETING_VERSION",
+                    "CURRENT_PROJECT_VERSION",
+                    "TARGETED_DEVICE_FAMILY",
+                    "GENERATE_INFOPLIST_FILE",
+                    "INFOPLIST_KEY_CFBundleDisplayName",
+                    "CODE_SIGN_STYLE",
+                    "TEST_TARGET_NAME",
+                    "RUNIX_BASE",
+                    "RUNIX_SUFFIX",
+                    "RUNIX_LIST",
+                    "RUNIX_WHERE",
+                ] {
+                    // What the project does not say, Xcode has a value of its own for.
+                    let Some(ours) = settings.on(key, sdk) else {
+                        continue;
+                    };
+                    let theirs = theirs[key].as_str().unwrap_or_default();
+                    if ours.trim() != theirs.trim() {
+                        different.push(format!(
+                            "{} {configuration} {key}: `{ours}`, Xcode `{theirs}`",
+                            target.name
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(different.is_empty(), "{different:#?}");
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn a_mac_agent_tests_every_platform_of_apple() {

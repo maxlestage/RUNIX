@@ -1320,6 +1320,54 @@ fn a_server_looks_for_the_plugins_of_its_notifications_when_it_starts() {
 }
 
 #[test]
+fn an_apple_project_is_read_without_a_mac() {
+    let dir = folder("apple");
+    let out = runix(&dir, &["apple"]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("no Xcode project, XcodeGen project nor Swift package in it"),
+        "{}",
+        text(&out.stderr)
+    );
+    std::fs::create_dir_all(dir.join("Sources/Kit")).unwrap();
+    std::fs::write(dir.join("Sources/Kit/Kit.swift"), "public let one = 1\n").unwrap();
+    let package = |targets: &str| {
+        let text = format!(
+            "// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(name: \"Kit\", targets: [\n  .target(name: \"Kit\"),\n{targets}])\n"
+        );
+        std::fs::write(dir.join("Package.swift"), text).unwrap();
+    };
+    package("");
+    let out = runix(&dir, &["apple"]);
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    assert!(
+        stdout.contains("Package.swift (Kit, Swift 6.0, 1 target)"),
+        "{stdout}"
+    );
+    // Tests that are not there: a real Mac would not build the package.
+    package("  .testTarget(name: \"KitTests\"),\n");
+    let out = runix(&dir, &["apple", "--sarif", "found.sarif"]);
+    let stdout = text(&out.stdout);
+    assert!(!out.status.success(), "{stdout}");
+    assert!(
+        stdout.contains("high Package.swift:5 package-target"),
+        "{stdout}"
+    );
+    let sarif = std::fs::read_to_string(dir.join("found.sarif")).unwrap();
+    assert!(sarif.contains("package-target"), "{sarif}");
+    assert!(
+        runix(&dir, &["apple", "--allow", "package-target"])
+            .status
+            .success()
+    );
+    let json = text(&runix(&dir, &["apple", "--json", "--fail-on", "never"]).stdout);
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(json["packages"][0]["name"], "Kit", "{json}");
+    assert_eq!(json["findings"][0]["rule"], "package-target", "{json}");
+}
+
+#[test]
 fn the_infrastructure_as_code_is_checked_and_can_stop_a_pipeline() {
     let dir = folder("iac");
     std::fs::write(

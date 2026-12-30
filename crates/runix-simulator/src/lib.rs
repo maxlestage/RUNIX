@@ -8,8 +8,10 @@
 //! simulate failures and exit codes, reproducibly (a seed). A simulated result is never
 //! presented as a real one.
 
+pub mod apple;
 pub mod mac;
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -280,11 +282,15 @@ fn ended(job: &runix_workflow::PlannedJob, status: Status, started: Instant) -> 
 }
 
 /// Plays a job: every step logged as simulated, a failure where the settings say so.
+///
+/// `fetch` gives the source of the job, read, for a simulated Mac to check what its Apple
+/// tools are asked for: it is asked for once, by the first command that needs it.
 pub fn play(
     settings: &Settings,
     assignment: &Assignment,
     lines: &Mutex<Vec<Line>>,
     cancel: &std::sync::atomic::AtomicBool,
+    fetch: &dyn Fn() -> Result<Arc<apple::Source>, String>,
 ) -> JobResult {
     let started = Instant::now();
     let say = |text: String| {
@@ -313,6 +319,7 @@ pub fn play(
     if job.signing.is_some() {
         say("signing: a keychain of this job alone (simulated: no certificate read)".into());
     }
+    let mut work: Option<Option<apple::Work>> = None;
     for (index, action) in job.actions.iter().enumerate() {
         let step = index + 1;
         std::thread::sleep(settings.step);
@@ -352,14 +359,32 @@ pub fn play(
                     let pick = |key: &str| {
                         draw(settings, &format!("{}#{key}", job.id), assignment.attempt)
                     };
-                    for part in command.split("&&").map(str::trim) {
-                        let Some(ran) = mac::run(part, machine, &pick) else {
+                    // Each step begins at the top of the project.
+                    if let Some(Some(work)) = &mut work {
+                        work.at = Default::default();
+                    }
+                    for part in apple::commands(command) {
+                        let words = mac::tool(&part.text);
+                        let first = words.first().map(String::as_str);
+                        if work.is_none()
+                            && (first == Some("xcodebuild")
+                                || first == Some("swift")
+                                    && words.get(1).is_some_and(|w| w == "build" || w == "test"))
+                        {
+                            work = Some(read(fetch, &job.actions[..index], command, &part, &say));
+                        }
+                        let known = work.as_mut().and_then(Option::as_mut);
+                        if let Some(work) = known {
+                            work.after(&words);
+                        }
+                        let known = work.as_ref().and_then(Option::as_ref);
+                        let Some(ran) = mac::run(&part.text, machine, &pick, known) else {
                             continue;
                         };
                         for line in ran.lines {
                             say(line);
                         }
-                        if ran.code != 0 {
+                        if ran.code != 0 && !part.forgiven {
                             say(format!("exit code {} (simulated)", ran.code));
                             return ended(
                                 job,
@@ -431,17 +456,100 @@ pub fn play(
     ended(job, Status::Simulated, started)
 }
 
+/// The project of a job, as it is when `part` of the script `command` runs, after the
+/// steps `before`.
+fn read(
+    fetch: &dyn Fn() -> Result<Arc<apple::Source>, String>,
+    before: &[Action],
+    command: &str,
+    part: &apple::Part,
+    say: &dyn Fn(String),
+) -> Option<apple::Work> {
+    let brought = |a: &Action| matches!(a, Action::Builtin { name } if name == "checkout");
+    if !before.iter().any(brought) {
+        say("the project is not checked: no `checkout` before".into());
+        return None;
+    }
+    let source = match fetch() {
+        Ok(source) if source.is_empty() => {
+            say("the source has no Apple project: a real Mac would refuse this".into());
+            return None;
+        }
+        Ok(source) => source,
+        Err(why) => {
+            say(format!("the project is not checked: {why}"));
+            return None;
+        }
+    };
+    let mut work = apple::Work::new(source);
+    for action in before {
+        match action {
+            Action::Run { command, .. } => {
+                for part in apple::commands(command) {
+                    work.after(&mac::tool(&part.text));
+                }
+                // The next step begins at the top of the project.
+                work.at = Default::default();
+            }
+            Action::Plugin { .. } | Action::Download { .. } => work.certain = false,
+            _ => {}
+        }
+    }
+    for earlier in apple::commands(command) {
+        if earlier == *part {
+            break;
+        }
+        work.after(&mac::tool(&earlier.text));
+    }
+    Some(work)
+}
+
+/// The last sources read, by their repository and their revision: the jobs of a pipeline
+/// have the same, and one that cannot be fetched is not asked for by each of them.
+type Known = Mutex<VecDeque<((String, String), Result<Arc<apple::Source>, String>)>>;
+
+/// The source of a job, fetched and read once; nothing of it is kept on the disk.
+fn source(
+    known: &Known,
+    assignment: &Assignment,
+    dir: &Path,
+    cancel: &Arc<std::sync::atomic::AtomicBool>,
+    client: &runix_runner::Client,
+) -> Result<Arc<apple::Source>, String> {
+    let key = (
+        assignment.source.repository.clone(),
+        assignment.source.revision.clone(),
+    );
+    // Held while it is fetched: the others wait for it, and have it.
+    let mut known = known.lock().map_err(|e| e.to_string())?;
+    if let Some((_, read)) = known.iter().find(|(k, _)| *k == key) {
+        return read.clone();
+    }
+    let into = dir.join("source");
+    let within = Duration::from_secs(60);
+    let fetched = runix_runner::fetch(assignment, &into, within, cancel, client);
+    let read = fetched.map(|()| Arc::new(apple::Source::read(&into)));
+    let _ = runix_executor::remove(&into);
+    if !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        known.push_front((key, read.clone()));
+        known.truncate(8);
+    }
+    read
+}
+
 /// The way a simulated agent plays the jobs, for [`runix_runner::serve_with`].
 pub fn player(settings: Settings) -> runix_runner::Play {
+    let known = Known::default();
     Arc::new(
         move |assignment: &Assignment,
-              _dir: &Path,
+              dir: &Path,
               _keep: bool,
               lines: Arc<Mutex<Vec<Line>>>,
               cancel: Arc<std::sync::atomic::AtomicBool>,
               _input: Option<Arc<runix_executor::Input>>,
-              _client: &runix_runner::Client| {
-            play(&settings, assignment, &lines, &cancel)
+              client: &runix_runner::Client| {
+            let fetch = || source(&known, assignment, dir, &cancel, client);
+            play(&settings, assignment, &lines, &cancel, &fetch)
         },
     )
 }
@@ -497,6 +605,10 @@ mod tests {
         assert!(built_in("cray").is_none());
     }
 
+    fn none() -> Result<Arc<apple::Source>, String> {
+        Err("there is none".into())
+    }
+
     fn assignment(job: &str) -> Assignment {
         let workflow = runix_workflow::parse(&format!(
             "jobs:\n  {job}:\n    machine: {{ os: macos, execution: simulated }}\n    steps:\n      - checkout\n      - run: swift test\n      - run: xcodebuild archive\n"
@@ -534,7 +646,13 @@ mod tests {
             ..Settings::default()
         };
         let lines = Mutex::new(Vec::new());
-        let result = play(&settings, &assignment("ios"), &lines, &Default::default());
+        let result = play(
+            &settings,
+            &assignment("ios"),
+            &lines,
+            &Default::default(),
+            &none,
+        );
         assert_eq!(result.status, Status::Simulated);
         let lines = lines.into_inner().unwrap();
         assert!(lines.iter().all(|l| l.text.starts_with(MARK)), "{lines:?}");
@@ -571,7 +689,7 @@ mod tests {
                 },
             );
             let lines = Mutex::new(Vec::new());
-            let result = play(&settings, &given, &lines, &Default::default());
+            let result = play(&settings, &given, &lines, &Default::default(), &none);
             assert_eq!(result.status, status);
             // Nothing after it is played.
             let lines = lines.into_inner().unwrap();
@@ -592,12 +710,14 @@ mod tests {
             &assignment("ios"),
             &Mutex::new(Vec::new()),
             &Default::default(),
+            &none,
         );
         let b = play(
             &settings,
             &assignment("ios"),
             &Mutex::new(Vec::new()),
             &Default::default(),
+            &none,
         );
         assert!(matches!(a.status, Status::Failed { code: Some(c), .. } if (1..=126).contains(&c)));
         assert_eq!(a.status, b.status);
@@ -613,6 +733,7 @@ mod tests {
                     &assignment(&format!("job{i}")),
                     &Mutex::new(Vec::new()),
                     &Default::default(),
+                    &none,
                 );
                 r.status == Status::Simulated
             })

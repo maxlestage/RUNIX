@@ -2923,6 +2923,7 @@ dependencies = [
  "jsonwebtoken",
  "oas3",
  "p256",
+ "runix-apple",
  "runix-artifacts",
  "runix-audit",
  "runix-auth",
@@ -2959,6 +2960,18 @@ dependencies = [
  "tungstenite 0.30.0",
  "ureq",
  "zip",
+]
+
+[[package]]
+name = "runix-apple"
+version = "0.1.0"
+dependencies = [
+ "quick-xml",
+ "regex",
+ "runix-security",
+ "serde-saphyr",
+ "serde_json",
+ "sha1 0.11.0",
 ]
 
 [[package]]
@@ -3022,6 +3035,7 @@ dependencies = [
  "rcgen",
  "rpassword",
  "runix-api",
+ "runix-apple",
  "runix-artifacts",
  "runix-auth",
  "runix-cache",
@@ -3310,6 +3324,8 @@ dependencies = [
 name = "runix-simulator"
 version = "0.1.0"
 dependencies = [
+ "regex",
+ "runix-apple",
  "runix-executor",
  "runix-runner",
  "runix-runner-agent",

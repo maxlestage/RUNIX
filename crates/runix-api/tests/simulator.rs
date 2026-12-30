@@ -358,3 +358,98 @@ fn without_a_simulated_machine_a_simulated_job_is_marked_and_says_why() {
     assert_eq!(v.outcome, Some(Outcome::Hybrid));
     assert!(log(&server, id, 0).contains("no simulated machine of this kind"));
 }
+
+/// A simulated Mac reads the project it is given: its scheme, its tests, and what a real one
+/// would refuse.
+#[test]
+fn a_simulated_mac_reads_the_project() {
+    let server = start();
+    let repo = temp("apple");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    std::fs::create_dir_all(repo.join("Sources/Kit")).unwrap();
+    std::fs::create_dir_all(repo.join("Tests/KitTests")).unwrap();
+    std::fs::write(
+        repo.join("Package.swift"),
+        "// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(name: \"Kit\", targets: [.target(name: \"Kit\"), .testTarget(name: \"KitTests\", dependencies: [\"Kit\"])])\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("Sources/Kit/Kit.swift"), "public let one = 1\n").unwrap();
+    std::fs::write(
+        repo.join("Tests/KitTests/K.swift"),
+        "import Testing\n@Test func one() {}\n@Test func two() {}\n@Test func three() {}\n",
+    )
+    .unwrap();
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "kit"]);
+    let source = Source {
+        repository: repo.display().to_string(),
+        revision: git(&["rev-parse", "HEAD"]),
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let mac = simulated(&server, "mac-mini", quick(), &stop);
+    let workflow = r#"jobs:
+  kit:
+    machine: { os: macos, execution: simulated }
+    steps:
+      - checkout
+      - run: |
+          set -o pipefail
+          swift test | xcbeautify
+  app:
+    machine: { os: macos, execution: simulated }
+    steps:
+      - checkout
+      - run: xcodebuild test -project App.xcodeproj -scheme App
+"#;
+    // The agent is registered before the pipeline arrives.
+    let started = Instant::now();
+    loop {
+        let agents: Vec<protocol::AgentView> = http()
+            .get(format!("{server}{}", protocol::AGENTS))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap();
+        if !agents.is_empty() {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let id = submit(&server, workflow, source);
+    wait(&server, id, |v| v.outcome.is_some());
+    stop.store(true, Ordering::Relaxed);
+    mac.join().unwrap().unwrap();
+    let v = view(&server, id);
+    let of = |name: &str| v.jobs.iter().position(|j| j.id == name).unwrap();
+    let kit = of("kit");
+    assert_eq!(v.jobs[kit].state, JobState::Done(Status::Simulated));
+    let played = log(&server, id, kit);
+    assert!(played.contains("Package Kit: Kit, KitTests"), "{played}");
+    assert!(played.contains("Executed 3 tests"), "{played}");
+    let app = of("app");
+    assert_eq!(
+        v.jobs[app].state,
+        JobState::Done(Status::Failed {
+            step: 2,
+            code: Some(66)
+        })
+    );
+    let refused = log(&server, id, app);
+    assert!(
+        refused.contains("xcodebuild: error: 'App.xcodeproj' does not exist."),
+        "{refused}"
+    );
+}

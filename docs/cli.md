@@ -126,6 +126,9 @@ runix dast https://pr-12.preview.example.org/ --max-pages 200 --fail-on medium -
 runix iac
 runix iac --fail-on critical --json
 runix iac --sarif found/iac.sarif --fail-on never
+runix apple
+runix apple ios --fail-on medium --json
+runix apple --allow signing --sarif found/apple.sarif
 runix scripts
 runix scripts --fail-on medium --json
 runix plugin list
@@ -350,6 +353,29 @@ A patch of Kustomize, only a piece of an object, is not accused of what it leave
 an image without a tag when a `kustomization.yaml` gives it one. A file ignores a rule with a comment that names it
 (`# runix:allow k8s-privileged`). Exit code 1 when a
 finding is at least as serious as `--fail-on` (`high` by default).
+`runix apple` reads the Apple projects of the folder, on any system and without Xcode: the
+Xcode projects (`.xcodeproj`, their `.xcconfig` files and folders kept in step with the
+disk), workspaces, schemes and test plans, the projects described for XcodeGen
+(`project.yml`), the Swift packages (`Package.swift`, read and never run,
+`Package.resolved`), `Podfile.lock`, and their `Info.plist`, entitlements, privacy
+manifests, catalogs of images and translations. It says their targets (kind, minimum
+version, identifier, Swift, signing), their schemes and their packages (all of it with
+`--json`), then what is wrong, at its line. Critical: a project that cannot be read. High:
+a file, an `Info.plist` or an entitlements file that is not there, two products of the
+same name, an extension whose identifier or minimum version is not that of its
+application, a version of Swift that Xcode does not know, a use of the camera, the
+microphone, the position… with no sentence in `Info.plist` for the person, `UIWebView`,
+a signing both automatic and by hand, a debugger let into what is published, a scheme that names a target, a configuration or a test plan the project does not have, a
+package without its folder, a translation whose `%@` and `%d` are not those of the
+others. Medium: a name that only the letter case of a Mac finds, a signing by hand
+without its profile, connections in clear allowed everywhere, no icon, no
+reason in the privacy manifest for what Apple asks one, a package on a branch or without
+`Package.resolved`, a `Podfile` changed since its lock. Low: a file compiled twice, a
+translation missing, a scheme that is not shared. These are checks of RUNIX, not those of
+Xcode: only a Mac compiles, signs and tests. A file ignores a rule with a comment that
+names it (`runix:allow cleartext`), what Git ignores is left out, and `--allow RULE` leaves
+a rule out for the files Xcode writes itself. Exit code 1 when a finding is at least as
+serious as `--fail-on` (`high` by default), or when there is no Apple project.
 `runix scripts` checks the scripts of the project: its shell scripts (`*.sh`, `*.bash`,
 or a `#!` of `sh`, `bash`, `dash`, `zsh`, `ksh`) and the `run:` steps of its workflows
 (`.runix/`, and `.github/workflows/`), each finding at its line in the file.

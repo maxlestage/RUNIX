@@ -8,10 +8,12 @@ description = "RUNIX LAB machine simulator: simulated agents that stand for mach
 repository = "https://github.com/maxlestage/RUNIX"
 
 [dependencies]
+runix-apple = { path = "../runix-apple" }
 runix-executor = { path = "../runix-executor" }
 runix-runner = { path = "../runix-runner" }
 runix-runner-agent = { path = "../runix-runner-agent" }
 runix-workflow = { path = "../runix-workflow" }
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = "3"
 sha2 = "0.11"
