@@ -1,0 +1,437 @@
+//! What a job signs with on a Mac (`signing:`): its certificate and its provisioning
+//! profiles, given by its secrets, in a keychain made for it and removed with it.
+//!
+//! The keychain has a password of its own, that nobody reads, and is put before those of
+//! the user in the list the tools of Apple search: theirs are neither opened nor changed.
+//! No password is on a command line, which every user of the machine can read. The steps
+//! are given the name of the keychain and of the identity, not the certificate.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use base64::Engine;
+use runix_workflow::model;
+
+/// Before the name of its folder, which holds the process of its agent.
+const PREFIX: &str = "runix-signing-";
+
+/// Where Xcode looks for provisioning profiles: since its version 16, and before.
+const PROFILES: [&str; 2] = [
+    "Library/Developer/Xcode/UserData/Provisioning Profiles",
+    "Library/MobileDevice/Provisioning Profiles",
+];
+
+/// An identity of a keychain: a certificate, with its private key.
+#[derive(Debug, PartialEq)]
+struct Identity {
+    fingerprint: String,
+    name: String,
+    /// What the system reproaches it: expired, not trusted…
+    wrong: Option<String>,
+}
+
+/// The keychain of a job, until it is dropped.
+pub(crate) struct Signing {
+    folder: PathBuf,
+    keychain: PathBuf,
+    identity: Identity,
+    /// The profiles that were not on the machine before.
+    profiles: Vec<PathBuf>,
+}
+
+impl Signing {
+    /// Makes the keychain of a job, `secret` giving the values of its secrets; what it
+    /// did, for the log.
+    pub(crate) fn prepare(
+        asked: &model::Signing,
+        secret: impl Fn(&str) -> Option<String>,
+    ) -> Result<(Signing, Vec<String>), String> {
+        if !cfg!(target_os = "macos") {
+            return Err("only a Mac signs for Apple".into());
+        }
+        let value = |name: &String| secret(name).ok_or(format!("the secret {name} is not given"));
+        let bytes = |name: &String| {
+            decoded(&value(name)?).ok_or(format!("the secret {name} is not a file in Base64"))
+        };
+        let certificate = bytes(&asked.certificate)?;
+        let password = asked.password.as_ref().map(value).transpose()?;
+        let password = password.unwrap_or_default();
+
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let folder = std::env::temp_dir().join(format!(
+            "{PREFIX}{}-{}",
+            std::process::id(),
+            COUNT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let failed = |e: std::io::Error| format!("{}: {e}", folder.display());
+        let mut made = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut made, 0o700);
+        made.create(&folder).map_err(failed)?;
+        let mut this = Signing {
+            keychain: folder.join("job.keychain-db"),
+            folder: folder.clone(),
+            identity: Identity {
+                fingerprint: String::new(),
+                name: String::new(),
+                wrong: None,
+            },
+            profiles: Vec::new(),
+        };
+        // After it: given back before it is dropped, which takes it again.
+        let _alone = alone()?;
+        let left = sweep();
+        let mut own = [0u8; 24];
+        getrandom::fill(&mut own).map_err(|e| format!("no random number: {e}"))?;
+        let own = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(own);
+        let file = folder.join("certificate.p12");
+        std::fs::write(&file, certificate).map_err(failed)?;
+        let keychain = quoted(&this.keychain.to_string_lossy())?;
+        let said = security(&[
+            format!("create-keychain -p {own} {keychain}"),
+            // Neither after a while, nor when the Mac sleeps.
+            format!("set-keychain-settings {keychain}"),
+            format!("unlock-keychain -p {own} {keychain}"),
+            format!(
+                "import {} -k {keychain} -f pkcs12 -P {} -T /usr/bin/codesign -T /usr/bin/productsign -T /usr/bin/security",
+                quoted(&file.to_string_lossy())?,
+                quoted(&password)?
+            ),
+            // Or a window asks whoever sits at the Mac to let codesign use the key.
+            format!(
+                "set-key-partition-list -S apple-tool:,apple:,codesign: -s -k {own} {keychain}"
+            ),
+        ])?;
+        let _ = std::fs::remove_file(&file);
+        let listed = ask(
+            &["find-identity", "-p", "codesigning"],
+            Some(&this.keychain),
+        )?;
+        let mut found = identities(&listed);
+        if found.is_empty() {
+            return Err(format!(
+                "the secret {} has no certificate to sign code with, and its key{}",
+                asked.certificate,
+                reproach(&said)
+            ));
+        }
+        let mut lines = Vec::new();
+        if left > 0 {
+            lines.push(format!(
+                "signing: {left} keychain(s) left by an agent that was killed removed"
+            ));
+        }
+        for identity in &found {
+            let but = identity.wrong.as_ref();
+            lines.push(format!(
+                "signing: {}{}",
+                identity.name,
+                but.map_or(String::new(), |w| format!(" (macOS says {w})"))
+            ));
+        }
+        // The first that nothing is wrong with.
+        let best = found.iter().position(|i| i.wrong.is_none()).unwrap_or(0);
+        this.identity = found.swap_remove(best);
+        let mut searched = vec![this.keychain.clone()];
+        searched.extend(keychains()?);
+        search(&searched)?;
+        for name in &asked.profiles {
+            let profile = bytes(name)?;
+            let (id, title) = this.profile(&profile).map_err(|e| format!("{name}: {e}"))?;
+            lines.push(format!("signing: provisioning profile {title} ({id})"));
+        }
+        lines.push("signing: in a keychain of this job alone, removed with it".into());
+        Ok((this, lines))
+    }
+
+    /// Puts a provisioning profile where Xcode looks for it: its identifier, its name.
+    fn profile(&mut self, bytes: &[u8]) -> Result<(String, String), String> {
+        let file = self.folder.join("profile");
+        let write =
+            |to: &Path| std::fs::write(to, bytes).map_err(|e| format!("{}: {e}", to.display()));
+        write(&file)?;
+        let plist = ask(&["cms", "-D", "-i"], Some(&file))
+            .map_err(|_| "not a provisioning profile".to_owned())?;
+        let (Some(id), Some(title)) = (text_of(&plist, "UUID"), text_of(&plist, "Name")) else {
+            return Err("a provisioning profile without a UUID".into());
+        };
+        // It names a file.
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err("a provisioning profile without a UUID".into());
+        }
+        let extension = if plist.contains("<string>OSX</string>") {
+            "provisionprofile"
+        } else {
+            "mobileprovision"
+        };
+        let home = std::env::home_dir().ok_or("no home folder")?;
+        for folder in PROFILES {
+            let folder = home.join(folder);
+            let to = folder.join(format!("{id}.{extension}"));
+            if !to.exists() {
+                std::fs::create_dir_all(&folder)
+                    .map_err(|e| format!("{}: {e}", folder.display()))?;
+                write(&to)?;
+                self.profiles.push(to);
+            }
+        }
+        Ok((id, title))
+    }
+
+    /// What its steps are told.
+    pub(crate) fn env(&self) -> [(String, String); 2] {
+        [
+            (
+                "RUNIX_SIGNING_KEYCHAIN".into(),
+                self.keychain.display().to_string(),
+            ),
+            (
+                "RUNIX_SIGNING_IDENTITY".into(),
+                self.identity.fingerprint.clone(),
+            ),
+        ]
+    }
+}
+
+impl Drop for Signing {
+    fn drop(&mut self) {
+        for profile in &self.profiles {
+            let _ = std::fs::remove_file(profile);
+        }
+        let _alone = alone();
+        remove(&self.folder);
+    }
+}
+
+/// Removes the keychain of `folder` from the list searched, and the folder.
+fn remove(folder: &Path) {
+    let _ = ask(&["delete-keychain"], Some(&folder.join("job.keychain-db")));
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+/// The list of keychains is one for all the jobs of a user: read, then written, by one at
+/// a time.
+fn alone() -> Result<std::fs::File, String> {
+    let path = std::env::temp_dir().join("runix-signing.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    file.lock()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(file)
+}
+
+/// Removes the keychains of agents that were killed: how many.
+fn sweep() -> usize {
+    let Ok(folders) = std::fs::read_dir(std::env::temp_dir()) else {
+        return 0;
+    };
+    folders
+        .flatten()
+        .filter(|f| {
+            let name = f.file_name();
+            let of = name.to_str().and_then(|n| n.strip_prefix(PREFIX));
+            of.and_then(|n| n.split('-').next()?.parse().ok())
+                .is_some_and(|pid: i32| !runs(pid))
+        })
+        .map(|f| remove(&f.path()))
+        .count()
+}
+
+/// Whether a process of this machine has this number.
+fn runs(pid: i32) -> bool {
+    #[cfg(unix)]
+    // SAFETY: a system call that takes two integers; the signal 0 is sent to nobody.
+    let there = unsafe { libc::kill(pid, 0) } == 0
+        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    #[cfg(not(unix))]
+    let there = pid > 0;
+    there
+}
+
+/// The file a secret holds in Base64, written on one line or several.
+fn decoded(text: &str) -> Option<Vec<u8>> {
+    let text: String = text.split_whitespace().collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .ok()?;
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+/// A word of the commands `security` reads from its input.
+fn quoted(word: &str) -> Result<String, String> {
+    if word.contains(char::is_control) {
+        return Err("a password or a path with a character that nobody types".into());
+    }
+    Ok(format!(
+        "\"{}\"",
+        word.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
+}
+
+/// Has `security` run commands it reads from its input, where nobody else sees them: what
+/// it reproaches.
+fn security(commands: &[String]) -> Result<String, String> {
+    let cannot = |e: std::io::Error| format!("security cannot run: {e}");
+    let mut child = Command::new("/usr/bin/security")
+        .arg("-i")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(cannot)?;
+    if let Some(mut input) = child.stdin.take() {
+        for command in commands {
+            writeln!(input, "{command}").map_err(cannot)?;
+        }
+    }
+    let out = child.wait_with_output().map_err(cannot)?;
+    Ok(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+}
+
+/// The last thing `security` reproached, to end a sentence.
+fn reproach(said: &str) -> String {
+    match said.lines().rfind(|l| !l.trim().is_empty()) {
+        None => String::new(),
+        // What OpenSSL 3 writes unless it is asked otherwise.
+        Some(line) if line.contains("MAC verification failed") => {
+            ": its password is wrong, or it was written by OpenSSL 3 without `-legacy`, which macOS does not read"
+                .into()
+        }
+        Some(line) => format!(": {}", line.trim()),
+    }
+}
+
+/// What a command of `security` prints, with a path last.
+fn ask(args: &[&str], path: Option<&Path>) -> Result<String, String> {
+    let out = Command::new("/usr/bin/security")
+        .args(args)
+        .args(path)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("security cannot run: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(format!(
+            "security {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// The keychains of the user the tools of Apple search, in order.
+fn keychains() -> Result<Vec<PathBuf>, String> {
+    Ok(paths(&ask(&["list-keychains", "-d", "user"], None)?))
+}
+
+/// Has them search these.
+fn search(keychains: &[PathBuf]) -> Result<(), String> {
+    let out = Command::new("/usr/bin/security")
+        .args(["list-keychains", "-d", "user", "-s"])
+        .args(keychains)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("security cannot run: {e}"))?;
+    match out.status.success() {
+        true => Ok(()),
+        false => Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()),
+    }
+}
+
+/// The paths of `security list-keychains`, one a line, between quotes.
+fn paths(listed: &str) -> Vec<PathBuf> {
+    listed
+        .lines()
+        .map(|l| l.trim().trim_matches('"'))
+        .filter(|l| !l.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// The identities of `security find-identity`: those that match, valid or not.
+fn identities(listed: &str) -> Vec<Identity> {
+    let mut found: Vec<Identity> = Vec::new();
+    for line in listed.lines() {
+        // `  1) 3F…A0 "Apple Distribution: ACME (TEAM)" (CSSMERR_TP_CERT_EXPIRED)`
+        let Some((number, rest)) = line.trim().split_once(") ") else {
+            continue;
+        };
+        let Some((fingerprint, rest)) = rest.split_once(" \"") else {
+            continue;
+        };
+        let Some((name, after)) = rest.rsplit_once('"') else {
+            continue;
+        };
+        if number.parse::<u32>().is_err() || found.iter().any(|i| i.fingerprint == fingerprint) {
+            continue;
+        }
+        let wrong = after.trim().trim_matches(['(', ')']);
+        found.push(Identity {
+            fingerprint: fingerprint.to_owned(),
+            name: name.to_owned(),
+            wrong: (!wrong.is_empty()).then(|| wrong.to_owned()),
+        });
+    }
+    found
+}
+
+/// The text under `key` in a property list, at its first level or not: the first one.
+fn text_of(plist: &str, key: &str) -> Option<String> {
+    let (_, after) = plist.split_once(&format!("<key>{key}</key>"))?;
+    let after = after.trim_start().strip_prefix("<string>")?;
+    let (text, _) = after.split_once("</string>")?;
+    Some(
+        text.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_security_says_is_read() {
+        let listed = "\nPolicy: Code Signing\n  Matching identities\n  1) 0A1B \"Apple Distribution: \"ACME\" (TEAM01)\" (CSSMERR_TP_CERT_EXPIRED)\n  2) 2C3D \"Apple Development: b (TEAM02)\"\n     2 identities found\n\n  Valid identities only\n  1) 2C3D \"Apple Development: b (TEAM02)\"\n     1 valid identities found\n";
+        let found = identities(listed);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].name, "Apple Distribution: \"ACME\" (TEAM01)");
+        assert_eq!(found[0].wrong.as_deref(), Some("CSSMERR_TP_CERT_EXPIRED"));
+        assert_eq!(found[1].fingerprint, "2C3D");
+        assert_eq!(found[1].wrong, None);
+        assert!(identities("     0 identities found\n").is_empty());
+        assert_eq!(
+            paths("    \"/Users/a b/Library/Keychains/login.keychain-db\"\n    \"/x\"\n"),
+            [
+                PathBuf::from("/Users/a b/Library/Keychains/login.keychain-db"),
+                PathBuf::from("/x")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_profile_and_a_secret_are_read() {
+        let plist = "<dict>\n\t<key>AppIDName</key>\n\t<string>x</string>\n\t<key>Name</key>\n\t<string>A &amp; B</string>\n\t<key>UUID</key>\n\t<string>12ab-34</string>\n</dict>";
+        assert_eq!(text_of(plist, "Name").as_deref(), Some("A & B"));
+        assert_eq!(text_of(plist, "UUID").as_deref(), Some("12ab-34"));
+        assert_eq!(text_of(plist, "TeamName"), None);
+        assert_eq!(decoded("aGVs\nbG8=\n").as_deref(), Some(&b"hello"[..]));
+        assert_eq!(decoded("not-a-file"), None);
+        assert_eq!(decoded(" "), None);
+        assert_eq!(quoted(r#"a"b\c d"#).unwrap(), r#""a\"b\\c d""#);
+        assert!(quoted("a\nb").is_err());
+        assert_eq!(reproach("\n"), "");
+        assert!(reproach("security: SecKeychainItemImport: MAC verification failed during PKCS12 import (wrong password?)").contains("-legacy"));
+        assert!(runs(std::process::id() as i32));
+    }
+}

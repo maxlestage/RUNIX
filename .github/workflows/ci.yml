@@ -217,6 +217,8 @@ jobs:
         run: cargo run -p runix-cli -- agent status
       - name: The sandbox of a job on a Mac (no network, what it leaves running)
         run: cargo test -p runix-sandbox -p runix-executor --lib --test sandbox -- --nocapture
+      - name: A job signs with the certificate of its secrets, in a keychain of its own
+        run: cargo test -p runix-executor --test signing -- --nocapture
       - name: A server gives the agent the jobs of its architecture
         env:
           RUNIX_REQUIRE_ARCH: arm64

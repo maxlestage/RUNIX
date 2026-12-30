@@ -38,6 +38,7 @@ pub use received::{Received, ReceivedFile, wanted};
 /// Removes a folder a job may have made read-only in part.
 pub use runix_sandbox::remove;
 mod services;
+mod signing;
 mod sources;
 pub mod tools;
 
@@ -2174,8 +2175,34 @@ fn run_attempt(
     if let Some(s) = &running_services {
         env.extend(s.env.iter().cloned());
     }
-    // The secrets it asked for, as environment variables.
-    env.extend(context.secrets_of(job));
+    // The secrets it asked for, as environment variables; but those it signs with, read
+    // here and put in a keychain of its own, removed when the attempt ends.
+    let mut secrets = context.secrets_of(job);
+    let _signing = match &job.signing {
+        None => None,
+        Some(asked) => {
+            let value = |name: &str| secrets.iter().find(|(n, _)| n == name).map(|s| s.1.clone());
+            match signing::Signing::prepare(asked, value) {
+                Ok((signing, lines)) => {
+                    for line in lines {
+                        output.line(Stream::Runix, &line);
+                    }
+                    env.extend(signing.env());
+                    secrets.retain(|(name, _)| !asked.secrets().any(|n| n == name));
+                    Some(signing)
+                }
+                Err(e) => {
+                    output.line(Stream::Runix, &format!("signing: {e}"));
+                    if let Some(sandbox) = sandbox.take() {
+                        sandbox.stop_all();
+                    }
+                    let _ = runix_sandbox::remove(&workdir);
+                    return not_begun(output, deadline);
+                }
+            }
+        }
+    };
+    env.extend(secrets);
     for (axis, value) in &job.matrix {
         env.push((format!("RUNIX_MATRIX_{}", variable(axis)), value.clone()));
     }

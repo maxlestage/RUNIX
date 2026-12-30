@@ -349,9 +349,9 @@ pub fn mac(ctx: &Ctx<'_>) -> Page {
                     "Pools de máquinas, incluso con un solo Mac",
                 )),
                 t(L(
-                    "Your Mac can belong to mac-native and mac-ios at the same time, within its capabilities and its permissions. No Mac joins mac-release yet: it needs signing, which no agent looks for.",
-                    "Votre Mac peut appartenir en même temps à mac-native et mac-ios, sous réserve de ses capacités et de ses permissions. Aucun Mac ne rejoint encore mac-release : il faut la signature, qu'aucun agent ne cherche.",
-                    "Tu Mac puede pertenecer a la vez a mac-native y mac-ios, según sus capacidades y sus permisos. Ningún Mac se une aún a mac-release: requiere la firma, que ningún agente busca.",
+                    "Your Mac can belong to mac-native and mac-ios at the same time, within its capabilities and its permissions. mac-release is for the jobs that sign: the certificate is given to them alone.",
+                    "Votre Mac peut appartenir en même temps à mac-native et mac-ios, sous réserve de ses capacités et de ses permissions. mac-release est pour les jobs qui signent : le certificat n'est donné qu'à eux.",
+                    "Tu Mac puede pertenecer a la vez a mac-native y mac-ios, según sus capacidades y sus permisos. mac-release es para los jobs que firman: el certificado solo se les da a ellos.",
                 )),
             ))
             .child(ul().class("plan pools").children(POOLS.iter().enumerate().map(

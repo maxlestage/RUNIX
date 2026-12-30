@@ -320,6 +320,7 @@ project that includes it starts from, and each says what is its own.
 | `timeout` | A duration: `90s`, `30m`, `2h`, `1d` (6 hours on an agent when it says none, no limit in `runix pipeline run`), counted from the start of its services and of its container, their images pulled included; the clone of its source, with the artifacts and the shared cache it receives, may take as long again, and no longer. A step ends with its command: a program it leaves running (`npm start &`) goes on for the next steps, and what it writes is shown for 5 s more (with `resources` or `--isolate`, it is stopped with the step or the job) |
 | `cache` | `true`, or `{ inputs: [...] }`: its earlier result is reused when its steps and inputs are unchanged; on a server, the job goes first to the agent that holds its cache, and its result is shared with the other agents of the same system and architecture. `cargo`, or `[cargo, npm]`: what these tools download, and build, is kept from one run to the next. `{ tools: [...], directories: [...], key: [...], inputs: [...] }`: the same tools, other folders of its workspace, and the files their key is made of (below) |
 | `secrets` | The secrets it is given as environment variables, by name; their values are masked in its log |
+| `signing` | On a Mac: the secrets it signs with, a certificate and its provisioning profiles, put in a keychain of its own; see [signing for Apple](#signing-for-apple) |
 | `env` | Variables given to its steps, over those of the workflow (see [Variables](#variables)) |
 | `outputs` | The variables it gives to the jobs that depend on it, out of those its steps write in `$RUNIX_ENV` (see [From one job to another](#from-one-job-to-another)) |
 | `packages` | The packages of the monorepo it builds or tests: it runs only when a change touches one of them, or what they depend on |
@@ -403,8 +404,8 @@ emulation if Docker has it. The images of its `services` are always left to Dock
 what its agent finds on it: `linux-general` (every Linux), `linux-heavy` (with Docker),
 `mac-native` (Xcode), `mac-ios`, `mac-tvos`, `mac-watchos`, `mac-visionos` (Xcode and the
 simulators of that system). They are the same for both architectures: `architecture` tells
-an Intel Mac of `mac-native` from one with an Apple chip. No machine joins `mac-release`
-yet: it needs a signing configuration, which no agent looks for.
+an Intel Mac of `mac-native` from one with an Apple chip. `mac-release` is every Mac with
+Xcode, for the jobs that [sign what they release](#signing-for-apple).
 
 Any other name is that of a runner group, the machines put together on the server
 (`runix agent set mac-mini --group macs`): `pool: macs` asks for one of them, and the job
@@ -1441,6 +1442,46 @@ A volume is made for the job, holds at first what the image that takes it first 
 what is to be kept from one run to the next goes in its [cache](#ready-made-caches). It is never a
 folder of the machine: a workflow cannot name one. What is written in a volume the job
 itself has counts in its `disk`.
+
+### Signing for Apple
+
+```yaml
+jobs:
+  release:
+    machine: { os: macos, pool: mac-release }
+    signing:
+      certificate: APPLE_CERTIFICATE
+      password: APPLE_CERTIFICATE_PASSWORD
+      profiles: [APPLE_PROFILE]
+    steps:
+      - checkout
+      - run: xcodebuild archive -scheme App -archivePath build/App.xcarchive CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="$RUNIX_SIGNING_IDENTITY"
+```
+
+`signing:` names secrets, that RUNIX reads and the steps do not get: `certificate`, a
+certificate with its private key, exported from Keychain Access (`.p12`), in Base64;
+`password`, that of this file; `profiles`, provisioning profiles, in Base64 too. A secret
+says [which jobs, branches and environments it serves](cli.md#secrets): the
+certificate reaches those alone, never a fork.
+
+```sh
+base64 -i certificate.p12 | runix secret set APPLE_CERTIFICATE --server https://ci.example.org --repository https://example.org/app.git --job release --branch main
+```
+
+On the Mac, before the first step, the agent makes a keychain for this job, with a password
+nobody reads, puts the certificate in it, puts it before the others in the list `codesign`
+and `xcodebuild` search, and the profiles where Xcode looks for them. The steps are told
+`RUNIX_SIGNING_IDENTITY` (the fingerprint of the certificate, for `codesign --sign` and
+`CODE_SIGN_IDENTITY`) and `RUNIX_SIGNING_KEYCHAIN`. The log names the certificate, and what
+macOS reproaches it (expired, not trusted). When the job ends, whatever its end, the keychain
+and the profiles go; those of an agent that was killed go with the next job that signs. The
+keychains of the user are not opened, nor changed. While the job runs, another job of the
+same user on the same Mac could sign with it: a Mac that releases runs those jobs alone
+(`--capacity 1`, `--projects acme/app`).
+
+A `.p12` written by OpenSSL 3 needs its option `-legacy`: macOS does not read the other
+format. To notarize, a job asks for the key of App Store Connect in its `secrets`, writes it
+in a file and runs `xcrun notarytool submit --wait`.
 
 ### What a job consumes
 

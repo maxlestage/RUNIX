@@ -279,6 +279,9 @@ pub struct PlannedJob {
     /// The secrets it asks for, by name.
     #[serde(default)]
     pub secrets: Vec<String>,
+    /// What it signs with on a Mac: secrets among the former, that its steps do not get.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing: Option<crate::model::Signing>,
     /// The packages of the monorepo it is about.
     #[serde(default)]
     pub packages: Vec<String>,
@@ -884,7 +887,11 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                     on: r.on.clone(),
                 }),
                 resources: job.resources.clone(),
-                secrets: job.secrets.clone(),
+                secrets: (job.secrets.iter())
+                    .chain(job.signing.iter().flat_map(|s| s.secrets()))
+                    .cloned()
+                    .collect(),
+                signing: job.signing.clone(),
                 outputs: job.outputs.iter().map(|o| fill(o, &values)).collect(),
                 given: Vec::new(),
                 env: job

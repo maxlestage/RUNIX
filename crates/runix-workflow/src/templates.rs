@@ -184,6 +184,7 @@ fn under(job: &mut Job, template: &Job, copied: &mut size::Copied) -> Result<(),
         timeout,
         cache,
         secrets,
+        signing,
         env,
         outputs,
         toolchains,
@@ -226,6 +227,7 @@ fn under(job: &mut Job, template: &Job, copied: &mut size::Copied) -> Result<(),
     option(&mut job.timeout, timeout);
     option(&mut job.cache, cache);
     list(&mut job.secrets, secrets);
+    option(&mut job.signing, signing);
     map(&mut job.env, env);
     list(&mut job.outputs, outputs);
     map(&mut job.toolchains, toolchains);

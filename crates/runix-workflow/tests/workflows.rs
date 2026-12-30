@@ -163,6 +163,58 @@ fn reads_the_first_example_and_plans_it_in_three_stages() {
 }
 
 #[test]
+fn a_job_signs_on_a_mac_with_secrets_its_steps_do_not_get() {
+    let source = "jobs:
+  release:
+    runner: macos
+    secrets: [TOKEN]
+    signing: { certificate: CERTIFICATE, password: PASSWORD, profiles: [PROFILE] }
+    steps: [checkout]
+";
+    let plan = plan(&parse(source).unwrap(), &Context::default());
+    let job = &plan.jobs[0];
+    // Asked of the server as the others are, and told apart.
+    assert_eq!(job.secrets, ["TOKEN", "CERTIFICATE", "PASSWORD", "PROFILE"]);
+    let signing = job.signing.as_ref().unwrap();
+    assert_eq!(signing.certificate, "CERTIFICATE");
+    for (from, to, why) in [
+        (
+            "runner: macos",
+            "runner: linux",
+            "signing: only a job on a Mac signs for Apple",
+        ),
+        (
+            "[TOKEN]",
+            "[TOKEN, PROFILE]",
+            "signing: `PROFILE` is in its `secrets` too",
+        ),
+        (
+            "[PROFILE]",
+            "[PASSWORD]",
+            "signing: a secret is named twice",
+        ),
+        (
+            "password: PASSWORD",
+            "password: hunter2",
+            "secret `hunter2`: a name in capitals",
+        ),
+        (
+            "[TOKEN]",
+            "[TOKEN]\n    env: { PROFILE: x }",
+            "`PROFILE` is both a variable and a secret",
+        ),
+        (
+            "[TOKEN]",
+            "[TOKEN]\n    reproducible: true",
+            "reproducible: a job with secrets",
+        ),
+    ] {
+        let said = problems(&source.replace(from, to));
+        assert!(said.iter().any(|p| p.contains(why)), "{why}: {said:?}");
+    }
+}
+
+#[test]
 fn expands_a_matrix_into_one_job_per_combination() {
     let workflow = parse(MATRIX).unwrap();
     let plan = plan(&workflow, &Context::default());

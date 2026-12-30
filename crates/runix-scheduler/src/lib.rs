@@ -375,9 +375,7 @@ fn pool_requirement(pool: &str) -> &'static str {
         "linux-heavy" => "a Linux machine with Docker",
         "mac-native" => "a Mac with Xcode",
         "mac-ios" => "a Mac with Xcode and iOS simulators",
-        "mac-release" => {
-            "a Mac with Xcode and a signing configuration, which no agent looks for yet: none joins it"
-        }
+        "mac-release" => "a Mac with Xcode, whose codesign signs",
         "mac-tvos" => "a Mac with Xcode and tvOS simulators",
         "mac-watchos" => "a Mac with Xcode and watchOS simulators",
         "mac-visionos" => "a Mac with Xcode and visionOS simulators",
@@ -992,10 +990,10 @@ mod tests {
         assert_eq!(reasons.len(), 4, "{reasons:#?}");
         assert!(reasons.contains(&"linux-01: needs macos, this machine runs linux".to_owned()));
         assert!(reasons.contains(
-            &"mac-01: not in pool mac-release (it needs a Mac with Xcode and a signing configuration, which no agent looks for yet: none joins it)"
+            &"mac-01: not in pool mac-release (it needs a Mac with Xcode, whose codesign signs)"
                 .to_owned()
         ));
-        assert!(reasons.contains(&"mac-02: not in pool mac-release (it needs a Mac with Xcode and a signing configuration, which no agent looks for yet: none joins it)".to_owned()));
+        assert!(reasons.contains(&"mac-02: not in pool mac-release (it needs a Mac with Xcode, whose codesign signs)".to_owned()));
         let Placement::Nowhere(reasons) = place(&need(Some("windows"), None, None, false), &[])
         else {
             panic!();

@@ -287,6 +287,9 @@ pub struct Job {
     /// The secrets it is given, by name, as environment variables; masked in its log.
     #[serde(default)]
     pub secrets: Vec<String>,
+    /// What a job on a Mac signs with, from its secrets.
+    #[serde(default)]
+    pub signing: Option<Signing>,
     /// Variables given to its steps (`RUST_LOG: debug`), over those of the workflow;
     /// `${{ matrix.NAME }}` is filled in.
     #[serde(default)]
@@ -310,6 +313,32 @@ pub struct Job {
     /// queue…), by name.
     #[serde(default)]
     pub services: IndexMap<String, Service>,
+}
+
+/// `signing: { certificate: APPLE_CERTIFICATE, password: …, profiles: [APPLE_PROFILE] }`:
+/// the secrets a job on a Mac signs with. They are read by RUNIX, which puts them in a
+/// keychain of that job alone: its steps do not get them.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Signing {
+    /// The secret that holds the certificate and its key (a PKCS#12 file, in Base64).
+    pub certificate: String,
+    /// The one that holds its password, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    /// Those that hold provisioning profiles, each in Base64.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<String>,
+}
+
+impl Signing {
+    /// The names of its secrets.
+    pub fn secrets(&self) -> impl Iterator<Item = &String> {
+        [&self.certificate]
+            .into_iter()
+            .chain(&self.password)
+            .chain(&self.profiles)
+    }
 }
 
 /// `services: { db: { image: postgres:18, env: {…}, ports: [5432], ready: pg_isready } }`.

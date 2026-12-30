@@ -539,7 +539,7 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
             return;
         }
         let mut say = |message: String| problems.push(format!("job `{id}`: {message}"));
-        for name in &job.secrets {
+        for name in (job.secrets.iter()).chain(job.signing.iter().flat_map(|s| s.secrets())) {
             let mut chars = name.chars();
             let ok = matches!(chars.next(), Some('A'..='Z' | '_'))
                 && chars.all(|c| matches!(c, 'A'..='Z' | '0'..='9' | '_'))
@@ -550,10 +550,29 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                 ));
             }
         }
+        if let Some(signing) = &job.signing {
+            if job.container.is_some() || target_os(job).as_deref() != Some("macos") {
+                say("signing: only a job on a Mac signs for Apple (`runner: macos`), out of a container".into());
+            }
+            let mut names: Vec<&String> = signing.secrets().collect();
+            for name in &names {
+                if job.secrets.contains(name) {
+                    say(format!(
+                        "signing: `{name}` is in its `secrets` too: RUNIX reads it, its steps have no use for it"
+                    ));
+                }
+            }
+            names.sort();
+            if names.windows(2).any(|w| w[0] == w[1]) {
+                say("signing: a secret is named twice".into());
+            }
+        }
         for name in job.env.keys() {
             if let Err(why) = named(name) {
                 say(format!("variable `{name}`: {why}"));
-            } else if job.secrets.contains(name) {
+            } else if job.secrets.contains(name)
+                || job.signing.iter().any(|s| s.secrets().any(|n| n == name))
+            {
                 say(format!("`{name}` is both a variable and a secret"));
             }
         }
@@ -802,7 +821,7 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
         // Its second build is made by the server alone, of the same source: what it could
         // not have twice is refused.
         if job.reproducible == Some(true) {
-            if !job.secrets.is_empty() {
+            if !job.secrets.is_empty() || job.signing.is_some() {
                 say("reproducible: a job with secrets is not built again: build in this job, and use the secrets in one that needs it".into());
             }
             if job.manual == Some(true) {

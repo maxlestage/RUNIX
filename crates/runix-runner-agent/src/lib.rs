@@ -146,7 +146,7 @@ pub fn pools(platform: &str, has: impl Fn(&str) -> bool) -> Vec<String> {
                     pools.push(pool.to_owned());
                 }
             }
-            // Releases need signing, which a project configures explicitly.
+            // Releases need signing, with what a project gives its jobs.
             if has("apple_signing") && has("archive") {
                 pools.push("mac-release".to_owned());
             }

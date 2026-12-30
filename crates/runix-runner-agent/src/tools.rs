@@ -197,6 +197,58 @@ pub fn simulators_of(json: &str, platform: &str) -> Vec<String> {
     names
 }
 
+/// The physical devices this Mac reaches, by cable or by its network, in what `xcrun
+/// devicectl list devices` writes: their model and their system, not the name their owner
+/// gave them.
+pub fn devices(json: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    let mut found: Vec<String> = (value["result"]["devices"].as_array().into_iter().flatten())
+        .filter(|d| d["hardwareProperties"]["reality"].as_str() != Some("simulated"))
+        // One paired once is listed for ever.
+        .filter(|d| {
+            let tunnel = d["connectionProperties"]["tunnelState"].as_str();
+            tunnel.is_some_and(|state| state != "unavailable")
+        })
+        .map(|d| {
+            let hardware = &d["hardwareProperties"];
+            let model = ["marketingName", "deviceType", "productType"]
+                .iter()
+                .find_map(|k| hardware[k].as_str())
+                .unwrap_or("a device");
+            let version = d["deviceProperties"]["osVersionNumber"].as_str();
+            match (hardware["platform"].as_str(), version) {
+                (Some(platform), Some(version)) => format!("{model} ({platform} {version})"),
+                _ => model.to_owned(),
+            }
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// What `xcrun devicectl list devices` writes in a file: nothing it prints is for programs.
+fn devices_json() -> String {
+    let file = std::env::temp_dir().join(format!("runix-devices-{}.json", std::process::id()));
+    let path = file.to_string_lossy().into_owned();
+    let args = ["devicectl", "list", "devices", "--quiet", "--json-output"];
+    let said = output("xcrun", &[&args[..], &[&path]].concat());
+    let text = said.and_then(|_| std::fs::read_to_string(&file).ok());
+    let _ = std::fs::remove_file(&file);
+    text.unwrap_or_default()
+}
+
+/// The names of the keychains `security list-keychains` lists, a path between quotes on
+/// each line.
+pub fn keychains(listed: &str) -> Vec<String> {
+    listed
+        .lines()
+        .filter_map(|l| std::path::Path::new(l.trim().trim_matches('"')).file_stem())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect()
+}
+
 /// The platforms of Apple whose simulators an agent looks for: their capability, the
 /// name of their runtimes in simctl, and how people call them.
 pub const SIMULATED: [(&str, &str, &str); 3] = [
@@ -288,13 +340,21 @@ pub fn detect(platform: &str) -> (Vec<Capability>, Vec<String>) {
                 .flatten()
                 .unwrap_or_default()
         };
-        let (sdks, devices) = std::thread::scope(|scope| {
+        let (sdks, devices, plugged) = std::thread::scope(|scope| {
             let listed = scope.spawn(|| of_xcode("xcodebuild", &["-showsdks"]));
+            let plugged = scope.spawn(|| match has_xcode {
+                true => self::devices(&devices_json()),
+                false => Vec::new(),
+            });
             let devices = of_xcode(
                 "xcrun",
                 &["simctl", "list", "devices", "available", "--json"],
             );
-            (sdks(&listed.join().unwrap_or_default()), devices)
+            (
+                sdks(&listed.join().unwrap_or_default()),
+                devices,
+                plugged.join().unwrap_or_default(),
+            )
         });
         simulators = ios_simulators(&devices);
         let with_xcode = |what: &str| {
@@ -337,11 +397,27 @@ pub fn detect(platform: &str) -> (Vec<Capability>, Vec<String>) {
                 ios_sdk.map(|s| format!("xcodebuild -exportArchive, {s}")),
                 "IPA exports need Xcode and an iOS SDK",
             ),
-            // The agent never opens a keychain by itself.
+            capability(
+                "apple_device",
+                (!plugged.is_empty()).then(|| format!("{}: {}", plugged.len(), plugged.join(", "))),
+                "no iPhone, iPad, Watch, TV or Vision connected",
+            ),
             capability(
                 "apple_signing",
-                None,
-                "not checked: signing needs an explicit keychain configuration",
+                has_xcode
+                    .then(|| output("xcrun", &["--find", "codesign"]))
+                    .flatten()
+                    .map(|_| "codesign, with the certificate a job is given (`signing:`)".into()),
+                "signing needs Xcode",
+            ),
+            // Their names: the agent opens none.
+            capability(
+                "keychains",
+                output("security", &["list-keychains", "-d", "user"])
+                    .map(|listed| keychains(&listed))
+                    .filter(|names| !names.is_empty())
+                    .map(|names| format!("{} (not opened)", names.join(", "))),
+                "this user has no keychain",
             ),
             capability(
                 "notarization",
@@ -447,6 +523,25 @@ mod tests {
         assert_eq!(simulators_of(json, "watchOS"), ["Apple Watch Series 10"]);
         assert!(simulators_of(json, "tvOS").is_empty());
         assert!(ios_simulators("not json").is_empty());
+    }
+
+    #[test]
+    fn devices_and_keychains_are_read_without_what_their_owner_named() {
+        let json = r#"{"info": {"outcome": "success"}, "result": {"devices": [
+            {"connectionProperties": {"tunnelState": "connected", "transportType": "wired"},
+             "deviceProperties": {"name": "Phone of someone", "osVersionNumber": "26.2"},
+             "hardwareProperties": {"marketingName": "iPhone 17", "platform": "iOS", "reality": "physical"}},
+            {"connectionProperties": {"tunnelState": "disconnected"},
+             "deviceProperties": {"name": "x"},
+             "hardwareProperties": {"deviceType": "iPad"}},
+            {"connectionProperties": {"tunnelState": "unavailable"},
+             "deviceProperties": {"name": "gone", "osVersionNumber": "18.0"},
+             "hardwareProperties": {"marketingName": "iPhone 12", "platform": "iOS"}}]}}"#;
+        assert_eq!(devices(json), ["iPad", "iPhone 17 (iOS 26.2)"]);
+        assert!(devices("no devicectl").is_empty());
+        let listed =
+            "    \"/Users/a b/Library/Keychains/login.keychain-db\"\n    \"/x/ci.keychain\"\n";
+        assert_eq!(keychains(listed), ["login", "ci"]);
     }
 
     #[test]

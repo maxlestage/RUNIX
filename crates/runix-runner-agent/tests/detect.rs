@@ -21,8 +21,8 @@ fn describes_this_machine() {
         (agent.name.as_str(), agent.available, agent.detail.as_str()),
         (runix_runner_agent::AGENT, true, env!("CARGO_PKG_VERSION"))
     );
-    // The agent never claims signing on its own.
-    assert!(!profile.has("apple_signing"));
+    // Only a Mac with Xcode signs.
+    assert_eq!(profile.has("apple_signing"), profile.has("xcode"));
     if machine.platform == "linux" {
         assert!(profile.pools.iter().any(|p| p == "linux-general"));
     }

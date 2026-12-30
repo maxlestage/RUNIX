@@ -17,7 +17,9 @@ runix-secrets = { path = "../runix-secrets" }
 runix-tests = { path = "../runix-tests" }
 runix-toolchains = { path = "../runix-toolchains" }
 runix-workflow = { path = "../runix-workflow" }
+base64 = "0.23"
 flate2 = "1.1"
+getrandom = "0.4"
 globset = "0.4"
 sha2 = "0.11"
 serde = { version = "1", features = ["derive"] }

@@ -61,6 +61,7 @@ pipeline:
       if: outputs.VERSION != "none"   # what a job before gave, read once it ended
       manual: true          # waits for an approval
       secrets: [DEPLOY_KEY] # by name only: a value is never written in a workflow
+      # on a Mac, to sign for Apple: signing: { certificate: SECRET, password: SECRET, profiles: [SECRET] }
       steps:
         - checkout
         - artifact: { download: app, to: bin }   # what a job it depends on kept: bin/app

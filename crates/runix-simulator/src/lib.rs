@@ -310,6 +310,9 @@ pub fn play(
     } else {
         0
     };
+    if job.signing.is_some() {
+        say("signing: a keychain of this job alone (simulated: no certificate read)".into());
+    }
     for (index, action) in job.actions.iter().enumerate() {
         let step = index + 1;
         std::thread::sleep(settings.step);
