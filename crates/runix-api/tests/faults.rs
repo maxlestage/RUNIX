@@ -499,17 +499,22 @@ fn a_machine_in_quarantine_gives_its_job_to_another_one() {
     let source = project("repo-quarantine");
     let first = agent(&server, "machine-first");
     let os = std::env::consts::OS;
+    // Long on the first machine only, however long the second one takes to come.
+    let first_did =
+        std::env::temp_dir().join(format!("runix-quarantine-begun-{}", std::process::id()));
+    let _ = std::fs::remove_dir(&first_did);
+    let at = first_did.display();
     let id = submit(
         &server,
         &format!(
-            "jobs:\n  build:\n    runner: {os}\n    retry: {{ max: 2, on: [runner_lost] }}\n    steps:\n      - run: sleep 3\n"
+            "jobs:\n  build:\n    runner: {os}\n    retry: {{ max: 2, on: [runner_lost] }}\n    steps:\n      - run: 'if mkdir {at}; then sleep 60; fi'\n"
         ),
         &source,
     );
     let begun = Instant::now();
     loop {
         let v: PipelineView = get(&server, &protocol::pipeline(id));
-        if v.jobs[0].state == JobState::Running {
+        if v.jobs[0].state == JobState::Running && first_did.is_dir() {
             break;
         }
         assert!(begun.elapsed() < Duration::from_secs(30), "{v:?}");
@@ -529,6 +534,7 @@ fn a_machine_in_quarantine_gives_its_job_to_another_one() {
     assert!(said.contains("is in quarantine"), "{said}");
     first.leaves();
     second.leaves();
+    let _ = std::fs::remove_dir(&first_did);
 }
 
 #[test]

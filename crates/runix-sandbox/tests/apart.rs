@@ -124,6 +124,9 @@ fn a_job_kept_apart_on_a_mac_finds_no_way_out() {
     let (private_at, public_at, left_at) =
         (private.0.display(), public.0.display(), left.0.display());
     let home_at = home.display();
+    // The temporary folder of the user, for all their programs.
+    let temporary = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let temporary = temporary.to_str().unwrap();
     let mut ways = Vec::new();
 
     // What it is refused: each script passes where nothing holds it.
@@ -146,7 +149,7 @@ fn a_job_kept_apart_on_a_mac_finds_no_way_out() {
         // Another name of a tool, and it is changed where it is used from.
         format!("ln '{private_at}/bin/its-tool' tool && echo x > tool"),
         // What `git`, `cc`… of the machine are, for everybody.
-        "for f in \"$(getconf DARWIN_USER_TEMP_DIR)\" /tmp/; do echo x > \"${f}xcrun_db-$$\" && exit 0; echo x > \"${f}XCRUN_DB-$$\" && exit 0; done; exit 1".into(),
+        "for f in \"SHARED/\" /tmp/; do echo x > \"${f}xcrun_db-$$\" && exit 0; echo x > \"${f}XCRUN_DB-$$\" && exit 0; done; exit 1".replace("SHARED", temporary),
         format!("cat '{left_at}/key'"),
         format!("nc -U '{left_at}/s' < /dev/null"),
         format!("kill -0 {}", other.0.id()),
@@ -249,12 +252,11 @@ fn a_job_kept_apart_on_a_mac_finds_no_way_out() {
         "cd pack && xcodebuild -scheme pack -destination platform=macOS build",
         "BUILD SUCCEEDED",
     );
-    // Only read when the one above fails: whether Foundation told of the home of the job
-    // is what it takes.
+    works("ls ~/Library/Developer/Xcode/DerivedData", "Build");
+    // Only read when one above fails: what `xcrun` keeps, where, and what it looks for.
     run(
-        "cd pack && CFFIXED_USER_HOME=\"$HOME\" xcodebuild -scheme pack -destination platform=macOS -derivedDataPath other build | tail -5",
+        "getconf DARWIN_USER_TEMP_DIR; getconf DARWIN_USER_CACHE_DIR; ls -la \"$(getconf DARWIN_USER_TEMP_DIR)\" \"$(getconf DARWIN_USER_CACHE_DIR)\"; env | sort; xcrun_log=1 xcrun_verbose=1 cc --version 2>&1 | tail -40",
     );
-    works("ls ~/Library/Developer/Xcode/DerivedData", "pack-");
     works(
         "codesign --force --sign - a && codesign --verify a && echo signed",
         "signed",

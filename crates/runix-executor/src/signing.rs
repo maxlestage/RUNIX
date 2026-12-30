@@ -378,12 +378,16 @@ fn security(commands: &[String]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stderr).trim().to_owned())
 }
 
-/// The last thing `security` reproached, to end a sentence.
+/// The first thing `security` reproached, to end a sentence.
 fn reproach(said: &str) -> String {
-    match said.lines().rfind(|l| !l.trim().is_empty()) {
+    // What a command says, before that it failed (`import: returned 1`); the first that did
+    // has the next ones fail too.
+    let told = |l: &&str| !l.trim().is_empty() && !l.contains(": returned ");
+    let told = said.lines().find(told).or(said.lines().next_back());
+    match told {
         None => String::new(),
         // What OpenSSL 3 writes unless it is asked otherwise.
-        Some(line) if line.contains("MAC verification failed") => {
+        Some(_) if said.contains("MAC verification failed") => {
             ": its password is wrong, or it was written by OpenSSL 3 without `-legacy`, which macOS does not read"
                 .into()
         }

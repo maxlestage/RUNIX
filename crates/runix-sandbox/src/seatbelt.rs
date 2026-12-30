@@ -117,6 +117,8 @@ if [ -n "$builds" ]; then
         -IDEPackageSupportDisablePluginExecutionSandbox=YES
     [ -n "$given" ] || set -- -derivedDataPath "$HOME/Library/Developer/Xcode/DerivedData" "$@"
 fi
+# It asks the system where the home of its user is, unless it is told this way.
+export CFFIXED_USER_HOME="$HOME"
 exec REAL "$@"
 "#,
     ),
@@ -652,6 +654,8 @@ mod imp {
         /// Its `PATH`: that of its agent, after the commands made for it.
         path: std::ffi::OsString,
         rustup: Option<PathBuf>,
+        /// Its folders in those the system has for its user, temporary and of caches.
+        own: Vec<PathBuf>,
         /// Dropped last, once its folder is no more.
         _turn: Turn,
     }
@@ -786,8 +790,21 @@ mod imp {
                 seen: Mutex::default(),
                 path: std::env::var_os("PATH").unwrap_or_default(),
                 rustup: None,
+                own: Vec::new(),
                 _turn: turn,
             };
+            for which in [
+                libc::_CS_DARWIN_USER_TEMP_DIR,
+                libc::_CS_DARWIN_USER_CACHE_DIR,
+            ] {
+                let Some(folder) = of_system(which) else {
+                    continue;
+                };
+                let own = folder.join(apart.suffix());
+                let _ = remove(&own);
+                private(&own)?;
+                apart.own.push(own);
+            }
             for folder in ["home", "tmp", "bin"] {
                 private(&root.join(folder))?;
             }
@@ -795,7 +812,10 @@ mod imp {
             std::fs::write(root.join("mark"), b"").map_err(|e| e.to_string())?;
 
             let mut seen = Seen {
-                write: vec![root.join("home"), root.join("tmp")],
+                write: [root.join("home"), root.join("tmp")]
+                    .into_iter()
+                    .chain(apart.own.iter().cloned())
+                    .collect(),
                 read: vec![root.join("bin")],
                 simulators: view.simulators,
                 ..Seen::default()
@@ -838,6 +858,19 @@ mod imp {
                     seen.never.push(simulators);
                 }
                 apart.rustup = Some(home.join(".rustup")).filter(|r| r.is_dir());
+                // Where Xcode looks for them, told of the home of the job. Those of a job that
+                // signs come later.
+                for known in [
+                    "Library/Developer/Xcode/UserData/Provisioning Profiles",
+                    "Library/MobileDevice/Provisioning Profiles",
+                    "Library/Developer/Toolchains",
+                ] {
+                    let link = root.join("home").join(known);
+                    link.parent()
+                        .map_or(Ok(()), std::fs::create_dir_all)
+                        .and_then(|()| std::os::unix::fs::symlink(home.join(known), &link))
+                        .map_err(|e| format!("{}: {e}", link.display()))?;
+                }
             }
             for path in &view.write {
                 let there = real(path).ok_or_else(|| format!("{}: not there", path.display()))?;
@@ -884,6 +917,13 @@ mod imp {
             let all = std::iter::once(bin).chain(std::env::split_paths(&self.path));
             self.path = std::env::join_paths(all).map_err(|e| e.to_string())?;
             Ok(())
+        }
+
+        /// What the system adds to the temporary folder and to that of caches of its user,
+        /// for the programs of this job.
+        fn suffix(&self) -> String {
+            let name = self.root.file_name().unwrap_or_default();
+            format!("{}-own", name.to_string_lossy())
         }
 
         /// Its `PATH`.
@@ -939,6 +979,13 @@ mod imp {
                 .env("PATH", &self.path)
                 .env("HOME", self.root.join("home"))
                 .env("TMPDIR", self.root.join("tmp"))
+                // For what asks the system instead (`confstr`): `xcrun`, `mktemp`, `clang`.
+                .env("DIRHELPER_USER_DIR_SUFFIX", self.suffix())
+                // For what Xcode compiles to read a `Package.swift`.
+                .env(
+                    "SWIFTPM_MODULECACHE_OVERRIDE",
+                    self.root.join("home/Library/Caches/clang/ModuleCache"),
+                )
                 // Not the one its machine has for all: what is in it is compiled code.
                 .env(
                     "CLANG_MODULE_CACHE_PATH",
@@ -1028,6 +1075,9 @@ mod imp {
         fn drop(&mut self) {
             let _ = self.settled();
             let _ = remove(&self.root);
+            for own in &self.own {
+                let _ = remove(own);
+            }
         }
     }
 }
@@ -1192,7 +1242,8 @@ mod tests {
         let folder = root.join("it's $HOME");
         std::fs::create_dir_all(&folder).unwrap();
         let real = folder.join("real");
-        std::fs::write(&real, "#!/bin/sh\nprintf '%s|' \"$@\"\n").unwrap();
+        let text = "#!/bin/sh\n[ \"$CFFIXED_USER_HOME\" = \"$TOLD\" ] && printf '%s|' \"$@\"\n";
+        std::fs::write(&real, text).unwrap();
         std::fs::set_permissions(&real, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .unwrap();
         let said = |name: &str, args: &[&str]| {
@@ -1203,6 +1254,7 @@ mod tests {
                 .arg(name)
                 .args(args)
                 .env("HOME", "/a job")
+                .env("TOLD", if name == "xcodebuild" { "/a job" } else { "" })
                 .output()
                 .unwrap();
             assert!(out.status.success(), "{out:?}");
