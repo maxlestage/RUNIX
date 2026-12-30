@@ -27,7 +27,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -191,8 +191,16 @@ pub struct Proxy {
     refused: Arc<Mutex<Vec<(String, Refusal)>>>,
     /// Refusals already said.
     said: usize,
+    carried: Arc<Carried>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// What went through a proxy, in bytes.
+#[derive(Debug, Default)]
+struct Carried {
+    received: AtomicU64,
+    sent: AtomicU64,
 }
 
 /// How long the proxy waits for a request, or for a host to answer its connection.
@@ -208,9 +216,11 @@ impl Proxy {
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
         let refused = Arc::new(Mutex::new(Vec::new()));
+        let carried = Arc::new(Carried::default());
         let upstream = Arc::new(Upstream::from_env());
         let thread = {
             let (stop, refused, hosts) = (stop.clone(), refused.clone(), hosts.clone());
+            let carried = carried.clone();
             std::thread::Builder::new()
                 .name("runix-egress".into())
                 .spawn(move || {
@@ -221,10 +231,13 @@ impl Proxy {
                                 let _ = client.set_nodelay(true);
                                 let (refused, hosts, upstream) =
                                     (refused.clone(), hosts.clone(), upstream.clone());
+                                let carried = carried.clone();
                                 let _ = std::thread::Builder::new()
                                     .name("runix-egress-client".into())
                                     .spawn(move || {
-                                        let _ = serve_one(client, &hosts, &upstream, &refused);
+                                        let _ = serve_one(
+                                            client, &hosts, &upstream, &refused, &carried,
+                                        );
                                     });
                             }
                             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -240,6 +253,7 @@ impl Proxy {
             hosts,
             refused,
             said: 0,
+            carried,
             stop,
             thread: Some(thread),
         })
@@ -248,6 +262,14 @@ impl Proxy {
     /// Its port, on the loopback of the job.
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// The bytes the job received through it until now, and those it sent.
+    pub fn carried(&self) -> (u64, u64) {
+        (
+            self.carried.received.load(Ordering::Relaxed),
+            self.carried.sent.load(Ordering::Relaxed),
+        )
     }
 
     /// What it lets through, for the log.
@@ -571,19 +593,34 @@ fn tunnel(
     Ok(stream)
 }
 
-/// Copies both ways until both sides are done.
-fn splice(a: TcpStream, b: TcpStream) {
-    let (Ok(mut a_read), Ok(mut b_write)) = (a.try_clone(), b.try_clone()) else {
+/// Copies both ways until both sides are done, `carried` counting as it goes.
+fn splice(job: TcpStream, host: TcpStream, carried: &Arc<Carried>) {
+    let (Ok(job_read), Ok(host_write)) = (job.try_clone(), host.try_clone()) else {
         return;
     };
-    let forward = std::thread::spawn(move || {
-        let _ = io::copy(&mut a_read, &mut b_write);
-        let _ = b_write.shutdown(Shutdown::Write);
-    });
-    let (mut b_read, mut a_write) = (b, a);
-    let _ = io::copy(&mut b_read, &mut a_write);
-    let _ = a_write.shutdown(Shutdown::Write);
+    let counted = carried.clone();
+    let forward = std::thread::spawn(move || copy(job_read, host_write, &counted.sent));
+    copy(host, job, &carried.received);
     let _ = forward.join();
+}
+
+/// Copies `from` to `to` until its end, which `to` is told of.
+fn copy(mut from: TcpStream, mut to: TcpStream, count: &AtomicU64) {
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        match from.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => {
+                if to.write_all(&buffer[..n]).is_err() {
+                    break;
+                }
+                count.fetch_add(n as u64, Ordering::Relaxed);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    let _ = to.shutdown(Shutdown::Write);
 }
 
 /// Refuses `host` to the client, and keeps it to be said (once).
@@ -627,6 +664,7 @@ fn serve_one(
     hosts: &Hosts,
     upstream: &Upstream,
     refused: &Mutex<Vec<(String, Refusal)>>,
+    carried: &Arc<Carried>,
 ) -> io::Result<()> {
     client.set_nonblocking(false)?;
     client.set_read_timeout(Some(WAIT))?;
@@ -707,7 +745,8 @@ fn serve_one(
         };
         client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")?;
         server.write_all(&request.rest)?;
-        splice(client, server);
+        (carried.sent).fetch_add(request.rest.len() as u64, Ordering::Relaxed);
+        splice(client, server, carried);
         return Ok(());
     }
     // Plain HTTP: to the host, or to the agent's proxy, as it came.
@@ -754,7 +793,9 @@ fn serve_one(
     head.push_str("\r\n");
     server.write_all(head.as_bytes())?;
     server.write_all(&request.rest)?;
-    splice(client, server);
+    let sent = head.len() + request.rest.len();
+    carried.sent.fetch_add(sent as u64, Ordering::Relaxed);
+    splice(client, server, carried);
     Ok(())
 }
 

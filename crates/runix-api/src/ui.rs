@@ -3108,6 +3108,10 @@ pub(crate) async fn job(
         if let Some(disk) = usage.disk {
             stat(&mut body, "", &size(disk), "workspace at the end");
         }
+        if let (Some(received), Some(sent)) = (usage.received, usage.sent) {
+            stat(&mut body, "", &size(received), "received from the network");
+            stat(&mut body, "", &size(sent), "sent to it");
+        }
         body.push_str("</ul>");
     }
     body.push_str(&built_with(job));
@@ -3485,6 +3489,9 @@ struct Day {
     cpu_ms: u64,
     memory: u64,
     disk: u64,
+    /// What they received from the network and sent, where it was measured.
+    received: u64,
+    sent: u64,
     measured: usize,
     /// Releases made, and published, that day.
     releases: usize,
@@ -3606,6 +3613,8 @@ pub(crate) async fn analytics(
                 d.cpu_ms += usage.cpu_ms;
                 d.memory = d.memory.max(usage.memory);
                 d.disk = d.disk.max(usage.disk.unwrap_or(0));
+                d.received += usage.received.unwrap_or(0);
+                d.sent += usage.sent.unwrap_or(0);
                 d.measured += 1;
             }
             let ended = j.ended.map(crate::epoch_millis);
@@ -3706,6 +3715,8 @@ pub(crate) async fn analytics(
         all.cpu_ms += d.cpu_ms;
         all.memory = all.memory.max(d.memory);
         all.disk = all.disk.max(d.disk);
+        all.received += d.received;
+        all.sent += d.sent;
         all.measured += d.measured;
         all.releases += d.releases;
         all.published += d.published;
@@ -3939,6 +3950,14 @@ pub(crate) async fn analytics(
                 "",
                 &size(all.disk),
                 "largest workspace a job left",
+            );
+        }
+        if all.received + all.sent > 0 {
+            stat(
+                &mut body,
+                "",
+                &format!("{} · {}", size(all.received), size(all.sent)),
+                "received and sent on the network",
             );
         }
         body.push_str("</ul>");

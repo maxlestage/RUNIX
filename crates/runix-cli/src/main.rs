@@ -5894,6 +5894,11 @@ fn run_pipeline(
                     if let Some(disk) = usage.disk {
                         said.push(format!("workspace {}", size(disk)));
                     }
+                    if let (Some(received), Some(sent)) = (usage.received, usage.sent)
+                        && received + sent > 0
+                    {
+                        said.push(format!("network {} in, {} out", size(received), size(sent)));
+                    }
                     format!("  {}", paint.dim(&said.join(" · ")))
                 });
                 let Some(ci) = ci else {

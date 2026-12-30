@@ -287,6 +287,8 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
             cpu_ms: 61_250,
             memory: 734_003_200,
             disk: Some(12_582_912),
+            received: Some(5 << 20),
+            sent: Some(1 << 20),
         }),
         ..running
     };
@@ -412,6 +414,8 @@ async fn thousands_of_jobs_are_written_together_each_with_its_own() {
             cpu_ms: i as u64,
             memory: 1,
             disk: None,
+            received: None,
+            sent: None,
         }),
         images: (0..i % 3)
             .map(|n| runix_executor::UsedImage {

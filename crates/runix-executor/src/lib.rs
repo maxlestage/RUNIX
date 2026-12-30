@@ -233,6 +233,14 @@ pub struct Usage {
     /// What its workspace held once its steps ended, in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk: Option<u64>,
+    /// What its steps received from the network, in bytes, where they have one of their
+    /// own: a container, or a job held to some hosts. That of a machine does not say
+    /// what is whose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received: Option<u64>,
+    /// What they sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<u64>,
 }
 
 /// The size of the files under `dir`, links not followed.
@@ -1145,6 +1153,15 @@ impl Output {
             let u = usage.get_or_insert_with(Usage::default);
             u.cpu_ms += cpu_ms;
             u.memory = u.memory.max(memory);
+        }
+    }
+
+    /// Completes what its steps consumed, when it was measured.
+    fn held(&self, more: impl FnOnce(&mut Usage)) {
+        if let Ok(mut usage) = self.usage.lock()
+            && let Some(usage) = usage.as_mut()
+        {
+            more(usage);
         }
     }
 
@@ -3030,19 +3047,24 @@ fn run_attempt(
         output.line(Stream::Runix, &folders::keep(kept, workspace));
     }
     // What its steps consumed, when it is not their machine that said it, one by one.
-    let told = match &container {
-        Some(container) => container.consumed(),
-        None => sandbox
-            .as_ref()
-            .and_then(|s| s.consumed())
-            .map(|(cpu, memory)| (cpu, memory, None)),
-    };
-    if let Some((cpu_ms, memory, disk)) = told {
-        output.consumed(cpu_ms, memory);
-        if let (Some(disk), Ok(mut usage)) = (disk, output.usage.lock())
-            && let Some(u) = usage.as_mut()
-        {
-            u.disk = Some(disk);
+    match &container {
+        Some(container) => {
+            if let Some(told) = container.consumed() {
+                output.consumed(told.cpu_ms, told.memory);
+                output.held(|u| {
+                    u.disk = told.disk;
+                    u.received = told.received;
+                    u.sent = told.sent;
+                });
+            }
+        }
+        None => {
+            if let Some((cpu_ms, memory)) = sandbox.as_ref().and_then(|s| s.consumed()) {
+                output.consumed(cpu_ms, memory);
+            }
+            if let Some((received, sent)) = sandbox.as_ref().and_then(|s| s.carried()) {
+                output.held(|u| (u.received, u.sent) = (Some(received), Some(sent)));
+            }
         }
     }
     // What the job left running is stopped with it.
@@ -3059,11 +3081,8 @@ fn run_attempt(
         }
     }
     // What its workspace holds now, when its steps ran on this machine.
-    if container.is_none()
-        && let Ok(mut usage) = output.usage.lock()
-        && let Some(u) = usage.as_mut()
-    {
-        u.disk = Some(size_of(&workdir));
+    if container.is_none() {
+        output.held(|u| u.disk = Some(size_of(&workdir)));
     }
     if context.keep {
         output.line(

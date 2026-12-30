@@ -392,6 +392,13 @@ fn a_restricted_container_reaches_only_its_hosts() {
     ] {
         assert!(lines.contains(&line.to_owned()), "{line}: {lines:#?}");
     }
+    // Two answers of its server, and what the proxy says of what it refuses is not of
+    // the network.
+    let usage = report.jobs[0].usage.expect("measured");
+    assert!(
+        (60..4_000).contains(&usage.received.unwrap()) && usage.sent > Some(20),
+        "{usage:?}"
+    );
     assert_eq!(leftover_containers("fenced"), "");
 }
 
@@ -482,13 +489,18 @@ fn what_a_container_consumed_is_measured() {
     let (report, lines) = go(
         &dir,
         &format!(
-            "jobs:\n  heavy:\n    runner: linux\n    container: {IMAGE}\n    steps:\n      - run: awk 'BEGIN {{ for (i = 0; i < 5000000; i++) x += i; print \"summed\" }}'\n      - run: awk 'BEGIN {{ s = \"x\"; while (length(s) < 40000000) s = s s; print length(s) }}'\n      - run: head -c 3000000 /dev/zero > big.bin\n      - run: exit 3\n"
+            "jobs:\n  heavy:\n    runner: linux\n    container: {IMAGE}\n    steps:\n      - run: awk 'BEGIN {{ for (i = 0; i < 5000000; i++) x += i; print \"summed\" }}'\n      - run: awk 'BEGIN {{ s = \"x\"; while (length(s) < 40000000) s = s s; print length(s) }}'\n      - run: head -c 3000000 /dev/zero > big.bin\n      - run: nc -z -w 2 $(ip route | awk '/^default/ {{ print $3 }}') 9 || true\n      - run: exit 3\n"
         ),
     );
     // Of a job that failed too.
     assert_ne!(report.outcome, Outcome::Passed, "{lines:#?}");
     let usage = report.jobs[0].usage.expect("measured");
     assert!(usage.cpu_ms >= 100, "{usage:?}");
+    // It asked for a port of its machine, which answered that nobody listens.
+    assert!(
+        usage.sent > Some(0) && usage.received > Some(0),
+        "{usage:?}"
+    );
     assert!(
         (40_000_000..2_000_000_000).contains(&usage.memory),
         "{usage:?}"

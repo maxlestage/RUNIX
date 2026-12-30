@@ -248,4 +248,10 @@ fn a_restricted_job_reaches_only_its_hosts() {
     ] {
         assert!(lines.contains(&line.to_owned()), "{line}: {lines:#?}");
     }
+    // The page came by its proxy, which counts it.
+    let usage = report.jobs[0].usage.expect("measured");
+    assert!(
+        usage.received > Some(20_000) && usage.sent > Some(500),
+        "{usage:?}"
+    );
 }

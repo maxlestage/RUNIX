@@ -1457,6 +1457,13 @@ stay in memory included, which it gives back when it needs room. It is not measu
 image has no `cat`, nor when its runtime has a kernel of its own that does not say it
 (gVisor).
 
+What it received from the network and sent is measured where its steps have a network of
+their own: a container (its exchanges with its `services` included), and a job of
+`network: restricted`, by the proxy that is its only way out (`network 48.2 MB in, 310.4 KB
+out`). A job on the network of its machine is not measured: the machine does not say what
+is whose. What RUNIX itself transfers (the sources, the artifacts, the images) is not
+counted.
+
 ## Steps
 
 | Step | What it does |

@@ -26,7 +26,7 @@ use runix_workflow::units::parse_size;
 
 use crate::ending::Ending;
 use crate::process::{self, End};
-use crate::{Output, Stream, again};
+use crate::{Output, Stream, Usage, again};
 
 /// Where the job works, inside its container.
 pub const WORKSPACE: &str = "/workspace";
@@ -1261,7 +1261,29 @@ const CONSUMED: &str = "cd /sys/fs/cgroup 2>/dev/null && {
   echo \"memory $(cat memory.peak || cat memory/memory.max_usage_in_bytes)\"
 } 2>/dev/null
 cd - >/dev/null
-echo \"disk $(du -sk . 2>/dev/null | cut -f1)\"";
+echo \"disk $(du -sk . 2>/dev/null | cut -f1)\"
+cat /proc/net/dev 2>/dev/null";
+
+/// What a container received and sent, in bytes, by its interfaces but its loopback, as
+/// `/proc/net/dev` says it.
+fn carried(answer: &str) -> Option<(u64, u64)> {
+    let interfaces = answer.lines().filter_map(|line| {
+        let (name, numbers) = line.split_once(':')?;
+        let numbers: Vec<u64> = numbers
+            .split_whitespace()
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .ok()?;
+        Some((name.trim(), *numbers.first()?, *numbers.get(8)?))
+    });
+    interfaces.fold(None, |all, (name, received, sent)| {
+        let (r, s) = all.unwrap_or_default();
+        Some(match name {
+            "lo" => (r, s),
+            _ => (r + received, s + sent),
+        })
+    })
+}
 
 /// What [`CONSUMED`] answered.
 fn told(answer: &str) -> Option<(u64, u64, Option<u64>)> {
@@ -1572,7 +1594,7 @@ impl Container {
     /// once and what its workspace holds, in bytes. The kernel says it to the container
     /// itself, wherever its Docker is; none when its image has no `cat`, or its runtime a
     /// kernel of its own.
-    pub(crate) fn consumed(&self) -> Option<(u64, u64, Option<u64>)> {
+    pub(crate) fn consumed(&self) -> Option<Usage> {
         let mut asked = docker();
         asked.args([
             "exec",
@@ -1583,7 +1605,19 @@ impl Container {
             "-c",
             CONSUMED,
         ]);
-        told(&looked(asked, Duration::from_secs(10))?)
+        let answer = looked(asked, Duration::from_secs(10))?;
+        let (cpu_ms, memory, disk) = told(&answer)?;
+        // Its only way out, when it has a proxy to some hosts.
+        let through = self.egress.lock().ok();
+        let through = through.and_then(|p| p.as_ref().map(|p| p.carried()));
+        let network = through.or_else(|| carried(&answer));
+        Some(Usage {
+            cpu_ms,
+            memory,
+            disk,
+            received: network.map(|n| n.0),
+            sent: network.map(|n| n.1),
+        })
     }
 
     /// What the step that ended wrote for RUNIX ([`crate::handed`]), no longer there then:
@@ -1754,6 +1788,13 @@ mod tests {
         assert_eq!(told(two), Some((1234, 104_857_600, Some(2_097_152))));
         let one = "usage_nsec 2500000000\nmemory 4096\ndisk \n";
         assert_eq!(told(one), Some((2500, 4096, None)));
+        let devices = "disk 2048\nInter-|   Receive  |  Transmit\n face |bytes    packets|bytes packets\n    lo:     700 9 0 0 0 0 0 0     700 9 0 0 0 0 0 0\n  eth0: 5000000 4000 0 0 0 0 0 0   60000 900 0 0 0 0 0 0\n  eth1:      10 1 0 0 0 0 0 0   5 1 0 0 0 0 0 0\n";
+        assert_eq!(carried(devices), Some((5_000_010, 60_005)));
+        assert_eq!(
+            carried("    lo: 7 1 0 0 0 0 0 0 7 1 0 0 0 0 0 0\n"),
+            Some((0, 0))
+        );
+        assert_eq!(carried(two), None);
         // A kernel of its own, that says nothing.
         for nothing in [
             "",

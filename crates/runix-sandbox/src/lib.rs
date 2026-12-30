@@ -567,6 +567,16 @@ impl Sandbox {
         None
     }
 
+    /// The bytes its commands received from the network and those they sent, where they
+    /// have one of their own: through the proxy to the hosts it may reach, or none at
+    /// all. That of the machine does not say what is whose.
+    pub fn carried(&self) -> Option<(u64, u64)> {
+        match &self.egress {
+            Some(proxy) => Some(proxy.carried()),
+            None => self.network.map(|_| (0, 0)),
+        }
+    }
+
     /// How its network is cut, if it is.
     pub fn network(&self) -> Option<Isolation> {
         self.network

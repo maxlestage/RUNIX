@@ -600,6 +600,8 @@ mod tests {
             cpu_ms: 1,
             memory: 530 << 20,
             disk: None,
+            received: None,
+            sent: None,
         };
         let killed = diagnose(
             &planned,

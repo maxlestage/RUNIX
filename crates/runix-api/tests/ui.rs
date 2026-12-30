@@ -997,6 +997,8 @@ fn the_page_of_a_job_shows_what_it_consumed() {
                     cpu_ms: 12_400,
                     memory: 512 << 20,
                     disk: Some(3 << 20),
+                    received: Some(5 << 20),
+                    sent: Some(1 << 20),
                 }),
                 toolchains: Vec::new(),
                 images: Vec::new(),
@@ -1012,7 +1014,10 @@ fn the_page_of_a_job_shows_what_it_consumed() {
         "{section}"
     );
     assert!(
-        section.contains("<li><b class=\"\">512.0 MB</b><span>peak memory</span></li>"),
+        section.contains("<li><b class=\"\">512.0 MB</b><span>peak memory</span></li>")
+            && section.contains(
+                "<li><b class=\"\">5.0 MB</b><span>received from the network</span></li>"
+            ),
         "{section}"
     );
     assert!(
@@ -1033,6 +1038,8 @@ fn the_page_of_a_job_shows_what_it_consumed() {
             cpu_ms: 12_400,
             memory: 512 << 20,
             disk: Some(3 << 20),
+            received: Some(5 << 20),
+            sent: Some(1 << 20),
         })
     );
 }
@@ -1860,6 +1867,8 @@ fn the_analytics_draw_the_pipelines_day_by_day() {
             cpu_ms: 1_500,
             memory: 64 * 1024 * 1024,
             disk: Some(2 * 1024 * 1024),
+            received: Some(5 << 20),
+            sent: Some(1 << 20),
         }),
         toolchains: Vec::new(),
         images: Vec::new(),
