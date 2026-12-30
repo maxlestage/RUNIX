@@ -136,6 +136,7 @@ fn copy(
     dated: Option<u64>,
     output: &Output,
 ) -> Result<u64, String> {
+    let _placing = runix_toolchains::placing();
     let mut bytes = 0;
     for file in files {
         let (path, sha256) = (&file.path, &file.sha256);

@@ -41,6 +41,7 @@ use sha2::{Digest, Sha256, Sha512};
 mod again;
 mod fresh;
 pub mod lock;
+mod placing;
 mod rythme;
 pub mod stored;
 mod swift;
@@ -48,6 +49,7 @@ mod unpacked;
 
 use again::{Fault, Haste, patiently};
 pub use again::{Until, until};
+pub use placing::{Placing, placing};
 use unpacked::{components, settle, unpack};
 
 /// The languages a job may declare, with where they come from.

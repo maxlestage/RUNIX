@@ -422,6 +422,7 @@ fn to_machine(
     workdir: &Path,
     moved: Option<&Moved>,
 ) -> Result<Sources, String> {
+    let _placing = runix_toolchains::placing();
     let sources = head(from)?;
     let mut tar = tar::Archive::new(from);
     tar.set_preserve_mtime(true);

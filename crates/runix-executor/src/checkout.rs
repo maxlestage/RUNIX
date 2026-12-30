@@ -130,6 +130,7 @@ pub fn files(project: &Path) -> Vec<PathBuf> {
 /// stays a link when it was `cloned` by an agent: whoever wrote it is not to have the
 /// files of the agent read.
 pub fn copy_project(project: &Path, workdir: &Path, cloned: bool) -> std::io::Result<Vec<PathBuf>> {
+    let _placing = runix_toolchains::placing();
     let files = files(project);
     let mut copied = Vec::with_capacity(files.len());
     for file in &files {

@@ -27,6 +27,7 @@ fn place(path: &Path, skip: usize) -> Result<Option<PathBuf>, String> {
 
 /// Unpacks an archive into `to`, its first `skip` folders left out; nothing outside `to`.
 pub(crate) fn unpack(archive: &Path, to: &Path, skip: usize) -> Result<(), String> {
+    let _placing = crate::placing();
     let mut file = File::open(archive).map_err(|e| e.to_string())?;
     let mut head = [0; 4];
     let read = file.read_exact(&mut head).is_ok();
