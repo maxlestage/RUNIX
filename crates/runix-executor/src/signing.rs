@@ -386,8 +386,11 @@ fn reproach(said: &str) -> String {
     let told = said.lines().find(told).or(said.trim().lines().next_back());
     match told {
         None => String::new(),
-        // What OpenSSL 3 writes unless it is asked otherwise.
-        Some(_) if said.contains("MAC verification failed") => {
+        // What OpenSSL 3 writes unless it is asked otherwise. macOS says one or the other.
+        Some(line)
+            if said.contains("MAC verification failed")
+                || line.contains("passphrase you entered is not correct") =>
+        {
             ": its password is wrong, or it was written by OpenSSL 3 without `-legacy`, which macOS does not read"
                 .into()
         }
@@ -553,6 +556,8 @@ mod tests {
         assert_eq!(quoted(r#"a"b\c d"#).unwrap(), r#""a\"b\\c d""#);
         assert!(quoted("a\nb").is_err());
         assert_eq!(reproach("\n"), "");
+        let said = "security: SecKeychainItemImport: The user name or passphrase you entered is not correct.\nset-key-partition-list: returned 1\n";
+        assert!(reproach(said).starts_with(": its password is wrong"));
         let said = "security: unlock-keychain: no such file\nunlock-keychain: returned 50\nset-key-partition-list: returned 1\n";
         assert_eq!(reproach(said), ": security: unlock-keychain: no such file");
         assert_eq!(reproach("import: returned 1\n"), ": import: returned 1");

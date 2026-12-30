@@ -38,7 +38,7 @@ use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "macos")]
-pub(crate) use imp::Apart;
+pub(crate) use imp::{Apart, forget};
 
 /// What a profile is made of.
 #[derive(Clone, Debug, Default)]
@@ -654,8 +654,6 @@ mod imp {
         /// Its `PATH`: that of its agent, after the commands made for it.
         path: std::ffi::OsString,
         rustup: Option<PathBuf>,
-        /// Its folders in those the system has for its user, temporary and of caches.
-        own: Vec<PathBuf>,
         /// Dropped last, once its folder is no more.
         _turn: Turn,
     }
@@ -734,6 +732,28 @@ mod imp {
         *last = Some(Instant::now());
     }
 
+    /// What is added, for the programs of the job whose folder is `root`, to the temporary
+    /// folder and to that of caches the system has for its user.
+    fn suffix(root: &Path) -> String {
+        let name = root.file_name().unwrap_or_default();
+        format!("{}-own", name.to_string_lossy())
+    }
+
+    /// Removes the folders of the system a job whose folder was `root` had for itself.
+    pub(crate) fn forget(root: &Path) {
+        for which in [
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            libc::_CS_DARWIN_USER_CACHE_DIR,
+        ] {
+            let own = of_system(which).map(|folder| folder.join(suffix(root)));
+            if let Some(own) = own
+                && std::fs::symlink_metadata(&own).is_ok_and(|m| m.is_dir())
+            {
+                let _ = remove(&own);
+            }
+        }
+    }
+
     impl Apart {
         pub(crate) fn new(name: &str, view: &View) -> Result<Apart, String> {
             warm();
@@ -790,9 +810,10 @@ mod imp {
                 seen: Mutex::default(),
                 path: std::env::var_os("PATH").unwrap_or_default(),
                 rustup: None,
-                own: Vec::new(),
                 _turn: turn,
             };
+            forget(&root);
+            let mut own_folders = Vec::new();
             for which in [
                 libc::_CS_DARWIN_USER_TEMP_DIR,
                 libc::_CS_DARWIN_USER_CACHE_DIR,
@@ -800,10 +821,9 @@ mod imp {
                 let Some(folder) = of_system(which) else {
                     continue;
                 };
-                let own = folder.join(apart.suffix());
-                let _ = remove(&own);
+                let own = folder.join(suffix(&root));
                 private(&own)?;
-                apart.own.push(own);
+                own_folders.push(own);
             }
             for folder in ["home", "tmp", "bin"] {
                 private(&root.join(folder))?;
@@ -814,7 +834,7 @@ mod imp {
             let mut seen = Seen {
                 write: [root.join("home"), root.join("tmp")]
                     .into_iter()
-                    .chain(apart.own.iter().cloned())
+                    .chain(own_folders)
                     .collect(),
                 read: vec![root.join("bin")],
                 simulators: view.simulators,
@@ -919,13 +939,6 @@ mod imp {
             Ok(())
         }
 
-        /// What the system adds to the temporary folder and to that of caches of its user,
-        /// for the programs of this job.
-        fn suffix(&self) -> String {
-            let name = self.root.file_name().unwrap_or_default();
-            format!("{}-own", name.to_string_lossy())
-        }
-
         /// Its `PATH`.
         pub(crate) fn path(&self) -> &std::ffi::OsStr {
             &self.path
@@ -980,7 +993,7 @@ mod imp {
                 .env("HOME", self.root.join("home"))
                 .env("TMPDIR", self.root.join("tmp"))
                 // For what asks the system instead (`confstr`): `xcrun`, `mktemp`, `clang`.
-                .env("DIRHELPER_USER_DIR_SUFFIX", self.suffix())
+                .env("DIRHELPER_USER_DIR_SUFFIX", suffix(&self.root))
                 // For what Xcode compiles to read a `Package.swift`.
                 .env(
                     "SWIFTPM_MODULECACHE_OVERRIDE",
@@ -1075,9 +1088,7 @@ mod imp {
         fn drop(&mut self) {
             let _ = self.settled();
             let _ = remove(&self.root);
-            for own in &self.own {
-                let _ = remove(own);
-            }
+            forget(&self.root);
         }
     }
 }

@@ -965,9 +965,9 @@ Seatbelt (`sandbox-exec`), the sandbox of the system, which holds whatever it st
 - it changes nothing of the machine (`/opt/homebrew`, `/usr/local`, `/Applications`): `brew
   install` fails, install beforehand or use `toolchains:`, which it only reads (`npm install
   -g` fails too);
-- it has a `HOME` and a `TMPDIR` of its own, removed with it, and writes in the temporary
-  folders of the system (`/tmp`, those `mktemp` uses): what it leaves there is seen by the
-  jobs that run at the same time, not by the next ones. Once no job runs, what came in
+- it has a `HOME`, a `TMPDIR`, a temporary folder and one of caches of the system of its own
+  (those `mktemp`, `xcrun` and Xcode use), removed with it, and writes in `/tmp`: what it
+  leaves there is seen by the jobs that run at the same time, not by the next ones. Once no job runs, what came in
   `/tmp` and `/var/tmp` meanwhile and nothing uses is moved to a folder `runix-left-…`
   there, removed three days later: the next job finds these names free. It cannot be told
   from what someone at this Mac put there during a job, which is moved too: give the agent a
@@ -995,9 +995,9 @@ macOS runs no sandbox inside another: a tool that starts its own is to be told n
 These two commands tell theirs; one called by its whole path (`/usr/bin/xcodebuild`,
 `xcrun swift`) needs `-derivedDataPath`, `--disable-sandbox` and the like in the job itself.
 What the job still shares with the Mac is what every program of its user does: the network,
-the services of the system, the caches Xcode keeps in the temporary folders of the user, and
-what is outside of the home and anybody may read. For code
-that is not trusted at all, give the agent a user of its own besides.
+the services of the system, the temporary folders by their whole path, and what is outside of
+the home and anybody may read. For code that is not trusted at all, give the agent a user of
+its own besides.
 
 ### A kernel of their own for its containers
 

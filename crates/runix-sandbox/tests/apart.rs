@@ -253,10 +253,6 @@ fn a_job_kept_apart_on_a_mac_finds_no_way_out() {
         "BUILD SUCCEEDED",
     );
     works("ls ~/Library/Developer/Xcode/DerivedData", "Build");
-    // Only read when one above fails: what `xcrun` keeps, where, and what it looks for.
-    run(
-        "getconf DARWIN_USER_TEMP_DIR; getconf DARWIN_USER_CACHE_DIR; ls -la \"$(getconf DARWIN_USER_TEMP_DIR)\" \"$(getconf DARWIN_USER_CACHE_DIR)\"; env | sort; xcrun_log=1 xcrun_verbose=1 cc --version 2>&1 | tail -40",
-    );
     works(
         "codesign --force --sign - a && codesign --verify a && echo signed",
         "signed",
@@ -347,6 +343,18 @@ fn a_job_kept_apart_on_a_mac_finds_no_way_out() {
     assert!(passed && said.contains("second"), "{said}");
     drop(third);
     assert!(!Path::new(&name).exists());
+    // Killed, its agent leaves its folders to the next one, those of the system included.
+    let of_system = |which: &str| {
+        let out = std::process::Command::new("getconf").arg(which).output();
+        PathBuf::from(String::from_utf8(out.unwrap().stdout).unwrap().trim())
+    };
+    let own = ["DARWIN_USER_TEMP_DIR", "DARWIN_USER_CACHE_DIR"]
+        .map(|which| of_system(which).join(format!("runix-apart-{alone}-4-own")));
+    for folder in &own {
+        std::fs::create_dir_all(folder.join("caches")).unwrap();
+    }
+    runix_sandbox::forget(Path::new(&format!("runix-apart-{alone}-4")));
+    assert!(own.iter().all(|folder| !folder.exists()));
     // Nothing of them is left.
     for entry in std::fs::read_dir(std::env::temp_dir()).unwrap().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();

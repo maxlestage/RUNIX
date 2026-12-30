@@ -723,6 +723,9 @@ mod here {
             let kept = kept.iter().filter(|name| !taken(name));
             for name in kept.chain(&job.left.temporary) {
                 swept.folders += usize::from(remove(temp, name, job.user));
+                if name.starts_with("runix-apart-") {
+                    runix_sandbox::forget(Path::new(name));
+                }
                 left |= fs::symlink_metadata(temp.join(name)).is_ok_and(|m| m.uid() == job.user);
             }
             if !keep && let Some(work) = own(job) {

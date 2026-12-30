@@ -67,6 +67,13 @@ use view::Apart;
 
 pub use view::{AUTHORITIES, GIVEN, View, homes, remove};
 
+/// Removes what a job kept apart, whose folder was `_root`, had besides: on a Mac, folders
+/// among those the system has for its user.
+pub fn forget(_root: &std::path::Path) {
+    #[cfg(target_os = "macos")]
+    seatbelt::forget(_root);
+}
+
 /// Hides what the agent holds from the jobs it runs as its own user: the variables
 /// named (its token) are wiped from its environment, where `/proc/PID/environ` shows
 /// them, and removed; and, on Linux, the process is made one that no other process of
