@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::protocol::{Assignment, FolderArchive, SealedPiece, Task};
+use crate::protocol::{Ahead, Assignment, FolderArchive, SealedPiece, Task};
 use crate::{Client, Error};
 use runix_executor::folders::{self, Archive, Meta};
 use runix_executor::pieces::{Piece, Pieces};
@@ -176,6 +176,47 @@ fn fetch(
     ))
 }
 
+/// What was fetched for jobs before they were given: where, and the bytes that came. Said
+/// in their logs.
+static AHEAD: Mutex<Vec<(PathBuf, Task, u64)>> = Mutex::new(Vec::new());
+
+/// Fetches the folders of a job this agent will most likely be given; what to say of it, if
+/// anything came.
+pub(crate) fn ahead(client: &Client, job: &Ahead, cache: &Path) -> Result<Option<String>, Error> {
+    let sealer = Sealer::new(&job.folders_key.0).map_err(refused)?;
+    // Which key it will ask for is only known with its files: the newest until then, that
+    // has most of its pieces.
+    let Some(found) = client.folders(job.task, "")? else {
+        return Ok(None);
+    };
+    let into = folders::place(cache, &job.job, found.branch.as_deref());
+    // Only a guess: never at the price of the room of the jobs.
+    let free = runix_runner_agent::system::disk(cache.parent().unwrap_or(cache));
+    if free.is_some_and(|disk| found.size > disk.available / 4) {
+        return Ok(None);
+    }
+    let _used = runix_executor::room::using(cache);
+    let of = list(client, job.task, &found)?;
+    let (archive, came) = fetch(client, job.task, &sealer, cache, &found.meta, &of)?;
+    if came == 0 {
+        return Ok(None);
+    }
+    folders::adopt(&into, &archive).map_err(refused)?;
+    if let Ok(mut ahead) = AHEAD.lock() {
+        // Those of jobs that went elsewhere are of no use.
+        if ahead.len() >= 100 {
+            ahead.remove(0);
+        }
+        ahead.push((cache.to_owned(), job.task, came));
+    }
+    Ok(Some(format!(
+        "{} · {}: {} of the folders it keeps fetched before it comes",
+        job.pipeline,
+        job.job,
+        megabytes(came)
+    )))
+}
+
 pub(crate) fn before(
     client: &Client,
     assignment: &Assignment,
@@ -237,6 +278,15 @@ pub(crate) fn before(
         folders::adopt(&into, &archive).map_err(refused)?;
         Ok(Some(came))
     });
+    if let Ok(mut ahead) = AHEAD.lock()
+        && let Some(at) = ahead.iter().position(|(c, t, _)| c == cache && *t == task)
+    {
+        let came = ahead.remove(at).2;
+        say(format!(
+            "shared cache: {} of the folders of this job were fetched while it waited for those before it",
+            megabytes(came)
+        ));
+    }
     match fetched {
         Ok(None) => {}
         Ok(Some(came)) => say(format!(

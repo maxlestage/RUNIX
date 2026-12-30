@@ -575,6 +575,23 @@ pub struct Beat {
     /// answer, or forgotten): their results would be refused.
     #[serde(default)]
     pub lost: Vec<Task>,
+    /// A job it will most likely be given once those before it pass: it may fetch the
+    /// folders that job keeps meanwhile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ahead: Option<Ahead>,
+}
+
+/// A job foreseen for an agent, whose folders ([`folders`]) it may read already.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ahead {
+    pub task: Task,
+    /// The names of its pipeline and of the job.
+    pub pipeline: String,
+    pub job: String,
+    pub repository: String,
+    /// The key the folders of its repository are encrypted with
+    /// ([`Assignment::folders_key`]).
+    pub folders_key: runix_secrets::Value,
 }
 
 /// A job of a pipeline: the pipeline, and the index of the job in its plan.

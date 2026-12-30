@@ -882,6 +882,13 @@ impl<T: Send + 'static> Aside<T> {
 /// A request for a job, on its way or waiting on the server.
 type Asking = Aside<Result<Option<Assignment>, Error>>;
 
+/// The folders of a job foreseen, on their way ([`folders::ahead`]).
+struct Preparing {
+    task: Task,
+    given_up: Arc<AtomicBool>,
+    run: Aside<Result<Option<String>, Error>>,
+}
+
 /// A job running on this machine.
 struct Running {
     run: Aside<JobResult>,
@@ -1968,6 +1975,9 @@ fn serve_agent(
     let mut less_until: Option<Instant> = None;
     let mut cut: Option<(Duration, String)> = None;
     let mut cuts = 0u32;
+    // The folders of a job that is still to come, fetched meanwhile; those it did.
+    let mut preparing: Option<Preparing> = None;
+    let mut prepared: Vec<Task> = Vec::new();
     let mut leaving = false;
     // Told to end now: the jobs it was in the middle of, until the server knows.
     let _runs = runix_executor::Runs::new();
@@ -2316,7 +2326,30 @@ fn serve_agent(
                     let over = lines.len().saturating_sub(OUTBOX);
                     lines.drain(..over);
                 }
-                let protocol::Beat { cancel, lost } = beat?;
+                let protocol::Beat {
+                    cancel,
+                    lost,
+                    ahead,
+                } = beat?;
+                if let Some(job) = ahead
+                    && preparing.is_none()
+                    && !stopping
+                    && given.is_empty()
+                    && !prepared.contains(&job.task)
+                {
+                    if prepared.len() >= 100 {
+                        prepared.remove(0);
+                    }
+                    prepared.push(job.task);
+                    let given_up = Arc::new(AtomicBool::new(false));
+                    let client = client.until(&given_up, None);
+                    let cache = cache_dir(&config.work.join("ahead"), &job.repository);
+                    preparing = Some(Preparing {
+                        task: job.task,
+                        given_up,
+                        run: Aside::start(&bell, move || folders::ahead(&client, &job, &cache)),
+                    });
+                }
                 restarted = false;
                 handed.clear();
                 if let Some(looking) = &mut looking {
@@ -2387,6 +2420,21 @@ fn serve_agent(
                         say(&format!("secret not renewed: {e}"));
                         renew_at = renewal(registered.renew_every);
                     }
+                }
+            }
+            // It came: it fetches itself what is not here yet.
+            if let Some(now) = &preparing
+                && (stopping || given.iter().any(|g| g.task == now.task))
+            {
+                now.given_up.store(true, Ordering::Relaxed);
+            }
+            if let Some(over) = preparing.take_if(|p| p.run.is_over()) {
+                match over.run.join() {
+                    Ok(Ok(Some(text))) => say(&text),
+                    // Later, if it is still to come.
+                    Ok(Err(Error::Unreachable(_))) => prepared.retain(|t| *t != over.task),
+                    // Or it went to another machine: nothing to say of it.
+                    _ => {}
                 }
             }
             let took = !given.is_empty();

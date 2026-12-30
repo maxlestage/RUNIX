@@ -575,6 +575,15 @@ architecture: once the job passed, an agent sends the pieces the server has not 
 archive it kept; before the steps, an agent fetches the pieces it has not of the
 server's (of that key, or else its newest). The server keeps the three newest of each job
 and branch, by repository, in its store (`folders.json` in its data folder says which).
+A job that waits for others (`depends_on`) has its folders brought beforehand: while the
+last ones it needs run, the server foresees which machine will be given it, as it would
+place it then, and that machine fetches the folders of the server meanwhile, so that the
+job starts with them (`shared cache: 41.2 MB of the folders of this job were fetched while
+it waited for those before it`). Once the job is there, it fetches what is still missing,
+as the others do. It is only a guess: the job goes to the first machine that can run it,
+and what was fetched for nothing serves the next job of the repository. A machine fetches
+nothing beforehand when all its places are taken, or when it would take more than a
+quarter of its free disk.
 On the server the pieces are encrypted: the agent encrypts them before it sends them,
 with AES-256-GCM, under a key of the repository that the server derives from its secrets
 key and gives only with the jobs of that repository; it opens what it fetches with the

@@ -28,13 +28,22 @@ fn start(data: PathBuf) -> String {
 }
 
 fn start_with(data: PathBuf, retention: runix_api::Retention) -> String {
+    // A machine stopped is soon offline: the next job goes to the next machine.
+    start_beating(data, retention, Duration::from_secs(30))
+}
+
+/// The same, its agents saying they are there three times in `offline_after`.
+fn start_beating(
+    data: PathBuf,
+    retention: runix_api::Retention,
+    offline_after: Duration,
+) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
     let config = runix_api::Config {
         tokens: vec![TOKEN.to_owned()],
-        // A machine stopped is soon offline: the next job goes to the next machine.
-        offline_after: Duration::from_secs(30),
+        offline_after,
         webhook_secret: Some(HOOK.into()),
         data,
         lab: false,
@@ -80,11 +89,12 @@ fn view(server: &str, id: u64) -> PipelineView {
 }
 
 fn log(server: &str, pipeline: u64) -> String {
+    log_of(server, Task { pipeline, job: 0 })
+}
+
+fn log_of(server: &str, task: Task) -> String {
     http()
-        .get(format!(
-            "{server}{}",
-            protocol::log(Task { pipeline, job: 0 })
-        ))
+        .get(format!("{server}{}", protocol::log(task)))
         .header("Authorization", format!("Bearer {TOKEN}"))
         .call()
         .unwrap()
@@ -1317,4 +1327,181 @@ fn a_file_of_the_folders_that_no_copy_can_give_back_is_sent_again() {
     for dir in [data, repo] {
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// An agent named `name`, with the tag `name`, until it is dropped; what it says.
+struct Machine {
+    said: Arc<std::sync::Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    run: Option<std::thread::JoinHandle<()>>,
+    work: PathBuf,
+}
+
+impl Machine {
+    fn start(server: &str, name: &str) -> Machine {
+        let work = temp(name);
+        let said: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let config = runix_runner::Config {
+            projects: Vec::new(),
+            server: server.to_owned(),
+            token: TOKEN.into(),
+            name: name.into(),
+            capacity: 1,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+            organisations: Vec::new(),
+        };
+        let mut profile = runix_runner_agent::detect(&work);
+        profile.tags = vec![name.into()];
+        let run = {
+            let (said, stop) = (said.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let say = |text: &str| said.lock().unwrap().push(text.to_owned());
+                runix_runner::serve(&config, &profile, &stop, &say).unwrap();
+            })
+        };
+        Machine {
+            said,
+            stop,
+            run: Some(run),
+            work,
+        }
+    }
+
+    fn says(&self, what: &str) -> bool {
+        self.said.lock().unwrap().iter().any(|l| l.contains(what))
+    }
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.run.take().map(|run| run.join());
+        let _ = std::fs::remove_dir_all(&self.work);
+    }
+}
+
+#[test]
+fn the_folders_of_a_job_that_waits_for_another_come_before_it() {
+    let server = start_beating(
+        temp("ahead-data"),
+        runix_api::Retention::default(),
+        Duration::from_secs(3),
+    );
+    let repo = temp("ahead-repo");
+    let gate = temp("ahead-gate").join("open");
+    let os = std::env::consts::OS;
+    let workflow = |build: &str, test: &str, gate: &str| {
+        format!(
+            r#"pipeline:
+  name: ahead
+  jobs:
+    build:
+      runner: {{ os: {os}, labels: [{build}] }}
+      steps:
+        - run: {gate}
+    test:
+      runner: {{ os: {os}, labels: [{test}] }}
+      depends_on: [build]
+      cache:
+        directories: [deps]
+        key: [deps.lock]
+      steps:
+        - checkout
+        - run: if [ -f deps/fetched ]; then echo "deps from the cache"; else mkdir -p deps && head -c 3000000 /dev/urandom > deps/fetched && echo "deps fetched"; fi
+"#
+        )
+    };
+    std::fs::write(repo.join("deps.lock"), "v1\n").unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "one"]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let since = Instant::now();
+        while !done() {
+            assert!(since.elapsed() < Duration::from_secs(60), "{what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    // Nothing is kept yet: nobody is told of anything.
+    let one = Machine::start(&server, "one");
+    let first = submit_text(
+        &server,
+        &repo,
+        &commit,
+        "main",
+        workflow("one", "one", "echo built"),
+    );
+    until("the first pipeline", &|| {
+        view(&server, first).outcome.is_some()
+    });
+    let made = log_of(
+        &server,
+        Task {
+            pipeline: first,
+            job: 1,
+        },
+    );
+    assert!(made.contains("deps fetched"), "{made}");
+    assert!(made.contains("sent to the server"), "{made}");
+    assert!(!one.says("before it comes"));
+
+    // The job before it runs on the first machine, for as long as the gate is closed: the
+    // machine that will run it, which never did, fetches its folders meanwhile, and
+    // another one that may not run it does not.
+    let two = Machine::start(&server, "two");
+    let three = Machine::start(&server, "three");
+    let wait = format!("until [ -e '{}' ]; do sleep 0.1; done", gate.display());
+    let second = submit_text(
+        &server,
+        &repo,
+        &commit,
+        "main",
+        workflow("one", "two", &wait),
+    );
+    until("the folders", &|| {
+        two.says("of the folders it keeps fetched before it comes")
+    });
+    assert!(two.says("ahead · test: 3.0 MB"), "{:?}", two.said);
+    let job = |i: usize| view(&server, second).jobs[i].state.clone();
+    assert_eq!(
+        (job(0), job(1)),
+        (protocol::JobState::Running, protocol::JobState::Queued)
+    );
+    assert!(!three.says("before it comes"), "{:?}", three.said);
+    std::fs::write(&gate, "").unwrap();
+    until("the second pipeline", &|| {
+        view(&server, second).outcome.is_some()
+    });
+    let test = log_of(
+        &server,
+        Task {
+            pipeline: second,
+            job: 1,
+        },
+    );
+    assert!(
+        test.contains("shared cache: 3.0 MB of the folders of this job were fetched while it waited for those before it"),
+        "{test}"
+    );
+    // Nothing more to fetch once it came.
+    assert!(!test.contains("fetched and decrypted"), "{test}");
+    assert!(test.contains("deps restored"), "{test}");
+    assert!(test.contains("deps from the cache"), "{test}");
+    drop((one, two, three));
+    let _ = std::fs::remove_dir_all(repo);
 }

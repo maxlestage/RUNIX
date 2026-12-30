@@ -297,6 +297,11 @@ impl Kept {
         gone
     }
 
+    /// Whether it has one that a job of `scope` may restore.
+    pub(crate) fn has(&self, scope: &Scope) -> bool {
+        !self.for_scope(scope).is_empty()
+    }
+
     /// The archives a job of `scope` may restore: of its branch, then of its fallback;
     /// each the newest first.
     fn for_scope<'a>(&'a self, scope: &'a Scope) -> Vec<&'a Entry> {
@@ -313,7 +318,7 @@ impl Kept {
 }
 
 /// Where a job runs, as the server knows it.
-struct Scope {
+pub(crate) struct Scope {
     repository: String,
     /// `linux-x86_64`.
     platform: String,
@@ -330,10 +335,23 @@ struct Scope {
 
 /// The scope of the job of `task`, when it runs on the agent that asks.
 fn scope(inner: &mut crate::Inner, headers: &HeaderMap, task: Task) -> Result<Scope, Refusal> {
-    let me = match running_on(inner, headers, task, None)? {
-        Report::Running(me) => me,
-        Report::Again => return Err(refuse(StatusCode::CONFLICT, "this job ended")),
-    };
+    match running_on(inner, headers, task, None)? {
+        Report::Running(me) => scope_of(inner, me, task),
+        Report::Again => Err(refuse(StatusCode::CONFLICT, "this job ended")),
+    }
+}
+
+/// The same to read them, also before the job is given to that agent ([`crate::ahead`]).
+fn readable(inner: &mut crate::Inner, headers: &HeaderMap, task: Task) -> Result<Scope, Refusal> {
+    let me = inner.agent(headers)?;
+    if crate::ahead::may_prepare(inner, me, task) {
+        return scope_of(inner, me, task);
+    }
+    scope(inner, headers, task)
+}
+
+/// The scope of the job of `task` on agent `me`.
+pub(crate) fn scope_of(inner: &crate::Inner, me: usize, task: Task) -> Result<Scope, Refusal> {
     let machine = &inner.agents[me].profile.machine;
     let platform = format!(
         "{}-{}",
@@ -378,7 +396,7 @@ pub(crate) async fn find(
 ) -> Response {
     let scope = {
         let mut inner = server.inner.lock().await;
-        match scope(&mut inner, &headers, Task { pipeline, job }) {
+        match readable(&mut inner, &headers, Task { pipeline, job }) {
             Ok(s) => s,
             Err(refusal) => return refusal.into_response(),
         }
@@ -423,7 +441,7 @@ pub(crate) async fn file(
 ) -> Response {
     let scope = {
         let mut inner = server.inner.lock().await;
-        match scope(&mut inner, &headers, Task { pipeline, job }) {
+        match readable(&mut inner, &headers, Task { pipeline, job }) {
             Ok(s) => s,
             Err(refusal) => return refusal.into_response(),
         }

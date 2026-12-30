@@ -16,6 +16,7 @@
 
 mod access;
 mod advice;
+mod ahead;
 mod alerts;
 mod arriving;
 mod artifacts;
@@ -3951,7 +3952,13 @@ async fn heartbeat(
                 .into_iter()
                 .filter(|t| !agent.running.contains(t))
                 .collect();
-            Json(protocol::Beat { cancel, lost }).into_response()
+            let ahead = ahead::told(&server, &mut inner, me);
+            Json(protocol::Beat {
+                cancel,
+                lost,
+                ahead,
+            })
+            .into_response()
         }
         Err(refusal) => refusal.into_response(),
     }
