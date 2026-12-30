@@ -301,6 +301,7 @@ pub fn pinned(template: Template, dir: &Path) -> Option<String> {
         "deno" => &["deno"],
         "dart" => &["dart"],
         "flutter" => &["flutter"],
+        "swift" => &["swift"],
         // Those of Java begin with who built it.
         _ => &[],
     };
@@ -409,9 +410,10 @@ fn said(template: Template, dir: &Path) -> Option<String> {
             (parts.len() <= 3 && parts.iter().all(numbers))
                 .then(|| format!("{oldest}{}", ".0".repeat(3 - parts.len())))
         }
+        // Swiftly's; a Mac has the one of its Xcode.
+        Template::Swift => first(&".swift-version"),
         Template::Ruby
         | Template::Php
-        | Template::Swift
         | Template::Dart
         | Template::Elixir
         | Template::Cmake

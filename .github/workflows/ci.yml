@@ -117,6 +117,28 @@ jobs:
             echo "::endgroup::"
           done < "$RUNNER_TEMP/isolation-tests"
 
+  # Swift on Linux: a gigabyte from swift.org, its signature checked, on both processors.
+  swift:
+    name: Swift on Linux (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: swift
+      - name: A package of Swift built and tested, then again with its toolchain locked
+        env:
+          RUNIX_TEST_SWIFT: "1"
+        run: cargo test -p runix-cli --test examples swift -- --nocapture
+
   # Only what depends on the architecture: the rest is that of the jobs above.
   linux-arm64:
     name: Linux ARM64
@@ -422,7 +444,7 @@ jobs:
 
   merge:
     name: Merge into master
-    needs: [lint, test, linux-arm64, mac-agent, apple, mac-intel, windows-agent, kubernetes, image]
+    needs: [lint, test, linux-arm64, swift, mac-agent, apple, mac-intel, windows-agent, kubernetes, image]
     if: >-
       github.event_name == 'push' && github.ref_name != 'master' &&
       !startsWith(github.ref_name, 'wip/')

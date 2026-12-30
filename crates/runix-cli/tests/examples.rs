@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const ALL: [&str; 5] = ["rust", "node", "python", "docker", "monorepo"];
+const ALL: [&str; 6] = ["rust", "node", "python", "swift", "docker", "monorepo"];
 
 fn examples() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples")
@@ -59,7 +59,7 @@ fn copied(name: &str) -> PathBuf {
             let entry = entry.unwrap();
             let path = at.join(entry.file_name());
             // What a run by hand in the folder itself left there.
-            if ["target", "node_modules", ".venv", "runs", "cache"]
+            if ["target", "node_modules", ".venv", ".build", "runs", "cache"]
                 .map(Into::into)
                 .contains(&entry.file_name())
             {
@@ -124,6 +124,28 @@ fn the_examples_of_node_and_python_tell_their_tests_and_their_coverage() {
         assert!(text.contains("coverage"), "{text}");
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// Its toolchain is a gigabyte to download: where it is asked for (a job of the CI has
+/// nothing else to do).
+#[cfg(target_os = "linux")]
+#[test]
+fn the_example_of_swift_passes() {
+    if std::env::var_os("RUNIX_TEST_SWIFT").is_none() {
+        eprintln!("RUNIX_TEST_SWIFT is not set: not run");
+        return;
+    }
+    let dir = copied("swift");
+    let text = passes(&dir, 1);
+    assert!(text.contains("toolchain swift 6"), "{text}");
+    assert!(text.contains("tests: 3 passed"), "{text}");
+    assert!(text.contains("coverage"), "{text}");
+    // Locked, the sum of the archive is said, and it is that one which is installed.
+    let out = runix(&dir, &["lock"]);
+    assert!(out.status.success(), "{}", said(&out));
+    let text = passes(&dir, 1);
+    assert!(text.contains("tests: 3 passed"), "{text}");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[cfg(target_os = "linux")]

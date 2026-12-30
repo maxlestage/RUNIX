@@ -1,7 +1,8 @@
 //! Code coverage, from the reports the usual tools write: LCOV (cargo-llvm-cov, grcov,
 //! Istanbul/Jest, c8, gcov via lcov), Cobertura XML (coverage.py, cargo-llvm-cov,
-//! Istanbul, coverlet), Clover XML (PHPUnit, Istanbul), the XML of JaCoCo and the profile
-//! of `go test -coverprofile`. Lines: how many can run, how many ran.
+//! Istanbul, coverlet), Clover XML (PHPUnit, Istanbul), the XML of JaCoCo, the profile
+//! of `go test -coverprofile`, the JSON of `llvm-cov` (`swift test`, cargo-llvm-cov) and that
+//! of `xccov` (Xcode). Lines: how many can run, how many ran.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -499,14 +500,145 @@ pub fn parse(text: &str) -> Result<Coverage, String> {
         parse_xml(start)
     } else if start.starts_with("mode:") {
         parse_go(start)
+    } else if start.starts_with('{') {
+        parse_json(start)
     } else {
         parse_lcov(text)
     }
 }
 
+/// The JSON of `llvm-cov export`, or that of `xccov view --archive --json`.
+fn parse_json(text: &str) -> Result<Coverage, String> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Report {
+        Llvm { data: Vec<Export> },
+        Xcode(BTreeMap<String, Vec<Line>>),
+    }
+    #[derive(Deserialize)]
+    struct Export {
+        files: Vec<Source>,
+    }
+    #[derive(Deserialize)]
+    struct Source {
+        filename: String,
+        #[serde(default)]
+        segments: Vec<Vec<Part>>,
+    }
+    #[derive(Deserialize)]
+    struct Line {
+        line: u64,
+        #[serde(rename = "isExecutable")]
+        runs: bool,
+        #[serde(rename = "executionCount", default)]
+        count: f64,
+    }
+    let report = serde_json::from_str(text).map_err(
+        |_| "JSON: neither that of `llvm-cov export` nor that of `xccov view --archive --json`",
+    )?;
+    let mut seen = Seen::new();
+    match report {
+        Report::Llvm { data } => {
+            for source in data.into_iter().flat_map(|d| d.files) {
+                // What SwiftPM fetched or wrote itself, and the tests, which always run.
+                let swift = source.filename.ends_with(".swift");
+                let mut folders = source.filename.split(['/', '\\']);
+                if folders.any(|f| f == ".build" || swift && f == "Tests") {
+                    continue;
+                }
+                let of = seen.entry(source.filename).or_default();
+                for (line, ran) in segments(&source.segments) {
+                    *of.entry(line).or_default() |= ran;
+                }
+            }
+        }
+        Report::Xcode(files) => {
+            for (path, lines) in files {
+                let lines = lines.into_iter().filter(|l| l.runs && l.line > 0);
+                let of = seen.entry(path).or_default();
+                for one in lines {
+                    *of.entry(one.line.min(LAST_LINE)).or_default() |= one.count > 0.0;
+                }
+            }
+        }
+    }
+    seen.retain(|_, lines| !lines.is_empty());
+    if seen.is_empty() {
+        return Err("the coverage has no file of the project".into());
+    }
+    Ok(Coverage::of(seen))
+}
+
+/// A field of a segment of `llvm-cov`: a number or a yes.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(untagged)]
+enum Part {
+    Yes(bool),
+    Number(f64),
+}
+
+/// The lines of a file, from the segments of `llvm-cov`, each `[line, column, count, counted,
+/// begins a region, fills a gap]`, up to the next: as it counts them itself.
+fn segments(all: &[Vec<Part>]) -> BTreeMap<u64, bool> {
+    let number = |s: &[Part], at: usize| match s.get(at) {
+        Some(Part::Number(n)) => *n,
+        _ => 0.0,
+    };
+    let yes = |s: &[Part], at: usize| matches!(s.get(at), Some(Part::Yes(true)));
+    let line = |s: &[Part]| (number(s, 0) as u64).clamp(1, LAST_LINE);
+    let mut lines = BTreeMap::new();
+    let mut before: Option<&[Part]> = None;
+    let mut rest = all.iter().map(Vec::as_slice).peekable();
+    while let Some(first) = rest.peek() {
+        let at = line(first);
+        // The lines between two segments: those of the one before.
+        if let Some(before) = before.filter(|s| yes(s, 3)) {
+            lines.extend((line(before) + 1..at).map(|l| (l, number(before, 2) > 0.0)));
+        }
+        let mut here = Vec::new();
+        while let Some(one) = rest.next_if(|s| line(s) == at) {
+            here.push(one);
+        }
+        let begins = |s: &&&[Part]| yes(s, 3) && yes(s, 4) && !yes(s, 5);
+        let skipped = here.first().is_some_and(|s| !yes(s, 3) && yes(s, 4));
+        let begun = here.iter().filter(begins).count() > 0;
+        let wrapped = before.filter(|s| yes(s, 3));
+        if !skipped && (wrapped.is_some() || begun) {
+            let ran = wrapped.is_some_and(|s| number(s, 2) > 0.0)
+                || here.iter().filter(begins).any(|s| number(s, 2) > 0.0);
+            lines.insert(at, ran);
+        }
+        before = here.last().copied();
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `swift test --enable-code-coverage` wrote, and the lines `llvm-cov export
+    /// --format=lcov` said of the same run.
+    #[test]
+    fn the_json_of_llvm_cov_and_of_xcode() {
+        let json = include_str!("../tests/llvm-cov.json");
+        let c = parse(json).unwrap().inside(&["/work"]);
+        let lcov = parse(include_str!("../tests/llvm-cov.lcov")).unwrap();
+        assert_eq!(c, lcov.inside(&["/work"]), "line by line");
+        assert_eq!(c.files.len(), 1, "the tests and what is generated: {c:?}");
+        assert!(c.covered > 0 && c.covered < c.lines, "{c:?}");
+
+        let xccov = r#"{"/work/App/A.swift": [
+            {"line": 1, "isExecutable": false},
+            {"line": 2, "isExecutable": true, "executionCount": 3, "subranges": []},
+            {"line": 3, "isExecutable": true, "executionCount": 0}
+        ]}"#;
+        let c = parse(xccov).unwrap().inside(&["/work"]);
+        assert_eq!(c.files, [("App/A.swift".into(), 1, 2)]);
+        for wrong in ["{}", "{\"total\": 3}", "{\"data\": []}", "{"] {
+            assert!(parse(wrong).is_err(), "{wrong}");
+        }
+    }
 
     #[test]
     fn lcov_reports() {

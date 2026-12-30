@@ -276,6 +276,7 @@ fn in_sums(sums: &str, releases: &str, tag: &str, platform: Platform) -> Option<
         sum: sha256,
         holds: Holds::Program,
         build: None,
+        signature: None,
     })
 }
 

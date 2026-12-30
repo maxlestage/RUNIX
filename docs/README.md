@@ -48,11 +48,11 @@ steps to fill in when nothing says. It runs for the pushes to the default branch
 repository (`main` when Git does not say). A project without a test has a step that says
 so. The version of its language the project pins (`rust-toolchain.toml`,
 `.nvmrc` or `.node-version`, the `go` line of `go.mod`, `.python-version`, the release
-of a `pom.xml`, the SDK of `global.json` or the newest `net10.0` of the projects of .NET,
+of a `pom.xml`, `.swift-version`, the SDK of `global.json` or the newest `net10.0` of the projects of .NET,
 `.deno-version`, the `packageManager` or `.bun-version` of Bun, the oldest Rythme that a
 `rythme.toml` asks for; else its line in `.tool-versions`) becomes the
 `toolchains:` of its jobs; nothing pinned, or a language RUNIX does not install (Ruby, PHP,
-Swift, Elixir, C and C++), the tools of the machine. What its tool downloads is kept
+Elixir, C and C++), the tools of the machine. What its tool downloads is kept
 from one run to the next (`cache:`). `--template` chooses another kind, as `runix init` says
 when it finds several.
 

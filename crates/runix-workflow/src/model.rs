@@ -993,8 +993,9 @@ pub const MATRIX_WORDS: [&str; 3] = ["exclude", "include", "allow_failures"];
 pub const SHELLS: [&str; 5] = ["sh", "bash", "pwsh", "powershell", "cmd"];
 
 /// The languages whose toolchain a job may declare (`toolchains:`).
-pub const TOOLCHAINS: [&str; 11] = [
+pub const TOOLCHAINS: [&str; 12] = [
     "node", "go", "rust", "python", "java", "rythme", "dotnet", "bun", "deno", "dart", "flutter",
+    "swift",
 ];
 
 impl<'de> Deserialize<'de> for Matrix {

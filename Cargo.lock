@@ -3360,11 +3360,14 @@ dependencies = [
 name = "runix-toolchains"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "flate2",
  "lzma-rust2",
+ "rsa",
  "runix-trust",
  "serde",
  "serde_json",
+ "sha1 0.11.0",
  "sha2",
  "tar",
  "toml",

@@ -44,6 +44,10 @@ jobs:
     runner: linux
     toolchains: { dart: stable }
     steps: [checkout, { run: dart run hello.dart }]
+  swift:
+    runner: linux
+    toolchains: { swift: latest }
+    steps: [checkout, { run: swiftc hello.swift && ./hello }]
   rythme:
     runner: linux
     toolchains: { rythme: latest }
@@ -55,6 +59,7 @@ printf 'package main\n\nimport "net/http"\n\nfunc main() { println(http.StatusOK
 echo 'fn main() { println!("Hello"); }' > "$work/hello.rs"
 echo 'import ssl, sqlite3; print("Hello")' > "$work/hello.py"
 echo 'class Hello { public static void main(String[] a) { System.out.println("Hello"); } }' > "$work/Hello.java"
+printf 'import Foundation\n\nprint("Hello", Date())\n' > "$work/hello.swift"
 echo 'void main() { print("Hello"); }' > "$work/hello.dart"
 chmod -R a+rX "$work"
 more=()

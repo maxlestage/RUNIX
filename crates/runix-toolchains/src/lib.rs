@@ -1,5 +1,5 @@
 //! The toolchains a job declares (`toolchains: { node: 22, go: "1.23", rust: stable,
-//! python: "3.13", java: 21, dotnet: 10, bun: 1, deno: 2, dart: 3, flutter: 3, rythme: latest }`), as Travis CI installs the version of a
+//! python: "3.13", java: 21, dotnet: 10, bun: 1, deno: 2, dart: 3, flutter: 3, swift: 6, rythme: latest }`), as Travis CI installs the version of a
 //! language a build asks for, but kept on the machine.
 //!
 //! - **Resolved** from the index of the language: `22` is the latest Node.js 22.x, `lts`
@@ -43,6 +43,7 @@ mod fresh;
 pub mod lock;
 mod rythme;
 pub mod stored;
+mod swift;
 mod unpacked;
 
 use again::{Fault, Haste, patiently};
@@ -50,7 +51,7 @@ pub use again::{Until, until};
 use unpacked::{components, settle, unpack};
 
 /// The languages a job may declare, with where they come from.
-pub const LANGUAGES: [(&str, &str); 11] = [
+pub const LANGUAGES: [(&str, &str); 12] = [
     ("node", "nodejs.org"),
     ("go", "go.dev"),
     ("rust", "static.rust-lang.org"),
@@ -62,6 +63,7 @@ pub const LANGUAGES: [(&str, &str); 11] = [
     ("deno", "dl.deno.land"),
     ("dart", "the archive of dart.dev"),
     ("flutter", "the archive of flutter.dev"),
+    ("swift", "swift.org"),
 ];
 
 /// Whether `language` is one RUNIX installs.
@@ -221,6 +223,11 @@ pub fn here() -> Result<Platform, String> {
 /// (and Rythme, which says it when it is tried) need the C library of GNU, whose loader is
 /// always at the same place. Said before anything is downloaded.
 fn runs_here(language: &str) -> Result<(), String> {
+    if language == "swift"
+        && let Some(why) = swift::elsewhere(std::env::consts::OS)
+    {
+        return Err(why.into());
+    }
     if !cfg!(target_os = "linux") {
         return Ok(());
     }
@@ -284,6 +291,7 @@ pub fn ensure_locked_from(
             _ => Holds::Folder,
         },
         build: locked.build.clone(),
+        signature: None,
     };
     stored::held(home, || {
         by_sum(home, &locked.language, &locked.wanted, &release).map_err(|e| format!("{name}: {e}"))
@@ -369,6 +377,7 @@ fn address(
             };
             format!("{FLUTTER}/stable/{os}/flutter_{os}{arm}_{version}-stable.{packed}")
         }
+        "swift" => swift::address(version, platform)?,
         _ => format!("{rythme_releases}/v{version}/rythme-{os}-{arch}.{packed}"),
     })
 }
@@ -415,7 +424,12 @@ pub fn locked_from(
             sha512: Default::default(),
         });
         asked = precise(&release.version, release.build.as_deref());
-        let sum = release.sum.to_ascii_lowercase();
+        let sum = match &release.signature {
+            None => release.sum.to_ascii_lowercase(),
+            Some(signature) => {
+                signed_sum(home, &release.url, signature).map_err(|e| format!("{name}: {e}"))?
+            }
+        };
         let sums = match is_sha512(&sum) {
             true => &mut locked.sha512,
             false => &mut locked.sha256,
@@ -423,6 +437,18 @@ pub fn locked_from(
         sums.insert(platform.name.to_owned(), sum);
     }
     found.ok_or_else(|| format!("{name}: nothing for any platform"))
+}
+
+/// The SHA-256 of an archive that its site only signs: it is read once, whole, and its
+/// signature checked. Nothing of it is kept.
+fn signed_sum(home: &Path, url: &str, signature: &str) -> Result<String, String> {
+    std::fs::create_dir_all(home).map_err(|e| format!("{}: {e}", home.display()))?;
+    let to = home.join(format!("{}.partial-sum", std::process::id()));
+    let got = patiently(|| download_to(url, &to));
+    let _ = std::fs::remove_file(&to);
+    let got = got?;
+    swift::check(signature, &got.sums).map_err(|e| format!("{url}: {e}"))?;
+    Ok(got.sha256)
 }
 
 /// A version to ask for again, on another machine or another day, and get the same:
@@ -520,6 +546,10 @@ fn ready(at: &Path, language: &str, wanted: &str, version: &str, how: How) -> To
     if root.join("Contents/Home/bin").is_dir() {
         root = root.join("Contents/Home");
     }
+    // Swift, laid out as it goes in a system.
+    if language == "swift" && root.join("usr/bin").is_dir() {
+        root = root.join("usr");
+    }
     // Where it came from, as it was written when it was installed.
     let mark = std::fs::read_to_string(at.join(MARK)).unwrap_or_default();
     let (url, sha256) = mark.split_once('\n').unwrap_or_default();
@@ -560,6 +590,8 @@ struct Release {
     sum: String,
     holds: Holds,
     build: Option<String>,
+    /// The signature of its archive, when the site publishes no sum of it (Swift).
+    signature: Option<String>,
 }
 
 /// What an archive holds.
@@ -713,6 +745,7 @@ struct Got {
     sha256: String,
     sha512: String,
     bytes: u64,
+    sums: swift::Sums,
 }
 
 /// The waits before the rest of a file is asked for, when it was cut.
@@ -786,10 +819,12 @@ fn download_to(url: &str, to: &Path) -> Result<Got, Fault> {
         };
     }
     let hex = |sum: &[u8]| sum.iter().map(|b| format!("{b:02x}")).collect();
+    let sums = swift::Sums { sha256, sha512 };
     Ok(Got {
-        sha256: hex(&sha256.finalize()),
-        sha512: hex(&sha512.finalize()),
+        sha256: hex(&sums.sha256.clone().finalize()),
+        sha512: hex(&sums.sha512.clone().finalize()),
         bytes,
+        sums,
     })
 }
 
@@ -925,6 +960,7 @@ fn resolve(language: &str, wanted: &str, platform: Platform) -> Result<Option<Re
         "deno" => deno(wanted, platform),
         "dart" => dart(wanted, platform),
         "flutter" => flutter(wanted, platform),
+        "swift" => swift::resolve(wanted, platform),
         _ => java(wanted, platform),
     }
 }
@@ -970,6 +1006,7 @@ fn node(wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
         sum,
         holds: Holds::Folder,
         build: None,
+        signature: None,
     }))
 }
 
@@ -1012,6 +1049,7 @@ fn go(wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
         sum: file.sha256.clone(),
         holds: Holds::Folder,
         build: None,
+        signature: None,
     }))
 }
 
@@ -1082,6 +1120,7 @@ fn rust(wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
             .to_owned(),
         holds: Holds::Installer,
         build: None,
+        signature: None,
     }))
 }
 
@@ -1139,6 +1178,7 @@ fn python(wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
                 sum: (*sum).to_owned(),
                 holds: Holds::Folder,
                 build: Some(rest.strip_suffix(&suffix)?.to_owned()),
+                signature: None,
             })
         }))
 }
@@ -1190,6 +1230,7 @@ fn java(wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
                 sum: p.checksum,
                 holds: Holds::Folder,
                 build: None,
+                signature: None,
             }));
     }
     let feature = match wanted {
@@ -1225,6 +1266,7 @@ fn java(wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
         sum: asset.binary.package.checksum,
         holds: Holds::Folder,
         build: None,
+        signature: None,
     }))
 }
 
@@ -1308,6 +1350,7 @@ fn dotnet(wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
             version: sdk.version,
             holds: Holds::Bare,
             build: None,
+            signature: None,
         }),
         None => None,
     })
@@ -1348,6 +1391,7 @@ fn bun(wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
             sum,
             holds: Holds::Folder,
             build: None,
+            signature: None,
         }),
         None => None,
     })
@@ -1404,6 +1448,7 @@ fn deno(wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
         url,
         holds: Holds::Bare,
         build: None,
+        signature: None,
     }))
 }
 
@@ -1456,6 +1501,7 @@ fn dart(wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
         url,
         holds: Holds::Folder,
         build: None,
+        signature: None,
     }))
 }
 
@@ -1498,6 +1544,7 @@ fn flutter(wanted: &str, platform: Platform) -> Result<Option<Release>, String> 
         sum: found.sha256.clone(),
         holds: Holds::Folder,
         build: None,
+        signature: None,
     }))
 }
 
@@ -1531,7 +1578,10 @@ fn install(
             true => ("SHA-512", &got.sha512),
             false => ("SHA-256", &got.sha256),
         };
-        if !sum.eq_ignore_ascii_case(&release.sum) {
+        if let Some(signature) = &release.signature {
+            swift::check(signature, &got.sums)
+                .map_err(|e| format!("{}: {e}: not installed", release.url))?;
+        } else if !sum.eq_ignore_ascii_case(&release.sum) {
             return Err(format!(
                 "{}: its {kind} is {sum}, {} {}: not installed",
                 release.url,
@@ -1703,7 +1753,7 @@ mod tests {
         let e = ensure(Path::new("/nonexistent"), "cobol", "1").unwrap_err();
         assert!(
             e.contains(
-                "RUNIX installs node, go, rust, python, java, rythme, dotnet, bun, deno, dart, flutter"
+                "RUNIX installs node, go, rust, python, java, rythme, dotnet, bun, deno, dart, flutter, swift"
             ),
             "{e}"
         );

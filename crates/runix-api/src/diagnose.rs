@@ -251,6 +251,9 @@ fn told(segment: &[(usize, String)], planned: &PlannedJob, step: usize) -> Vec<S
             "libatomic.so.1" => {
                 ", which the Node.js published for Linux needs: package `libatomic1` of Debian, Ubuntu and openSUSE, `libatomic` of Fedora and RHEL, `gcc-libs` of Arch"
             }
+            "libxml2.so.2" | "libncurses.so.6" | "libsqlite3.so.0" | "libcurl.so.4" => {
+                ", one of the four Swift needs: packages `libxml2`, `libncurses6`, `libsqlite3-0` and `libcurl4` of Debian and Ubuntu (Ubuntu 26.04 has too new a `libxml2`: a `container:` then), `libxml2`, `ncurses-libs`, `sqlite-libs` and `libcurl` of Fedora and RHEL"
+            }
             _ => "",
         };
         hints.push(format!(
@@ -463,6 +466,11 @@ mod tests {
                 "node: error while loading shared libraries: libatomic.so.1: cannot open shared object file: No such file or directory",
                 127,
                 "The library `libatomic.so.1` is missing, which the Node.js",
+            ),
+            (
+                "swift: error while loading shared libraries: libncurses.so.6: cannot open shared object file: No such file or directory",
+                127,
+                "`libncurses6`",
             ),
             (
                 "Error loading shared library libfoo.so.2: No such file or directory (needed by /usr/bin/foo)",

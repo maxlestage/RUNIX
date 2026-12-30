@@ -1,0 +1,21 @@
+version: 1
+project: basket
+pipeline:
+  name: main
+  trigger:
+    push: { branches: [main] }
+    pull_request: true
+  jobs:
+    # Swift on Linux: what of an application for iPhone needs neither Xcode nor its SDK.
+    tests:
+      runner: linux
+      toolchains: { swift: 6 }
+      cache: swift
+      steps:
+        - checkout
+        - run: swift build
+        - run: swift test --enable-code-coverage --xunit-output junit.xml
+        - run: cp "$(swift test --show-codecov-path)" coverage.json
+        # Swift Testing writes its report beside that of XCTest, under this name.
+        - tests: junit-swift-testing.xml
+        - coverage: coverage.json

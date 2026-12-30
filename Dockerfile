@@ -33,7 +33,8 @@ FROM ${BINARY} AS binary
 
 FROM debian:trixie-slim AS runix
 # Git: an agent clones the sources of its jobs; the certificates: HTTPS; what the toolchains
-# RUNIX installs need of the system: libatomic for Node.js, ICU for .NET.
+# RUNIX installs need of the system: libatomic for Node.js, ICU for .NET; and, for the agent,
+# what Swift does.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates git libatomic1 libicu76 \
  && rm -rf /var/lib/apt/lists/* \
@@ -50,7 +51,8 @@ CMD ["server", "--listen", "0.0.0.0:7878", "--data", "/var/lib/runix"]
 FROM runix AS agent
 USER root
 RUN apt-get update \
- && apt-get install -y --no-install-recommends g++ make pkg-config \
+ && apt-get install -y --no-install-recommends \
+      g++ make pkg-config libxml2 libncurses6 libsqlite3-0 libcurl4 \
  && rm -rf /var/lib/apt/lists/*
 USER runix
 

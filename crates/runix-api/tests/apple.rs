@@ -470,10 +470,11 @@ fn workflow(has: &dyn Fn(&str) -> bool, asked: &[&str]) -> (String, Vec<&'static
           set -eo pipefail
           cd Demo
           xcodegen generate
-          xcodebuild test -project RunixDemo.xcodeproj -scheme RunixMac -destination platform=macOS -derivedDataPath ../dd 2>&1 \
+          xcodebuild test -project RunixDemo.xcodeproj -scheme RunixMac -destination platform=macOS -derivedDataPath ../dd -enableCodeCoverage YES -resultBundlePath ../result.xcresult 2>&1 \
             | tee ../xcodebuild.log \
             | xcbeautify --report junit --report-path ../reports --junit-report-filename junit.xml
           cd ..
+          xcrun xccov view --archive --json result.xcresult > coverage.json
           APP=dd/Build/Products/Debug/RunixMac.app
           test -x "$APP/Contents/MacOS/RunixMac"
           mkdir -p screenshots
@@ -485,6 +486,7 @@ fn workflow(has: &dyn Fn(&str) -> bool, asked: &[&str]) -> (String, Vec<&'static
           kill "$PID"
           test -s screenshots/macos-app.png
       - tests: reports/junit.xml
+      - coverage: coverage.json
       - artifact: { upload: screenshots, name: screenshots-macos-app }
 "#;
     for (id, text) in APPS.into_iter().zip([ios_app.as_str(), macos_app]) {
@@ -882,6 +884,16 @@ fn a_mac_agent_tests_every_platform_of_apple() {
             job.id,
             job.tests
         );
+        // What Xcode said ran, read from its result bundle.
+        if job.id == "macos-app" {
+            let coverage = job.coverage.as_ref().expect("a coverage");
+            assert!(
+                (coverage.files.iter())
+                    .any(|(path, covered, _)| path == "Demo/Shared/Counter.swift" && *covered > 0),
+                "{:?}",
+                coverage.files
+            );
+        }
         // Its screenshots, from the server: real PNG images.
         let mut shots = 0;
         for artifact in &job.artifacts {
