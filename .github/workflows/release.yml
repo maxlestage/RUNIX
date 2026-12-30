@@ -122,22 +122,34 @@ jobs:
     permissions:
       contents: write
       packages: write
+      # To sign where the programs come from.
+      id-token: write
+      attestations: write
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
         with:
           path: programs
           merge-multiple: true
-      - name: Their SHA-256
-        working-directory: programs
+      - name: What they are made of, told by RUNIX itself, and their SHA-256
         run: |
-          test "$(ls | wc -l)" = 6
-          sha256sum runix-* > SHA256SUMS
+          test "$(ls programs | wc -l)" = 6
+          chmod +x programs/runix-linux-x86_64
+          programs/runix-linux-x86_64 sbom --licenses --output runix.cdx.json
+          mv runix.cdx.json programs/
+          cd programs
+          sha256sum runix* > SHA256SUMS
           cat SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: programs
           path: programs/
           retention-days: 7
+      - name: Where they come from, signed
+        if: github.ref_type == 'tag'
+        uses: actions/attest@v4
+        with:
+          subject-path: "programs/runix*"
       - name: The images for both processors
         if: github.ref_type == 'tag'
         env:

@@ -1099,7 +1099,8 @@ when it has none for the machine; a Windows on ARM takes that of x86-64 when the
 other, and its jobs are then given the toolchains of x86-64.
 
 Each version published on the page of the project (Releases) has these files, ready, with
-their `SHA256SUMS`: copy there those of your machines. To start without a server, take the
+their `SHA256SUMS`, and `gh attestation verify runix-linux-x86_64 --repo maxlestage/RUNIX`
+says which commit and which workflow made one: copy there those of your machines. To start without a server, take the
 one of your computer, let it run (`chmod +x runix-macos-aarch64`) and name it `runix` in a
 folder of the `PATH`; a Mac asks nothing of a program taken with `curl`.
 

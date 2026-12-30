@@ -50,8 +50,10 @@ git tag v0.1.0 origin/master && git push origin v0.1.0
 ```
 
 `.github/workflows/release.yml` then builds `runix` for Linux, macOS and Windows, on x86-64 and
-on ARM64, each on such a machine, runs it there, and puts the six programs and their
-`SHA256SUMS` on the page of the version; the images go to `ghcr.io` (`runix`, and
+on ARM64, each on such a machine, runs it there, and puts the six programs, their
+`SHA256SUMS` and what they are made of (`runix.cdx.json`, a CycloneDX SBOM `runix sbom`
+writes) on the page of the version, with a signed attestation of the commit and of the
+workflow that built them; the images go to `ghcr.io` (`runix`, and
 `runix-agent`, with a compiler). A tag that is not the version of the program publishes
 nothing, nor does a version with a program missing. Started by hand (Actions, Release), the
 same workflow publishes nothing: what it built is on the page of its run.
