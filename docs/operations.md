@@ -385,7 +385,8 @@ Rust included, `docker build --target agent --tag runix-agent .` is the same wit
 compiler, `make` and `pkg-config`; an image `FROM` it holds what else yours need. By
 default it runs the server on `0.0.0.0:7878` with its folder in `/var/lib/runix`, a
 volume: keep it (it holds the keys of the secrets and of the signatures). Any command
-of `runix` runs in it, `agent run` among others. The secrets come from the environment
+of `runix` runs in it, `agent run` among others. Each version published has both images built,
+for x86-64 and ARM64: `ghcr.io/maxlestage/runix` and `ghcr.io/maxlestage/runix-agent`. The secrets come from the environment
 (`RUNIX_TOKEN`, `RUNIX_DATABASE_URL`…), never from the command line.
 
 ### On Kubernetes
@@ -1081,6 +1082,11 @@ processor are: `runix-linux-aarch64`, `runix-macos-aarch64`, `runix-macos-x86_64
 `runix-windows-x86_64.exe`, `runix-windows-aarch64.exe`. The script says which there are
 when it has none for the machine; a Windows on ARM takes that of x86-64 when there is no
 other, and its jobs are then given the toolchains of x86-64.
+
+Each version published on the page of the project (Releases) has these files, ready, with
+their `SHA256SUMS`: copy there those of your machines. To start without a server, take the
+one of your computer, let it run (`chmod +x runix-macos-aarch64`) and name it `runix` in a
+folder of the `PATH`; a Mac asks nothing of a program taken with `curl`.
 
 A program built on a Linux needs at least the glibc of that Linux (one built on Ubuntu 24.04
 does not start on Ubuntu 22.04, Debian 12 or RHEL 9), and Alpine has none. One built so runs

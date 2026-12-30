@@ -39,3 +39,19 @@ python3 tools/check.py --changed    # the crates changed since origin/dev, and t
 ## Where it goes
 
 Commits go to the branch `dev`. When the CI is green, it merges `dev` into `master`.
+
+## A version
+
+A version is a tag of `master`, `v` then the version of `crates/runix-cli/Cargo.toml`. Make it
+on the page of the releases of the project, or with Git:
+
+```sh
+git tag v0.1.0 origin/master && git push origin v0.1.0
+```
+
+`.github/workflows/release.yml` then builds `runix` for Linux, macOS and Windows, on x86-64 and
+on ARM64, each on such a machine, runs it there, and puts the six programs and their
+`SHA256SUMS` on the page of the version; the images go to `ghcr.io` (`runix`, and
+`runix-agent`, with a compiler). A tag that is not the version of the program publishes
+nothing, nor does a version with a program missing. Started by hand (Actions, Release), the
+same workflow publishes nothing: what it built is on the page of its run.

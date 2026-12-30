@@ -1,0 +1,166 @@
+# Builds what a version of RUNIX is given as: the program for each system, and the images.
+#
+# A tag `v1.2.3` (or a release made with one from the page of the project, a phone is
+# enough) publishes them; the tag must be the version of the program. Started by hand, it
+# builds and tries all of it, kept a week on the page of the run, and publishes nothing.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # The program that runs on every Linux of its processor, Alpine included, and the images.
+  linux:
+    name: Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.machine }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            machine: ubuntu-latest
+          - arch: aarch64
+            machine: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - name: The images
+        run: |
+          docker build --tag runix .
+          docker build --target agent --tag runix-agent .
+      - name: The program of the image, for every Linux
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir programs
+          docker create --name taken runix
+          docker cp "taken:/usr/local/share/runix/programs/runix-linux-$ARCH" programs/
+          docker rm taken
+          docker run --rm --volume "$PWD/programs:/programs:ro" alpine:3 "/programs/runix-linux-$ARCH" --version
+          docker run --rm --volume "$PWD/programs:/programs:ro" debian:11-slim "/programs/runix-linux-$ARCH" --version
+      - name: Its version is that of the tag
+        if: github.ref_type == 'tag'
+        run: test "$(docker run --rm runix --version)" = "runix ${GITHUB_REF_NAME#v}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: programs/
+          retention-days: 7
+          if-no-files-found: error
+      - name: The images are given to the registry of GitHub
+        if: github.ref_type == 'tag'
+        env:
+          TOKEN: ${{ github.token }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          for image in runix runix-agent; do
+            name="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$image:${GITHUB_REF_NAME#v}-$ARCH"
+            docker tag "$image" "$name"
+            docker push "$name"
+          done
+
+  others:
+    name: ${{ matrix.file }}
+    runs-on: ${{ matrix.machine }}
+    strategy:
+      matrix:
+        include:
+          - file: runix-macos-aarch64
+            machine: macos-latest
+          - file: runix-macos-x86_64
+            machine: macos-26-intel
+          - file: runix-windows-x86_64.exe
+            machine: windows-latest
+          - file: runix-windows-aarch64.exe
+            machine: windows-11-arm
+    defaults:
+      run:
+        shell: bash
+    env:
+      # The oldest macOS that Rust and its libraries still know: the program starts there.
+      MACOSX_DEPLOYMENT_TARGET: ${{ contains(matrix.file, 'aarch64') && '11.0' || '10.13' }}
+      # Nothing to install first on a Windows (the runtime of Visual C++ in the program).
+      RUSTFLAGS: ${{ contains(matrix.file, 'windows') && '-C target-feature=+crt-static' || '' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: The program
+        env:
+          FILE: ${{ matrix.file }}
+        run: |
+          cargo build --release --locked -p runix-cli
+          mkdir programs
+          case "$FILE" in *.exe) built=runix.exe ;; *) built=runix ;; esac
+          cp "target/release/$built" "programs/$FILE"
+          "programs/$FILE" --version
+          "programs/$FILE" agent status
+      - name: Its version is that of the tag
+        if: github.ref_type == 'tag'
+        env:
+          FILE: ${{ matrix.file }}
+        run: test "$("programs/$FILE" --version | tr -d '\r')" = "runix ${GITHUB_REF_NAME#v}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.file }}
+          path: programs/
+          retention-days: 7
+          if-no-files-found: error
+
+  # All of them, or nothing.
+  publish:
+    name: Published
+    needs: [linux, others]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: programs
+          merge-multiple: true
+      - name: Their SHA-256
+        working-directory: programs
+        run: |
+          test "$(ls | wc -l)" = 6
+          sha256sum runix-* > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: programs
+          path: programs/
+          retention-days: 7
+      - name: The images for both processors
+        if: github.ref_type == 'tag'
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          version=${GITHUB_REF_NAME#v}
+          for image in runix runix-agent; do
+            name="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$image"
+            tags=(--tag "$name:$version")
+            # A version to try (1.2.3-rc.1) is not what `latest` gives.
+            case "$version" in *-*) ;; *) tags+=(--tag "$name:latest") ;; esac
+            docker buildx imagetools create "${tags[@]}" "$name:$version-x86_64" "$name:$version-aarch64"
+          done
+      - name: The page of the version
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # Made with its tag from the page of the project, it is there already.
+          if ! gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            case "$GITHUB_REF_NAME" in *-*) try=--prerelease ;; *) try= ;; esac
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes $try
+          fi
+          gh release upload "$GITHUB_REF_NAME" programs/* --clobber

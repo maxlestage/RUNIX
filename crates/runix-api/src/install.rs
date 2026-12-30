@@ -212,6 +212,14 @@ mod tests {
     fn a_program_is_known_by_its_name_and_an_address_that_is_none_is_refused() {
         assert_eq!(system("runix-macos-aarch64"), Some("macos-aarch64"));
         assert_eq!(system("runix-windows-x86_64.exe"), Some("windows-x86_64"));
+        // Those a version of RUNIX is published as are those given here.
+        let release = include_str!("../../../.github/workflows/release.yml");
+        let files: Vec<&str> = release
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("- file: "))
+            .collect();
+        assert_eq!(files.len(), 4);
+        assert!(files.iter().all(|file| system(file).is_some()), "{files:?}");
         for bad in [
             "runix",
             "runix-linux",
