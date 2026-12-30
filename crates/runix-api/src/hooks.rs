@@ -636,6 +636,7 @@ async fn begin(server: &Shared, delivery: Option<&Delivery>, push: Pushed) -> Re
                 branch: Some(branch.to_owned()),
                 tag: None,
                 event: Some("merge_group".into()),
+                languages: None,
             },
         )
     } else if let Some(branch) = branch {
@@ -685,6 +686,7 @@ async fn begin(server: &Shared, delivery: Option<&Delivery>, push: Pushed) -> Re
                 branch: Some(branch.to_owned()),
                 tag: None,
                 event: Some("push".into()),
+                languages: None,
             },
         )
     } else if let Some(tag) = push.reference.strip_prefix("refs/tags/") {
@@ -696,6 +698,7 @@ async fn begin(server: &Shared, delivery: Option<&Delivery>, push: Pushed) -> Re
                 branch: None,
                 tag: Some(tag.to_owned()),
                 event: Some("tag".into()),
+                languages: None,
             },
         )
     } else {
@@ -1061,6 +1064,7 @@ async fn propose(server: &Shared, delivery: Option<&Delivery>, pr: Proposed) -> 
         branch: Some(pr.head_reference.clone()),
         tag: None,
         event: Some("pull_request".into()),
+        languages: None,
     };
     let git_event = GitEvent::PullRequest {
         target: pr.target,
@@ -1563,6 +1567,7 @@ async fn released(server: &Shared, delivery: Option<&Delivery>, release: Release
             branch: None,
             tag: Some(release.tag),
             event: Some("release".into()),
+            languages: None,
         },
         None,
         origin,
@@ -1731,7 +1736,7 @@ pub(crate) async fn start(
         })
         .await
     };
-    let (text, graph, commit) = match fetched {
+    let (text, graph, languages, commit) = match fetched {
         Ok(Ok(found)) => found,
         Ok(Err(e)) => {
             return refuse(
@@ -1776,7 +1781,11 @@ pub(crate) async fn start(
         )
         .await;
     }
-    if let Err(reason) = runix_workflow::starts(workflow.trigger.as_ref(), &event) {
+    let trigger = workflow.trigger.as_ref();
+    let started = runix_workflow::starts(trigger, &event)
+        .and_then(|()| runix_workflow::trigger::speaks(trigger, &event, Some(&languages)));
+    context.languages = Some(languages);
+    if let Err(reason) = started {
         return answer(StatusCode::OK, serde_json::json!({ "skipped": reason }));
     }
     if let Err(problems) = runix_workflow::parameters::give(&mut workflow, &origin.parameters) {
@@ -1850,8 +1859,22 @@ pub(crate) async fn start(
     response
 }
 
-/// What a commit holds: its workflow, its packages, and its whole hash.
-pub(crate) type Found = (Whole, Result<runix_monorepo::Graph, String>, String);
+/// What a commit holds: its workflow, its packages, what it is written in, and its whole
+/// hash.
+pub(crate) type Found = (
+    Whole,
+    Result<runix_monorepo::Graph, String>,
+    Vec<String>,
+    String,
+);
+
+/// What the project is written in at a commit that was fetched into `dir`.
+pub(crate) fn languages(dir: &Path, commit: &str) -> Result<Vec<String>, String> {
+    let names = run_git(dir, &["ls-tree", "--name-only", "-z", commit])?;
+    let names: Vec<String> = names.split('\0').map(str::to_owned).collect();
+    let found = runix_workflow::languages::of_names(&names).into_iter();
+    Ok(found.map(|(language, _)| language.to_owned()).collect())
+}
 
 /// A temporary repository for `work`, removed after it.
 pub(crate) fn scratch<T>(work: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
@@ -2114,10 +2137,11 @@ fn read_at(
         revision: commit.to_owned(),
     };
     let workflow = reader.whole(dir, &workflow, &at);
+    let languages = languages(dir, commit)?;
     // The files of the commit, for the packages of the monorepo and their dependencies.
     let graph = run_git(dir, &["checkout", "--quiet", "--detach", commit])
         .and_then(|_| runix_monorepo::detect(dir));
-    Ok((workflow, graph, commit.to_owned()))
+    Ok((workflow, graph, languages, commit.to_owned()))
 }
 
 #[cfg(test)]

@@ -102,6 +102,7 @@ pub(crate) async fn at(
         branch: reference.strip_prefix("refs/heads/").map(str::to_owned),
         tag: reference.strip_prefix("refs/tags/").map(str::to_owned),
         event: Some(event.name().into()),
+        languages: None,
     };
     crate::hooks::start(
         server,
@@ -133,7 +134,7 @@ pub(crate) async fn workflow(
             repository,
             revision,
         };
-        let (text, _, _) = workflow_at(&source, &reference, credential.as_ref(), &reader)
+        let (text, ..) = workflow_at(&source, &reference, credential.as_ref(), &reader)
             .map_err(|e| format!("cannot read {WORKFLOW} at {reference}: {e}"))?;
         let text = text.map_err(|problems| problems.join("\n"))?;
         runix_workflow::parse(&text).map_err(|e| e.problems().join("\n"))

@@ -60,46 +60,13 @@ impl Template {
 /// The kinds of project the files of `dir` say, the first one first, with the file that
 /// says it.
 pub fn detect(dir: &Path) -> Vec<(Template, String)> {
-    const SIGNS: [(Template, &[&str]); 14] = [
-        (Template::Rust, &["Cargo.toml"]),
-        (Template::Node, &["package.json"]),
-        (Template::Go, &["go.mod"]),
-        (
-            Template::Python,
-            &["pyproject.toml", "requirements.txt", "setup.py", "Pipfile"],
-        ),
-        (
-            Template::Java,
-            &[
-                "pom.xml",
-                "build.gradle",
-                "build.gradle.kts",
-                // Of a build whose projects are all in folders.
-                "settings.gradle",
-                "settings.gradle.kts",
-            ],
-        ),
-        // Its files are named after the project.
-        (Template::Dotnet, &["global.json"]),
-        (Template::Deno, &["deno.json", "deno.jsonc"]),
-        (Template::Ruby, &["Gemfile", "gems.rb"]),
-        (Template::Php, &["composer.json"]),
-        (Template::Swift, &["Package.swift"]),
-        (Template::Dart, &["pubspec.yaml"]),
-        (Template::Elixir, &["mix.exs"]),
-        (Template::Cmake, &["CMakeLists.txt"]),
-        (Template::Rythme, &["rythme.toml"]),
-    ];
-    let mut found: Vec<(Template, String)> = SIGNS
-        .iter()
-        .filter_map(|(template, files)| {
-            let named = (*template == Template::Dotnet)
-                .then(|| dotnet_files(dir).into_iter().next())
-                .flatten();
-            let known = files.iter().find(|f| dir.join(f).is_file());
-            named
-                .or_else(|| known.map(|f| (*f).to_owned()))
-                .map(|f| (*template, f))
+    let said = runix_workflow::languages::of_folder(dir).unwrap_or_default();
+    let mut found: Vec<(Template, String)> = (said.into_iter())
+        .filter_map(|(language, file)| {
+            Some((
+                <Template as clap::ValueEnum>::from_str(language, false).ok()?,
+                file,
+            ))
         })
         .collect();
     // The `package.json` of an application of Laravel, Rails, Django or Phoenix is that of

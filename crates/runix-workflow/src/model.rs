@@ -101,6 +101,10 @@ pub struct Trigger {
     /// The pipelines of other repositories whose end starts one.
     #[serde(default, deserialize_with = "one_or_more_after")]
     pub pipeline: Vec<After>,
+    /// Only for a project written in one of them ([`crate::languages`]), whatever the event;
+    /// somebody still starts it by hand.
+    #[serde(default)]
+    pub languages: Vec<String>,
 }
 
 /// `push: true` is a filter that refuses nothing.

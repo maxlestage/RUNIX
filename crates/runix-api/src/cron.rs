@@ -313,6 +313,7 @@ async fn fire(server: &Shared, entry: Entry, minute: u64) {
                     branch: Some(entry.branch.clone()),
                     tag: None,
                     event: Some("cron".into()),
+                    languages: None,
                 },
                 None,
                 Origin {

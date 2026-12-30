@@ -207,6 +207,7 @@ async fn fire(server: &Shared, entry: Entry, upstream: Upstream, circle: Option<
                         branch: Some(branch.clone()),
                         tag: None,
                         event: Some("pipeline".into()),
+                        languages: None,
                     },
                     None,
                     Origin {

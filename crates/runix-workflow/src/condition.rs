@@ -13,6 +13,8 @@ pub enum Variable {
     Branch,
     Tag,
     Event,
+    /// What the project is written in ([`crate::languages`]): it may be several.
+    Language,
     /// `parameters.NAME`.
     Parameter(String),
     /// `outputs.NAME`: what a job it depends on gave.
@@ -28,6 +30,7 @@ impl Variable {
             "branch" => Some(Variable::Branch),
             "tag" => Some(Variable::Tag),
             "event" => Some(Variable::Event),
+            "language" => Some(Variable::Language),
             _ => match name.strip_prefix(OUTPUT) {
                 Some(name) => Some(Variable::Output(name.to_owned())),
                 None => name
@@ -48,11 +51,24 @@ pub struct Context {
     /// `push`, `pull_request`, `tag`, `cron`, `manual`…
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<String>,
+    /// What the project is written in; `None` when nobody looked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub languages: Option<Vec<String>>,
 }
 
 impl Context {
     pub fn is_empty(&self) -> bool {
         *self == Context::default()
+    }
+
+    /// With what the project in that folder is written in.
+    pub fn of_project(self, root: &std::path::Path) -> Context {
+        let found = crate::languages::of_folder(root);
+        let named = |(language, _): (&str, String)| language.to_owned();
+        Context {
+            languages: found.map(|f| f.into_iter().map(named).collect()),
+            ..self
+        }
     }
 
     /// The variables that say it, in every step of its jobs.
@@ -84,6 +100,8 @@ impl Values<'_> {
             Variable::Branch => self.context.branch.as_deref(),
             Variable::Tag => self.context.tag.as_deref(),
             Variable::Event => self.context.event.as_deref(),
+            // Never a value alone: see `is_written_in`.
+            Variable::Language => None,
             Variable::Output(name) => self.outputs?.get(name.as_str()).copied(),
         })
     }
@@ -112,11 +130,13 @@ pub enum Condition {
 impl Condition {
     /// Whether it holds, before any job ended; `None` when that depends on what one gives.
     pub fn eval(&self, context: &Context, parameters: &IndexMap<String, String>) -> Option<bool> {
-        self.holds(&Values {
+        let holds = self.holds(&Values {
             context,
             parameters,
             outputs: None,
-        })
+        });
+        // Of a project nobody could look at: it runs.
+        holds.or_else(|| self.outputs().is_empty().then_some(true))
     }
 
     /// Whether it holds, once the jobs before gave `outputs`.
@@ -130,7 +150,12 @@ impl Condition {
             context,
             parameters,
             outputs: Some(outputs),
-        }) == Some(true)
+        }) != Some(false)
+    }
+
+    /// Whether it asks what the project is written in.
+    pub fn asks_language(&self) -> bool {
+        self.variables().contains(&&Variable::Language)
     }
 
     /// The parameters it tests.
@@ -182,6 +207,12 @@ impl Condition {
                 values.get(v)?.is_some_and(|v| !matches!(v, "" | "false"))
             }
             Condition::Set(v) => values.get(v)?.is_some(),
+            Condition::Equal(Operand::Variable(Variable::Language), Operand::Text(t)) => {
+                values.context.languages.as_ref()?.contains(t)
+            }
+            Condition::NotEqual(Operand::Variable(Variable::Language), Operand::Text(t)) => {
+                !values.context.languages.as_ref()?.contains(t)
+            }
             Condition::Equal(a, b) => value(values, a)? == value(values, b)?,
             Condition::NotEqual(a, b) => value(values, a)? != value(values, b)?,
             Condition::Not(c) => !c.holds(values)?,
@@ -361,7 +392,7 @@ impl Parser {
             Token::Ident(name) => Variable::parse(&name)
                 .map(Operand::Variable)
                 .ok_or_else(|| {
-                    let known = "use branch, tag, event, parameters.NAME or outputs.NAME";
+                    let known = "use branch, tag, event, language, parameters.NAME or outputs.NAME";
                     match name.split_once(".outputs.") {
                         Some((_, given)) if name.starts_with("needs.") => {
                             format!("unknown variable `{name}`: it is `outputs.{given}`")
@@ -394,6 +425,7 @@ impl Parser {
                             self.next()
                                 .ok_or("a comparison is missing its right side")?,
                         )?;
+                        let (left, right) = language(left, right)?;
                         Ok(if equal {
                             Condition::Equal(left, right)
                         } else {
@@ -401,6 +433,9 @@ impl Parser {
                         })
                     }
                     _ => match left {
+                        Operand::Variable(Variable::Language) => {
+                            Err("`language` is compared: language == \"rust\"".to_owned())
+                        }
                         Operand::Variable(v) => Ok(Condition::Set(v)),
                         Operand::Text(t) => Err(format!(
                             "\"{t}\" alone is not a condition: compare it, e.g. branch == \"{t}\""
@@ -411,6 +446,24 @@ impl Parser {
             None => Err("the condition ends too early".to_owned()),
         }
     }
+}
+
+/// The sides of a comparison, `language` first: it is compared with the name of one.
+fn language(left: Operand, right: Operand) -> Result<(Operand, Operand), String> {
+    const IT: Operand = Operand::Variable(Variable::Language);
+    let (left, right) = if right == IT {
+        (right, left)
+    } else {
+        (left, right)
+    };
+    match (&left, &right) {
+        (left, Operand::Text(name)) if *left == IT => crate::languages::check(name)?,
+        (left, _) if *left == IT => {
+            return Err("`language` is compared with a name: language == \"rust\"".to_owned());
+        }
+        _ => {}
+    }
+    Ok((left, right))
 }
 
 /// Reads a condition.
@@ -443,8 +496,40 @@ mod tests {
     fn on(branch: &str, event: &str) -> Context {
         Context {
             branch: Some(branch.into()),
-            tag: None,
             event: Some(event.into()),
+            ..Context::default()
+        }
+    }
+
+    #[test]
+    fn what_the_project_is_written_in() {
+        let of = |languages: Option<&[&str]>| Context {
+            languages: languages.map(|l| l.iter().map(|l| (*l).to_owned()).collect()),
+            ..on("main", "push")
+        };
+        let both = of(Some(&["rust", "node"]));
+        assert!(holds("language == 'rust'", &both));
+        assert!(holds("'node' == language && branch == 'main'", &both));
+        assert!(!holds("language == 'swift'", &both));
+        assert!(holds("language != 'swift'", &both));
+        assert!(!holds("language != 'node'", &both));
+        assert!(!holds("language == 'rust'", &of(Some(&[]))));
+        // Nobody could look: it runs, whatever it asks.
+        assert!(holds("language == 'rust'", &of(None)));
+        assert!(holds("language != 'rust'", &of(None)));
+        assert!(holds(
+            "!(language == 'rust') && branch == 'main'",
+            &of(None)
+        ));
+        assert!(!holds("language == 'rust' && branch == 'dev'", &of(None)));
+        for (wrong, says) in [
+            ("language", "is compared"),
+            ("!language", "is compared"),
+            ("language == branch", "with a name"),
+            ("language == 'rustt'", "unknown language `rustt`"),
+        ] {
+            let e = parse(wrong).unwrap_err();
+            assert!(e.contains(says), "{wrong}: {e}");
         }
     }
 

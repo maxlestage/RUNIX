@@ -56,7 +56,7 @@ about: a RUNIX server names a project by its repository (`acme/api`).
 
 Triggers: `push` (branches, tags, paths), `branch_created`, `branch_deleted`,
 `pull_request` and `merge_request` (`true` or a filter on the target branch and the paths),
-`tag`, `release`, `manual`, `webhook`, `cron`. A push or a pull request received by the server's Git webhook (see
+`tag`, `release`, `manual`, `webhook`, `cron`, `pipeline`. A push or a pull request received by the server's Git webhook (see
 [operations](operations.md)) starts the pipeline when its trigger accepts it; a pull
 request from a fork never gets a secret. The paths of a pull request are those it
 changes since it left the branch it targets (its own commits, not those of that branch
@@ -89,6 +89,29 @@ is back, as the [pushes it missed](operations.md) do.
 Gitea, Forgejo, GitLab), at the commit of its tag, with the event `release` and that tag
 (`if: event == "release"`); a draft, or a release changed or removed, starts nothing. The
 push of the tag is another event, that `tag:` takes.
+
+`languages: [rust, node]` keeps the pipeline for the projects written in one of them,
+whatever the event; another answers why it starts nothing, and somebody still starts it by
+hand. What a project is written in comes from the files at its root, as for `runix init`:
+`rust`, `node`, `go`, `python`, `java`, `dotnet`, `deno`, `ruby`, `php`, `swift`, `xcode` (a
+`.xcodeproj` or a `.xcworkspace`), `dart`, `elixir`, `cmake`, `rythme`, `docker` (a
+`Dockerfile`). It is for a workflow that many repositories share, with a job for each
+language (see [`if`](#jobs)):
+
+```yaml
+pipeline:
+  trigger: { push: true, pull_request: true, languages: [rust, swift] }
+  jobs:
+    rust:
+      runner: linux
+      if: language == "rust"
+      steps: [checkout, { run: cargo test }]
+    swift:
+      runner: linux
+      if: language == "swift"
+      toolchains: { swift: 6 }
+      steps: [checkout, { run: swift test }]
+```
 
 A push whose last commit says so in its message starts no pipeline, as in Travis CI:
 `[skip ci]`, `[ci skip]`, `[no ci]`, `[skip runix]` or `[runix skip]` anywhere in it
@@ -308,7 +331,7 @@ project that includes it starts from, and each says what is its own.
 | `container` | An image (`rust:1`, or `{ image: rust:1 }`): the steps run in a new Linux container, destroyed afterwards; of the architecture the job names, if it names one; with `volumes`, those it shares with its [services](#services) |
 | `shell` | The shell its steps run in: `sh` (by default), `bash`, `pwsh`, `powershell` or `cmd` (below) |
 | `depends_on` (or `needs`) | The jobs that must pass first: a list, or the name of one; the jobs form a DAG, run in stages |
-| `if` | A condition on `branch`, `tag`, `event`, the [parameters](#parameters) (`parameters.NAME`) and what the jobs before it gave ([`outputs.NAME`](#from-one-job-to-another)), with `==`, `!=`, `&&`, `\|\|`, `!` and parentheses |
+| `if` | A condition on `branch`, `tag`, `event`, `language` (what the project is written in, from the files at its root: `language == "rust"`, true of each of them when it has several; a job runs when nobody could look), the [parameters](#parameters) (`parameters.NAME`) and what the jobs before it gave ([`outputs.NAME`](#from-one-job-to-another)), with `==`, `!=`, `&&`, `\|\|`, `!` and parentheses |
 | `when` | `success` (when it is not said): once every job it depends on let it through; `failure`: once one before it failed; `always`: once they ended, however they did ([below](#after-the-others-however-they-ended)) |
 | `manual` | Waits for an approval: given in advance (`--approve NAME` or `--approve all`), or, on a server, once it waits (`runix job approve PIPELINE JOB`, the button of its page in the web interface, or the API), with the `approve` permission; it then runs, and so do the jobs left out because it waited. Run again after it failed or was cancelled, it waits for an approval again, unless who asks may give it |
 | `matrix` | One job per combination of the values of its axes; `${{ matrix.NAME }}` in the steps; `exclude`, `include` and `allow_failures`: the combinations removed, added and allowed to fail (below) |

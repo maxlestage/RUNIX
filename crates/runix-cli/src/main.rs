@@ -6296,7 +6296,16 @@ fn main() -> ExitCode {
             let Ok(workflow) = load(&file, &paint) else {
                 return ExitCode::FAILURE;
             };
-            let mut plan = runix_workflow::plan(&workflow, &Context { branch, tag, event });
+            let mut plan = runix_workflow::plan(
+                &workflow,
+                &Context {
+                    branch,
+                    tag,
+                    event,
+                    ..Context::default()
+                }
+                .of_project(&project()),
+            );
             if let Some(reference) = &since {
                 narrow(&mut plan, reference, &paint);
             }
@@ -6348,7 +6357,9 @@ fn main() -> ExitCode {
                     branch: branch.or_else(git_branch),
                     tag,
                     event: Some(event),
-                },
+                    ..Context::default()
+                }
+                .of_project(&project()),
                 retry: None,
                 since,
                 peers,
@@ -6449,7 +6460,9 @@ fn main() -> ExitCode {
                     branch: previous.branch.clone(),
                     tag: previous.tag.clone(),
                     event: previous.event.clone(),
-                },
+                    ..Context::default()
+                }
+                .of_project(&project()),
                 retry: Some(previous),
                 since: None,
                 peers: Vec::new(),
@@ -7295,7 +7308,9 @@ fn main() -> ExitCode {
                 branch: branch.or_else(git_branch),
                 tag,
                 event: Some(event),
-            };
+                ..Context::default()
+            }
+            .of_project(&project());
             inspect_cache(&runix_workflow::plan(&workflow, &context), json, &paint)
         }
         Command::Cache {

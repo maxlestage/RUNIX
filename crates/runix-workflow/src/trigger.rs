@@ -147,6 +147,11 @@ pub(crate) fn check(trigger: &Trigger, problems: &mut Vec<String>) {
             }
         }
     }
+    for name in &trigger.languages {
+        if let Err(e) = crate::languages::check(name) {
+            problems.push(format!("trigger: languages: {e}"));
+        }
+    }
     for schedule in &trigger.cron {
         if let Err(e) = crate::cron::Schedule::parse(schedule) {
             problems.push(format!("trigger: cron: {e}"));
@@ -254,6 +259,19 @@ mod skip {
         assert_eq!(skipped_by("skip ci without brackets"), None);
         assert_eq!(skipped_by("Docs\n\nskip-checks: false"), None);
         assert_eq!(skipped_by(""), None);
+    }
+}
+
+/// Whether the project is one of the `languages:` of the trigger, or why the event does not
+/// start its pipeline.
+pub fn speaks(
+    trigger: Option<&Trigger>,
+    event: &GitEvent,
+    languages: Option<&[String]>,
+) -> Result<(), String> {
+    match (trigger, event) {
+        (None, _) | (_, GitEvent::Manual) => Ok(()),
+        (Some(trigger), _) => crate::languages::among(&trigger.languages, languages),
     }
 }
 

@@ -915,6 +915,80 @@ fn a_workflow_has_the_files_it_includes() {
     assert_eq!(pipelines(&server), before);
 }
 
+/// One workflow for all the repositories of a team: what each is written in, from the files
+/// at its root, decides of its jobs, and of whether a push starts it.
+#[test]
+fn a_workflow_goes_by_the_language_of_the_project() {
+    let server = start(Some(SECRET));
+    let os = std::env::consts::OS;
+    let workflow = |languages: &str| {
+        format!(
+            "pipeline:\n  trigger: {{ push: true, manual: true, languages: [{languages}] }}\n  jobs:\n    rust:\n      runner: {os}\n      if: language == \"rust\"\n      steps: [{{ run: 'true' }}]\n    node:\n      runner: {os}\n      if: language == \"node\"\n      steps: [{{ run: 'true' }}]\n"
+        )
+    };
+    let states = |id: &serde_json::Value| -> Vec<bool> {
+        let v = view(&server, id.as_u64().unwrap());
+        v.jobs.iter().map(|j| j.state == JobState::Queued).collect()
+    };
+    let repo = Repo::new("language");
+    let all = workflow("");
+    let commit = repo.commit(&[
+        (".runix/pipeline.yml", all.as_str()),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        ),
+        ("web/package.json", "{}"),
+    ]);
+    let pushed = |commit: &str| {
+        let body = push(&repo, "refs/heads/main", commit, &["Cargo.toml"]);
+        hook(&server, "push", &body, SECRET)
+    };
+    let (code, answer) = pushed(&commit);
+    assert_eq!(code, 201, "{answer}");
+    assert_eq!(states(&answer["pipeline"]), [true, false], "rust only");
+
+    // Submitted, or simulated: the server looks at the repository too.
+    let submit = |path: &str, revision: &str| -> serde_json::Value {
+        let mut response = http()
+            .post(format!("{server}{path}"))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_json(serde_json::json!({
+                "workflow": all,
+                "source": { "repository": repo.path(), "revision": revision },
+            }))
+            .unwrap();
+        response.body_mut().read_json().unwrap()
+    };
+    let said = submit(protocol::PIPELINES, "main");
+    assert_eq!(states(&said["pipeline"]), [true, false], "{said}");
+    let said = submit("/api/v1/pipelines/simulate", &commit).to_string();
+    assert!(
+        said.contains("skipped: ") && said.contains("node"),
+        "{said}"
+    );
+    // Out of reach: when in doubt, everything runs.
+    let said = submit(protocol::PIPELINES, "gone");
+    assert_eq!(states(&said["pipeline"]), [true, true], "{said}");
+
+    // Its trigger is for others: the push says why, and somebody still starts it.
+    let commit = repo.commit(&[(".runix/pipeline.yml", workflow("swift, go").as_str())]);
+    let (code, answer) = pushed(&commit);
+    assert_eq!(code, 200, "{answer}");
+    let why = answer["skipped"].as_str().unwrap_or_default();
+    assert!(
+        why.contains("for projects of [swift, go]") && why.ends_with("say rust"),
+        "{answer}"
+    );
+    let mut started = http()
+        .post(format!("{server}/api/v1/pipelines/start"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(serde_json::json!({ "repository": repo.path(), "ref": "main" }))
+        .unwrap();
+    let said: serde_json::Value = started.body_mut().read_json().unwrap();
+    assert_eq!(states(&said["pipeline"]), [true, false], "{said}");
+}
+
 /// Started by hand and by another system, at a branch or a tag, with its parameters.
 #[test]
 fn a_pipeline_is_started_with_its_parameters() {

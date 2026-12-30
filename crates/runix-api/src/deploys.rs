@@ -68,6 +68,7 @@ fn start(inner: &mut Inner, index: usize) -> Result<(), String> {
                 branch: None,
                 tag: None,
                 event: Some("preview".into()),
+                languages: None,
             },
         )
     } else {
@@ -97,6 +98,7 @@ fn start(inner: &mut Inner, index: usize) -> Result<(), String> {
                 branch: None,
                 tag: Some(d.version.clone()),
                 event: Some("deploy".into()),
+                languages: None,
             },
         )
     };

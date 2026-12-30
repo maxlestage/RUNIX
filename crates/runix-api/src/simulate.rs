@@ -50,10 +50,18 @@ pub(crate) async fn simulate(
             return refuse(StatusCode::UNPROCESSABLE_ENTITY, problems.join("\n")).into_response();
         }
     };
+    // Of a repository of who asks only, as above.
+    let theirs = access::caller(&server, &headers)
+        .and_then(|who| access::within(&who, &request.source.repository))
+        .is_ok();
     let context = Context {
         branch: request.branch.clone(),
         tag: request.tag.clone(),
         event: request.event.clone(),
+        languages: match theirs {
+            true => includes::languages(&server, &request.source, &workflow).await,
+            false => None,
+        },
     };
     let plan = runix_workflow::plan(&workflow, &context);
     let mut inner = server.inner.lock().await;

@@ -119,6 +119,30 @@ pub(crate) async fn submitted(
     Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, problems))
 }
 
+/// What the project of a workflow that was sent is written in, when it asks: read at its
+/// commit. `None` when it does not ask, or when nobody could look.
+pub(crate) async fn languages(
+    server: &Shared,
+    source: &Source,
+    workflow: &runix_workflow::Workflow,
+) -> Option<Vec<String>> {
+    let mut asked = (workflow.jobs.values()).filter_map(|job| job.condition.as_deref());
+    if !asked.any(|text| runix_workflow::condition::parse(text).is_ok_and(|c| c.asks_language())) {
+        return None;
+    }
+    let credential = crate::hooks::credential_for(server, &source.repository);
+    let source = source.clone();
+    tokio::task::spawn_blocking(move || {
+        scratch(|dir| {
+            let commit = crate::hooks::fetched(dir, &source, credential.as_ref())?;
+            crate::hooks::languages(dir, &commit)
+        })
+    })
+    .await
+    .ok()?
+    .ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

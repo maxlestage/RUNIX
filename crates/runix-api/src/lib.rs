@@ -5147,6 +5147,7 @@ async fn submit(
         branch: request.branch,
         tag: request.tag,
         event: request.event,
+        languages: includes::languages(&server, &request.source, &workflow).await,
     };
     // The commit it is now, for all of its jobs: a branch may move while they run.
     let mut source = request.source;
