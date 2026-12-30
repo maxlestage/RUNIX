@@ -82,8 +82,8 @@ that makes a branch, whatever its paths, with the event `branch_created`; withou
 push is one as any other. `branch_deleted:`, written the same, starts it when a branch is
 deleted, to clean what it had: the branch is no more, so the workflow and the commit are
 those of the default branch, `branch` is the default one, and `RUNIX_DELETED_BRANCH` names
-the one deleted. A branch deleted while the server was stopped, and of which the forge does
-not tell later, starts nothing.
+the one deleted. A branch deleted while the server was stopped starts it when the server
+is back, as the [pushes it missed](operations.md) do.
 
 `release: true` starts the pipeline when a release is published at the forge (GitHub,
 Gitea, Forgejo, GitLab), at the commit of its tag, with the event `release` and that tag

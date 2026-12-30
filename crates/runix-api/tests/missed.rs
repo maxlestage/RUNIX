@@ -141,6 +141,7 @@ pipeline:
       branches: ['**']
       paths: ['src/**', '.runix/**']
     tag: true
+    branch_deleted: { branches: ['go*'] }
   jobs:
     build:
       runner: linux
@@ -205,7 +206,7 @@ fn a_push_made_while_no_server_ran_is_run_once() {
     commit(&repo, "src/three.txt", "three [skip ci]");
     git(&repo, &["checkout", "--quiet", "-b", "feature", "main"]);
     let new = commit(&repo, ".runix/more.txt", "more");
-    git(&repo, &["branch", "--quiet", "-D", "gone"]);
+    git(&repo, &["branch", "--quiet", "-D", "gone", "still"]);
     git(&repo, &["tag", "-a", "v2", "-m", "two", &second]);
     let tag = git(&repo, &["rev-parse", "v2"]);
     assert_ne!(tag, second);
@@ -223,21 +224,33 @@ fn a_push_made_while_no_server_ran_is_run_once() {
     }
     let made = pipelines(&postgres);
     let on = |name: &str| made.iter().filter(|p| p.1 == name).collect::<Vec<_>>();
-    assert_eq!(made.len(), 4, "{made:?}");
-    assert_eq!(
-        on("main").iter().map(|p| &p.2).collect::<Vec<_>>(),
-        [&first, &second]
-    );
+    // The end of a branch the trigger wants is on the default one, at its commit; that of
+    // another starts nothing.
+    let ends = "SELECT id FROM pipelines WHERE plan::text LIKE '%RUNIX_DELETED_BRANCH%'";
+    let end: u64 = sql(ends).parse().unwrap();
+    assert_eq!(made.len(), 5, "{made:?}");
+    let pushes: Vec<_> = (on("main").iter())
+        .filter(|p| p.0 != end)
+        .map(|p| &p.2)
+        .collect();
+    assert_eq!(pushes, [&first, &second]);
     assert_eq!(on("feature")[0].2, new);
     // The tag runs at the commit it names, or at its object.
     assert!([&tag, &second].contains(&&on("v2")[0].2), "{made:?}");
     assert_eq!(
-        sql("SELECT count(*) FROM heads WHERE reference = 'refs/heads/gone'"),
+        sql(
+            "SELECT count(*) FROM heads WHERE reference IN ('refs/heads/gone', 'refs/heads/still')"
+        ),
         "0"
     );
     let trail: Vec<AuditEntry> = get(&server, "/api/v1/audit");
     let said = trail.iter().filter(|e| e.actor == "missed push").count();
     assert_eq!(said, 5, "{trail:?}");
+    let said = trail
+        .iter()
+        .filter(|e| e.actor == "missed deletion")
+        .count();
+    assert_eq!(said, 2, "{trail:?}");
 
     // Their webhooks come after all: these pipelines, not others.
     for (reference, commit, name) in [
@@ -249,6 +262,12 @@ fn a_push_made_while_no_server_ran_is_run_once() {
         assert_eq!(code, 200, "{answer}");
         assert_eq!(answer["pipeline"], on(name).last().unwrap().0, "{answer}");
     }
+
+    let zeros = "0".repeat(40);
+    let body = json!({ "ref": "refs/heads/gone", "before": first, "after": zeros, "deleted": true,
+        "repository": { "clone_url": repo.display().to_string() }, "commits": [] });
+    let (code, answer) = tell(&server, "late-gone", "push", &body);
+    assert_eq!((code, &answer["pipeline"]), (200, &json!(end)), "{answer}");
 
     // Stopped again. A pipeline whose push the server did not have the time to note; one
     // whose webhook tells no longer; nothing else moved: nothing more is run.

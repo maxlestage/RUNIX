@@ -272,7 +272,8 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   moved as the push it was: its trigger, its `paths:` (a new branch is compared with the
   default one) and `[skip ci]` hold, one pipeline at the commit it is at now, 20 at most
   for a repository. A repository that does not answer then is asked again for forty
-  minutes. The audit trail says each one (`missed push`), and its webhook, come after all,
+  minutes. A branch that is no more is taken as its deletion (`branch_deleted:`). The audit
+  trail says each one (`missed push`, `missed deletion`), and its webhook, come after all,
   gets that pipeline, not another one. While it runs, the server looks every hour whether
   something moved without a word from the webhook (removed, or the repository renamed): it
   then forgets that repository until its webhook tells of a push again.

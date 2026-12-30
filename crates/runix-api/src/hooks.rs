@@ -210,6 +210,11 @@ impl Delivery {
         }
     }
 
+    /// The end of a branch, that was at `hash`.
+    fn end(hash: &str) -> String {
+        format!("gone {hash}")
+    }
+
     /// What names, in a pipeline, that delivery and the branch or the tag it tells of.
     fn name(&self, reference: &str) -> crate::idempotency::Name {
         (self.forge.to_owned(), format!("{} {reference}", self.id))
@@ -217,7 +222,7 @@ impl Delivery {
 }
 
 /// The pipeline this delivery started for that branch or tag, when it was received before;
-/// or, for a push or a pull request (`it`: its place and its commit), the one the server
+/// or, for a push, the end of a branch or a pull request (`it`: its place and its commit), the one the server
 /// started when it saw that nothing had told of it ([`crate::missed`]).
 async fn received(
     server: &Shared,
@@ -510,6 +515,42 @@ pub(crate) async fn missed(
     .await;
 }
 
+/// The end of a branch nothing told of, that was at `was`: taken as its webhook would have
+/// been.
+pub(crate) async fn missed_end(
+    server: &Shared,
+    repository: &str,
+    about: &crate::missed::About,
+    reference: &str,
+    was: &str,
+) {
+    let delivery = Delivery::missed(repository, &Delivery::end(was));
+    let push = Pushed {
+        reference: reference.to_owned(),
+        before: was.to_owned(),
+        after: String::new(),
+        deleted: true,
+        rewritten: false,
+        clone_url: repository.to_owned(),
+        commits: Vec::new(),
+        complete: false,
+        diff: false,
+        status_url: None,
+        message: None,
+        default_branch: about.default_branch.clone(),
+    };
+    let response = begin(server, Some(&delivery), push).await;
+    let (pipeline, said) = crate::cron::made(response).await;
+    tracing::info!(
+        "{reference} of {repository} was deleted while no server ran: {}",
+        match (&pipeline, &said) {
+            (Some(id), _) => format!("pipeline {id}"),
+            (None, why) => format!("no pipeline: {}", why.as_deref().unwrap_or_default()),
+        }
+    );
+    crate::cron::record(server, "missed deletion", repository, reference, pipeline).await;
+}
+
 /// The message of a commit of a repository.
 fn message_at(
     repository: &str,
@@ -682,7 +723,9 @@ async fn ended(
     push: &Pushed,
     branch: &str,
 ) -> Response {
-    if let Some(response) = received(server, delivery, &push.reference, None).await {
+    let end = Delivery::end(&push.before);
+    let it = (!zeros(&push.before)).then_some((push.clone_url.as_str(), end.as_str()));
+    if let Some(response) = received(server, delivery, &push.reference, it).await {
         return response;
     }
     let origin = Origin {

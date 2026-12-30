@@ -6,7 +6,8 @@
 //! last told of a push ([`told`]). When it starts, it asks the repository where they are
 //! now (`git ls-remote`), twice, [`GRACE`] apart, so that a webhook on its way comes first:
 //! each one that moved, and of which nothing was told, is taken as the push it was. The
-//! same delivery, come after all, is known (`hooks::received`).
+//! same delivery, come after all, is known (`hooks::received`). A branch that is no more
+//! is taken as its deletion, the same way.
 //!
 //! A repository whose webhook was removed, or renamed, is no longer told of, and nobody
 //! wants its pushes: while the server runs, it looks every [`LOOK`] whether something moved
@@ -69,6 +70,14 @@ impl At {
 
 type Heads = BTreeMap<String, At>;
 
+/// What a repository had and nobody told.
+#[derive(Default)]
+struct Untold {
+    moved: Vec<Moved>,
+    /// The branches and the tags that are no more, and where they were.
+    gone: Vec<(String, String)>,
+}
+
 /// What `git ls-remote` says of the branches and the tags.
 fn read(said: &str) -> Heads {
     let mut heads = Heads::new();
@@ -113,6 +122,14 @@ fn moved(seen: &BTreeMap<String, String>, now: &Heads) -> Vec<Moved> {
             before: seen.get(reference).cloned(),
             at: at.clone(),
         })
+        .collect()
+}
+
+/// What is no more, and where it was.
+fn gone(seen: &BTreeMap<String, String>, now: &Heads) -> Vec<(String, String)> {
+    (seen.iter())
+        .filter(|(reference, _)| !now.contains_key(*reference))
+        .map(|(reference, hash)| (reference.clone(), hash.clone()))
         .collect()
 }
 
@@ -212,10 +229,10 @@ async fn known(server: &Shared) -> Vec<(runix_db::Hooked, About)> {
     }
 }
 
-/// What moved in a repository and nobody told, in [`GRACE`]; what is gone is forgotten.
-async fn untold(server: &Shared, repository: &str) -> Result<Vec<Moved>, String> {
+/// What moved in a repository, or went, and nobody told, in [`GRACE`].
+async fn untold(server: &Shared, repository: &str) -> Result<Untold, String> {
     let Some(db) = &server.db else {
-        return Ok(Vec::new());
+        return Ok(Untold::default());
     };
     let seen = || async { db.heads(repository).await.map_err(|e| e.to_string()) };
     // In this order: what a webhook tells in between is not taken for something gone.
@@ -225,18 +242,17 @@ async fn untold(server: &Shared, repository: &str) -> Result<Vec<Moved>, String>
         // Rather than take all its branches for new ones next time.
         return Err("it says it has no branch any more".to_owned());
     }
-    for reference in before.keys().filter(|r| !now.contains_key(*r)) {
-        let gone = db.set_head(repository, reference, None).await;
-        gone.map_err(|e| e.to_string())?;
-    }
-    let first = moved(&before, &now);
-    if first.is_empty() {
-        return Ok(first);
+    let first = (moved(&before, &now), gone(&before, &now));
+    if first.0.is_empty() && first.1.is_empty() {
+        return Ok(Untold::default());
     }
     tokio::time::sleep(GRACE).await;
-    let second = moved(&seen().await?, &heads(server, repository).await?);
+    let (before, now) = (seen().await?, heads(server, repository).await?);
+    let (mut moved, mut gone) = (moved(&before, &now), gone(&before, &now));
     // Moved again meanwhile: its webhook is on its way, the server being there.
-    Ok(second.into_iter().filter(|m| first.contains(m)).collect())
+    moved.retain(|m| first.0.contains(m));
+    gone.retain(|g| first.1.contains(g));
+    Ok(Untold { moved, gone })
 }
 
 /// The pushes missed, started; the repositories that did not answer. `only` some of them.
@@ -258,8 +274,8 @@ async fn catch_up(server: &Shared, only: Option<&[String]>) -> Vec<String> {
         looking.spawn(async move {
             let pushes = async {
                 if one.heads {
-                    let moved = untold(&server, &repository).await?;
-                    take(&server, &repository, &about, moved).await;
+                    let untold = untold(&server, &repository).await?;
+                    take(&server, &repository, &about, untold).await;
                 }
                 Ok::<_, String>(())
             };
@@ -287,10 +303,28 @@ async fn catch_up(server: &Shared, only: Option<&[String]>) -> Vec<String> {
 }
 
 /// The pushes a repository had while no server ran, as if its webhook told them now.
-async fn take(server: &Shared, repository: &str, about: &About, moved: Vec<Moved>) {
+async fn take(server: &Shared, repository: &str, about: &About, untold: Untold) {
     let Some(db) = &server.db else {
         return;
     };
+    let Untold { moved, gone } = untold;
+    let branches = |r: &str| r.starts_with("refs/heads/");
+    let ends = gone.iter().filter(|(r, _)| branches(r)).count();
+    if ends > MOST {
+        tracing::warn!(
+            "{repository}: {ends} branches were deleted while no server ran: the first {MOST} are told"
+        );
+    }
+    let mut left = MOST;
+    for (reference, was) in gone {
+        if branches(&reference) && left > 0 {
+            left -= 1;
+            crate::hooks::missed_end(server, repository, about, &reference, &was).await;
+        }
+        if let Err(e) = db.set_head(repository, &reference, None).await {
+            tracing::warn!("{reference} of {repository} is not forgotten: {e}");
+        }
+    }
     if moved.len() > MOST {
         tracing::warn!(
             "{repository}: {} branches and tags moved while no server ran: the first {MOST} are run",
@@ -319,10 +353,18 @@ async fn look(server: &Shared) {
         if !one.heads {
             continue;
         }
-        let Ok(moved) = untold(server, &repository).await else {
+        let Ok(untold) = untold(server, &repository).await else {
             continue;
         };
-        if let (Some(one), Some(db)) = (moved.first(), &server.db) {
+        let Some(db) = &server.db else {
+            return;
+        };
+        for (reference, _) in &untold.gone {
+            if let Err(e) = db.set_head(&repository, reference, None).await {
+                tracing::warn!("{reference} of {repository} is not forgotten: {e}");
+            }
+        }
+        if let Some(one) = untold.moved.first() {
             tracing::warn!(
                 "{} of {repository} moved and its webhook did not tell: its pushes are not looked for until it does",
                 one.reference
@@ -366,6 +408,10 @@ mod tests {
                 ("refs/heads/gone", &a),
             ]);
             assert_eq!(names(&seen), []);
+            assert_eq!(
+                gone(&seen, &now),
+                [("refs/heads/gone".to_owned(), a.clone())]
+            );
         }
         assert_eq!(
             names(&seen(&[("refs/heads/main", &c), ("refs/tags/v2", &a)])),
