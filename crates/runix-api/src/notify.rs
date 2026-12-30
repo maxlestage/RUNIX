@@ -539,7 +539,7 @@ pub(crate) fn noticed(
 
 /// Whether `who` may see it: one of its projects, or what belongs to every project
 /// when it is not limited to some.
-fn may_see(who: &runix_auth::Identity, n: &Notice) -> bool {
+pub(crate) fn may_see(who: &runix_auth::Identity, n: &Notice) -> bool {
     match &n.repository {
         Some(repository) => who.covers(repository),
         None => who.projects.is_empty(),
@@ -651,15 +651,16 @@ pub(crate) fn notify(server: &Server, inner: &Inner) {
             if !server.notifier.is_empty() {
                 server.notifier.send(&n);
             }
-            let seq = notices.back().map_or(1, |n| n.seq + 1);
-            notices.push_back(Notice {
-                seq,
+            let notice = Notice {
+                seq: notices.back().map_or(1, |n| n.seq + 1),
                 key,
                 at,
                 repository: pipeline.map(|p| p.source.repository.clone()),
                 path,
                 notification: n,
-            });
+            };
+            crate::devices::tell(server, &notice);
+            notices.push_back(notice);
             while notices.len() > NOTICES {
                 notices.pop_front();
             }
@@ -810,23 +811,21 @@ fn digests(server: &Server, inner: &Inner) {
 /// Looks for what is new on its own too: a job is stuck, or slow, even when nobody asks
 /// anything. A thread of its own, so that it runs whatever runtime the server has.
 pub(crate) fn schedule(server: std::sync::Weak<Server>) {
-    let Some(every) = server.upgrade().and_then(|s| {
-        (!s.notifier.is_empty()).then(|| {
-            let shortest = [
-                Some(s.config.notify.stuck_after),
-                Some(s.config.notify.slow_after),
-                (s.config.notify.slower_than_usual > 0).then_some(s.config.notify.slower_by),
-                s.config.notify.digest_period,
-            ]
-            .into_iter()
-            .flatten()
-            .min()
-            .unwrap_or(std::time::Duration::from_secs(120));
-            (shortest / 4).clamp(
-                std::time::Duration::from_millis(200),
-                std::time::Duration::from_secs(30),
-            )
-        })
+    let Some(every) = server.upgrade().map(|s| {
+        let shortest = [
+            Some(s.config.notify.stuck_after),
+            Some(s.config.notify.slow_after),
+            (s.config.notify.slower_than_usual > 0).then_some(s.config.notify.slower_by),
+            s.config.notify.digest_period,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(std::time::Duration::from_secs(120));
+        (shortest / 4).clamp(
+            std::time::Duration::from_millis(200),
+            std::time::Duration::from_secs(30),
+        )
     }) else {
         return;
     };
@@ -836,6 +835,10 @@ pub(crate) fn schedule(server: std::sync::Weak<Server>) {
             let Some(server) = crate::there(&server) else {
                 break;
             };
+            // Nobody to tell: whoever looks finds it then.
+            if server.notifier.is_empty() && server.devices.is_empty() {
+                continue;
+            }
             let mut inner = server.inner.blocking_lock();
             inner.explain();
             notify(&server, &inner);
@@ -895,6 +898,9 @@ pub(crate) fn resume(
     let Ok(mut kept) = server.kept_notes.lock() else {
         return;
     };
+    server
+        .devices
+        .resume(states.remove(crate::devices::DEVICES));
     kept.digests = read(states.remove(DIGESTS));
     if let Ok(mut digests) = server.digests.lock() {
         digests.clone_from(&kept.digests);

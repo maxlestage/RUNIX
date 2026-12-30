@@ -1,5 +1,6 @@
 //! The web interface of the server: the pipelines, their jobs, their logs and the
-//! agents, rendered as HTML by the server itself. No JavaScript: a page that shows
+//! agents, rendered as HTML by the server itself. No JavaScript, but for a device to be
+//! told (`devices`), which a browser leaves to scripts alone: a page that shows
 //! something still running reloads itself every few seconds. Mobile first, nothing
 //! wider than the screen.
 //!
@@ -25,6 +26,8 @@ use crate::{Inner, Shared, hash, same, secret, view};
 /// How long a session lasts.
 const SESSION: Duration = Duration::from_secs(12 * 3600);
 const COOKIE: &str = "runix_session";
+/// The page somebody wanted, for once they are signed in.
+const WANTED: &str = "runix_wanted";
 
 pub(crate) struct Session {
     secret: [u8; 32],
@@ -107,6 +110,7 @@ form.filters{display:grid;gap:10px;margin:8px 0 0}@media (min-width:720px){form.
 .log .runix{color:var(--teal)}.log .err{color:var(--red)}
 form.login{display:grid;gap:12px;max-width:420px;margin:12vh auto 0}form.fields{display:grid;gap:10px;max-width:560px;margin:18px 0}form.fields button{margin-top:8px;justify-self:start}.meta a.start{color:var(--teal)}
 label{color:var(--muted);font-size:.9rem}
+[hidden]{display:none!important}.ticks{display:grid;grid-template-columns:repeat(auto-fill,minmax(8.5rem,1fr));gap:4px 14px;width:100%}.ticks label{display:flex;align-items:center;gap:8px;min-height:40px;color:var(--fg)}.ticks input{width:18px;height:18px;flex:none;accent-color:var(--green)}
 input,textarea{width:100%;padding:12px 14px;border:1px solid #27353e;border-radius:12px;background:var(--panel);color:var(--fg);font:inherit}
 textarea{resize:vertical}textarea.code{font:13px/1.55 var(--mono);white-space:pre;overflow-x:auto}
 button{padding:10px 16px;border:0;border-radius:12px;background:var(--green);color:#02130c;font:inherit;font-weight:600;cursor:pointer}
@@ -156,7 +160,7 @@ pub(crate) fn page(
     }
     let _ = write!(
         html,
-        "<title>{} · RUNIX</title><link rel=\"icon\" href=\"{ICON}\"><link rel=\"stylesheet\" href=\"/ui.css\"></head><body><header class=\"top\"><a class=\"brand\" href=\"/\">RUNIX</a>",
+        "<title>{} · RUNIX</title><meta name=\"theme-color\" content=\"#06090b\"><link rel=\"manifest\" href=\"/manifest.webmanifest\"><link rel=\"apple-touch-icon\" href=\"/icons/apple-touch-icon.png\"><link rel=\"icon\" href=\"{ICON}\"><link rel=\"stylesheet\" href=\"/ui.css\"></head><body><header class=\"top\"><a class=\"brand\" href=\"/\">RUNIX</a>",
         esc(title)
     );
     if signed_in {
@@ -172,7 +176,7 @@ pub(crate) fn page(
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'none'; style-src 'self'; img-src data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+            "default-src 'none'; style-src 'self'; img-src 'self' data:; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
         ),
     );
     headers.insert(
@@ -199,12 +203,16 @@ pub(crate) async fn css() -> Response {
 }
 
 fn cookie(headers: &HeaderMap) -> Option<&str> {
+    cookie_named(headers, COOKIE)
+}
+
+fn cookie_named<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
-        .find_map(|pair| pair.trim().strip_prefix(COOKIE)?.strip_prefix('='))
+        .find_map(|pair| pair.trim().strip_prefix(name)?.strip_prefix('='))
 }
 
 /// Whether the request comes with a valid session.
@@ -237,6 +245,18 @@ pub(crate) fn session(
     who
 }
 
+/// Who the session of the request was opened by, with what, and the SHA-256 of its cookie.
+pub(crate) fn opened(
+    server: &crate::Server,
+    inner: &mut Inner,
+    headers: &HeaderMap,
+) -> Option<(runix_auth::Identity, Opened, [u8; 32])> {
+    let who = session(server, inner, headers)?;
+    let given = hash(cookie(headers)?);
+    let one = inner.sessions.iter().find(|s| same(&s.secret, &given))?;
+    Some((who, one.opened, given))
+}
+
 /// The sessions opened with a token that was revoked, or whose team changed, end.
 pub(crate) async fn end_sessions(server: &crate::Server, name: &str) {
     (server.inner.lock().await.sessions).retain(|s| s.who.name != name);
@@ -249,6 +269,30 @@ pub(crate) async fn end_sessions(server: &crate::Server, name: &str) {
 
 pub(crate) fn to_login() -> Response {
     Redirect::to("/login").into_response()
+}
+
+/// Whether an address is a page of this server, that a cookie can hold.
+fn a_page(path: &str) -> bool {
+    path.len() <= 1000
+        && path.starts_with('/')
+        && !path.starts_with("//")
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b';' | b',' | b'"' | b'\\'))
+}
+
+/// To sign in, then to the page that was asked: the one a notification opens, a link
+/// somebody was sent.
+pub(crate) fn sign_in_for(request: &axum::extract::Request) -> Response {
+    let mut response = to_login();
+    let page = request.uri().path_and_query().map_or("/", |p| p.as_str());
+    if request.method() == axum::http::Method::GET && page != "/" && a_page(page) {
+        let kept = format!("{WANTED}={page}; HttpOnly; SameSite=Lax; Path=/login; Max-Age=600");
+        if let Ok(value) = HeaderValue::from_str(&kept) {
+            response.headers_mut().append(header::SET_COOKIE, value);
+        }
+    }
+    response
 }
 
 fn login_page(server: &Shared, code: StatusCode, error: Option<&str>) -> Response {
@@ -332,6 +376,9 @@ pub(crate) async fn open_session(
         SESSION.as_secs(),
         if secure { "; Secure" } else { "" }
     );
+    let to = cookie_named(headers, WANTED)
+        .filter(|page| a_page(page))
+        .unwrap_or("/");
     let mut response = if from_elsewhere {
         let mut response = page(
             StatusCode::OK,
@@ -339,19 +386,26 @@ pub(crate) async fn open_session(
             false,
             false,
             &format!(
-                "<section class=\"login\"><h1>Signed in</h1><p class=\"sub\">As {}. <a href=\"/\">Go on</a>.</p></section>",
-                esc(&name)
+                "<section class=\"login\"><h1>Signed in</h1><p class=\"sub\">As {}. <a href=\"{}\">Go on</a>.</p></section>",
+                esc(&name),
+                esc(to)
             ),
         );
-        response
-            .headers_mut()
-            .insert("refresh", HeaderValue::from_static("0; url=/"));
+        if let Ok(value) = HeaderValue::from_str(&format!("0; url={to}")) {
+            response.headers_mut().insert("refresh", value);
+        }
         response
     } else {
-        Redirect::to("/").into_response()
+        Redirect::to(to).into_response()
     };
     if let Ok(v) = HeaderValue::from_str(&set) {
         response.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    if to != "/" {
+        let done = format!("{WANTED}=; HttpOnly; SameSite=Lax; Path=/login; Max-Age=0");
+        if let Ok(value) = HeaderValue::from_str(&done) {
+            response.headers_mut().append(header::SET_COOKIE, value);
+        }
     }
     response
 }
@@ -396,12 +450,17 @@ pub(crate) async fn logout(State(server): State<Shared>, headers: HeaderMap) -> 
         {
             tracing::warn!("a web session that ended is still in the database: {e}");
         }
+        server.devices.signed_out(&given);
     }
     let mut response = Redirect::to("/login").into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
         HeaderValue::from_static("runix_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"),
     );
+    // This browser is told of nothing more.
+    response
+        .headers_mut()
+        .insert("clear-site-data", HeaderValue::from_static("\"storage\""));
     response
 }
 
@@ -509,12 +568,24 @@ pub(crate) async fn notifications(
         .filter(|e| runix_notifications::EVENTS.contains(e));
     let all = crate::notify::noticed(&server, &who, None);
     let mut body = format!(
-        "<a class=\"back\" href=\"/\">← Pipelines</a><h1>Notifications</h1><p class=\"sub\">What the server noticed, the newest first (the last {} are kept): what it tells its channels, if it has any.</p>",
+        "<a class=\"back\" href=\"/\">← Pipelines</a><h1>Notifications</h1><p class=\"sub\">What the server noticed, the newest first (the last {} are kept): what it tells its channels, if it has any, and <a href=\"#on-this-device\">this device</a> if you ask.</p>",
         crate::notify::NOTICES
     );
+    let shown = |mut body: String| {
+        body.push_str(&crate::devices::section(&server, &who));
+        let mut response = page(StatusCode::OK, "Notifications", false, true, &body);
+        // The only page with a script, that speaks to this server alone.
+        response.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(
+                "default-src 'none'; style-src 'self'; img-src 'self' data:; manifest-src 'self'; script-src 'self'; worker-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+            ),
+        );
+        response
+    };
     if all.is_empty() {
         body.push_str("<p class=\"empty\">Nothing noticed yet: a pipeline that ends, a job that waits for an approval or is stuck, a deployment, a runner that goes offline…</p>");
-        return page(StatusCode::OK, "Notifications", false, true, &body);
+        return shown(body);
     }
     // One pill a kind there is, with how many.
     body.push_str("<p class=\"levels\">");
@@ -562,7 +633,7 @@ pub(crate) async fn notifications(
         );
     }
     body.push_str("</ul>");
-    page(StatusCode::OK, "Notifications", false, true, &body)
+    shown(body)
 }
 
 /// An alert: what is wrong, since when, who is on it; with `take`, the button of

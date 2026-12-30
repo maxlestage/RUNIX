@@ -1771,6 +1771,38 @@ server stops, or is killed, go when it starts again, unless they are more than a
 (a webhook gets the same `webhook-id`: one that was taken just before may come twice);
 the digests keep their day, and the page its last events. Without one, they are lost.
 
+### On a phone, or a computer
+
+Whoever signs in to the web interface can be told by their browser, the page closed or
+not: on the page `/notifications`, "Notify this device", ticking what it is told of (the
+events above). A message shows the title and the text of the event; touching it opens
+its page, where a job is approved, after signing in if need be. The interface installs
+as an application (the menu of the browser, "Install" or "Add to Home screen"); on an
+iPhone or an iPad that comes first, the browser takes no notifications otherwise.
+
+- The server has to be reached over HTTPS (or on `localhost`): browsers refuse otherwise.
+- A device is told what its owner may see, as long as they may: those of their projects
+  for a token limited to some, nothing more once the token is revoked or expired, once
+  signed out on that device, or 30 days after it was last on that page for someone who
+  signed in with an identity provider. The page shows one's devices, and forgets one that
+  was lost (20 a person at the most).
+- The messages go through the push service of the browser (Google, Mozilla, Apple or
+  Microsoft: the server needs to reach `fcm.googleapis.com`, `*.push.services.mozilla.com`,
+  `*.push.apple.com` or `*.notify.windows.com` over HTTPS), encrypted for the browser
+  alone (RFC 8291): the service knows when, not what. No other address is ever called. A
+  service of one's own is named in `notify.yml`:
+
+  ```yaml
+  push_services: ["https://push.example.org"]
+  ```
+
+- What a service that is down does not take is sent again for an hour; a browser that is
+  no more is forgotten. `/metrics` counts them (`runix_devices`,
+  `runix_device_messages_total`, `runix_device_messages_waiting`). The devices are in the
+  database; a message on its way when the server stops is lost, the page has the event.
+- The server signs with a key made from `signing.key` (in `--data`): replaced, the devices
+  are asked again, each at the next visit of its page.
+
 A webhook may send a document of its own, for a tool that expects its own words, with
 the headers it wants, signed:
 

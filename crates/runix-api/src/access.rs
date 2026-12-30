@@ -113,6 +113,11 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
             | "/login/github/callback"
             | "/logout"
             | "/ui.css"
+            // The interface as an application: its name, its icons and its scripts.
+            | "/device.js"
+            | "/worker.js"
+            | "/manifest.webmanifest"
+            | "/icons/{name}"
             | "/api/v1/hooks/git"
             // Its code is its credential: checked where it is taken.
             | protocol::ACCEPT
@@ -145,6 +150,8 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
     Some(match route {
         // A simulation changes nothing.
         protocol::SIMULATE => Read,
+        // Of what one may see, told on one's own phone.
+        "/notifications/devices" | "/notifications/devices/forget" => Read,
         // They change nothing either, but they send something to the model of the server,
         // and have it work: more than reading.
         "/api/v1/pipelines/{pipeline}/jobs/{job}/explain"
@@ -294,7 +301,7 @@ pub(crate) async fn check(State(server): State<Shared>, request: Request, next: 
         return if route.starts_with("/api/") || route == protocol::METRICS {
             refuse(StatusCode::UNAUTHORIZED, "a token of the server is needed").into_response()
         } else {
-            axum::response::Redirect::to("/login").into_response()
+            crate::ui::sign_in_for(&request)
         };
     }
     match who {
@@ -391,6 +398,8 @@ async fn beyond(
         "/api/v1/secrets/{name}" | "/api/v1/projects/{*name}" => true,
         // A workflow written from their own words.
         protocol::WRITE | "/write" => true,
+        // Told of their pipelines only.
+        "/notifications/devices" | "/notifications/devices/forget" => true,
         // The analytics count the pipelines of its projects only.
         // The events of the pipelines of its projects only; their artifacts too.
         protocol::WHOAMI

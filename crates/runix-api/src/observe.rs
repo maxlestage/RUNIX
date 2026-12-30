@@ -828,6 +828,37 @@ pub(crate) async fn measured(server: &crate::Server) -> String {
                 );
             }
         }
+        let (devices, waiting, counts) = server.devices.counts();
+        metric(
+            &mut out,
+            "runix_devices",
+            "gauge",
+            "Phones and computers told by their browser.",
+        );
+        let _ = writeln!(out, "runix_devices {devices}");
+        metric(
+            &mut out,
+            "runix_device_messages_total",
+            "counter",
+            "Messages to them, and what became of them: sent, lost, or tried again.",
+        );
+        for (result, n) in [
+            ("sent", counts.sent),
+            ("lost", counts.lost),
+            ("again", counts.again),
+        ] {
+            let _ = writeln!(
+                out,
+                "runix_device_messages_total{{result=\"{result}\"}} {n}"
+            );
+        }
+        metric(
+            &mut out,
+            "runix_device_messages_waiting",
+            "gauge",
+            "Messages to them that wait for their push service.",
+        );
+        let _ = writeln!(out, "runix_device_messages_waiting {waiting}");
         metric(
             &mut out,
             "runix_webhook_deliveries_total",

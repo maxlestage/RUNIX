@@ -9,11 +9,15 @@ repository = "https://github.com/maxlestage/RUNIX"
 
 [dependencies]
 runix-trust = { path = "../runix-trust" }
+aes-gcm = "0.11"
 base64 = "0.23"
+getrandom = "0.4"
 globset = "0.4"
+hkdf = "0.13"
 hmac = "0.13"
 indexmap = { version = "2", features = ["serde"] }
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "hostname", "rustls-tls"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa", "precomputed-tables", "std"] }
 runix-plugin = { path = "../runix-plugin" }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = "3"

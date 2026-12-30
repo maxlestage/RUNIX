@@ -32,6 +32,7 @@ mod debug;
 mod deliverables;
 mod dependencies;
 mod deploys;
+mod devices;
 mod diagnose;
 mod events;
 mod external;
@@ -1313,6 +1314,8 @@ struct Server {
     guard: Arc<std::sync::Mutex<guard::Guard>>,
     /// Sends the notifications.
     notifier: runix_notifications::Notifier,
+    /// The phones and the computers that are told.
+    devices: Arc<devices::Devices>,
     /// What the forges answered of what they were told.
     told: forge::News,
     /// The events already told.
@@ -1418,6 +1421,7 @@ pub fn router(config: Config) -> Router {
             store.clone(),
         ))),
         store,
+        devices: devices::Devices::new(&signing, config.forge.public_url.as_deref()),
         signing,
         trust,
         reading: tokio::sync::Semaphore::new(provenance::AT_ONCE),
@@ -1769,6 +1773,7 @@ async fn open_with(
             store.clone(),
         ))),
         store,
+        devices: devices::Devices::new(&signing, config.forge.public_url.as_deref()),
         signing,
         trust,
         reading: tokio::sync::Semaphore::new(provenance::AT_ONCE),
@@ -2145,6 +2150,12 @@ fn routes(server: Server) -> Router {
         .route("/agents/{agent}/resume", post(ui::agent_resume))
         .route("/system", get(ui::system))
         .route("/notifications", get(ui::notifications))
+        .route("/notifications/devices", post(devices::set))
+        .route("/notifications/devices/forget", post(devices::forget))
+        .route("/device.js", get(devices::script))
+        .route("/worker.js", get(devices::worker))
+        .route("/manifest.webmanifest", get(devices::manifest))
+        .route("/icons/{name}", get(devices::icon))
         .route(protocol::NOTIFICATIONS, get(notifications))
         .route(
             "/pipelines/{pipeline}/jobs/{job}/log.txt",
@@ -2747,6 +2758,15 @@ impl Server {
                     }
                     self.notifier.go();
                 }
+                Err(e) => failed = Some(e),
+            }
+        }
+        if let Some((devices, number)) = self.devices.unsaved()
+            && !self.retired()
+            && !failed.as_ref().is_some_and(runix_db::away)
+        {
+            match db.save_state(devices::DEVICES, &devices).await {
+                Ok(()) => self.devices.saved(number),
                 Err(e) => failed = Some(e),
             }
         }

@@ -1064,6 +1064,17 @@ impl SigningKey {
         hex(&self.0.verifying_key().to_bytes())
     }
 
+    /// Another secret, made from this key for this one purpose: the same as long as the
+    /// key is, and it says nothing of it.
+    pub fn derived(&self, purpose: &str) -> [u8; 32] {
+        use hmac::{Hmac, KeyInit, Mac};
+        let mut mac =
+            Hmac::<sha2::Sha256>::new_from_slice(&self.0.to_bytes()).expect("a key of any length");
+        mac.update(b"runix derived key: ");
+        mac.update(purpose.as_bytes());
+        mac.finalize().into_bytes().into()
+    }
+
     /// The signature of a text, in hexadecimal.
     pub fn sign(&self, text: &str) -> String {
         hex(&self.sign_bytes(text.as_bytes()))
@@ -1104,6 +1115,8 @@ mod signing {
         // The same key when the file is read again.
         let again = SigningKey::open(&dir.join("signing.key")).unwrap();
         assert_eq!(key.public(), again.public());
+        assert_eq!(key.derived("push"), again.derived("push"));
+        assert_ne!(key.derived("push"), key.derived("other"));
         let signature = key.sign("release 1.0.0");
         assert_eq!(signature.len(), 128);
         assert!(verify(&key.public(), "release 1.0.0", &signature).is_ok());

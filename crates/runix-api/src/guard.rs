@@ -333,6 +333,8 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
         }
         ("POST", "/api/v1/hooks/git") => ("webhook.receive".to_owned(), None),
         ("POST", "/login") => ("session.open".to_owned(), None),
+        ("POST", "/notifications/devices") => ("device.change".to_owned(), None),
+        ("POST", "/notifications/devices/forget") => ("device.forget".to_owned(), None),
         ("POST", "/logout") => ("session.close".to_owned(), None),
         (m, r) => (format!("{} {r}", m.to_lowercase()), None),
     };

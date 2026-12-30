@@ -972,6 +972,7 @@ dependencies = [
  "digest 0.11.3",
  "ff",
  "group",
+ "hkdf",
  "hybrid-array",
  "pem-rfc7468",
  "pkcs8",
@@ -2907,18 +2908,21 @@ dependencies = [
 name = "runix-api"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "axum",
  "base64 0.23.1",
  "ed25519-dalek",
  "flate2",
  "futures-util",
  "getrandom 0.4.4",
+ "hkdf",
  "hmac",
  "http-body-util",
  "hyper",
  "hyper-util",
  "jsonwebtoken",
  "oas3",
+ "p256",
  "runix-artifacts",
  "runix-audit",
  "runix-auth",
@@ -3133,11 +3137,15 @@ dependencies = [
 name = "runix-notifications"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "base64 0.23.1",
+ "getrandom 0.4.4",
  "globset",
+ "hkdf",
  "hmac",
  "indexmap",
  "lettre",
+ "p256",
  "runix-plugin",
  "runix-trust",
  "serde",

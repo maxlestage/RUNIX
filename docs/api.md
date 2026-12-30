@@ -369,7 +369,13 @@ In `/api/v1/pipelines/{pipeline}/jobs/{job}/…`, `{job}` is the id of the job i
 | `POST` | `/organisations/{name}/members/{token}/revoke` | web session (`admin`) | Revoke the token of someone who reaches it, for every project it had, then show it |
 | `GET` | `/alerts` | web session | The alerts: what is wrong now, since when and who is on it, then those that are over |
 | `POST` | `/alerts/{id}/acknowledge` | web session | Whoever is signed in is on that alert |
-| `GET` | `/notifications` | web session | The same events, the newest first, a card each with its kind and a link to its pipeline, environment or runner; a pill a kind there is, with how many (`?event=failed`) |
+| `GET` | `/notifications` | web session | The same events, the newest first, a card each with its kind and a link to its pipeline, environment or runner; a pill a kind there is, with how many (`?event=failed`); whether this device is told, of what, and one's devices |
+| `POST` | `/notifications/devices` | web session | What the script of that page sends: the subscription of the browser (`endpoint`, `keys`) and the `events` it is told of; `again`: only back on the page; `stop`: told no more. Answers `events` |
+| `POST` | `/notifications/devices/forget` | web session | One of one's devices (`id`) is told no more |
+| `GET` | `/device.js` | none | The script of that page |
+| `GET` | `/worker.js` | none | What the browser runs when it is told something |
+| `GET` | `/manifest.webmanifest` | none | What makes the interface an application of the phone |
+| `GET` | `/icons/{name}` | none | Its icons (`icon-192.png`, `icon-512.png`, `icon-maskable-512.png`, `apple-touch-icon.png`) |
 | `GET` | `/environments` | web session | The environments |
 | `POST` | `/deployments/{id}/{action}` | web session | Approve or cancel a deployment |
 | `GET` | `/releases` | web session | The releases |

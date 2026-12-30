@@ -57,6 +57,7 @@
 pub mod alerts;
 mod deliver;
 mod hook;
+pub mod push;
 
 pub use deliver::{Counts, Notifier, Waiting};
 
@@ -321,6 +322,8 @@ pub struct Settings {
     pub slower_by: Duration,
     /// What raises an alert.
     pub alerts: alerts::Alerts,
+    /// The push services of browsers it may speak to, besides those it knows ([`push`]).
+    pub push_services: Vec<String>,
     /// The period of every digest, instead of a day or a week (for tests).
     pub digest_period: Option<Duration>,
 }
@@ -334,6 +337,7 @@ impl Default for Settings {
             slower_than_usual: 3,
             slower_by: Duration::from_secs(60),
             alerts: alerts::Alerts::default(),
+            push_services: Vec::new(),
             digest_period: None,
         }
     }
@@ -370,6 +374,8 @@ struct File {
     #[serde(default)]
     alerts: Option<alerts::Written>,
     #[serde(default)]
+    push_services: Vec<String>,
+    #[serde(default)]
     channels: Vec<Channel>,
 }
 
@@ -401,6 +407,9 @@ pub fn settings(text: &str) -> Result<Settings, String> {
         Some(written) => written.checked().map_err(|e| format!("alerts: {e}"))?,
         None => alerts::Alerts::default(),
     };
+    for service in &file.push_services {
+        push::check_service(service).map_err(|e| format!("push_services: {e}"))?;
+    }
     for (n, c) in file.channels.iter().enumerate() {
         let at = format!("channel {}", n + 1);
         if c.kind == Kind::Email {
@@ -467,6 +476,7 @@ pub fn settings(text: &str) -> Result<Settings, String> {
         slow_after,
         slower_than_usual,
         alerts,
+        push_services: file.push_services,
         ..Settings::default()
     })
 }
