@@ -150,8 +150,15 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
                 .get(1)
                 .map(|j| format!("job {j} of pipeline {}", values[0])),
         ),
-        ("POST", "/api/v1/pipelines/{pipeline}/jobs/{job}/cancel") => (
-            "job.cancel".to_owned(),
+        (
+            "POST",
+            "/api/v1/pipelines/{pipeline}/jobs/{job}/cancel"
+            | "/pipelines/{pipeline}/jobs/{job}/cancel"
+            // Told to the model of the server, which explains the failure.
+            | "/api/v1/pipelines/{pipeline}/jobs/{job}/explain"
+            | "/pipelines/{pipeline}/jobs/{job}/explain",
+        ) => (
+            format!("job.{last}"),
             values
                 .get(1)
                 .map(|j| format!("job {j} of pipeline {}", values[0])),
@@ -160,6 +167,7 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
         | ("POST", "/api/v1/pipelines/{pipeline}/cancel" | "/pipelines/{pipeline}/cancel")
         | ("POST", "/api/v1/pipelines/{pipeline}/pause" | "/pipelines/{pipeline}/pause")
         | ("POST", "/api/v1/pipelines/{pipeline}/resume" | "/pipelines/{pipeline}/resume")
+        | ("POST", "/api/v1/pipelines/{pipeline}/summary" | "/pipelines/{pipeline}/summary")
         | ("POST", "/api/v1/pipelines/{pipeline}/approve" | "/pipelines/{pipeline}/approve") => {
             (format!("pipeline.{last}"), on("pipeline"))
         }
@@ -184,6 +192,8 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
             "POST",
             "/api/v1/releases/{version}/publish"
             | "/api/v1/releases/{version}/unpublish"
+            | "/api/v1/releases/{version}/summary"
+            | "/releases/{version}/summary"
             | "/releases/{version}/{action}",
         ) => (format!("release.{last}"), on("release")),
         ("PUT", "/api/v1/secrets/{name}") => ("secret.set".to_owned(), on("secret")),
@@ -235,6 +245,8 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
         ("DELETE", "/api/v1/tokens/{name}") => ("token.revoke".to_owned(), on("token")),
         ("POST", protocol::FAULTS) => ("lab.fault.inject".to_owned(), None),
         ("DELETE", protocol::FAULTS) => ("lab.fault.clear".to_owned(), None),
+        ("POST", protocol::WRITE | "/write") => ("workflow.write".to_owned(), None),
+        ("DELETE", protocol::CACHES) => ("cache.forget".to_owned(), None),
         ("POST", protocol::COLLECT) => ("artifacts.collect".to_owned(), None),
         ("POST", protocol::ARTIFACTS_REPAIR) => ("artifacts.repair".to_owned(), None),
         ("PUT", "/registry/cargo/api/v1/crates/new") => ("package.publish".to_owned(), None),
@@ -1092,6 +1104,44 @@ mod audit_tests {
         assert_eq!(
             d(Method::PATCH, "/api/v1/new", "/api/v1/new"),
             ("patch /api/v1/new".into(), None)
+        );
+    }
+
+    /// The table of `docs/api.md` names every route (`tests/docs.rs`).
+    #[test]
+    fn every_action_has_a_name_the_same_from_the_web_and_the_api() {
+        let docs = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/api.md");
+        let docs = std::fs::read_to_string(docs).unwrap();
+        let code = |cell: &str| Some(cell.trim().strip_prefix('`')?.strip_suffix('`')?.to_owned());
+        let actions: std::collections::BTreeMap<(String, String), String> = docs
+            .lines()
+            .filter_map(|line| {
+                let mut cells = line.split('|').skip(1);
+                let (method, route) = (code(cells.next()?)?, code(cells.next()?)?);
+                // What the path of a registry names is told by the registry; what it never
+                // lets be done has no name.
+                if method == "GET" || agent_traffic(&route) || route.contains("{*") {
+                    return None;
+                }
+                let path: Vec<&str> = (route.split('/'))
+                    .map(|part| if part.starts_with('{') { "1" } else { part })
+                    .collect();
+                let of = Method::from_bytes(method.as_bytes()).unwrap();
+                let (action, _) = describe(&of, &route, &path.join("/"));
+                Some(((method, route), action))
+            })
+            .collect();
+        assert!(actions.len() > 80, "{}", actions.len());
+        let unnamed: Vec<_> = actions.iter().filter(|(_, a)| a.contains(' ')).collect();
+        let other: Vec<_> = (actions.iter())
+            .filter(|((method, route), action)| {
+                let twin = (method.clone(), format!("/api/v1{route}"));
+                actions.get(&twin).is_some_and(|a| a != *action)
+            })
+            .collect();
+        assert!(
+            unnamed.is_empty() && other.is_empty(),
+            "without a name: {unnamed:#?}\nanother name than by the API: {other:#?}"
         );
     }
 
