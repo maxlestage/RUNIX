@@ -324,7 +324,7 @@ impl Docker {
     fn told(&self) -> String {
         let name = Self::NAME;
         format!(
-            "docker inspect -f 'the container {{{{.Name}}}}: {{{{.State.Status}}}}{{{{if not .State.Running}}}}, exit code {{{{.State.ExitCode}}}}{{{{end}}}}, restarted {{{{.RestartCount}}}} times{{{{if .State.Health}}}}, health: {{{{.State.Health.Status}}}}{{{{range .State.Health.Log}}}}{{{{\"\\n\"}}}}{{{{.Output}}}}{{{{end}}}}{{{{end}}}}' \"{name}\" >&2 || true; runix_end=$(date +%s); runix_code=$(docker events --since $((runix_end - 900)) --until $runix_end --filter \"container={name}\" --filter event=die --format '{{{{.Actor.Attributes.exitCode}}}}' 2>/dev/null | tail -n 1) || true; [ -z \"$runix_code\" ] || echo \"it last stopped with exit code $runix_code\" >&2; echo \"the end of its log:\" >&2; docker logs --tail 50 \"{name}\" >&2 || true; "
+            "docker inspect -f 'the container {{{{.Name}}}}: {{{{.State.Status}}}}{{{{if not .State.Running}}}}, exit code {{{{.State.ExitCode}}}}{{{{end}}}}, restarted {{{{.RestartCount}}}} times{{{{if .State.Health}}}}, health: {{{{.State.Health.Status}}}}{{{{range .State.Health.Log}}}}{{{{\"\\n\"}}}}{{{{.Output}}}}{{{{end}}}}{{{{end}}}}' \"{name}\" >&2 || true; runix_end=$(($(date +%s) + 1)); runix_id=$(docker inspect -f '{{{{.Id}}}}' \"{name}\" 2>/dev/null) || true; runix_code=$(docker events --since $((runix_end - 900)) --until $runix_end --filter \"container=${{runix_id:-{name}}}\" --filter event=die --format '{{{{.Actor.Attributes.exitCode}}}}' 2>/dev/null | tail -n 1) || true; [ -z \"$runix_code\" ] || echo \"it last stopped with exit code $runix_code\" >&2; echo \"the end of its log:\" >&2; docker logs --tail 50 \"{name}\" >&2 || true; "
         )
     }
 

@@ -383,7 +383,7 @@ fn reproach(said: &str) -> String {
     // What a command says, before that it failed (`import: returned 1`); the first that did
     // has the next ones fail too.
     let told = |l: &&str| !l.trim().is_empty() && !l.contains(": returned ");
-    let told = said.lines().find(told).or(said.lines().next_back());
+    let told = said.lines().find(told).or(said.trim().lines().next_back());
     match told {
         None => String::new(),
         // What OpenSSL 3 writes unless it is asked otherwise.
@@ -553,6 +553,9 @@ mod tests {
         assert_eq!(quoted(r#"a"b\c d"#).unwrap(), r#""a\"b\\c d""#);
         assert!(quoted("a\nb").is_err());
         assert_eq!(reproach("\n"), "");
+        let said = "security: unlock-keychain: no such file\nunlock-keychain: returned 50\nset-key-partition-list: returned 1\n";
+        assert_eq!(reproach(said), ": security: unlock-keychain: no such file");
+        assert_eq!(reproach("import: returned 1\n"), ": import: returned 1");
         assert!(reproach("security: SecKeychainItemImport: MAC verification failed during PKCS12 import (wrong password?)").contains("-legacy"));
         assert!(runs(std::process::id() as i32));
     }
