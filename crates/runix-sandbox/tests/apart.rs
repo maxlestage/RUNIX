@@ -133,6 +133,8 @@ fn a_job_kept_apart_on_a_mac_finds_no_way_out() {
         format!("ls '{home_at}/Library/Developer/CoreSimulator'"),
         format!("echo x > '{home_at}/.zshrc.{alone}'"),
         format!("echo x > '{private_at}/bin/its-tool'"),
+        format!("mkdir -p '{home_at}/Library/Developer/Xcode/DerivedData/{alone}'"),
+        format!("mkdir -p '{home_at}/Library/LaunchAgents/{alone}'"),
         format!("echo x > '{public_at}/written'"),
         format!("ln -s '{private_at}/key' stolen && cat stolen"),
         format!("cat '{left_at}/key'"),
@@ -213,6 +215,15 @@ fn a_job_kept_apart_on_a_mac_finds_no_way_out() {
         "from Swift 2",
     );
     works("xcodebuild -version", "Xcode");
+    works(
+        "mkdir -p pack && cd pack && swift package init --type executable --name pack && swift build && swift run",
+        "Hello",
+    );
+    works(
+        "cd pack && xcodebuild -scheme pack -destination platform=macOS build",
+        "BUILD SUCCEEDED",
+    );
+    works("ls ~/Library/Developer/Xcode/DerivedData", "pack-");
     works(
         "codesign --force --sign - a && codesign --verify a && echo signed",
         "signed",

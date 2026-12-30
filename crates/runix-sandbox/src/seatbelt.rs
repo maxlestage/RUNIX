@@ -6,13 +6,17 @@
 //! whoever it is, and nothing lifts:
 //!
 //! - **files**: it changes nothing of the machine but its workspace, a home and a
-//!   temporary folder of its own, removed with it, and the few folders Apple's tools
-//!   insist on (the temporary folders of the system, `~/Library/Developer`). What
+//!   temporary folder of its own, removed with it, and the temporary folders of the
+//!   system, which Apple's tools insist on. What
 //!   [`View::hide`] names (the home of the user, their keychains, the folder of the
 //!   agent) is not even seen, nor what was in the temporary folders before it. Its
 //!   tools, inside, are still read;
 //! - **processes**: it neither signals those of others nor reads what they were started
 //!   with. What it leaves running ends with its step ([`Apart::settled`]);
+//! - **Apple's tools** look in the home of the user whatever `HOME` says, and start a
+//!   sandbox of their own, which macOS refuses inside another. Its `PATH` starts with
+//!   an `xcodebuild` and a `swift` that call the real ones, told to keep what they build
+//!   in its home and that they are held already ([`SHIMS`]);
 //! - **ways out**: it starts nothing through launchd, LaunchServices or Apple events,
 //!   which would run outside of its profile, speaks to no socket of the machine (Docker,
 //!   the agents of keys), reads neither the clipboard nor the preferences of the
@@ -77,6 +81,54 @@ pub(crate) const OUT: &[&str] = &[
 /// The service that runs what it is given in a simulator, as the user.
 pub(crate) const SIMULATORS: &str =
     r#"(deny mach-lookup (global-name "com.apple.CoreSimulator.CoreSimulatorService"))"#;
+
+/// The commands of Apple's tools a job finds first, by their name: `REAL` stands for the
+/// real one.
+const SHIMS: &[(&str, &str)] = &[
+    (
+        "xcodebuild",
+        r#"#!/bin/sh
+# From RUNIX: what this job builds stays in its own home, and the sandbox it is in holds
+# the packages of its project too.
+builds= given=
+for argument in "$@"; do
+    case $argument in
+    -scheme | -xctestrun | -testProductsPath) builds=1 ;;
+    -derivedDataPath) given=1 ;;
+    esac
+done
+if [ -n "$builds" ]; then
+    set -- "$@" -IDEPackageSupportDisableManifestSandbox=YES \
+        -IDEPackageSupportDisablePluginExecutionSandbox=YES
+    [ -n "$given" ] || set -- -derivedDataPath "$HOME/Library/Developer/Xcode/DerivedData" "$@"
+fi
+exec REAL "$@"
+"#,
+    ),
+    (
+        "swift",
+        r#"#!/bin/sh
+# From RUNIX: what this job builds stays in its own home, and the sandbox it is in holds
+# the packages of its project too.
+case ${1-} in
+build | test | run | package)
+    command=$1
+    shift
+    own="$HOME/Library/org.swift.swiftpm"
+    exec REAL "$command" --disable-sandbox --cache-path "$own/cache" \
+        --config-path "$own/configuration" --security-path "$own/security" "$@"
+    ;;
+esac
+exec REAL "$@"
+"#,
+    ),
+];
+
+/// The script that stands for the command `real`, its path as a shell reads it.
+fn shim(script: &str, real: &Path) -> Option<String> {
+    let real = real.to_str()?.replace('\'', r"'\''");
+    Some(script.replace("REAL", &format!("'{real}'")))
+}
 
 /// A path in a profile.
 fn quoted(path: &Path) -> Result<String, String> {
@@ -237,6 +289,8 @@ mod imp {
         /// Its folder: `home`, `tmp`, its profiles, and `mark`, which it does not see.
         root: PathBuf,
         seen: Mutex<Seen>,
+        /// Its `PATH`: that of its agent, after the commands made for it.
+        path: std::ffi::OsString,
         rustup: Option<PathBuf>,
     }
 
@@ -327,14 +381,18 @@ mod imp {
             let mut apart = Apart {
                 root: root.clone(),
                 seen: Mutex::default(),
+                path: std::env::var_os("PATH").unwrap_or_default(),
                 rustup: None,
             };
-            private(&root.join("home"))?;
-            private(&root.join("tmp"))?;
+            for folder in ["home", "tmp", "bin"] {
+                private(&root.join(folder))?;
+            }
+            apart.shims()?;
             std::fs::write(root.join("mark"), b"").map_err(|e| e.to_string())?;
 
             let mut seen = Seen {
                 write: vec![root.join("home"), root.join("tmp")],
+                read: vec![root.join("bin")],
                 simulators: view.simulators,
                 ..Seen::default()
             };
@@ -353,18 +411,10 @@ mod imp {
                     seen.read.push(there);
                 }
             }
-            // What Xcode and Swift look for in the home of the user whatever `HOME` says.
+            // What Xcode looks for in the home of the user whatever `HOME` says.
             if let Some(home) = view.home.as_ref().and_then(real) {
-                for kept in [
-                    "Library/Developer",
-                    "Library/org.swift.swiftpm",
-                    "Library/Caches/org.swift.swiftpm",
-                    "Library/Caches/com.apple.dt.Xcode",
-                    "Library/Caches/com.apple.dt.xcodebuild",
-                ] {
-                    seen.write.push(home.join(kept));
-                }
                 for known in [
+                    "Library/Developer",
                     "Library/Preferences/.GlobalPreferences.plist",
                     "Library/Preferences/com.apple.dt.Xcode.plist",
                     // The keychains searched by name, that of the signing of this job
@@ -374,9 +424,14 @@ mod imp {
                 ] {
                     seen.read.push(home.join(known));
                 }
-                if !view.simulators {
-                    seen.never
-                        .push(home.join("Library/Developer/CoreSimulator"));
+                let simulators = home.join("Library/Developer/CoreSimulator");
+                if view.simulators {
+                    seen.write.push(simulators);
+                    seen.write
+                        .push(home.join("Library/Developer/XCTestDevices"));
+                    seen.write.push(home.join("Library/Logs/CoreSimulator"));
+                } else {
+                    seen.never.push(simulators);
                 }
                 apart.rustup = Some(home.join(".rustup")).filter(|r| r.is_dir());
             }
@@ -401,6 +456,34 @@ mod imp {
                     .map_err(|e| format!("{}: {e}", file.display()))?;
             }
             Ok(())
+        }
+
+        /// Makes the commands of [`SHIMS`] this machine has.
+        fn shims(&mut self) -> Result<(), String> {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = self.root.join("bin");
+            for (name, script) in super::SHIMS {
+                let real = std::env::split_paths(&self.path)
+                    .map(|folder| folder.join(name))
+                    .find(|file| file.is_absolute() && file.is_file());
+                let Some(script) = real.and_then(|real| super::shim(script, &real)) else {
+                    continue;
+                };
+                let file = bin.join(name);
+                std::fs::write(&file, script)
+                    .and_then(|()| {
+                        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))
+                    })
+                    .map_err(|e| format!("{}: {e}", file.display()))?;
+            }
+            let all = std::iter::once(bin).chain(std::env::split_paths(&self.path));
+            self.path = std::env::join_paths(all).map_err(|e| e.to_string())?;
+            Ok(())
+        }
+
+        /// Its `PATH`.
+        pub(crate) fn path(&self) -> &std::ffi::OsStr {
+            &self.path
         }
 
         fn file(&self, without: bool) -> PathBuf {
@@ -448,6 +531,7 @@ mod imp {
                 command.env("RUSTUP_HOME", rustup);
             }
             command
+                .env("PATH", &self.path)
                 .env("HOME", self.root.join("home"))
                 .env("TMPDIR", self.root.join("tmp"))
                 .arg("-f")
@@ -590,6 +674,50 @@ mod tests {
         assert!(!text.contains("CoreSimulatorService"), "{text}");
         seen.read.push("/a\nb".into());
         assert!(seen.profile(true).is_err());
+    }
+
+    #[test]
+    fn apples_tools_are_told_where_they_build() {
+        let root = std::env::temp_dir().join(format!("runix-shims-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // A name a shell would read its own way.
+        let folder = root.join("it's $HOME");
+        std::fs::create_dir_all(&folder).unwrap();
+        let real = folder.join("real");
+        std::fs::write(&real, "#!/bin/sh\nprintf '%s|' \"$@\"\n").unwrap();
+        std::fs::set_permissions(&real, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let said = |name: &str, args: &[&str]| {
+            let (_, script) = SHIMS.iter().find(|(n, _)| *n == name).unwrap();
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(shim(script, &real).unwrap())
+                .arg(name)
+                .args(args)
+                .env("HOME", "/a job")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert_eq!(said("xcodebuild", &["-version"]), "-version|");
+        let held = "-IDEPackageSupportDisableManifestSandbox=YES|-IDEPackageSupportDisablePluginExecutionSandbox=YES|";
+        assert_eq!(
+            said("xcodebuild", &["-scheme", "My App", "test"]),
+            format!(
+                "-derivedDataPath|/a job/Library/Developer/Xcode/DerivedData|-scheme|My App|test|{held}"
+            )
+        );
+        assert_eq!(
+            said("xcodebuild", &["-scheme", "A", "-derivedDataPath", "out"]),
+            format!("-scheme|A|-derivedDataPath|out|{held}")
+        );
+        assert_eq!(said("swift", &["a file.swift"]), "a file.swift|");
+        assert_eq!(
+            said("swift", &["test", "--filter", "A B"]),
+            "test|--disable-sandbox|--cache-path|/a job/Library/org.swift.swiftpm/cache|--config-path|/a job/Library/org.swift.swiftpm/configuration|--security-path|/a job/Library/org.swift.swiftpm/security|--filter|A B|"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Each rule on its own: all those this macOS refuses are said at once.

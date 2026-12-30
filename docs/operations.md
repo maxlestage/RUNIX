@@ -952,9 +952,10 @@ Seatbelt (`sandbox-exec`), the sandbox of the system, which holds whatever it st
 - it has a `HOME` and a `TMPDIR` of its own, removed with it, and writes in the temporary
   folders of the system (`/tmp`, those `mktemp` uses): what it leaves there is seen by the
   jobs that run at the same time, not by the next ones;
-- `~/Library/Developer` and the caches of Xcode and Swift are those of the user, read and
-  written by every job (`DerivedData`, the profiles): Xcode looks for them there whatever
-  `HOME` says;
+- `~/Library/Developer` is the only folder of the user it reads (the profiles, the support of
+  the devices): Xcode looks there whatever `HOME` says. It writes nothing in it: the
+  `xcodebuild` and the `swift` its `PATH` starts with call the real ones, told to keep what
+  they build, and their caches, in the home of the job;
 - it starts nothing outside of its profile, through `launchctl`, `open` or Apple events,
   and `sudo` does nothing; it neither signals the processes of others nor reads their
   arguments (`ps` does not run). What a step leaves running ends with that step;
@@ -970,9 +971,9 @@ runix agent run --server https://ci.example.org --isolate --simulators
 `signing:` works as elsewhere: the job signs with its certificate, and reaches no other
 keychain ([workflows](workflow.md#signing-for-apple)).
 
-macOS runs no sandbox inside another: a tool that starts its own is told not to (`swift
-build --disable-sandbox`; for `xcodebuild`, the packages of a project need
-`-IDEPackageSupportDisableManifestSandbox=YES -IDEPackageSupportDisablePluginExecutionSandbox=YES`).
+macOS runs no sandbox inside another: a tool that starts its own is to be told not to.
+These two commands tell theirs; one called by its whole path (`/usr/bin/xcodebuild`,
+`xcrun swift`) needs `-derivedDataPath`, `--disable-sandbox` and the like in the job itself.
 What the job still shares with the Mac is what every program of its user does: the network,
 the services of the system, and what is outside of the home and anybody may read. For code
 that is not trusted at all, give the agent a user of its own besides.

@@ -529,7 +529,7 @@ impl Sandbox {
             match sandbox.keep_apart(name, view) {
                 Ok(()) if cfg!(target_os = "macos") => sandbox.enforced.push(
                     "kept apart (a Seatbelt profile): it only reads the machine, but its \
-                     workspace, the temporary folders and those of Xcode; it does not see \
+                     workspace and the temporary folders; it does not see \
                      the home of its user, their keychains, nor the folder of its agent, \
                      and has a home of its own; it starts nothing outside of its profile, \
                      and what it leaves running ends with its step"
@@ -632,6 +632,15 @@ impl Sandbox {
         }
         #[cfg(not(target_os = "macos"))]
         self.apart.as_mut().map_or(Ok(()), |apart| apart.over(path))
+    }
+
+    /// The `PATH` its commands start with, when it is not that of its agent: kept apart on
+    /// macOS, a job has commands of its own first.
+    pub fn path(&self) -> Option<std::ffi::OsString> {
+        #[cfg(target_os = "macos")]
+        return self.apart.as_ref().map(|apart| apart.path().to_owned());
+        #[cfg(not(target_os = "macos"))]
+        None
     }
 
     /// Lets a job kept apart on macOS read and write in `folder`, made for it outside of

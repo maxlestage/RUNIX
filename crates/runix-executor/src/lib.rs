@@ -2275,7 +2275,9 @@ fn run_attempt(
         if installed && let Some(line) = unused_toolchains(&home, false) {
             output.line(Stream::Runix, &line);
         }
-        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = (sandbox.as_ref().and_then(runix_sandbox::Sandbox::path))
+            .or_else(|| std::env::var_os("PATH"))
+            .unwrap_or_default();
         let joined = std::env::join_paths(bins.into_iter().chain(std::env::split_paths(&path)))
             .unwrap_or(path);
         env.push(("PATH".into(), joined.to_string_lossy().into_owned()));
