@@ -532,7 +532,7 @@ impl Work {
             of.flat_map(|p| p.targets.iter().map(move |t| (*p, t)))
                 .find(|(_, t)| t.id == id || t.name == name)
         };
-        let (mut builds, tests): (Vec<_>, Vec<_>) = match held {
+        let (builds, tests): (Vec<_>, Vec<_>) = match held {
             Some(held) => {
                 let each = |of: &[runix_apple::scheme::Buildable]| -> Vec<_> {
                     (of.iter())
@@ -553,22 +553,7 @@ impl Work {
                 (one.into_iter().collect(), tests.collect())
             }
         };
-        let mut at = 0;
-        while let Some((project, target)) = builds.get(at).copied() {
-            at += 1;
-            for other in &project.targets {
-                let taken =
-                    target.needs.contains(&other.name) || target.carries.contains(&other.name);
-                if taken
-                    && !builds
-                        .iter()
-                        .any(|(p, t)| p.path == project.path && t.id == other.id)
-                {
-                    builds.push((project, other));
-                }
-            }
-        }
-        (builds, tests)
+        (with_needs(builds), tests)
     }
 
     /// Checks a build, tests or an archive, as each step of the chain finds them: what is
@@ -576,15 +561,17 @@ impl Work {
     pub fn check(
         &self,
         of: &Opened,
-        scheme: &str,
+        scheme: Option<&str>,
         actions: &[&str],
         args: &[String],
     ) -> Result<(Vec<String>, Option<u32>), Ran> {
         let mut lines = Vec::new();
-        if scheme.contains('$') || of.what == "package" {
+        if scheme.is_some_and(|s| s.contains('$')) || of.what == "package" {
             return Ok((lines, None));
         }
-        if !of.schemes.contains(scheme) {
+        if let Some(scheme) = scheme
+            && !of.schemes.contains(scheme)
+        {
             // A product of a package has a scheme of its own.
             let package = of.projects.iter().any(|p| {
                 p.packages.iter().any(|k| k.from.contains(scheme))
@@ -605,16 +592,20 @@ impl Work {
                 ),
             ));
         }
-        let (builds, tests) = self.targets(of, scheme);
+        let (builds, tests) = match scheme {
+            Some(scheme) => self.targets(of, scheme),
+            None => (alone(of, args)?, Vec::new()),
+        };
         let mut all = builds.clone();
         let testing = actions.iter().any(|a| a.contains("test"));
         if testing {
             all.extend(&tests);
         }
         lines.push(format!(
-            "Project inspection: {} {}, scheme {scheme}, {}",
+            "Project inspection: {} {}, {}, {}",
             of.what,
             of.name,
+            scheme.map_or_else(|| "no scheme".to_owned(), |s| format!("scheme {s}")),
             names(all.iter().map(|(_, t)| t.name.as_str()))
         ));
         let packages: Vec<&str> = (of.projects.iter())
@@ -636,7 +627,7 @@ impl Work {
                 .scan
                 .schemes
                 .iter()
-                .find(|h| h.scheme.name == scheme);
+                .find(|h| Some(h.scheme.name.as_str()) == scheme);
             let said = held.and_then(|h| {
                 let of = &h.scheme.configurations;
                 of.iter()
@@ -644,7 +635,7 @@ impl Work {
                     .map(|(_, c, _)| c.clone())
             });
             said.unwrap_or_else(|| {
-                let usual = if action == "Archive" {
+                let usual = if action == "Archive" || scheme.is_none() {
                     "Release"
                 } else {
                     "Debug"
@@ -681,7 +672,7 @@ impl Work {
             return Err(Ran { lines, code: 65 });
         }
         lines.push(format!("Build configuration: {configuration}"));
-        if testing && tests.is_empty() && !of.more {
+        if let Some(scheme) = scheme.filter(|_| testing && tests.is_empty() && !of.more) {
             return Err(refused(
                 66,
                 format!(
@@ -893,6 +884,52 @@ fn stops(finding: &Finding, targets: &[(&Project, &Target)], configuration: &str
     }
 }
 
+/// The target built when no scheme is named: the one asked for, all of them, or the first
+/// of the project.
+fn alone<'a>(of: &Opened<'a>, args: &[String]) -> Result<Targets<'a>, Ran> {
+    let mut all = of
+        .projects
+        .iter()
+        .flat_map(|p| p.targets.iter().map(move |t| (*p, t)));
+    if args.iter().any(|a| a == "-alltargets") {
+        return Ok(all.collect());
+    }
+    let Some(name) = option(args, "-target") else {
+        return Ok(with_needs(all.next().into_iter().collect()));
+    };
+    match all.clone().find(|(_, t)| t.name == name) {
+        Some(one) => Ok(with_needs(vec![one])),
+        None if name.contains('$') || of.projects.is_empty() => Ok(Vec::new()),
+        None => Err(refused(
+            65,
+            format!(
+                "xcodebuild: error: The project named \"{}\" does not contain a target named \"{name}\". It has: {}",
+                of.name,
+                names(all.map(|(_, t)| t.name.as_str()))
+            ),
+        )),
+    }
+}
+
+/// Targets with those they need, and those they carry.
+fn with_needs(mut builds: Targets<'_>) -> Targets<'_> {
+    let mut at = 0;
+    while let Some((project, target)) = builds.get(at).copied() {
+        at += 1;
+        for other in &project.targets {
+            let taken = target.needs.contains(&other.name) || target.carries.contains(&other.name);
+            if taken
+                && !builds
+                    .iter()
+                    .any(|(p, t)| p.path == project.path && t.id == other.id)
+            {
+                builds.push((project, other));
+            }
+        }
+    }
+    builds
+}
+
 /// Names in a line, the first ones when there are many.
 fn names<'a>(all: impl Iterator<Item = &'a str>) -> String {
     let all: Vec<&str> = all.collect();
@@ -1062,6 +1099,16 @@ mod tests {
             ),
             ("swift build", 1, "Could not find Package.swift"),
             (
+                "cd ios && xcodebuild test",
+                64,
+                "requires specifying a scheme",
+            ),
+            (
+                "cd ios && xcodebuild -target Ap CODE_SIGNING_ALLOWED=NO",
+                65,
+                "a target named \"Ap\". It has: App, AppTests",
+            ),
+            (
                 "xcodebuild -exportArchive -archivePath a -exportOptionsPlist no.plist",
                 64,
                 "does not exist",
@@ -1079,6 +1126,8 @@ mod tests {
         for right in [
             "cd ios && xcodebuild archive -scheme App DEVELOPMENT_TEAM=ABCDE12345",
             "cd ios && xcodebuild build -scheme App CODE_SIGNING_ALLOWED=NO",
+            "cd ios && xcodebuild build CODE_SIGNING_ALLOWED=NO",
+            "cd ios && xcodebuild -target AppTests CODE_SIGNING_ALLOWED=NO",
             "cd ios && xcodebuild build -scheme \"$SCHEME\" CODE_SIGNING_ALLOWED=NO",
             "xcodebuild -exportArchive -archivePath a -exportOptionsPlist export.plist",
             "swift build || true",

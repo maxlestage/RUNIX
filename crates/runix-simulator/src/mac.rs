@@ -290,12 +290,42 @@ fn xcodebuild(
     {
         return work.list(opened);
     }
-    let Some(scheme) = option(args, "-scheme") else {
-        return Ran::error(
-            64,
-            "xcodebuild: error: The -scheme option is required.".into(),
-        );
+    let actions: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| {
+            matches!(
+                *a,
+                "build"
+                    | "test"
+                    | "archive"
+                    | "clean"
+                    | "build-for-testing"
+                    | "test-without-building"
+                    | "analyze"
+            )
+        })
+        .collect();
+    let actions = if actions.is_empty() {
+        vec!["build"]
+    } else {
+        actions
     };
+    // Without a scheme, a target of the project is built, and only that.
+    let scheme = option(args, "-scheme");
+    if scheme.is_none() {
+        let more = actions.iter().find(|a| !matches!(**a, "build" | "clean"));
+        let why = match more {
+            Some(action) => format!("The {action} action requires specifying a scheme."),
+            None if option(args, "-workspace").is_some() => {
+                "If you specify a workspace then you must also specify a scheme.".into()
+            }
+            None => String::new(),
+        };
+        if !why.is_empty() {
+            return Ran::error(64, format!("xcodebuild: error: {why}"));
+        }
+    }
     if let Some(sdk) = option(args, "-sdk") {
         let base = sdk.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
         if !sdks.contains(&base) {
@@ -340,29 +370,9 @@ fn xcodebuild(
             }
         }
     }
-    let actions: Vec<&str> = args
-        .iter()
-        .map(String::as_str)
-        .filter(|a| {
-            matches!(
-                *a,
-                "build"
-                    | "test"
-                    | "archive"
-                    | "clean"
-                    | "build-for-testing"
-                    | "test-without-building"
-                    | "analyze"
-            )
-        })
-        .collect();
-    let actions = if actions.is_empty() {
-        vec!["build"]
-    } else {
-        actions
-    };
     let mut lines = vec![format!(
-        "Command line invocation (simulated): xcodebuild, scheme {scheme}"
+        "Command line invocation (simulated): xcodebuild, {}",
+        scheme.map_or_else(|| "no scheme".to_owned(), |s| format!("scheme {s}"))
     )];
     lines.append(&mut checked);
     let mut counted = None;
@@ -505,7 +515,9 @@ mod tests {
 
     #[test]
     fn wrong_parameters_fail_as_the_real_tools_would() {
-        assert_eq!(sim("xcodebuild build").code, 64);
+        assert_eq!(sim("xcodebuild build").code, 0, "the first target");
+        assert_eq!(sim("xcodebuild archive").code, 64);
+        assert_eq!(sim("xcodebuild -workspace App.xcworkspace").code, 64);
         let ran =
             sim("xcodebuild test -scheme App -destination 'platform=iOS Simulator,name=iPhone 99'");
         assert_eq!(ran.code, 70);
