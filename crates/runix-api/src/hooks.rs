@@ -232,13 +232,24 @@ async fn received(
 ) -> Option<Response> {
     let sent = delivery.filter(|d| d.again).map(|d| d.name(reference));
     let seen = it.map(|(place, hash)| Delivery::missed(place, hash).name(reference));
-    let (id, jobs) = (server.inner.lock().await.pipelines.iter().rev())
+    let (id, jobs, same) = (server.inner.lock().await.pipelines.iter().rev())
         .find(|p| {
             // A pull request closed since, then opened again, is another matter.
             (p.asked.as_deref())
                 .is_some_and(|a| sent.as_ref() == Some(a) || (seen.as_ref() == Some(a) && !p.over))
         })
-        .map(|p| (p.id, p.jobs.len()))?;
+        .map(|p| (p.id, p.jobs.len(), p.asked.as_deref() == sent.as_ref()))?;
+    // So is a branch that went elsewhere since, then back there: restored, then deleted
+    // again. The server knows where it was last told to be.
+    if let (false, Some((place, hash)), Some(db)) = (same, it, &server.db)
+        && (reference.starts_with("refs/heads/") || reference.starts_with("refs/tags/"))
+        && let Ok(heads) = db.heads(place).await
+    {
+        let there = (!hash.starts_with(&Delivery::end(""))).then_some(hash);
+        if heads.get(reference).map(String::as_str) != there {
+            return None;
+        }
+    }
     tracing::info!("a delivery for {reference} received again: pipeline {id} is that of it");
     let mut response = answer(
         StatusCode::OK,
@@ -1169,7 +1180,9 @@ async fn bitbucket_push(server: &Shared, body: &[u8], delivery: Option<&Delivery
         let pushed_one = match change.new {
             None => Pushed {
                 reference: (change.old.as_ref()).map_or(String::new(), BitbucketReference::whole),
-                before: String::new(),
+                before: (change.old.as_ref())
+                    .map(|o| o.target.hash.clone())
+                    .unwrap_or_default(),
                 after: String::new(),
                 deleted: true,
                 rewritten: false,

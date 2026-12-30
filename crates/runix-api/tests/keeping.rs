@@ -195,6 +195,14 @@ fn what_is_too_old_goes(name: &str, database: Option<&str>) {
         .as_u64()
         .unwrap();
     ended(&server, again);
+    // One that waits for an approval is not over, however long it waits.
+    let workflow = format!(
+        "name: app\njobs:\n  build:\n    runner: {os}\n    steps:\n      - run: echo said by it\n  ship:\n    runner: {os}\n    needs: [build]\n    manual: true\n    steps:\n      - run: echo shipped\n"
+    );
+    let body = json!({ "workflow": workflow, "source": source, "branch": "main" });
+    let waits = sent(&server, "/api/v1/pipelines", &body)["pipeline"].as_u64();
+    let waits = waits.unwrap();
+    assert_eq!(ended(&server, waits)["outcome"], "Waiting");
     let (older, _) = run("main", "");
     let (passed, how) = run("main", "");
     assert_eq!(how, "Passed");
@@ -215,7 +223,7 @@ fn what_is_too_old_goes(name: &str, database: Option<&str>) {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    let stays = [released, artifacts, replayed, again, passed, last];
+    let stays = [released, artifacts, replayed, again, waits, passed, last];
     let check = |server: &str| {
         assert_eq!(kept(server), stays);
         for id in [old, older] {
@@ -232,7 +240,7 @@ fn what_is_too_old_goes(name: &str, database: Option<&str>) {
             let log = log(server, id);
             assert!(log.contains(GONE) && !log.contains("said by it"), "{log}");
         }
-        for id in [released, again, passed, last] {
+        for id in [released, again, waits, passed, last] {
             let log = log(server, id);
             assert!(!log.contains(GONE) && log.contains("said by it"), "{log}");
         }

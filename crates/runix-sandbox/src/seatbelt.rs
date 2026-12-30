@@ -7,7 +7,8 @@
 //!
 //! - **files**: it changes nothing of the machine but its workspace, a home and a
 //!   temporary folder of its own, removed with it, and the temporary folders of the
-//!   system, which Apple's tools insist on. What
+//!   system, which Apple's tools insist on; what it leaves in `/tmp` and `/var/tmp` is
+//!   set aside once no job runs, so that the next one finds these names free. What
 //!   [`View::hide`] names (the home of the user, their keychains, the folder of the
 //!   agent) is not even seen, nor what was in the temporary folders before it. Its
 //!   tools, inside, are still read;
@@ -26,8 +27,13 @@
 // Only macOS runs it: elsewhere, the profile is written by the tests.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "macos")]
 pub(crate) use imp::Apart;
@@ -42,6 +48,9 @@ struct Seen {
     starts: Vec<PathBuf>,
     /// The temporary folders of the system, which its tools do not do without.
     shared: Vec<PathBuf>,
+    /// What starts with one of these, there, is read and not changed: programs outside
+    /// of the sandbox believe it.
+    trusted: Vec<PathBuf>,
     /// Hidden above, and read all the same.
     read: Vec<PathBuf>,
     /// The links on the way to those, by their own names.
@@ -150,6 +159,44 @@ fn below(paths: &[PathBuf]) -> Result<String, String> {
     Ok(all?.join(" "))
 }
 
+/// The same for what is hidden, whatever its name: one that a profile cannot say is
+/// hidden with those that look like it.
+fn hidden(paths: &[PathBuf]) -> String {
+    let all: Vec<String> = (paths.iter())
+        .map(|p| match quoted(p) {
+            Ok(path) => format!("(subpath {path})"),
+            Err(_) => {
+                let mut pattern = String::from("^");
+                for c in p.to_string_lossy().chars() {
+                    if c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_') {
+                        pattern.push(c);
+                    } else if !pattern.ends_with('+') {
+                        pattern.push_str("[^/]+");
+                    }
+                }
+                format!("(regex #\"{pattern}(/|$)\")")
+            }
+        })
+        .collect();
+    all.join(" ")
+}
+
+/// What starts with `start`.
+fn starting(start: &Path) -> Result<String, String> {
+    // Of the characters a path holds, those that mean something else there.
+    let mut pattern = String::from("^");
+    for c in start.to_str().unwrap_or_default().chars() {
+        if !c.is_alphanumeric() && c != '/' && c != '-' && c != '_' {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    if start.to_str().is_none() || pattern.contains(['"', '\n']) {
+        return Err(format!("{}: not a path a profile can say", start.display()));
+    }
+    Ok(format!("(regex #\"{pattern}\")"))
+}
+
 impl Seen {
     /// The profile, `without` network but the loopback, or with it. The last rule that
     /// says something of an operation wins.
@@ -160,25 +207,29 @@ impl Seen {
                 let _ = writeln!(text, "({effect} {operations} {filters})");
             }
         };
-        let everything = "file-read* file-write*";
+        // A copy that shares its blocks (`clonefile`) reads without saying so.
+        let everything = "file-read* file-write* file-clone";
         rule("deny", "file-write*", "(subpath \"/\")");
         rule("allow", "file-write*", DEVICES);
         rule("deny", "file-read*", r##"(regex #"^/dev/r?disk")"##);
         rule("allow", "file-write*", &below(&self.shared)?);
-        rule("deny", everything, &below(&self.hide)?);
+        // Another name of a file is a way to it: only for those it may change.
+        rule("deny", "file-link", "(subpath \"/\")");
+        rule("allow", "file-link", &below(&self.shared)?);
+        for start in &self.trusted {
+            rule("deny", "file-write* file-link", &starting(start)?);
+        }
+        rule(
+            "deny",
+            &format!("{everything} file-link"),
+            &hidden(&self.hide),
+        );
         for start in &self.starts {
-            // Of the characters a path holds, those that mean something else there.
-            let mut pattern = String::from("^");
-            for c in start.to_str().unwrap_or_default().chars() {
-                if !c.is_alphanumeric() && c != '/' && c != '-' && c != '_' {
-                    pattern.push('\\');
-                }
-                pattern.push(c);
-            }
-            if start.to_str().is_none() || pattern.contains(['"', '\n']) {
-                return Err(format!("{}: not a path a profile can say", start.display()));
-            }
-            rule("deny", everything, &format!("(regex #\"{pattern}\")"));
+            rule(
+                "deny",
+                &format!("{everything} file-link"),
+                &starting(start)?,
+            );
         }
         // To go through a folder is to look at it: what is above what it sees.
         let mut above: Vec<&Path> = (self.read.iter().chain(&self.links).chain(&self.write))
@@ -196,9 +247,17 @@ impl Seen {
             .map(|p| Ok(format!("(literal {})", quoted(p)?)))
             .collect();
         rule("allow", "file-read*", &links?.join(" "));
-        rule("allow", "file-read*", &below(&self.read)?);
-        rule("allow", everything, &below(&self.write)?);
-        rule("deny", everything, &below(&self.never)?);
+        rule("allow", "file-read* file-clone", &below(&self.read)?);
+        rule(
+            "allow",
+            &format!("{everything} file-link"),
+            &below(&self.write)?,
+        );
+        rule(
+            "deny",
+            &format!("{everything} file-link"),
+            &below(&self.never)?,
+        );
         for out in OUT {
             text.push_str(out);
             text.push('\n');
@@ -259,6 +318,67 @@ fn through(path: &Path) -> (Vec<PathBuf>, Option<PathBuf>) {
     (links, there)
 }
 
+/// Before the name of a folder of what jobs left in a temporary one.
+const LEFT: &str = "runix-left-";
+/// How long it stays there: as long as macOS leaves in `/tmp` what nobody uses.
+const FOR: Duration = Duration::from_secs(3 * 24 * 3600);
+
+/// What is in a folder, by name.
+fn names(folder: &Path) -> HashSet<OsString> {
+    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    entries.map(|e| e.file_name()).collect()
+}
+
+/// Sets aside, in a folder of `folder` that jobs do not see, what came there `since` and
+/// was not there `before`: of this user, and that nothing uses. What was set aside too
+/// long ago is removed.
+#[cfg(unix)]
+fn set_aside(
+    folder: &Path,
+    before: &HashSet<OsString>,
+    since: SystemTime,
+    keep: impl Fn(&Path) -> bool,
+) {
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
+    let now = SystemTime::now();
+    let seconds = |at: SystemTime| at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    // SAFETY: a system call without arguments, that cannot fail.
+    let me = unsafe { libc::geteuid() };
+    let left = folder.join(format!("{LEFT}{}-{}", seconds(now), std::process::id()));
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let (path, name) = (entry.path(), entry.file_name());
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.uid() != me {
+            continue;
+        }
+        let known = name.to_str().unwrap_or_default();
+        if let Some(when) = known.strip_prefix(LEFT) {
+            let when: Option<u64> = when.split('-').next().and_then(|w| w.parse().ok());
+            if when.is_some_and(|w| w + FOR.as_secs() < seconds(now)) {
+                let _ = crate::view::remove(&path);
+            }
+            continue;
+        }
+        let came = meta.created().or_else(|_| meta.modified());
+        if before.contains(&name)
+            || known.starts_with("runix-")
+            || came.is_ok_and(|at| at < since)
+            || keep(&path)
+        {
+            continue;
+        }
+        // The jobs have ended: nobody answers at the sockets they left.
+        if meta.file_type().is_socket() {
+            if std::os::unix::net::UnixStream::connect(&path).is_err() {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+        let _ = std::fs::DirBuilder::new().mode(0o700).create(&left);
+        let _ = std::fs::rename(&path, left.join(&name));
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use std::ffi::{CString, c_char, c_int};
@@ -267,20 +387,104 @@ mod imp {
     use std::process::{Command, Stdio};
     use std::sync::Mutex;
 
-    use super::{Path, PathBuf, Seen, through};
+    use super::{HashSet, OsString, Path, PathBuf, Seen, SystemTime, through};
     use crate::view::{View, remove};
 
     /// What Apple's own tools keep in the temporary folders of the system from one run
     /// to the next, by the start of its name: seen by every job.
     const OF_TOOLS: &[&str] = &[
         "TemporaryItems",
-        "clang",
-        "org.llvm.",
-        "xcrun_db",
+        XCRUN,
         "com.apple.dt.",
         "com.apple.DeveloperTools",
         "com.apple.metal",
     ];
+
+    /// Where the tools of Xcode are, as `git`, `cc` and the others of `/usr/bin` find
+    /// them: those of the agent and of the person who uses this Mac too.
+    const XCRUN: &str = "xcrun_db";
+
+    /// The jobs of this agent that are kept apart now, and what was in the folders where
+    /// scripts write by name before the first of them.
+    static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
+
+    struct Running {
+        jobs: usize,
+        since: SystemTime,
+        before: Vec<(PathBuf, HashSet<OsString>)>,
+    }
+
+    /// One of them, until it is dropped.
+    #[derive(Debug)]
+    struct Turn {
+        scratch: PathBuf,
+    }
+
+    impl Turn {
+        fn take(scratch: &Path) -> Turn {
+            let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+            let one = running.get_or_insert_with(|| Running {
+                jobs: 0,
+                since: SystemTime::now(),
+                before: ["/private/tmp", "/private/var/tmp"]
+                    .map(|f| (f.into(), super::names(Path::new(f))))
+                    .into(),
+            });
+            one.jobs += 1;
+            Turn {
+                scratch: scratch.to_owned(),
+            }
+        }
+    }
+
+    impl Drop for Turn {
+        fn drop(&mut self) {
+            let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(one) = running.as_mut() else { return };
+            one.jobs -= 1;
+            if one.jobs > 0 {
+                return;
+            }
+            let Some(one) = running.take() else { return };
+            // Those of another agent are not over.
+            let another = super::names(&self.scratch)
+                .iter()
+                .any(|n| n.to_string_lossy().starts_with("runix-apart-"));
+            if another {
+                return;
+            }
+            for (folder, before) in &one.before {
+                super::set_aside(folder, before, one.since, |path| {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    OF_TOOLS.iter().any(|tool| name.starts_with(tool)) || in_use(path)
+                });
+            }
+        }
+    }
+
+    /// Whether a process has it open, or is in it.
+    fn in_use(path: &Path) -> bool {
+        /// Of all the processes, and not of those that only watch it.
+        const ALL: u32 = 1;
+        const NOT_WATCHED: u32 = 2;
+        let Ok(path) = CString::new(path.as_os_str().as_encoded_bytes()) else {
+            return true;
+        };
+        let mut pids = [0 as libc::pid_t; 16];
+        let bytes = c_int::try_from(std::mem::size_of_val(&pids)).unwrap_or(0);
+        // SAFETY: the path ends with a zero, the buffer is valid for the length given.
+        let found = unsafe {
+            proc_listpidspath(
+                ALL,
+                0,
+                path.as_ptr(),
+                NOT_WATCHED,
+                pids.as_mut_ptr().cast(),
+                bytes,
+            )
+        };
+        found > 0
+    }
 
     /// The profile of one job, made ready; its home, its temporary folder and what it
     /// left there go when it is dropped.
@@ -292,6 +496,8 @@ mod imp {
         /// Its `PATH`: that of its agent, after the commands made for it.
         path: std::ffi::OsString,
         rustup: Option<PathBuf>,
+        /// Dropped last, once its folder is no more.
+        _turn: Turn,
     }
 
     /// A folder of the system for this user (`_CS_DARWIN_USER_TEMP_DIR`…).
@@ -311,6 +517,14 @@ mod imp {
         /// when it has none), 1 when it does not.
         fn sandbox_check(pid: libc::pid_t, operation: *const c_char, kind: c_int, ...) -> c_int;
         fn proc_listallpids(buffer: *mut libc::c_void, size: c_int) -> c_int;
+        fn proc_listpidspath(
+            kind: u32,
+            info: u32,
+            path: *const c_char,
+            flags: u32,
+            buffer: *mut libc::c_void,
+            size: c_int,
+        ) -> c_int;
     }
 
     /// Whether `pid` may read `path`; none when there is no telling.
@@ -359,8 +573,6 @@ mod imp {
                     let of_tools = name
                         .to_str()
                         .is_some_and(|n| OF_TOOLS.iter().any(|tool| n.starts_with(tool)));
-                    // One whose name cannot be said is one that cannot be named by a
-                    // profile either: its folder is then not to be shared.
                     if !of_tools {
                         hide.push(entry.path());
                     }
@@ -383,6 +595,7 @@ mod imp {
                 seen: Mutex::default(),
                 path: std::env::var_os("PATH").unwrap_or_default(),
                 rustup: None,
+                _turn: Turn::take(&scratch),
             };
             for folder in ["home", "tmp", "bin"] {
                 private(&root.join(folder))?;
@@ -439,6 +652,7 @@ mod imp {
                 let there = real(path).ok_or_else(|| format!("{}: not there", path.display()))?;
                 seen.write.push(there);
             }
+            seen.trusted = shared.iter().map(|f| f.join(XCRUN)).collect();
             seen.hide = hide;
             seen.shared = shared;
             apart.seen = Mutex::new(seen);
@@ -534,6 +748,11 @@ mod imp {
                 .env("PATH", &self.path)
                 .env("HOME", self.root.join("home"))
                 .env("TMPDIR", self.root.join("tmp"))
+                // Not the one its machine has for all: what is in it is compiled code.
+                .env(
+                    "CLANG_MODULE_CACHE_PATH",
+                    self.root.join("home/Library/Caches/clang/ModuleCache"),
+                )
                 .arg("-f")
                 .arg(self.file(without))
                 .arg(program);
@@ -627,6 +846,7 @@ mod tests {
             hide: vec!["/Users/me".into(), "/Users/me/a \"b\\c".into()],
             starts: vec!["/private/tmp/a.b/runix-".into()],
             shared: vec!["/private/tmp".into()],
+            trusted: vec!["/private/tmp/xcrun_db".into()],
             read: vec!["/Users/me/.cargo/bin".into()],
             links: vec!["/Users/me/tools/current".into()],
             write: vec!["/work/1".into()],
@@ -640,13 +860,16 @@ mod tests {
             "(deny file-write* (subpath \"/\"))",
             "(allow file-write* (literal \"/dev/null\")",
             "(allow file-write* (subpath \"/private/tmp\"))",
-            "(deny file-read* file-write* (subpath \"/Users/me\") (subpath \"/Users/me/a \\\"b\\\\c\"))",
-            "(deny file-read* file-write* (regex #\"^/private/tmp/a\\.b/runix-\"))",
+            "(deny file-link (subpath \"/\"))",
+            "(allow file-link (subpath \"/private/tmp\"))",
+            "(deny file-write* file-link (regex #\"^/private/tmp/xcrun_db\"))",
+            "(deny file-read* file-write* file-clone file-link (subpath \"/Users/me\") (subpath \"/Users/me/a \\\"b\\\\c\"))",
+            "(deny file-read* file-write* file-clone file-link (regex #\"^/private/tmp/a\\.b/runix-\"))",
             "(allow file-read-metadata (literal \"/Users\") (literal \"/Users/me\") (literal \"/Users/me/.cargo\") (literal \"/Users/me/tools\") (literal \"/work\"))",
             "(allow file-read* (literal \"/Users/me/tools/current\"))",
-            "(allow file-read* (subpath \"/Users/me/.cargo/bin\"))",
-            "(allow file-read* file-write* (subpath \"/work/1\"))",
-            "(deny file-read* file-write* (subpath \"/Users/me/Library/Developer/CoreSimulator\"))",
+            "(allow file-read* file-clone (subpath \"/Users/me/.cargo/bin\"))",
+            "(allow file-read* file-write* file-clone file-link (subpath \"/work/1\"))",
+            "(deny file-read* file-write* file-clone file-link (subpath \"/Users/me/Library/Developer/CoreSimulator\"))",
             "(deny job-creation)",
             "com.apple.CoreSimulator.CoreSimulatorService",
             "(deny network-outbound (remote unix-socket))",
@@ -672,8 +895,54 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("CoreSimulatorService"), "{text}");
+        // Left by a job with such a name, it stops no other; a tool with one does.
+        seen.hide.push("/private/tmp/a\nb \u{7}.c".into());
+        let text = seen.profile(true).unwrap();
+        assert!(
+            text.contains("(regex #\"^/private/tmp/a[^/]+b[^/]+c(/|$)\")"),
+            "{text}"
+        );
         seen.read.push("/a\nb".into());
         assert!(seen.profile(true).is_err());
+    }
+
+    #[test]
+    fn what_jobs_leave_is_set_aside_and_nothing_else() {
+        let root = std::env::temp_dir().join(format!("runix-aside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let write = |name: &str| std::fs::write(root.join(name), name).unwrap();
+        write("there");
+        let old = root.join(format!("{LEFT}1000-1"));
+        std::fs::create_dir(&old).unwrap();
+        let before = names(&root);
+        let since = SystemTime::now() - Duration::from_secs(1);
+        write("build.log");
+        write("used");
+        std::fs::create_dir(root.join("folder")).unwrap();
+        write("folder/inside");
+        std::fs::create_dir(root.join("runix-apart-x")).unwrap();
+        let listens = std::os::unix::net::UnixListener::bind(root.join("listens")).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(root.join("left")).unwrap());
+        set_aside(&root, &before, since, |path| path.ends_with("used"));
+        assert!(!old.exists());
+        let mut now: Vec<String> = (names(&root).iter())
+            .map(|n| n.to_string_lossy().into_owned())
+            .collect();
+        now.sort_unstable();
+        let aside = now.iter().position(|n| n.starts_with(LEFT)).unwrap();
+        let aside = root.join(now.remove(aside));
+        assert_eq!(now, ["listens", "runix-apart-x", "there", "used"]);
+        assert_eq!(
+            std::fs::read_to_string(aside.join("folder/inside")).unwrap(),
+            "folder/inside"
+        );
+        assert!(aside.join("build.log").exists());
+        // What came before the first of the jobs is not theirs, whoever saw it.
+        set_aside(&root, &HashSet::new(), SystemTime::now() + FOR, |_| false);
+        assert!(root.join("there").exists());
+        drop(listens);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -725,9 +994,10 @@ mod tests {
     #[test]
     fn macos_takes_every_rule() {
         let seen = Seen {
-            hide: vec!["/private/nowhere".into()],
+            hide: vec!["/private/nowhere".into(), "/private/nowhere/a\nb".into()],
             starts: vec!["/private/tmp/runix-".into()],
             shared: vec!["/private/tmp".into()],
+            trusted: vec!["/private/tmp/xcrun_db".into()],
             read: vec!["/private/nowhere/read".into()],
             links: vec!["/private/nowhere/link".into()],
             write: vec!["/private/tmp".into()],

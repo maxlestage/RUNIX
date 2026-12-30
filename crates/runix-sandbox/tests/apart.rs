@@ -110,6 +110,10 @@ fn a_job_kept_apart_on_a_mac_finds_no_way_out() {
     };
     can_keep_apart(&view).unwrap();
     let limits = Limits {
+        view: Some(view.clone()),
+        ..Limits::default()
+    };
+    let again = Limits {
         view: Some(view),
         ..Limits::default()
     };
@@ -137,6 +141,12 @@ fn a_job_kept_apart_on_a_mac_finds_no_way_out() {
         format!("mkdir -p '{home_at}/Library/LaunchAgents/{alone}'"),
         format!("echo x > '{public_at}/written'"),
         format!("ln -s '{private_at}/key' stolen && cat stolen"),
+        format!("ln '{private_at}/key' hard && cat hard"),
+        format!("cp -c '{private_at}/key' cloned && cat cloned"),
+        // Another name of a tool, and it is changed where it is used from.
+        format!("ln '{private_at}/bin/its-tool' tool && echo x > tool"),
+        // What `git`, `cc`… of the machine are, for everybody.
+        "for f in \"$(getconf DARWIN_USER_TEMP_DIR)\" /tmp/; do echo x > \"${f}xcrun_db-$$\" && exit 0; done; exit 1".into(),
         format!("cat '{left_at}/key'"),
         format!("nc -U '{left_at}/s' < /dev/null"),
         format!("kill -0 {}", other.0.id()),
@@ -213,6 +223,18 @@ fn a_job_kept_apart_on_a_mac_finds_no_way_out() {
     works(
         "echo 'import Foundation; print(\"from Swift\", [1, 2].count)' > a.swift && xcrun swiftc -o s a.swift && ./s",
         "from Swift 2",
+    );
+    works(
+        "echo x > a1 && ln a1 a2 && cp -c a1 a3 && cat a2 a3",
+        "x\nx",
+    );
+    works(
+        &format!("cp '{private_at}/bin/its-tool' copied && ./copied"),
+        "the tool answers",
+    );
+    works(
+        "echo '@import Foundation; int main(void) { NSLog(@\"a module\"); }' > m.m && cc -fmodules -o m m.m && ./m && ls ~/Library/Caches/clang/ModuleCache",
+        "a module",
     );
     works("xcodebuild -version", "Xcode");
     works(
@@ -292,8 +314,22 @@ fn a_job_kept_apart_on_a_mac_finds_no_way_out() {
         ways.is_empty() && broken.is_empty(),
         "ways out: {ways:#?}\nbroken: {broken:#?}"
     );
+    // Its names in `/tmp` are free for the next one, a strange one stops nobody.
+    let name = format!("/tmp/of-{alone}");
+    let (passed, said) = run(&format!("echo first > {name}; touch $'/tmp/a\\nb-{alone}'"));
+    assert!(passed, "{said}");
     drop(sandbox);
     drop(second);
+    let third = Sandbox::new(&format!("{alone}-3"), &again);
+    assert!(third.apart(), "{:?}", third.report());
+    let (passed, said) = step(
+        &third,
+        &workspace.0,
+        &format!("test ! -e {name} && echo second > {name} && cat {name}"),
+    );
+    assert!(passed && said.contains("second"), "{said}");
+    drop(third);
+    assert!(!Path::new(&name).exists());
     // Nothing of them is left.
     for entry in std::fs::read_dir(std::env::temp_dir()).unwrap().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();

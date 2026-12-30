@@ -56,7 +56,7 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   serves stays, however old: the pipeline of a release; the one that deployed what an
   environment runs, and the last that tried; the last of each branch and of each
   workflow, and the last that passed (where a webhook tells of the branches, those of a
-  branch deleted go like the others); one that has artifacts (`--artifact-retention`,
+  branch deleted go like the others); one that waits for an approval; one that has artifacts (`--artifact-retention`,
   `expire_in:`); one that another kept replays. The histories (`runix measures`, the costs,
   the reports) cover the pipelines kept. The caches and the usual durations of the jobs have a life
   of their own. It is done with the collection of the artifacts, every ten minutes, a few at
@@ -966,7 +966,11 @@ Seatbelt (`sandbox-exec`), the sandbox of the system, which holds whatever it st
   -g` fails too);
 - it has a `HOME` and a `TMPDIR` of its own, removed with it, and writes in the temporary
   folders of the system (`/tmp`, those `mktemp` uses): what it leaves there is seen by the
-  jobs that run at the same time, not by the next ones;
+  jobs that run at the same time, not by the next ones. Once no job runs, what came in
+  `/tmp` and `/var/tmp` meanwhile and nothing uses is moved to a folder `runix-left-…`
+  there, removed three days later: the next job finds these names free. It cannot be told
+  from what someone at this Mac put there during a job, which is moved too: give the agent a
+  Mac, or a user, of its own;
 - `~/Library/Developer` is the only folder of the user it reads (the profiles, the support of
   the devices): Xcode looks there whatever `HOME` says. It writes nothing in it: the
   `xcodebuild` and the `swift` its `PATH` starts with call the real ones, told to keep what
@@ -990,7 +994,8 @@ macOS runs no sandbox inside another: a tool that starts its own is to be told n
 These two commands tell theirs; one called by its whole path (`/usr/bin/xcodebuild`,
 `xcrun swift`) needs `-derivedDataPath`, `--disable-sandbox` and the like in the job itself.
 What the job still shares with the Mac is what every program of its user does: the network,
-the services of the system, and what is outside of the home and anybody may read. For code
+the services of the system, the caches Xcode keeps in the temporary folders of the user, and
+what is outside of the home and anybody may read. For code
 that is not trusted at all, give the agent a user of its own besides.
 
 ### A kernel of their own for its containers

@@ -62,6 +62,12 @@ fn serving(inner: &Inner, branches: &Branches) -> HashSet<u64> {
     let mut kept: HashSet<u64> = (inner.releases.iter())
         .map(|r| r.provenance.pipeline)
         .collect();
+    // Those that wait for somebody to approve one of their jobs are not over.
+    kept.extend(
+        (inner.pipelines.iter())
+            .filter(|p| outcome(p) == Some(Outcome::Waiting))
+            .map(|p| p.id),
+    );
     // What each environment, each preview, runs, and the last thing asked of it.
     let (mut last, mut runs) = (HashSet::new(), HashSet::new());
     for d in inner.deployments.iter().rev() {
@@ -264,7 +270,9 @@ async fn logs(
         if inner.releases.iter().any(|r| r.provenance.pipeline == id) {
             continue;
         }
-        let Some(p) = inner.pipeline(id).filter(|p| p.done) else {
+        let Some(p) = (inner.pipeline(id))
+            .filter(|p| p.done && times(p).1.is_some_and(|at| at <= limit(keep)))
+        else {
             continue;
         };
         let mut said = Vec::with_capacity(jobs.len());

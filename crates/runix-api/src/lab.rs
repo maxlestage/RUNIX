@@ -86,7 +86,8 @@ pub(crate) fn faulted(faults: &[Fault], mut job: PlannedJob) -> PlannedJob {
             ),
             FaultKind::JobPermissionDenied => (
                 "this job runs what it may not: exit code 126".into(),
-                r#"f=$(mktemp); "$f"; code=$?; rm -f "$f"; exit $code"#.into(),
+                // The `sh` of a Mac says 1 for it as long as it stops at an error.
+                r#"set +e; f=$(mktemp); "$f"; code=$?; rm -f "$f"; exit $code"#.into(),
             ),
             FaultKind::JobDiskFull => (
                 "the disk of this job is full: exit code 1".into(),

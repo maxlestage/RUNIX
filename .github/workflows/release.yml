@@ -14,6 +14,9 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   # The program that runs on every Linux of its processor, Alpine included, and the images.
   linux:
@@ -52,6 +55,8 @@ jobs:
         with:
           name: linux-${{ matrix.arch }}
           path: programs/
+          # Those of a try before it.
+          overwrite: true
           retention-days: 7
           if-no-files-found: error
       - name: The images are given to the registry of GitHub
@@ -111,6 +116,8 @@ jobs:
         with:
           name: ${{ matrix.file }}
           path: programs/
+          # Those of a try before it.
+          overwrite: true
           retention-days: 7
           if-no-files-found: error
 
@@ -129,6 +136,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
         with:
+          # Not what a try of this job before it made of them.
+          pattern: "{linux,runix}-*"
           path: programs
           merge-multiple: true
       - name: What they are made of, told by RUNIX itself, and their SHA-256
@@ -144,6 +153,8 @@ jobs:
         with:
           name: programs
           path: programs/
+          # Those of a try before it.
+          overwrite: true
           retention-days: 7
       - name: Where they come from, signed
         if: github.ref_type == 'tag'

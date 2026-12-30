@@ -268,6 +268,13 @@ fn a_push_made_while_no_server_ran_is_run_once() {
         "repository": { "clone_url": repo.display().to_string() }, "commits": [] });
     let (code, answer) = tell(&server, "late-gone", "push", &body);
     assert_eq!((code, &answer["pipeline"]), (200, &json!(end)), "{answer}");
+    // Restored where it was, then deleted again: that is another end.
+    let (code, answer) = hook(&server, "restored", &repo, "refs/heads/gone", &first);
+    assert!(code < 300, "{answer}");
+    let (code, answer) = tell(&server, "gone-again", "push", &body);
+    assert_eq!(code, 201, "{answer}");
+    assert_ne!(answer["pipeline"], json!(end), "{answer}");
+    let made = pipelines(&postgres);
 
     // Stopped again. A pipeline whose push the server did not have the time to note; one
     // whose webhook tells no longer; nothing else moved: nothing more is run.

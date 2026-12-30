@@ -669,7 +669,7 @@ pub(crate) async fn icon(Path(name): Path<String>) -> Response {
         ($($name:literal),+) => {
             match name.as_str() {
                 $($name => &include_bytes!(concat!("../../../public/icons/", $name))[..],)+
-                _ => return StatusCode::NOT_FOUND.into_response(),
+                _ => return refuse(StatusCode::NOT_FOUND, "no such icon").into_response(),
             }
         };
     }

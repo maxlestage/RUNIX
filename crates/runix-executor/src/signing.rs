@@ -37,8 +37,6 @@ pub(crate) struct Signing {
     folder: PathBuf,
     keychain: PathBuf,
     identity: Identity,
-    /// The profiles that were not on the machine before.
-    profiles: Vec<PathBuf>,
 }
 
 impl Signing {
@@ -79,7 +77,6 @@ impl Signing {
                 name: String::new(),
                 wrong: None,
             },
-            profiles: Vec::new(),
         };
         // After it: given back before it is dropped, which takes it again.
         let _alone = alone()?;
@@ -95,8 +92,9 @@ impl Signing {
             // Neither after a while, nor when the Mac sleeps.
             format!("set-keychain-settings {keychain}"),
             format!("unlock-keychain -p {own} {keychain}"),
+            // `-x`: used to sign, the key is never given back.
             format!(
-                "import {} -k {keychain} -f pkcs12 -P {} -T /usr/bin/codesign -T /usr/bin/productsign -T /usr/bin/security",
+                "import {} -k {keychain} -f pkcs12 -P {} -x -T /usr/bin/codesign -T /usr/bin/productsign",
                 quoted(&file.to_string_lossy())?,
                 quoted(&password)?
             ),
@@ -148,7 +146,7 @@ impl Signing {
     }
 
     /// Puts a provisioning profile where Xcode looks for it: its identifier, its name.
-    fn profile(&mut self, bytes: &[u8]) -> Result<(String, String), String> {
+    fn profile(&self, bytes: &[u8]) -> Result<(String, String), String> {
         let file = self.folder.join("profile");
         let write =
             |to: &Path| std::fs::write(to, bytes).map_err(|e| format!("{}: {e}", to.display()));
@@ -171,11 +169,17 @@ impl Signing {
         for folder in PROFILES {
             let folder = home.join(folder);
             let to = folder.join(format!("{id}.{extension}"));
-            if !to.exists() {
+            let there = to.exists();
+            // One that was on the machine before is not RUNIX's to remove.
+            if there && !others(&self.folder).contains(&to) {
+                continue;
+            }
+            // Said before it is done: whatever ends this agent, it is found.
+            noted(&self.folder, &to)?;
+            if !there {
                 std::fs::create_dir_all(&folder)
                     .map_err(|e| format!("{}: {e}", folder.display()))?;
                 write(&to)?;
-                self.profiles.push(to);
             }
         }
         Ok((id, title))
@@ -203,16 +207,50 @@ impl Signing {
 
 impl Drop for Signing {
     fn drop(&mut self) {
-        for profile in &self.profiles {
-            let _ = std::fs::remove_file(profile);
-        }
         let _alone = alone();
         remove(&self.folder);
     }
 }
 
-/// Removes the keychain of `folder` from the list searched, and the folder.
+/// The file of the folder of a job that names the provisioning profiles RUNIX put on the
+/// machine and that this job uses, one a line.
+const NOTED: &str = "profiles";
+
+fn noted(folder: &Path, profile: &Path) -> Result<(), String> {
+    let file = folder.join(NOTED);
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file)
+        .and_then(|mut f| writeln!(f, "{}", profile.display()))
+        .map_err(|e| format!("{}: {e}", file.display()))
+}
+
+fn used(folder: &Path) -> Vec<PathBuf> {
+    let text = std::fs::read_to_string(folder.join(NOTED)).unwrap_or_default();
+    text.lines().map(PathBuf::from).collect()
+}
+
+/// Those the other jobs of this machine use.
+fn others(folder: &Path) -> std::collections::HashSet<PathBuf> {
+    let around = folder.parent().and_then(|f| std::fs::read_dir(f).ok());
+    (around.into_iter().flatten().flatten())
+        .filter(|f| f.file_name().to_string_lossy().starts_with(PREFIX))
+        .map(|f| f.path())
+        .filter(|f| f != folder)
+        .flat_map(|f| used(&f))
+        .collect()
+}
+
+/// Removes the keychain of `folder` from the list searched, the provisioning profiles
+/// that nobody else uses, and the folder.
 fn remove(folder: &Path) {
+    let others = others(folder);
+    for profile in used(folder) {
+        if !others.contains(&profile) {
+            let _ = std::fs::remove_file(profile);
+        }
+    }
     let _ = ask(&["delete-keychain"], Some(&folder.join("job.keychain-db")));
     let _ = std::fs::remove_dir_all(folder);
 }
@@ -423,6 +461,27 @@ mod tests {
                 PathBuf::from("/x")
             ]
         );
+    }
+
+    #[test]
+    fn a_profile_stays_as_long_as_a_job_uses_it() {
+        let root = std::env::temp_dir().join(format!("runix-profiles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let [first, second] = ["1-0", "1-1"].map(|n| root.join(format!("{PREFIX}{n}")));
+        let [both, one] = ["both", "one"].map(|n| root.join(n));
+        for folder in [&first, &second] {
+            std::fs::create_dir_all(folder).unwrap();
+            noted(folder, &both).unwrap();
+        }
+        noted(&first, &one).unwrap();
+        std::fs::write(&both, "").unwrap();
+        std::fs::write(&one, "").unwrap();
+        assert!(others(&second).contains(&one) && !others(&first).contains(&one));
+        remove(&first);
+        assert!(!first.exists() && both.exists() && !one.exists());
+        remove(&second);
+        assert!(!second.exists() && !both.exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
