@@ -219,6 +219,17 @@ pub fn here() -> Result<Platform, String> {
     ))
 }
 
+/// The platform of this machine, as a lock names it for `language`: Swift has two archives
+/// for a Linux.
+pub fn here_for(language: &str) -> Result<Platform, String> {
+    let here = here()?;
+    let newer = language == "swift" && here.system() == System::Linux;
+    match newer && swift::newer(Path::new("/")) {
+        true => Ok(here.newer()),
+        false => Ok(here),
+    }
+}
+
 /// Whether what the site of a language publishes for Linux runs on this one: all but Go
 /// (and Rythme, which says it when it is tried) need the C library of GNU, whose loader is
 /// always at the same place. Said before anything is downloaded.
@@ -266,7 +277,7 @@ pub fn ensure_locked_from(
 ) -> Result<Toolchain, String> {
     let name = format!("toolchain {} {}", locked.language, locked.version);
     runs_here(&locked.language).map_err(|e| format!("{name}: {e}"))?;
-    let platform = here().map_err(|e| format!("{name}: {e}"))?;
+    let platform = here_for(&locked.language).map_err(|e| format!("{name}: {e}"))?;
     let sum = locked.sum(platform.name).ok_or_else(|| {
         format!(
             "{name} is not locked for {}: run `runix lock --update {}`",
@@ -408,7 +419,12 @@ pub fn locked_from(
     };
     let mut found: Option<lock::Locked> = None;
     let _kept = Remembered::start();
-    for platform in Platform::ALL {
+    let also = match language {
+        "swift" => &lock::SWIFT[..],
+        _ => &[],
+    };
+    let also = also.iter().map(|name| Platform { name });
+    for platform in Platform::ALL.into_iter().chain(also) {
         let release = match language {
             "rythme" => rythme::offered(rythme_releases, &format!("v{asked}"), platform)
                 .map_err(|e| format!("{name}: {e}"))?,
@@ -502,9 +518,14 @@ fn from(
             .map(|(version, how)| ready(&version, how))
             .map_err(|e| format!("toolchain rythme {wanted}: {e}"));
     }
-    let none = |platform: Platform| format!("nothing for {}", platform.name);
+    let none = |platform: Platform| {
+        match platform.is_newer() {
+        true => "no build of it for a system with the `libxml2` of this one (that of Ubuntu 26.04): 6.4 and later have one".to_owned(),
+        false => format!("nothing for {}", platform.name),
+    }
+    };
     let haste = Haste::when(!kept(&dir, &wanted).is_empty());
-    let found = here()
+    let found = here_for(language)
         .and_then(|platform| resolve(language, &wanted, platform)?.ok_or_else(|| none(platform)));
     drop(haste);
     let release = match found {
@@ -870,6 +891,17 @@ impl Platform {
             Some("windows") => System::Windows,
             _ => System::Linux,
         }
+    }
+
+    /// That of the other archive of Swift, for the same processor.
+    fn newer(self) -> Platform {
+        Platform {
+            name: lock::SWIFT[usize::from(self.arm())],
+        }
+    }
+
+    fn is_newer(self) -> bool {
+        lock::SWIFT.contains(&self.name)
     }
 
     fn arm(self) -> bool {
@@ -1671,11 +1703,13 @@ mod tests {
                 assert!(said.contains("has no glibc") && said.contains(language));
             }
             assert_eq!(needs(language, Path::new("/")), Ok(()));
-            assert_eq!(
-                runs_here(language),
-                Ok(()),
-                "the machine of the tests has one"
-            );
+            // The machine of the tests has one; and only a Linux is given a Swift.
+            let here = runs_here(language);
+            if language == "swift" && !cfg!(target_os = "linux") {
+                assert!(here.unwrap_err().starts_with("on "));
+            } else {
+                assert_eq!(here, Ok(()));
+            }
         }
     }
 

@@ -3,13 +3,17 @@
 //! kept here (`swift.asc`, those of <https://www.swift.org/keys/>), not with one that the
 //! site would give along with the archive.
 //!
-//! One archive for every Linux with a glibc: that made for Red Hat 9, the oldest system of
-//! those Swift is built for, whose programs run on the newer ones too.
+//! Two archives for every Linux with a glibc: that made for Red Hat 9, the oldest system of
+//! those Swift is built for, whose programs run on the newer ones too; and that made for
+//! Ubuntu 26.04 where `libxml2` is of the new kind (`libxml2.so.16`), which the first one
+//! does not take.
 
 use base64::Engine as _;
 use rsa::{BoxedUint, Pkcs1v15Sign, PublicKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256, Sha512};
+
+use std::path::Path;
 
 use crate::{Holds, Platform, Release, System, get_text, matches, numbers};
 
@@ -19,8 +23,28 @@ const KEYS: &str = include_str!("swift.asc");
 const INDEX: &str = "https://www.swift.org/api/v1/install/releases.json";
 const SITE: &str = "https://download.swift.org";
 
-/// The system the archives were built on, as the index names it.
-const BUILT_ON: &str = "Red Hat Universal Base Image 9";
+/// Whether this Linux has the new `libxml2` and not the one before; one that has neither,
+/// whether it is the new one that its packages give.
+pub(crate) fn newer(root: &Path) -> bool {
+    let has = |name: &str| {
+        let folders = [
+            "usr/lib/x86_64-linux-gnu",
+            "usr/lib/aarch64-linux-gnu",
+            "usr/lib64",
+            "usr/lib",
+        ];
+        (folders.iter()).any(|folder| root.join(folder).join(name).exists())
+    };
+    if has("libxml2.so.2") {
+        return false;
+    }
+    let system = std::fs::read_to_string(root.join("etc/os-release")).unwrap_or_default();
+    let said = |key: &str| {
+        let line = system.lines().find_map(|l| l.strip_prefix(key));
+        line.map(|v| v.trim_matches('"')).unwrap_or_default()
+    };
+    has("libxml2.so.16") || said("ID=") == "ubuntu" && numbers(said("VERSION_ID=")) >= vec![26]
+}
 
 /// What to say on a system whose Swift is not installed so.
 pub(crate) fn elsewhere(os: &str) -> Option<&'static str> {
@@ -39,13 +63,15 @@ pub(crate) fn address(version: &str, platform: Platform) -> Result<String, Strin
     if platform.system() != System::Linux {
         return Err(format!("no Swift installed by RUNIX for {}", platform.name));
     }
-    let on = if platform.arm() {
-        "ubi9-aarch64"
+    let system = if platform.is_newer() {
+        "ubuntu26.04"
     } else {
         "ubi9"
     };
+    let on = format!("{system}{}", if platform.arm() { "-aarch64" } else { "" });
+    let folder = on.replace('.', "");
     Ok(format!(
-        "{SITE}/swift-{version}-release/{on}/swift-{version}-RELEASE/swift-{version}-RELEASE-{on}.tar.gz"
+        "{SITE}/swift-{version}-release/{folder}/swift-{version}-RELEASE/swift-{version}-RELEASE-{on}.tar.gz"
     ))
 }
 
@@ -71,11 +97,20 @@ pub(crate) fn resolve(wanted: &str, platform: Platform) -> Result<Option<Release
         return Err(format!("Swift has no release {wanted}"));
     }
     let arch = if platform.arm() { "aarch64" } else { "x86_64" };
+    // As the index names it.
+    let built_on = if platform.is_newer() {
+        "Ubuntu 26.04"
+    } else {
+        "Red Hat Universal Base Image 9"
+    };
     found.retain(|r| {
         let mut on = r.platforms.iter();
-        on.any(|p| p.name == BUILT_ON && p.archs.iter().any(|a| a == arch))
+        on.any(|p| p.name == built_on && p.archs.iter().any(|a| a == arch))
     });
     let Some(release) = found.into_iter().max_by_key(|r| numbers(&r.name)) else {
+        if platform.is_newer() {
+            return Ok(None);
+        }
         return Err(format!(
             "Swift {wanted} was not built for Red Hat 9, whose archive RUNIX installs: 5.9 and later were"
         ));
@@ -279,6 +314,30 @@ mod tests {
             ]
         );
         assert_eq!(public(&bytes).len(), 2);
+    }
+
+    #[test]
+    fn the_archive_is_that_of_the_libxml2_of_the_system() {
+        let root = std::env::temp_dir().join(format!("runix-libxml2-{}", std::process::id()));
+        let lib = root.join("usr/lib/x86_64-linux-gnu");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        let system = |id: &str, version: &str| {
+            let text = format!("NAME=\"X\"\nID={id}\nVERSION_ID=\"{version}\"\n");
+            std::fs::write(root.join("etc/os-release"), text).unwrap();
+        };
+        assert!(!newer(&root));
+        system("ubuntu", "24.04");
+        assert!(!newer(&root));
+        system("ubuntu", "26.04");
+        assert!(newer(&root), "what its packages would give");
+        system("debian", "13");
+        assert!(!newer(&root));
+        std::fs::write(lib.join("libxml2.so.16"), "").unwrap();
+        assert!(newer(&root));
+        std::fs::write(lib.join("libxml2.so.2"), "").unwrap();
+        assert!(!newer(&root), "both: the one for every system");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     fn of(text: &str) -> Sums {

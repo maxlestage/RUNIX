@@ -251,8 +251,9 @@ fn told(segment: &[(usize, String)], planned: &PlannedJob, step: usize) -> Vec<S
             "libatomic.so.1" => {
                 ", which the Node.js published for Linux needs: package `libatomic1` of Debian, Ubuntu and openSUSE, `libatomic` of Fedora and RHEL, `gcc-libs` of Arch"
             }
-            "libxml2.so.2" | "libncurses.so.6" | "libsqlite3.so.0" | "libcurl.so.4" => {
-                ", one of the four Swift needs: packages `libxml2`, `libncurses6`, `libsqlite3-0` and `libcurl4` of Debian and Ubuntu (Ubuntu 26.04 has too new a `libxml2`: a `container:` then), `libxml2`, `ncurses-libs`, `sqlite-libs` and `libcurl` of Fedora and RHEL"
+            "libxml2.so.2" | "libxml2.so.16" | "libncurses.so.6" | "libsqlite3.so.0"
+            | "libcurl.so.4" => {
+                ", one of the four Swift needs: packages `libxml2` (`libxml2-16` on Ubuntu 26.04), `libncurses6`, `libsqlite3-0` and `libcurl4` of Debian and Ubuntu (a Swift installed before the machine got a newer `libxml2`, as with Ubuntu 26.04, is to be installed again: `runix toolchains prune --unused 0d`), `libxml2`, `ncurses-libs`, `sqlite-libs` and `libcurl` of Fedora and RHEL"
             }
             _ => "",
         };

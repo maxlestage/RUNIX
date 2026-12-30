@@ -1081,7 +1081,7 @@ time. A job cancelled or out of time meanwhile stops there. When a version that 
 | `deno` | `2` (the latest 2.x), `"2.9"`, `lts`, `latest`, `2.9.10` | dl.deno.land; a version whose SHA-256 is not published there (2.0, and 1.x) is not installed |
 | `dart` | `3` (the latest 3.x), `"3.14"`, `stable`, `latest`, `3.14.5` | the archive of dart.dev (storage.googleapis.com/dart-archive), its stable releases |
 | `flutter` | `3` (the latest 3.x), `"3.50"`, `stable`, `latest`, `3.50.4` | the archive of flutter.dev (storage.googleapis.com/flutter_infra_release), its stable releases, with their own `dart`; for Linux and Windows on x86-64 and for macOS: there is none for the others. It needs `git`, and some 4 GB on the machine |
-| `swift` | `6` (the latest 6.x), `"6.4"`, `latest`, `6.4.4`; 5.9 and later | swift.org, for Linux: the archive built for Red Hat 9, that runs on every Linux with a glibc of 2.34 or later (Debian 12, Ubuntu 22.04…). It publishes no SHA-256 but a signature, checked with the keys of its releases, which RUNIX carries; to lock it, `runix lock` reads its archives once, 1 GB for each processor. Some 4 GB on the machine. On a Mac, Swift is that of its Xcode, without `toolchains:` |
+| `swift` | `6` (the latest 6.x), `"6.4"`, `latest`, `6.4.4`; 5.9 and later | swift.org, for Linux: the archive built for Red Hat 9, that runs on every Linux with a glibc of 2.34 or later (Debian 12, Ubuntu 22.04…), or, where `libxml2` is the newer one (`libxml2.so.16`, as on Ubuntu 26.04), that built for Ubuntu 26.04, which 6.4 and later have. It publishes no SHA-256 but a signature, checked with the keys of its releases, which RUNIX carries; to lock it, `runix lock` reads its archives once, 1 GB each (two for each processor). Some 4 GB on the machine. On a Mac, Swift is that of its Xcode, without `toolchains:` |
 | `rythme` | `"5.2"` (the latest 5.2.x), `latest`, `5.2.0` (see below) | the site of its releases (`pub-557c67d3ac8344c8a14acaf22f106562.r2.dev`) |
 
 A toolchain brings its language, not what the language expects of the system. On a machine
@@ -1089,8 +1089,7 @@ that has little (a slim image), these are to be installed, or the job run in a
 `container:`: on Linux, `libatomic1` for Node.js, `libicu…` for .NET, a C compiler
 (`build-essential`, `gcc`) for Rust, which links with it, and for what npm, pip or Go build
 in C; for Swift, that compiler with its C++ library (`build-essential`, `gcc-c++`) and
-`libxml2`, `libncurses6`, `libsqlite3-0` and `libcurl4` (Ubuntu 26.04 only has a newer
-`libxml2`, that this Swift does not take: a `container:` there); on a Mac, the command line tools of Xcode; on Windows, the build tools of Visual
+`libxml2` (`libxml2-16` on Ubuntu 26.04), `libncurses6`, `libsqlite3-0` and `libcurl4`; on a Mac, the command line tools of Xcode; on Windows, the build tools of Visual
 Studio for Rust. A job that fails for want of one of them says which one, and its package.
 
 The versions of Rythme are those its site lists in `versions.txt`, when it does, and its

@@ -1642,7 +1642,7 @@ fn look_up(
     for g in given {
         said += &format!("\ntoolchain {} {}", g.language, g.wanted);
         if let Some(locked) = &g.locked {
-            let of = runix_toolchains::here()
+            let of = runix_toolchains::here_for(&g.language)
                 .ok()
                 .and_then(|p| locked.sum(p.name));
             said += &format!(" {} {}", locked.version, of.map_or("", String::as_str));

@@ -27,6 +27,9 @@ pub const PLATFORMS: [&str; 6] = [
     "windows-arm64",
 ];
 
+/// Those of the other archive of Swift, for a Linux with the libraries of Ubuntu 26.04.
+pub const SWIFT: [&str; 2] = ["ubuntu2604-x86_64", "ubuntu2604-arm64"];
+
 /// The largest one read.
 pub const LARGEST: u64 = 1 << 20;
 
@@ -169,7 +172,9 @@ impl Lock {
             }
             for (sums, digits, kind) in [(&t.sha256, 64, "SHA-256"), (&t.sha512, 128, "SHA-512")] {
                 for (platform, sum) in sums {
-                    if !PLATFORMS.contains(&platform.as_str()) {
+                    let platform = platform.as_str();
+                    let swift = t.language == "swift" && SWIFT.contains(&platform);
+                    if !PLATFORMS.contains(&platform) && !swift {
                         return wrong(format!("{}: `{platform}` is not a platform", t.language));
                     }
                     if !is_sum(sum, digits) {
