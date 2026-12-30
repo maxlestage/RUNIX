@@ -27,7 +27,9 @@
 // Only macOS runs it: elsewhere, the profile is written by the tests.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
+#[cfg(unix)]
 use std::collections::HashSet;
+#[cfg(unix)]
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -166,12 +168,16 @@ fn hidden(paths: &[PathBuf]) -> String {
         .map(|p| match quoted(p) {
             Ok(path) => format!("(subpath {path})"),
             Err(_) => {
+                // Of those characters, only what no usual name holds: one made of them
+                // alone would hide all there is beside it.
+                const STRANGE: &str = "[^ -~/]+";
                 let mut pattern = String::from("^");
                 for c in p.to_string_lossy().chars() {
-                    if c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_') {
-                        pattern.push(c);
-                    } else if !pattern.ends_with('+') {
-                        pattern.push_str("[^/]+");
+                    match c {
+                        '"' => pattern.push('.'),
+                        ' '..='~' => said(&mut pattern, c),
+                        _ if pattern.ends_with(STRANGE) => {}
+                        _ => pattern.push_str(STRANGE),
                     }
                 }
                 format!("(regex #\"{pattern}(/|$)\")")
@@ -181,15 +187,31 @@ fn hidden(paths: &[PathBuf]) -> String {
     all.join(" ")
 }
 
-/// What starts with `start`.
+/// A character of a path in a pattern, where some mean something else.
+fn said(pattern: &mut String, c: char) {
+    if !c.is_alphanumeric() && c != '/' && c != '-' && c != '_' {
+        pattern.push('\\');
+    }
+    pattern.push(c);
+}
+
+/// What starts with `start`, its name in capitals or not: for most disks of a Mac, that is
+/// the same file.
 fn starting(start: &Path) -> Result<String, String> {
-    // Of the characters a path holds, those that mean something else there.
     let mut pattern = String::from("^");
-    for c in start.to_str().unwrap_or_default().chars() {
-        if !c.is_alphanumeric() && c != '/' && c != '-' && c != '_' {
-            pattern.push('\\');
+    let text = start.to_str().unwrap_or_default();
+    let name = text.rfind('/').map_or(0, |at| at + 1);
+    for (at, c) in text.char_indices() {
+        if at >= name && c.is_ascii_alphabetic() {
+            let _ = write!(
+                pattern,
+                "[{}{}]",
+                c.to_ascii_lowercase(),
+                c.to_ascii_uppercase()
+            );
+        } else {
+            said(&mut pattern, c);
         }
-        pattern.push(c);
     }
     if start.to_str().is_none() || pattern.contains(['"', '\n']) {
         return Err(format!("{}: not a path a profile can say", start.display()));
@@ -323,28 +345,106 @@ const LEFT: &str = "runix-left-";
 /// How long it stays there: as long as macOS leaves in `/tmp` what nobody uses.
 const FOR: Duration = Duration::from_secs(3 * 24 * 3600);
 
-/// What is in a folder, by name.
-fn names(folder: &Path) -> HashSet<OsString> {
-    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
-    entries.map(|e| e.file_name()).collect()
+/// How long what is known of before the jobs holds, for an agent that ended in their
+/// middle: beyond, what came since is anybody's.
+const HOLDS: Duration = Duration::from_secs(24 * 3600);
+
+/// What was in the folders where scripts write by name before the first of the jobs that
+/// run now, and when it was looked at. In a file: the agents of a user share it, and one
+/// that was killed leaves it to the next.
+#[cfg(unix)]
+#[derive(Debug, PartialEq)]
+struct Before {
+    since: SystemTime,
+    paths: HashSet<PathBuf>,
 }
 
-/// Sets aside, in a folder of `folder` that jobs do not see, what came there `since` and
-/// was not there `before`: of this user, and that nothing uses. What was set aside too
-/// long ago is removed.
 #[cfg(unix)]
-fn set_aside(
-    folder: &Path,
-    before: &HashSet<OsString>,
-    since: SystemTime,
-    keep: impl Fn(&Path) -> bool,
-) {
+impl Before {
+    fn look(folders: &[PathBuf]) -> Before {
+        let since = SystemTime::now();
+        let entries = (folders.iter()).filter_map(|f| std::fs::read_dir(f).ok());
+        Before {
+            since,
+            paths: entries.flatten().flatten().map(|e| e.path()).collect(),
+        }
+    }
+
+    /// Each part ends with a zero, which no path holds.
+    fn read(file: &Path) -> Option<Before> {
+        use std::os::unix::ffi::OsStringExt;
+        let seen = std::fs::metadata(file).and_then(|m| m.modified()).ok()?;
+        if seen.elapsed().is_ok_and(|age| age > HOLDS) {
+            return None;
+        }
+        let text = std::fs::read(file).ok()?;
+        let mut parts = text.strip_suffix(b"\0")?.split(|b| *b == 0);
+        let since: u64 = std::str::from_utf8(parts.next()?).ok()?.parse().ok()?;
+        Some(Before {
+            since: UNIX_EPOCH + Duration::from_nanos(since),
+            paths: parts
+                .map(|p| PathBuf::from(OsString::from_vec(p.to_vec())))
+                .collect(),
+        })
+    }
+
+    fn write(&self, file: &Path) -> std::io::Result<()> {
+        let since = self.since.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let mut text = since.as_nanos().to_string().into_bytes();
+        text.push(0);
+        for path in &self.paths {
+            text.extend_from_slice(path.as_os_str().as_encoded_bytes());
+            text.push(0);
+        }
+        let new = file.with_extension(std::process::id().to_string());
+        std::fs::write(&new, text)?;
+        std::fs::rename(new, file)
+    }
+}
+
+/// Whether something of `path`, a file or a folder, is used: a process has it open, says
+/// `open`, or listens at it. Of a large folder, its first files.
+#[cfg(unix)]
+fn used(path: &Path, open: &impl Fn(&Path) -> bool) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    const LOOKED: usize = 300;
+    let mut next = std::collections::VecDeque::from([path.to_owned()]);
+    let mut looked = 0;
+    while let Some(path) = next.pop_front() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_socket() {
+            if std::os::unix::net::UnixStream::connect(&path).is_ok() {
+                return true;
+            }
+        } else if open(&path) {
+            return true;
+        }
+        looked += 1;
+        if looked >= LOOKED {
+            return false;
+        }
+        if meta.is_dir() {
+            let entries = std::fs::read_dir(&path).into_iter().flatten().flatten();
+            next.extend(entries.take(LOOKED).map(|e| e.path()));
+        }
+    }
+    false
+}
+
+/// Sets aside, in a folder of `folder` that jobs do not see, what came there since
+/// `before`: of this user, and that is not to `keep`. What was set aside too long ago is
+/// removed.
+#[cfg(unix)]
+fn set_aside(folder: &Path, before: &Before, keep: impl Fn(&Path) -> bool) {
     use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
     let now = SystemTime::now();
     let seconds = |at: SystemTime| at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     // SAFETY: a system call without arguments, that cannot fail.
     let me = unsafe { libc::geteuid() };
     let left = folder.join(format!("{LEFT}{}-{}", seconds(now), std::process::id()));
+    let (mut going, mut listens) = (Vec::new(), Vec::new());
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
         let (path, name) = (entry.path(), entry.file_name());
         let Ok(meta) = entry.metadata() else { continue };
@@ -359,19 +459,36 @@ fn set_aside(
             }
             continue;
         }
-        let came = meta.created().or_else(|_| meta.modified());
-        if before.contains(&name)
+        // When it was last changed in any way, its name and its dates included: the other
+        // dates are what `tar` or `cp -p` says they are.
+        let changed = Duration::new(
+            u64::try_from(meta.ctime()).unwrap_or(0),
+            u32::try_from(meta.ctime_nsec()).unwrap_or(0),
+        );
+        if before.paths.contains(&path)
             || known.starts_with("runix-")
-            || came.is_ok_and(|at| at < since)
-            || keep(&path)
+            || UNIX_EPOCH + changed < before.since
         {
             continue;
         }
-        // The jobs have ended: nobody answers at the sockets they left.
+        if keep(&path) {
+            listens.push(name);
+            continue;
+        }
+        // Nobody answers at a socket that is not to keep.
         if meta.file_type().is_socket() {
-            if std::os::unix::net::UnixStream::connect(&path).is_err() {
-                let _ = std::fs::remove_file(&path);
-            }
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        going.push((path, name));
+    }
+    for (path, name) in going {
+        // `x.lock`, beside `x` that is in use.
+        let beside = |of: &OsString| {
+            let (of, name) = (of.as_encoded_bytes(), name.as_encoded_bytes());
+            name.strip_prefix(of).is_some_and(|rest| rest == b".lock")
+        };
+        if listens.iter().any(beside) {
             continue;
         }
         let _ = std::fs::DirBuilder::new().mode(0o700).create(&left);
@@ -387,7 +504,7 @@ mod imp {
     use std::process::{Command, Stdio};
     use std::sync::Mutex;
 
-    use super::{HashSet, OsString, Path, PathBuf, Seen, SystemTime, through};
+    use super::{Before, Path, PathBuf, Seen, SystemTime, through};
     use crate::view::{View, remove};
 
     /// What Apple's own tools keep in the temporary folders of the system from one run
@@ -404,60 +521,93 @@ mod imp {
     /// them: those of the agent and of the person who uses this Mac too.
     const XCRUN: &str = "xcrun_db";
 
-    /// The jobs of this agent that are kept apart now, and what was in the folders where
-    /// scripts write by name before the first of them.
-    static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
+    /// Where scripts write by name.
+    const NAMED: [&str; 2] = ["/private/tmp", "/private/var/tmp"];
 
-    struct Running {
-        jobs: usize,
-        since: SystemTime,
-        before: Vec<(PathBuf, HashSet<OsString>)>,
-    }
+    /// The jobs of this agent that are kept apart now, and the lock that says so to the
+    /// other agents of this user: the system lets go of it, however the agent ends.
+    static RUNNING: Mutex<(usize, Option<std::fs::File>)> = Mutex::new((0, None));
 
     /// One of them, until it is dropped.
     #[derive(Debug)]
-    struct Turn {
-        scratch: PathBuf,
+    struct Turn;
+
+    /// The lock, and what was there [`Before`]: in the temporary folder of the user, where
+    /// no job sees them.
+    fn kept() -> Option<(PathBuf, PathBuf)> {
+        let folder = of_system(libc::_CS_DARWIN_USER_TEMP_DIR)?;
+        Some((folder.join("runix-kept.lock"), folder.join("runix-kept")))
+    }
+
+    fn lock(path: &Path) -> std::io::Result<std::fs::File> {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(false).write(true).open(path)
+    }
+
+    /// The first job of this agent: the lock held with the other agents that have some,
+    /// and what was there before all of them.
+    fn first() -> Option<std::fs::File> {
+        let (lock_file, before) = kept()?;
+        let held = lock(&lock_file).ok()?;
+        let alone = held.try_lock().is_ok();
+        if !alone {
+            held.lock_shared().ok()?;
+        }
+        // Alone, and there is one: it was left by an agent that did not end.
+        match Before::read(&before) {
+            Some(_) => {
+                let now = std::fs::FileTimes::new().set_modified(SystemTime::now());
+                let _ = lock(&before).and_then(|f| f.set_times(now));
+            }
+            None => {
+                let _ = Before::look(&NAMED.map(PathBuf::from)).write(&before);
+            }
+        }
+        if alone {
+            held.lock_shared().ok()?;
+        }
+        Some(held)
+    }
+
+    /// The last one of this agent has ended: when it is the last of them all, the names
+    /// they took are free again.
+    fn last() {
+        let Some((lock_file, before)) = kept() else {
+            return;
+        };
+        let Ok(held) = lock(&lock_file) else { return };
+        if held.try_lock().is_err() {
+            return;
+        }
+        if let Some(was) = Before::read(&before) {
+            for folder in NAMED {
+                super::set_aside(Path::new(folder), &was, |path| {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    OF_TOOLS.iter().any(|tool| name.starts_with(tool)) || super::used(path, &in_use)
+                });
+            }
+        }
+        let _ = std::fs::remove_file(&before);
     }
 
     impl Turn {
-        fn take(scratch: &Path) -> Turn {
+        fn take() -> Turn {
             let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-            let one = running.get_or_insert_with(|| Running {
-                jobs: 0,
-                since: SystemTime::now(),
-                before: ["/private/tmp", "/private/var/tmp"]
-                    .map(|f| (f.into(), super::names(Path::new(f))))
-                    .into(),
-            });
-            one.jobs += 1;
-            Turn {
-                scratch: scratch.to_owned(),
+            if running.0 == 0 {
+                running.1 = first();
             }
+            running.0 += 1;
+            Turn
         }
     }
 
     impl Drop for Turn {
         fn drop(&mut self) {
             let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(one) = running.as_mut() else { return };
-            one.jobs -= 1;
-            if one.jobs > 0 {
-                return;
-            }
-            let Some(one) = running.take() else { return };
-            // Those of another agent are not over.
-            let another = super::names(&self.scratch)
-                .iter()
-                .any(|n| n.to_string_lossy().starts_with("runix-apart-"));
-            if another {
-                return;
-            }
-            for (folder, before) in &one.before {
-                super::set_aside(folder, before, one.since, |path| {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    OF_TOOLS.iter().any(|tool| name.starts_with(tool)) || in_use(path)
-                });
+            running.0 -= 1;
+            if running.0 == 0 {
+                running.1 = None;
+                last();
             }
         }
     }
@@ -544,6 +694,8 @@ mod imp {
 
     impl Apart {
         pub(crate) fn new(name: &str, view: &View) -> Result<Apart, String> {
+            // Before what is there is looked at, to be hidden.
+            let turn = Turn::take();
             let real = |path: &PathBuf| std::fs::canonicalize(path).ok();
             // Those of the system (`T` and `C` in `/var/folders`), and the usual ones.
             let mut shared: Vec<PathBuf> = [
@@ -595,7 +747,7 @@ mod imp {
                 seen: Mutex::default(),
                 path: std::env::var_os("PATH").unwrap_or_default(),
                 rustup: None,
-                _turn: Turn::take(&scratch),
+                _turn: turn,
             };
             for folder in ["home", "tmp", "bin"] {
                 private(&root.join(folder))?;
@@ -862,9 +1014,9 @@ mod tests {
             "(allow file-write* (subpath \"/private/tmp\"))",
             "(deny file-link (subpath \"/\"))",
             "(allow file-link (subpath \"/private/tmp\"))",
-            "(deny file-write* file-link (regex #\"^/private/tmp/xcrun_db\"))",
+            "(deny file-write* file-link (regex #\"^/private/tmp/[xX][cC][rR][uU][nN]_[dD][bB]\"))",
             "(deny file-read* file-write* file-clone file-link (subpath \"/Users/me\") (subpath \"/Users/me/a \\\"b\\\\c\"))",
-            "(deny file-read* file-write* file-clone file-link (regex #\"^/private/tmp/a\\.b/runix-\"))",
+            "(deny file-read* file-write* file-clone file-link (regex #\"^/private/tmp/a\\.b/[rR][uU][nN][iI][xX]-\"))",
             "(allow file-read-metadata (literal \"/Users\") (literal \"/Users/me\") (literal \"/Users/me/.cargo\") (literal \"/Users/me/tools\") (literal \"/work\"))",
             "(allow file-read* (literal \"/Users/me/tools/current\"))",
             "(allow file-read* file-clone (subpath \"/Users/me/.cargo/bin\"))",
@@ -899,7 +1051,7 @@ mod tests {
         seen.hide.push("/private/tmp/a\nb \u{7}.c".into());
         let text = seen.profile(true).unwrap();
         assert!(
-            text.contains("(regex #\"^/private/tmp/a[^/]+b[^/]+c(/|$)\")"),
+            text.contains("(regex #\"^/private/tmp/a[^ -~/]+b\\ [^ -~/]+\\.c(/|$)\")"),
             "{text}"
         );
         seen.read.push("/a\nb".into());
@@ -915,33 +1067,71 @@ mod tests {
         write("there");
         let old = root.join(format!("{LEFT}1000-1"));
         std::fs::create_dir(&old).unwrap();
-        let before = names(&root);
-        let since = SystemTime::now() - Duration::from_secs(1);
+        let mut before = Before::look(std::slice::from_ref(&root));
+        // Kept in a file, whatever the names are.
+        before.paths.insert(root.join("a\n b"));
+        let file = root.join("runix-kept");
+        before.write(&file).unwrap();
+        assert_eq!(Before::read(&file).unwrap(), before);
+        let old_file = std::fs::File::options().write(true).open(&file).unwrap();
+        let long_ago = SystemTime::now() - HOLDS - Duration::from_secs(1);
+        old_file.set_modified(long_ago).unwrap();
+        assert_eq!(Before::read(&file), None);
+        std::fs::write(&file, "12").unwrap();
+        assert_eq!(Before::read(&file), None);
+        std::fs::remove_file(&file).unwrap();
+        // The clock of the files is a little behind.
+        before.since -= Duration::from_secs(1);
         write("build.log");
+        // As `tar` leaves it: with the date it had.
+        let dated = std::fs::File::options()
+            .write(true)
+            .open(root.join("build.log"));
+        dated.unwrap().set_modified(long_ago).unwrap();
         write("used");
         std::fs::create_dir(root.join("folder")).unwrap();
         write("folder/inside");
         std::fs::create_dir(root.join("runix-apart-x")).unwrap();
         let listens = std::os::unix::net::UnixListener::bind(root.join("listens")).unwrap();
+        write("listens.lock");
+        write("other.lock");
         drop(std::os::unix::net::UnixListener::bind(root.join("left")).unwrap());
-        set_aside(&root, &before, since, |path| path.ends_with("used"));
+        // A folder with one that answers in it, as `tmux` has.
+        std::fs::create_dir_all(root.join("tmux/0")).unwrap();
+        let inside = std::os::unix::net::UnixListener::bind(root.join("tmux/0/s")).unwrap();
+        let keep = |path: &Path| used(path, &|p: &Path| p.ends_with("used"));
+        set_aside(&root, &before, keep);
         assert!(!old.exists());
-        let mut now: Vec<String> = (names(&root).iter())
-            .map(|n| n.to_string_lossy().into_owned())
+        let mut now: Vec<String> = (std::fs::read_dir(&root).unwrap().flatten())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         now.sort_unstable();
         let aside = now.iter().position(|n| n.starts_with(LEFT)).unwrap();
         let aside = root.join(now.remove(aside));
-        assert_eq!(now, ["listens", "runix-apart-x", "there", "used"]);
+        assert_eq!(
+            now,
+            [
+                "listens",
+                "listens.lock",
+                "runix-apart-x",
+                "there",
+                "tmux",
+                "used"
+            ]
+        );
         assert_eq!(
             std::fs::read_to_string(aside.join("folder/inside")).unwrap(),
             "folder/inside"
         );
-        assert!(aside.join("build.log").exists());
+        assert!(aside.join("build.log").exists() && aside.join("other.lock").exists());
         // What came before the first of the jobs is not theirs, whoever saw it.
-        set_aside(&root, &HashSet::new(), SystemTime::now() + FOR, |_| false);
+        let later = Before {
+            since: SystemTime::now() + FOR,
+            paths: HashSet::new(),
+        };
+        set_aside(&root, &later, |_| false);
         assert!(root.join("there").exists());
-        drop(listens);
+        drop((listens, inside));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

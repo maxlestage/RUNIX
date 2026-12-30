@@ -56,7 +56,8 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   serves stays, however old: the pipeline of a release; the one that deployed what an
   environment runs, and the last that tried; the last of each branch and of each
   workflow, and the last that passed (where a webhook tells of the branches, those of a
-  branch deleted go like the others); one that waits for an approval; one that has artifacts (`--artifact-retention`,
+  branch deleted go like the others); one that waits for an approval, unless another came
+  after it on its branch; one that has artifacts (`--artifact-retention`,
   `expire_in:`); one that another kept replays. The histories (`runix measures`, the costs,
   the reports) cover the pipelines kept. The caches and the usual durations of the jobs have a life
   of their own. It is done with the collection of the artifacts, every ten minutes, a few at
@@ -1781,7 +1782,9 @@ the digests keep their day, and the page its last events. Without one, they are 
 Whoever signs in to the web interface can be told by their browser, the page closed or
 not: on the page `/notifications`, "Notify this device", ticking what it is told of (the
 events above). A message shows the title and the text of the event; touching it opens
-its page, where a job is approved, after signing in if need be. The interface installs
+its page, where a job is approved, after signing in if need be. The pages command too what
+the role of their reader allows: a pipeline is paused, resumed or cancelled, a version
+deployed, an environment rolled back or locked (`/environments`). The interface installs
 as an application (the menu of the browser, "Install" or "Add to Home screen"); on an
 iPhone or an iPad that comes first, the browser takes no notifications otherwise.
 
@@ -1794,12 +1797,9 @@ iPhone or an iPad that comes first, the browser takes no notifications otherwise
 - The messages go through the push service of the browser (Google, Mozilla, Apple or
   Microsoft: the server needs to reach `fcm.googleapis.com`, `*.push.services.mozilla.com`,
   `*.push.apple.com` or `*.notify.windows.com` over HTTPS), encrypted for the browser
-  alone (RFC 8291): the service knows when, not what. No other address is ever called. A
-  service of one's own is named in `notify.yml`:
-
-  ```yaml
-  push_services: ["https://push.example.org"]
-  ```
+  alone (RFC 8291): the service knows when, and whether it is urgent, not what nor of
+  which pipeline. No other address is ever called. A
+  service of one's own is named in `notify.yml`, with `push_services: ["https://push.example.org"]`.
 
 - What a service that is down does not take is sent again for an hour; a browser that is
   no more is forgotten. `/metrics` counts them (`runix_devices`,

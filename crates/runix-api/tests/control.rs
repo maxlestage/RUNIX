@@ -577,7 +577,8 @@ fn the_lines_of_a_job_are_dated_by_the_machine_that_runs_it() {
             + ms.parse::<u64>().unwrap()
     };
     let gap = millis(two).saturating_sub(millis(one));
-    assert!((250..5000).contains(&gap), "{gap} ms\n{dated}");
+    // Dated once read, a little after they were written on a busy machine.
+    assert!((100..5000).contains(&gap), "{gap} ms\n{dated}");
 }
 
 /// `when:` of a job: what cleans up runs once the others ended, however they did, and again

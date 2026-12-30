@@ -888,6 +888,124 @@ esac
     assert_eq!(view.journal.len(), 2, "no rollback: {:?}", view.journal);
     assert_eq!(read(&servers, "colours"), "green");
 
+    // From the web interface: whoever deploys chooses among what may go there, is asked
+    // once more, and goes back the same way.
+    let web = |cookie: &str, path: &str, form: Option<&[(&str, &str)]>| {
+        let http: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .build()
+            .into();
+        let url = format!("{server}{path}");
+        let answer = match form {
+            Some(form) => (http.post(url).header("Cookie", cookie)).send_form(form.iter().copied()),
+            None => http.get(url).header("Cookie", cookie).call(),
+        };
+        let mut answer = answer.unwrap();
+        let (code, headers) = (answer.status().as_u16(), answer.headers().clone());
+        let session = headers.get("set-cookie").map_or("", |c| {
+            c.to_str().unwrap().split(';').next().unwrap_or_default()
+        });
+        let to = headers.get("location").map_or("", |l| l.to_str().unwrap());
+        let html = answer.body_mut().read_to_string().unwrap();
+        (code, html, to.to_owned(), session.to_owned())
+    };
+    let signed_in = |token: &str| web("", "/login", Some(&[("token", token)])).3;
+    let owner = signed_in(TOKEN);
+    let card = |cookie: &str| {
+        let html = web(cookie, "/environments", None).1;
+        let at = html.find("<h2>colours</h2>").unwrap();
+        let end = html[at + 1..].find("<h2>");
+        html[at..end.map_or(html.len(), |e| at + 1 + e)].to_owned()
+    };
+    let shown = card(&owner);
+    assert!(
+        shown.contains("<option value=\"1.1.0\">1.1.0</option>"),
+        "{shown}"
+    );
+    assert!(shown.contains(">1.0.0 (there now)</option>"), "{shown}");
+    assert!(
+        shown.contains("action=\"/environments/colours/lock\""),
+        "{shown}"
+    );
+    let (code, html, ..) = web(&owner, "/environments/colours/deploy?version=1.1.0", None);
+    assert_eq!(code, 200);
+    assert!(html.contains("Deploy 1.1.0 to colours?"), "{html}");
+    assert!(
+        html.contains("1.0.0 is there now. It starts at once."),
+        "{html}"
+    );
+    let latest = || {
+        let view: EnvironmentView = api.get(&protocol::environment("colours"));
+        let last = view.journal[0].clone();
+        (view.journal.len(), api.finished(last.id).deployment)
+    };
+    assert_eq!(latest().0, 2, "nothing deployed by asking");
+    let sent = web(
+        &owner,
+        "/environments/colours/deploy",
+        Some(&[("version", "1.1.0")]),
+    );
+    assert_eq!((sent.0, sent.2.as_str()), (303, "/environments"));
+    let (count, last) = latest();
+    assert_eq!(
+        (count, last.version.as_str(), last.state),
+        (3, "1.1.0", done)
+    );
+    let (_, html, ..) = web(&owner, "/environments/colours/rollback", None);
+    assert!(html.contains("Roll colours back to 1.0.0?"), "{html}");
+    let sent = web(&owner, "/environments/colours/rollback", Some(&[]));
+    assert_eq!((sent.0, sent.2.as_str()), (303, "/environments"));
+    let (count, last) = latest();
+    assert_eq!(
+        (count, last.version.as_str(), last.state),
+        (4, "1.0.0", done)
+    );
+    // Locked: offered nothing, and what is asked all the same is refused by a page that
+    // leads back.
+    assert_eq!(web(&owner, "/environments/colours/lock", Some(&[])).0, 303);
+    let shown = card(&owner);
+    assert!(
+        shown.contains("Nothing to deploy now: it is locked."),
+        "{shown}"
+    );
+    assert!(!shown.contains("<select"), "{shown}");
+    let (code, html, ..) = web(
+        &owner,
+        "/environments/colours/deploy",
+        Some(&[("version", "1.1.0")]),
+    );
+    assert_eq!(code, 409);
+    assert!(html.contains("<h1>Not done</h1>"), "{html}");
+    assert!(html.contains("href=\"/environments\">Back</a>"), "{html}");
+    assert_eq!(
+        web(&owner, "/environments/colours/unlock", Some(&[])).0,
+        303
+    );
+    assert!(card(&owner).contains("<select"));
+    assert_eq!(web(&owner, "/environments/colours/burn", Some(&[])).0, 404);
+    assert_eq!(
+        web(&owner, "/environments/none/deploy?version=1.1.0", None).0,
+        404
+    );
+    // Whoever only reads is offered nothing, and may do nothing.
+    let (code, body) = api.post(
+        protocol::TOKENS,
+        &serde_json::json!({ "name": "eve", "role": "viewer" }),
+    );
+    assert_eq!(code, 201, "{body}");
+    let token: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let viewer = signed_in(token["token"].as_str().unwrap());
+    let shown = card(&viewer);
+    assert!(
+        !shown.contains("<form") && !shown.contains("rollback\""),
+        "{shown}"
+    );
+    let (code, html, ..) = web(&viewer, "/environments/colours/rollback", Some(&[]));
+    assert_eq!(code, 403);
+    assert!(html.contains("<h1>Not done</h1>"), "{html}");
+    assert_eq!(latest().0, 4);
+
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();
 }

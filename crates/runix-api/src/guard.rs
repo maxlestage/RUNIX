@@ -157,17 +157,17 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
                 .map(|j| format!("job {j} of pipeline {}", values[0])),
         ),
         ("POST", "/api/v1/pipelines/{pipeline}/replay" | "/pipelines/{pipeline}/replay")
-        | ("POST", "/api/v1/pipelines/{pipeline}/cancel")
-        | ("POST", "/api/v1/pipelines/{pipeline}/pause")
-        | ("POST", "/api/v1/pipelines/{pipeline}/resume")
-        | ("POST", "/api/v1/pipelines/{pipeline}/approve") => {
+        | ("POST", "/api/v1/pipelines/{pipeline}/cancel" | "/pipelines/{pipeline}/cancel")
+        | ("POST", "/api/v1/pipelines/{pipeline}/pause" | "/pipelines/{pipeline}/pause")
+        | ("POST", "/api/v1/pipelines/{pipeline}/resume" | "/pipelines/{pipeline}/resume")
+        | ("POST", "/api/v1/pipelines/{pipeline}/approve" | "/pipelines/{pipeline}/approve") => {
             (format!("pipeline.{last}"), on("pipeline"))
         }
         ("PUT", "/api/v1/environments/{name}") => ("environment.set".to_owned(), on("environment")),
-        ("POST", "/api/v1/environments/{name}/deploy") => {
+        ("POST", "/api/v1/environments/{name}/deploy" | "/environments/{name}/deploy") => {
             ("deployment.create".to_owned(), on("environment"))
         }
-        ("POST", "/api/v1/environments/{name}/{action}") => {
+        ("POST", "/api/v1/environments/{name}/{action}" | "/environments/{name}/{action}") => {
             (format!("environment.{last}"), on("environment"))
         }
         ("POST", "/api/v1/incidents/{id}/{action}") => (format!("incident.{last}"), on("incident")),

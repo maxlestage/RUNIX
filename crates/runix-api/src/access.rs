@@ -172,10 +172,15 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
         | "/api/v1/pipelines/{pipeline}/jobs/{job}/cancel"
         | "/api/v1/pipelines/{pipeline}/jobs/{job}/retry"
         | "/pipelines/{pipeline}/jobs/{job}/retry"
-        | "/pipelines/{pipeline}/replay" => Run,
+        | "/pipelines/{pipeline}/replay"
+        | "/pipelines/{pipeline}/cancel"
+        | "/pipelines/{pipeline}/pause"
+        | "/pipelines/{pipeline}/resume"
+        | "/pipelines/{pipeline}/jobs/{job}/cancel" => Run,
         "/api/v1/deployments/{id}/{action}"
         | "/deployments/{id}/{action}"
         | "/api/v1/pipelines/{pipeline}/approve"
+        | "/pipelines/{pipeline}/approve"
         | "/api/v1/pipelines/{pipeline}/jobs/{job}/approve"
         | "/pipelines/{pipeline}/jobs/{job}/approve" => Approve,
         "/api/v1/pipelines/{pipeline}/jobs/{job}/debug"
@@ -183,6 +188,8 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
         "/api/v1/environments/{name}"
         | "/api/v1/environments/{name}/deploy"
         | "/api/v1/environments/{name}/{action}"
+        | "/environments/{name}/deploy"
+        | "/environments/{name}/{action}"
         | "/api/v1/incidents/{id}/{action}"
         // Someone is on it, as for an incident.
         | "/api/v1/alerts/{id}/acknowledge"
@@ -330,7 +337,7 @@ pub(crate) async fn check(State(server): State<Shared>, request: Request, next: 
             } else if route.starts_with("/registry/cargo/") {
                 crate::registry::error(StatusCode::FORBIDDEN, why)
             } else {
-                refuse(StatusCode::FORBIDDEN, why).into_response()
+                forbidden(&route, why)
             }
         }
         Some(who) if !who.projects.is_empty() => {
@@ -343,11 +350,22 @@ pub(crate) async fn check(State(server): State<Shared>, request: Request, next: 
                 Err(_) => None,
             };
             if let Some(why) = beyond(&server, &who, parts.method.clone(), &route, pipeline).await {
-                return refuse(StatusCode::FORBIDDEN, why).into_response();
+                return forbidden(&route, why);
             }
             next.run(Request::from_parts(parts, body)).await
         }
         _ => next.run(request).await,
+    }
+}
+
+/// A text for a program, a page for a person.
+fn forbidden(route: &str, why: String) -> Response {
+    let refusal = refuse(StatusCode::FORBIDDEN, why);
+    let program = ["/api/", "/v2/", "/registry/"];
+    if route == protocol::METRICS || program.iter().any(|p| route.starts_with(p)) {
+        refusal.into_response()
+    } else {
+        crate::ui::refused(refusal, "/")
     }
 }
 
@@ -825,6 +843,15 @@ mod tests {
         assert_eq!(required(&Method::GET, protocol::TOKENS), Some(Admin));
         assert_eq!(required(&post, protocol::TOKENS), Some(Admin));
         assert_eq!(required(&post, "/deployments/{id}/{action}"), Some(Approve));
+        assert_eq!(
+            required(&post, "/environments/{name}/{action}"),
+            Some(Deploy)
+        );
+        assert_eq!(
+            required(&post, "/pipelines/{pipeline}/approve"),
+            Some(Approve)
+        );
+        assert_eq!(required(&post, "/pipelines/{pipeline}/cancel"), Some(Run));
         assert_eq!(
             required(&Method::PUT, "/api/v1/environments/{name}"),
             Some(Deploy)

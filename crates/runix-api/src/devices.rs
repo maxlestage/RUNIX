@@ -37,6 +37,10 @@ const WAITING: usize = 5000;
 const TITLE: usize = 200;
 const TEXT: usize = 600;
 
+/// The cookie that says which one a browser is, to sign out: the session it was asked from
+/// may be over since.
+pub(crate) const COOKIE: &str = "runix_device";
+
 /// What the database keeps of them, by name.
 pub(crate) const DEVICES: &str = "devices";
 
@@ -76,6 +80,8 @@ struct Known {
 /// A message on its way.
 struct Message {
     device: String,
+    /// With what its owner had signed in.
+    opened_with: [u8; 32],
     browser: Browser,
     said: Vec<u8>,
     urgent: bool,
@@ -236,11 +242,12 @@ impl Devices {
         locked(&self.known).saved = number;
     }
 
-    /// Whoever signs out is not told there any more.
-    pub(crate) fn signed_out(&self, session: &[u8; 32]) {
+    /// Whoever signs out is not told there any more: on the browser that says it is the
+    /// device `this`, or the one that asked with this session.
+    pub(crate) fn signed_out(&self, session: &[u8; 32], this: Option<&str>) {
         let mut known = locked(&self.known);
         let before = known.all.len();
-        known.all.retain(|d| !crate::same(&d.session, session));
+        (known.all).retain(|d| !crate::same(&d.session, session) && Some(d.id.as_str()) != this);
         if known.all.len() != before {
             known.changes += 1;
         }
@@ -248,6 +255,8 @@ impl Devices {
 
     fn enqueue(self: &Arc<Self>, message: Message) {
         let mut queue = locked(&self.queue);
+        // What it is still tried to be told of the same thing is no longer so.
+        (queue.waiting).retain(|m| m.device != message.device || m.topic != message.topic);
         if queue.waiting.len() >= WAITING {
             queue.counts.lost += 1;
             return;
@@ -288,6 +297,13 @@ impl Devices {
                 }
             };
             let Ok(sender) = &self.sender else { continue };
+            // Forgotten since, or somebody else's: it says nothing to them.
+            let still = (locked(&self.known).all.iter())
+                .any(|d| d.id == message.device && d.opened_with == message.opened_with);
+            if !still {
+                locked(&self.queue).counts.lost += 1;
+                continue;
+            }
             let way = Way {
                 urgent: message.urgent,
                 topic: Some(&message.topic),
@@ -341,9 +357,11 @@ impl Devices {
 
     fn say(self: &Arc<Self>, device: &Device, said: &Said, urgent: bool) {
         let now = Instant::now();
-        let topic = crate::hash(said.tag);
+        // The service reads it: with what only that browser knows, it says nothing.
+        let topic = crate::hash(&format!("{} {}", device.browser.keys.auth, said.tag));
         self.enqueue(Message {
             device: device.id.clone(),
+            opened_with: device.opened_with,
             browser: device.browser.clone(),
             said: serde_json::to_vec(said).unwrap_or_default(),
             urgent,
@@ -442,10 +460,19 @@ pub(crate) async fn set(
     let Some((who, opened, session)) = crate::ui::opened(&server, &mut inner, &headers) else {
         return refuse(StatusCode::UNAUTHORIZED, "sign in first").into_response();
     };
+    let id = id_of(&asked.endpoint);
     let answer = changed(&server, &headers, asked, (who, opened, session));
     server.persist_quietly(&mut inner).await;
     match answer {
-        Ok(events) => Json(serde_json::json!({ "events": events })).into_response(),
+        Ok(events) => {
+            let mut response = Json(serde_json::json!({ "events": events })).into_response();
+            let cookie =
+                format!("{COOKIE}={id}; HttpOnly; SameSite=Strict; Path=/logout; Max-Age=31536000");
+            if let Ok(cookie) = HeaderValue::try_from(cookie) {
+                response.headers_mut().append(header::SET_COOKIE, cookie);
+            }
+            response
+        }
         Err((code, why)) => refuse(code, why).into_response(),
     }
 }

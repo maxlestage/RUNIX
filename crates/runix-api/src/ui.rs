@@ -15,6 +15,7 @@ use axum::Form;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
+use runix_deploy::DeployRequest;
 use runix_executor::{Outcome, Status, Stream};
 use runix_runner::phases::Phase;
 use runix_runner::protocol::{self, JobState, PipelineView};
@@ -114,7 +115,7 @@ label{color:var(--muted);font-size:.9rem}
 input,textarea{width:100%;padding:12px 14px;border:1px solid #27353e;border-radius:12px;background:var(--panel);color:var(--fg);font:inherit}
 textarea{resize:vertical}textarea.code{font:13px/1.55 var(--mono);white-space:pre;overflow-x:auto}
 button{padding:10px 16px;border:0;border-radius:12px;background:var(--green);color:#02130c;font:inherit;font-weight:600;cursor:pointer}
-button.quiet{padding:6px 12px;background:transparent;color:var(--muted);border:1px solid var(--line)}
+.quiet.button{display:inline-block;border-radius:12px;text-decoration:none}.quiet.button,button.quiet{padding:8px 12px;background:transparent;color:var(--muted);border:1px solid var(--line)}
 .error{color:var(--red)}
 .dag{margin:0;padding:8px;border:1px solid var(--line);border-radius:14px;background:#030506;overflow-x:auto}.dag svg{display:block}.dag rect{fill:var(--panel);stroke:currentColor;stroke-width:1.5}.dag .opt rect{stroke-dasharray:5 4}.dag text{fill:var(--fg);font:600 13px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}.dag text.t2{fill:var(--dim);font-weight:400;font-size:11px}.dag .e{fill:none;stroke:#3a4a55;stroke-width:1.5}.dag .head{fill:#3a4a55}.dag a:hover rect,.dag a:focus rect{fill:#15202a}
 .log .ln{display:inline-block;min-width:5ch;margin-right:12px;color:var(--dim);text-align:right;text-decoration:none;user-select:none}.log>span{display:block;padding-left:calc(5ch + 12px);text-indent:calc(-5ch - 12px)}.log .ln{text-indent:0}.log>span:target{background:#15202a}.log .ts{margin-right:10px;color:var(--dim);font-size:.92em;user-select:none}.log mark{background:#5c4a00;color:inherit;border-radius:3px}
@@ -450,13 +451,20 @@ pub(crate) async fn logout(State(server): State<Shared>, headers: HeaderMap) -> 
         {
             tracing::warn!("a web session that ended is still in the database: {e}");
         }
-        server.devices.signed_out(&given);
+        server
+            .devices
+            .signed_out(&given, cookie_named(&headers, crate::devices::COOKIE));
+        server
+            .persist_quietly(&mut *server.inner.lock().await)
+            .await;
     }
     let mut response = Redirect::to("/login").into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        HeaderValue::from_static("runix_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"),
-    );
+    for ended in [
+        "runix_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
+        "runix_device=; HttpOnly; SameSite=Strict; Path=/logout; Max-Age=0",
+    ] {
+        (response.headers_mut()).append(header::SET_COOKIE, HeaderValue::from_static(ended));
+    }
     // This browser is told of nothing more.
     response
         .headers_mut()
@@ -734,7 +742,7 @@ pub(crate) async fn alert_acknowledge(
     match taken {
         Ok(_) => Redirect::to("/alerts").into_response(),
         Err(crate::Refusal(StatusCode::NOT_FOUND, _)) => not_found("No such alert"),
-        Err(refusal) => refusal.into_response(),
+        Err(refusal) => refused(refusal, "/alerts"),
     }
 }
 
@@ -1089,7 +1097,7 @@ pub(crate) async fn release_change(
             runix_runner::protocol::encode(&version)
         ))
         .into_response(),
-        Err(refusal) => refusal.into_response(),
+        Err(refusal) => refused(refusal, "/releases"),
     }
 }
 
@@ -1097,9 +1105,11 @@ pub(crate) async fn release_change(
 pub(crate) async fn environments(State(server): State<Shared>, headers: HeaderMap) -> Response {
     use runix_deploy::{DeploymentState as S, Kind};
     let mut inner = server.inner.lock().await;
-    if !signed_in(&server, &mut inner, &headers) {
+    let Some(who) = session(&server, &mut inner, &headers) else {
         return to_login();
-    }
+    };
+    let deploys = who.role.can(runix_auth::Permission::Deploy);
+    let approves = who.role.can(runix_auth::Permission::Approve);
     let mut body = String::from(
         "<h1>Deployments</h1><p class=\"sub\">Environments, the version each runs, and their journal.</p>",
     );
@@ -1187,7 +1197,7 @@ pub(crate) async fn environments(State(server): State<Shared>, headers: HeaderMa
             if let Some(reason) = &d.reason {
                 let _ = write!(body, "<p class=\"why\">{}</p>", esc(reason));
             }
-            if d.state == S::WaitingApproval {
+            if d.state == S::WaitingApproval && approves {
                 let _ = write!(
                     body,
                     "<form class=\"row\" method=\"post\" action=\"/deployments/{0}/approve\"><button>Approve</button><button class=\"quiet\" formaction=\"/deployments/{0}/cancel\">Cancel</button></form>",
@@ -1196,7 +1206,11 @@ pub(crate) async fn environments(State(server): State<Shared>, headers: HeaderMa
             }
             body.push_str("</li>");
         }
-        body.push_str("</ul></div>");
+        body.push_str("</ul>");
+        if deploys {
+            commands(&mut body, &inner, env);
+        }
+        body.push_str("</div>");
     }
     page(
         StatusCode::OK,
@@ -1205,6 +1219,237 @@ pub(crate) async fn environments(State(server): State<Shared>, headers: HeaderMa
         true,
         &body,
     )
+}
+
+/// What is asked of an environment: the form of its page.
+fn commands(body: &mut String, inner: &Inner, env: &runix_deploy::Environment) {
+    let at = runix_runner::protocol::encode(&env.name);
+    match crate::deploys::offers(inner, env) {
+        Ok(versions) => {
+            let _ = write!(
+                body,
+                "<form class=\"actions\" action=\"/environments/{at}/deploy\"><label>Version<select name=\"version\">"
+            );
+            let there = |v: &&String| env.active.as_ref() == Some(*v);
+            // The newest that is not there.
+            let first = versions.iter().find(|v| !there(v));
+            for version in versions.iter().take(LISTED) {
+                let _ = write!(
+                    body,
+                    "<option value=\"{0}\"{1}>{0}{2}</option>",
+                    esc(version),
+                    if first == Some(version) {
+                        " selected"
+                    } else {
+                        ""
+                    },
+                    if there(&version) { " (there now)" } else { "" }
+                );
+            }
+            body.push_str("</select></label><button>Deploy…</button></form>");
+        }
+        Err(why) => {
+            let _ = write!(
+                body,
+                "<p class=\"meta\">Nothing to deploy now: {}.</p>",
+                esc(&why)
+            );
+        }
+    }
+    if env.active.is_some() {
+        sure(body, "Roll back", &format!("/environments/{at}/rollback"));
+    }
+    let (action, label) = if env.locked {
+        ("unlock", "Unlock")
+    } else {
+        ("lock", "Lock: no deployment")
+    };
+    let _ = write!(
+        body,
+        "<form class=\"actions\" method=\"post\" action=\"/environments/{at}/{action}\"><button class=\"quiet\">{label}</button></form>"
+    );
+}
+
+/// A command that a finger could touch by mistake: asked once more, on a page of its own,
+/// which does not reload while one reads it.
+fn sure(body: &mut String, label: &str, at: &str) {
+    let _ = write!(
+        body,
+        "<p class=\"actions\"><a class=\"quiet button\" href=\"{}\">{}…</a></p>",
+        esc(at),
+        esc(label)
+    );
+}
+
+/// That page: what is done once `label` is touched, by a form sent `to` with `given`.
+fn are_you(what: &str, then: &str, label: &str, to: &str, given: &str, back: &str) -> Response {
+    let body = format!(
+        "<h1>{}</h1><p class=\"sub\">{}</p><form class=\"actions\" method=\"post\" action=\"{}\">{given}<button>{}</button></form><p class=\"actions\"><a class=\"quiet button\" href=\"{}\">No, back</a></p>",
+        esc(what),
+        esc(then),
+        esc(to),
+        esc(label),
+        esc(back)
+    );
+    page(StatusCode::OK, label, false, true, &body)
+}
+
+/// Asks once more before a deployment.
+pub(crate) async fn environment_deploy_sure(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(asked): Query<DeployRequest>,
+) -> Response {
+    let mut inner = server.inner.lock().await;
+    if !signed_in(&server, &mut inner, &headers) {
+        return to_login();
+    }
+    let Some(env) = inner.environments.iter().find(|e| e.name == name) else {
+        return not_found("No such environment");
+    };
+    let version = esc(&asked.version);
+    are_you(
+        &format!("Deploy {} to {name}?", asked.version),
+        &format!(
+            "{} is there now. {}",
+            env.active.as_deref().unwrap_or("Nothing"),
+            if env.approval {
+                "It waits for an approval first."
+            } else {
+                "It starts at once."
+            }
+        ),
+        "Deploy",
+        &format!(
+            "/environments/{}/deploy",
+            runix_runner::protocol::encode(&name)
+        ),
+        &format!("<input type=\"hidden\" name=\"version\" value=\"{version}\">"),
+        "/environments",
+    )
+}
+
+/// Asks once more before a rollback, and says to what.
+pub(crate) async fn environment_turn_sure(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path((name, action)): Path<(String, String)>,
+) -> Response {
+    let mut inner = server.inner.lock().await;
+    if !signed_in(&server, &mut inner, &headers) {
+        return to_login();
+    }
+    if action != "rollback" {
+        return not_found("No such page");
+    }
+    match crate::deploys::before(&inner, &name) {
+        Ok((env, version)) => are_you(
+            &format!("Roll {name} back to {version}?"),
+            &format!(
+                "{} is there now. It starts at once.",
+                env.active.as_deref().unwrap_or("Nothing")
+            ),
+            "Roll back",
+            &format!(
+                "/environments/{}/rollback",
+                runix_runner::protocol::encode(&name)
+            ),
+            "",
+            "/environments",
+        ),
+        Err(refusal) => refused(refusal, "/environments"),
+    }
+}
+
+/// Asks once more before a pipeline is cancelled.
+pub(crate) async fn pipeline_cancel_sure(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> Response {
+    let mut inner = server.inner.lock().await;
+    if !signed_in(&server, &mut inner, &headers) {
+        return to_login();
+    }
+    let Some(p) = inner.pipeline(id) else {
+        return no_pipeline(&inner, id);
+    };
+    are_you(
+        &format!("Cancel pipeline #{id} {}?", p.plan.name),
+        "The jobs that run are stopped, the others never start.",
+        "Cancel this pipeline",
+        &format!("/pipelines/{id}/cancel"),
+        "",
+        &format!("/pipelines/{id}"),
+    )
+}
+
+/// And one of its jobs.
+pub(crate) async fn job_cancel_sure(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path((id, index)): Path<(u64, usize)>,
+) -> Response {
+    let mut inner = server.inner.lock().await;
+    if !signed_in(&server, &mut inner, &headers) {
+        return to_login();
+    }
+    let Some(p) = inner.pipeline(id) else {
+        return no_pipeline(&inner, id);
+    };
+    let Some(job) = p.plan.jobs.get(index) else {
+        return not_found("No such job");
+    };
+    are_you(
+        &format!("Cancel {} of #{id} {}?", job.id, p.plan.name),
+        "It is stopped, or never starts; neither do the jobs that need it.",
+        "Cancel this job",
+        &format!("/pipelines/{id}/jobs/{index}/cancel"),
+        "",
+        &format!("/pipelines/{id}/jobs/{index}"),
+    )
+}
+
+/// Deploys a version there, for a signed-in person allowed to.
+pub(crate) async fn environment_deploy(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Form(asked): Form<DeployRequest>,
+) -> Response {
+    let mut inner = server.inner.lock().await;
+    if !signed_in(&server, &mut inner, &headers) {
+        return to_login();
+    }
+    let result = crate::deploys::deploy(&mut inner, &name, &asked.version);
+    server.persist(&mut inner).await;
+    match result {
+        Ok(_) => Redirect::to("/environments").into_response(),
+        Err(refusal) => refused(refusal, "/environments"),
+    }
+}
+
+/// Rolls it back, locks it or unlocks it.
+pub(crate) async fn environment_turn(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path((name, action)): Path<(String, String)>,
+) -> Response {
+    let mut inner = server.inner.lock().await;
+    if !signed_in(&server, &mut inner, &headers) {
+        return to_login();
+    }
+    let result = match action.as_str() {
+        "rollback" => crate::deploys::rollback(&mut inner, &name).map(|_| ()),
+        "lock" | "unlock" => crate::deploys::lock(&mut inner, &name, action == "lock").map(|_| ()),
+        _ => return not_found("No such action"),
+    };
+    server.persist(&mut inner).await;
+    match result {
+        Ok(()) => Redirect::to("/environments").into_response(),
+        Err(refusal) => refused(refusal, "/environments"),
+    }
 }
 
 /// Approves or cancels a deployment, for a signed-in person.
@@ -1226,7 +1471,7 @@ pub(crate) async fn deployment_decide(
     server.persist(&mut inner).await;
     match result {
         Ok(_) => Redirect::to("/environments").into_response(),
-        Err(refusal) => refusal.into_response(),
+        Err(refusal) => refused(refusal, "/environments"),
     }
 }
 
@@ -1997,6 +2242,16 @@ fn no_pipeline(inner: &Inner, id: u64) -> Response {
     not_found("No such pipeline")
 }
 
+/// What the server refuses to do, and why, with the way back: a phone may have no other.
+pub(crate) fn refused(crate::Refusal(code, why): crate::Refusal, back: &str) -> Response {
+    let body = format!(
+        "<h1>Not done</h1><p class=\"why\">{}</p><p class=\"actions\"><a class=\"quiet button\" href=\"{}\">Back</a></p>",
+        esc(&why),
+        esc(back)
+    );
+    page(code, "Not done", false, true, &body)
+}
+
 pub(crate) fn not_found(what: &str) -> Response {
     page(
         StatusCode::NOT_FOUND,
@@ -2137,13 +2392,15 @@ pub(crate) async fn pipeline(
     Path(id): Path<u64>,
 ) -> Response {
     let mut inner = server.inner.lock().await;
-    if !signed_in(&server, &mut inner, &headers) {
+    let Some(who) = session(&server, &mut inner, &headers) else {
         return to_login();
-    }
+    };
+    let runs = who.role.can(runix_auth::Permission::Run);
+    let approves = who.role.can(runix_auth::Permission::Approve);
     inner.sweep(server.config.offline_after);
     inner.explain();
     server.persist_quietly(&mut inner).await;
-    let Some((v, plan, signed, rebuilt, left, coverage)) =
+    let Some((v, plan, signed, rebuilt, left, coverage, state)) =
         inner.pipelines.iter().find(|p| p.id == id).map(|p| {
             (
                 view(p),
@@ -2152,11 +2409,13 @@ pub(crate) async fn pipeline(
                 crate::rebuild::of(&inner, p),
                 crate::advice::left(&inner, p),
                 crate::folded::covered(p.jobs.iter().filter_map(|j| j.coverage.as_ref())),
+                (p.done, p.held, p.paused),
             )
         })
     else {
         return no_pipeline(&inner, id);
     };
+    let (over, held, paused) = state;
     // The page is written from these, without keeping everyone waiting.
     let pair = crate::replay::Pair::find(&inner, id);
     drop(inner);
@@ -2334,6 +2593,45 @@ pub(crate) async fn pipeline(
             );
         }
     }
+    if !over {
+        let mut one = |action: &str, label: &str, then: &str| {
+            let _ = write!(
+                body,
+                "<form class=\"actions\" method=\"post\" action=\"/pipelines/{id}/{action}\"><button{}>{label}</button><p class=\"meta\">{then}</p></form>",
+                if action == "approve" {
+                    ""
+                } else {
+                    " class=\"quiet\""
+                }
+            );
+        };
+        if held {
+            if approves {
+                one(
+                    "approve",
+                    "Approve",
+                    "It is of a pull request from a fork: its jobs run only then.",
+                );
+            }
+        } else if runs {
+            if paused {
+                one("resume", "Resume", "Its jobs that wait start again.");
+            } else {
+                one(
+                    "pause",
+                    "Pause",
+                    "The jobs that run go on; no other starts.",
+                );
+            }
+        }
+        if runs {
+            sure(
+                &mut body,
+                "Cancel this pipeline",
+                &format!("/pipelines/{id}/cancel"),
+            );
+        }
+    }
     page(StatusCode::OK, &v.name, v.outcome.is_none(), true, &body)
 }
 
@@ -2452,6 +2750,71 @@ pub(crate) async fn replay(
     }
 }
 
+/// Does what is asked of a pipeline, for a signed-in person allowed to, then shows it.
+async fn turn_pipeline(
+    server: &Shared,
+    headers: &HeaderMap,
+    id: u64,
+    what: crate::control::Act,
+) -> Response {
+    if !signed_in(server, &mut *server.inner.lock().await, headers) {
+        return to_login();
+    }
+    let page = format!("/pipelines/{id}");
+    match crate::control::turned(server, id, what).await {
+        Ok(_) => Redirect::to(&page).into_response(),
+        Err(refusal) => refused(refusal, &page),
+    }
+}
+
+pub(crate) async fn pipeline_cancel(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> Response {
+    turn_pipeline(&server, &headers, id, crate::control::Act::Cancel).await
+}
+
+pub(crate) async fn pipeline_pause(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> Response {
+    turn_pipeline(&server, &headers, id, crate::control::Act::Pause).await
+}
+
+pub(crate) async fn pipeline_resume(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> Response {
+    turn_pipeline(&server, &headers, id, crate::control::Act::Resume).await
+}
+
+pub(crate) async fn pipeline_approve(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> Response {
+    turn_pipeline(&server, &headers, id, crate::control::Act::Approve).await
+}
+
+/// Stops a job, then shows it.
+pub(crate) async fn job_cancel(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path((id, index)): Path<(u64, usize)>,
+) -> Response {
+    if !signed_in(&server, &mut *server.inner.lock().await, &headers) {
+        return to_login();
+    }
+    let page = format!("/pipelines/{id}/jobs/{index}");
+    match crate::control::cancelled(&server, id, index).await {
+        Ok(_) => Redirect::to(&page).into_response(),
+        Err(refusal) => refused(refusal, &page),
+    }
+}
+
 /// Approves a manual job, for a signed-in person allowed to, then shows it.
 pub(crate) async fn approve(
     State(server): State<Shared>,
@@ -2466,7 +2829,7 @@ pub(crate) async fn approve(
     }
     match crate::control::approved(&server, id, index).await {
         Ok(_) => Redirect::to(&format!("/pipelines/{id}/jobs/{index}")).into_response(),
-        Err(refusal) => refusal.into_response(),
+        Err(refusal) => refused(refusal, &format!("/pipelines/{id}/jobs/{index}")),
     }
 }
 
@@ -2481,7 +2844,7 @@ pub(crate) async fn retry(
     };
     match crate::control::retried(&server, &who, id, index).await {
         Ok(_) => Redirect::to(&format!("/pipelines/{id}/jobs/{index}")).into_response(),
-        Err(refusal) => refusal.into_response(),
+        Err(refusal) => refused(refusal, &format!("/pipelines/{id}/jobs/{index}")),
     }
 }
 
@@ -3040,7 +3403,7 @@ async fn agent_turned(server: &Shared, headers: &HeaderMap, agent: &str, to: Tur
     match crate::runners::turn(server, &mut inner, &who, agent, to).await {
         Ok(i) => Redirect::to(&format!("/agents/{}", inner.agents[i].id)).into_response(),
         Err(crate::Refusal(StatusCode::NOT_FOUND, _)) => not_found("No such agent"),
-        Err(refusal) => refusal.into_response(),
+        Err(refusal) => refused(refusal, "/"),
     }
 }
 
@@ -3051,9 +3414,10 @@ pub(crate) async fn job(
     Query(query): Query<LogQuery>,
 ) -> Response {
     let mut inner = server.inner.lock().await;
-    if !signed_in(&server, &mut inner, &headers) {
+    let Some(who) = session(&server, &mut inner, &headers) else {
         return to_login();
-    }
+    };
+    let runs = who.role.can(runix_auth::Permission::Run);
     drop(inner);
     server.bring_log(id, index).await;
     let inner = server.inner.lock().await;
@@ -3123,6 +3487,19 @@ pub(crate) async fn job(
             body.push_str("</pre>");
         }
         body.push_str("</div>");
+    }
+    // One that runs, or waits: stopped from here.
+    if runs
+        && matches!(
+            job.state,
+            JobState::Queued | JobState::Running | JobState::Done(Status::WaitingApproval)
+        )
+    {
+        sure(
+            &mut body,
+            "Cancel this job",
+            &format!("/pipelines/{id}/jobs/{index}/cancel"),
+        );
     }
     // A job that ended without passing: run again from here.
     if matches!(

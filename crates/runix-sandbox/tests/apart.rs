@@ -146,7 +146,7 @@ fn a_job_kept_apart_on_a_mac_finds_no_way_out() {
         // Another name of a tool, and it is changed where it is used from.
         format!("ln '{private_at}/bin/its-tool' tool && echo x > tool"),
         // What `git`, `cc`… of the machine are, for everybody.
-        "for f in \"$(getconf DARWIN_USER_TEMP_DIR)\" /tmp/; do echo x > \"${f}xcrun_db-$$\" && exit 0; done; exit 1".into(),
+        "for f in \"$(getconf DARWIN_USER_TEMP_DIR)\" /tmp/; do echo x > \"${f}xcrun_db-$$\" && exit 0; echo x > \"${f}XCRUN_DB-$$\" && exit 0; done; exit 1".into(),
         format!("cat '{left_at}/key'"),
         format!("nc -U '{left_at}/s' < /dev/null"),
         format!("kill -0 {}", other.0.id()),
@@ -316,7 +316,11 @@ fn a_job_kept_apart_on_a_mac_finds_no_way_out() {
     );
     // Its names in `/tmp` are free for the next one, a strange one stops nobody.
     let name = format!("/tmp/of-{alone}");
-    let (passed, said) = run(&format!("echo first > {name}; touch $'/tmp/a\\nb-{alone}'"));
+    // One of them has the date of what it was made from, another is nothing but a character
+    // no profile can say.
+    let (passed, said) = run(&format!(
+        "echo first > {name}; touch -t 201001010000 {name}; touch $'/tmp/a\\nb-{alone}' $'/tmp/\\a' \"$(getconf DARWIN_USER_TEMP_DIR)\"$'\\a'"
+    ));
     assert!(passed, "{said}");
     drop(sandbox);
     drop(second);
@@ -325,7 +329,9 @@ fn a_job_kept_apart_on_a_mac_finds_no_way_out() {
     let (passed, said) = step(
         &third,
         &workspace.0,
-        &format!("test ! -e {name} && echo second > {name} && cat {name}"),
+        &format!(
+            "test ! -e {name} && echo second > {name} && cat {name} && f=\"$(getconf DARWIN_USER_TEMP_DIR)second-$$\" && echo x > \"$f\" && rm \"$f\""
+        ),
     );
     assert!(passed && said.contains("second"), "{said}");
     drop(third);

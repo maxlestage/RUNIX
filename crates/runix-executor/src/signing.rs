@@ -32,6 +32,10 @@ struct Identity {
     wrong: Option<String>,
 }
 
+/// The folder of the keychain, in that of the job: the job reads and changes it, and
+/// nothing beside it.
+const GIVEN: &str = "given";
+
 /// The keychain of a job, until it is dropped.
 pub(crate) struct Signing {
     folder: PathBuf,
@@ -69,8 +73,9 @@ impl Signing {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut made, 0o700);
         made.create(&folder).map_err(failed)?;
+        made.create(folder.join(GIVEN)).map_err(failed)?;
         let mut this = Signing {
-            keychain: folder.join("job.keychain-db"),
+            keychain: folder.join(GIVEN).join("job.keychain-db"),
             folder: folder.clone(),
             identity: Identity {
                 fingerprint: String::new(),
@@ -185,9 +190,9 @@ impl Signing {
         Ok((id, title))
     }
 
-    /// Where its keychain is.
-    pub(crate) fn folder(&self) -> &Path {
-        &self.folder
+    /// Where its keychain is, alone.
+    pub(crate) fn given(&self) -> PathBuf {
+        self.folder.join(GIVEN)
     }
 
     /// What its steps are told.
@@ -213,7 +218,8 @@ impl Drop for Signing {
 }
 
 /// The file of the folder of a job that names the provisioning profiles RUNIX put on the
-/// machine and that this job uses, one a line.
+/// machine and that this job uses, one a line. Not where the job writes: what it names is
+/// removed.
 const NOTED: &str = "profiles";
 
 fn noted(folder: &Path, profile: &Path) -> Result<(), String> {
@@ -228,7 +234,13 @@ fn noted(folder: &Path, profile: &Path) -> Result<(), String> {
 
 fn used(folder: &Path) -> Vec<PathBuf> {
     let text = std::fs::read_to_string(folder.join(NOTED)).unwrap_or_default();
-    text.lines().map(PathBuf::from).collect()
+    let of_xcode = |p: &PathBuf| {
+        let kind = p
+            .extension()
+            .is_some_and(|e| e == "mobileprovision" || e == "provisionprofile");
+        kind && (p.parent()).is_some_and(|f| PROFILES.iter().any(|known| f.ends_with(known)))
+    };
+    (text.lines().map(PathBuf::from)).filter(of_xcode).collect()
 }
 
 /// Those the other jobs of this machine use.
@@ -251,7 +263,20 @@ fn remove(folder: &Path) {
             let _ = std::fs::remove_file(profile);
         }
     }
-    let _ = ask(&["delete-keychain"], Some(&folder.join("job.keychain-db")));
+    // The job may have put a link there, to a keychain of the user.
+    let given = folder.join(GIVEN);
+    let keychain = given.join("job.keychain-db");
+    let is = |path: &Path, what: fn(&std::fs::FileType) -> bool| {
+        std::fs::symlink_metadata(path).is_ok_and(|m| what(&m.file_type()))
+    };
+    if is(&given, std::fs::FileType::is_dir) && is(&keychain, std::fs::FileType::is_file) {
+        let _ = ask(&["delete-keychain"], Some(&keychain));
+    } else if let Ok(mut searched) = keychains()
+        && searched.contains(&keychain)
+    {
+        searched.retain(|k| *k != keychain);
+        let _ = search(&searched);
+    }
     let _ = std::fs::remove_dir_all(folder);
 }
 
@@ -468,17 +493,26 @@ mod tests {
         let root = std::env::temp_dir().join(format!("runix-profiles-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let [first, second] = ["1-0", "1-1"].map(|n| root.join(format!("{PREFIX}{n}")));
-        let [both, one] = ["both", "one"].map(|n| root.join(n));
+        let place = root.join(PROFILES[1]);
+        std::fs::create_dir_all(&place).unwrap();
+        let [both, one] = ["both", "one"].map(|n| place.join(format!("{n}.mobileprovision")));
         for folder in [&first, &second] {
             std::fs::create_dir_all(folder).unwrap();
             noted(folder, &both).unwrap();
         }
         noted(&first, &one).unwrap();
+        // Whatever is written there, nothing else is removed.
+        let [key, near] = ["key", "Library/near.mobileprovision"].map(|n| root.join(n));
+        for other in [&key, &near, &place.join("key")] {
+            std::fs::write(other, "").unwrap();
+            noted(&first, other).unwrap();
+        }
         std::fs::write(&both, "").unwrap();
         std::fs::write(&one, "").unwrap();
         assert!(others(&second).contains(&one) && !others(&first).contains(&one));
         remove(&first);
         assert!(!first.exists() && both.exists() && !one.exists());
+        assert!(key.exists() && near.exists() && place.join("key").exists());
         remove(&second);
         assert!(!second.exists() && !both.exists());
         std::fs::remove_dir_all(&root).unwrap();

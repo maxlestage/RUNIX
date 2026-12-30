@@ -2185,7 +2185,7 @@ fn run_attempt(
             match signing::Signing::prepare(asked, value) {
                 Ok((signing, lines)) => {
                     if let Some(sandbox) = &sandbox
-                        && let Err(e) = sandbox.share(signing.folder())
+                        && let Err(e) = sandbox.share(&signing.given())
                     {
                         output.line(Stream::Runix, &format!("signing: {e}"));
                     }

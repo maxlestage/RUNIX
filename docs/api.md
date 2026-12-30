@@ -351,6 +351,13 @@ In `/api/v1/pipelines/{pipeline}/jobs/{job}/…`, `{job}` is the id of the job i
 | `POST` | `/pipelines/{pipeline}/jobs/{job}/retry` | web session (`run`) | Run a job that did not pass again, then show it |
 | `GET` | `/pipelines/{pipeline}` | web session | A pipeline: the graph of its jobs (drawn by the server, in SVG), then its jobs with what each waits for |
 | `POST` | `/pipelines/{pipeline}/replay` | web session | Replay it |
+| `GET` | `/pipelines/{pipeline}/cancel` | web session | Asks once more before it is cancelled |
+| `POST` | `/pipelines/{pipeline}/cancel` | web session (`run`) | Cancel it, then show it |
+| `POST` | `/pipelines/{pipeline}/pause` | web session (`run`) | No other job starts, then show it |
+| `POST` | `/pipelines/{pipeline}/resume` | web session (`run`) | Its jobs start again, then show it |
+| `POST` | `/pipelines/{pipeline}/approve` | web session (`approve`) | One of a pull request from a fork, that waits for it, runs; then show it |
+| `GET` | `/pipelines/{pipeline}/jobs/{job}/cancel` | web session | Asks once more before a job is cancelled |
+| `POST` | `/pipelines/{pipeline}/jobs/{job}/cancel` | web session (`run`) | Cancel a job, then show it |
 | `POST` | `/pipelines/{pipeline}/jobs/{job}/explain` | web session (`run`) | Why it failed, asked of the assistant of the server when it has one: a page |
 | `POST` | `/pipelines/{pipeline}/summary` | web session (`run`) | The pipeline summed up by the assistant: a page |
 | `GET` | `/pipelines/{pipeline}/jobs/{job}/artifacts/{name}/{*path}` | web session | Download a file of an artifact |
@@ -376,7 +383,11 @@ In `/api/v1/pipelines/{pipeline}/jobs/{job}/…`, `{job}` is the id of the job i
 | `GET` | `/worker.js` | none | What the browser runs when it is told something |
 | `GET` | `/manifest.webmanifest` | none | What makes the interface an application of the phone |
 | `GET` | `/icons/{name}` | none | Its icons (`icon-192.png`, `icon-512.png`, `icon-maskable-512.png`, `apple-touch-icon.png`) |
-| `GET` | `/environments` | web session | The environments |
+| `GET` | `/environments` | web session | The environments, the version each runs, their journal; for whoever deploys, the versions each takes now |
+| `GET` | `/environments/{name}/deploy` | web session | Asks once more before the deployment of `?version=` |
+| `POST` | `/environments/{name}/deploy` | web session (`deploy`) | Deploy that `version` there |
+| `GET` | `/environments/{name}/{action}` | web session | `rollback`: asks once more, and says to which version |
+| `POST` | `/environments/{name}/{action}` | web session (`deploy`) | `rollback`, `lock` or `unlock` |
 | `POST` | `/deployments/{id}/{action}` | web session | Approve or cancel a deployment |
 | `GET` | `/releases` | web session | The releases |
 | `GET` | `/releases/{version}` | web session | A release |

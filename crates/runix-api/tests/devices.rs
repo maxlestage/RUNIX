@@ -357,6 +357,7 @@ fn a_phone_is_told_what_its_owner_may_see() {
     let (zoes, zoe_is) = phone("zoes", 2, &zoe);
     let (sams, sam_is) = phone("sams", 3, &sam);
     let first = waits(&server, "acme/app");
+    mine.told(&service, 2);
     waits(&server, "acme/other");
     let said = mine.told(&service, 3);
     assert_eq!(said[1]["path"], format!("/pipelines/{first}"));
@@ -398,19 +399,19 @@ fn a_phone_is_told_what_its_owner_may_see() {
     );
     assert!(!page(&server, &sam_is).0.contains("Your devices"));
     assert_eq!(page(&server, &admin).0.matches("devices/forget").count(), 2);
-    let other = sign_in(&server, TOKEN);
-    assert_eq!(
-        ask(
-            &server,
-            &other,
-            &and(sams.subscription(), json!({ "again": true }))
-        )
-        .0,
-        200
-    );
+    // Signed out later, by another session of the same browser, which says what device it is.
+    let asked = http()
+        .post(format!("{server}/notifications/devices"))
+        .header("Cookie", sign_in(&server, TOKEN))
+        .send_json(and(sams.subscription(), json!({ "again": true })))
+        .unwrap();
+    assert_eq!(asked.status(), 200);
+    let device = asked.headers()["set-cookie"].to_str().unwrap();
+    assert!(device.ends_with("; HttpOnly; SameSite=Strict; Path=/logout; Max-Age=31536000"));
+    let device = device.split(';').next().unwrap();
     let out = http()
         .post(format!("{server}/logout"))
-        .header("Cookie", &other)
+        .header("Cookie", format!("{}; {device}", sign_in(&server, TOKEN)))
         .send_empty()
         .unwrap();
     assert_eq!(out.headers()["clear-site-data"], "\"storage\"");
@@ -488,6 +489,26 @@ fn a_phone_is_told_by_the_next_server_too() {
     let (server, running) = start(config(&data, &at), Some(&postgres.url));
     waits(&server, "acme/app");
     phone.told(&service, 2);
+    // Signed out just before it stops: it is told no more by the next one either.
+    let other = Phone::new(&at, "other", 6);
+    let leaves = sign_in(&server, TOKEN);
+    let wanted = json!({ "events": ["approval"] });
+    assert_eq!(
+        ask(&server, &leaves, &and(other.subscription(), wanted)).0,
+        200
+    );
+    let forgotten = |server: &str| page(server, &cookie).0.matches("devices/forget").count();
+    assert_eq!(forgotten(&server), 2);
+    let out = http()
+        .post(format!("{server}/logout"))
+        .header("Cookie", &leaves)
+        .send_empty()
+        .unwrap();
+    assert_eq!(out.status(), 303);
+    drop(running);
+    std::thread::sleep(Duration::from_millis(1_300));
+    let (server, running) = start(config(&data, &at), Some(&postgres.url));
+    assert_eq!(forgotten(&server), 1);
     drop(running);
     std::thread::sleep(Duration::from_millis(1_300));
 

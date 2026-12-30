@@ -1138,6 +1138,34 @@ fn conditions(inner: &Inner, env: &Environment, version: &str) -> Result<(), Ref
     Ok(())
 }
 
+/// The versions `env` takes now, the newest first; or why it takes none.
+pub(crate) fn offers(inner: &Inner, env: &Environment) -> Result<Vec<String>, String> {
+    if env.locked {
+        return Err("it is locked".to_owned());
+    }
+    if let Err(Refusal(_, why)) = running(inner, &env.name) {
+        return Err(why);
+    }
+    let mut why = "no release to deploy there yet".to_owned();
+    let mut taken = Vec::new();
+    for release in inner.releases.iter().rev() {
+        if release.simulated || (env.published_only && release.state != ReleaseState::Published) {
+            continue;
+        }
+        match conditions(inner, env, &release.version) {
+            Ok(()) => taken.push(release.version.clone()),
+            // That of the newest.
+            Err(Refusal(_, no)) if taken.is_empty() => why = no,
+            Err(_) => {}
+        }
+    }
+    if taken.is_empty() {
+        Err(why)
+    } else {
+        Ok(taken)
+    }
+}
+
 /// Asks for a deployment of `version` to `name`: refused, waiting for an approval, or
 /// started.
 pub(crate) fn deploy(inner: &mut Inner, name: &str, version: &str) -> Result<Deployment, Refusal> {
@@ -1207,10 +1235,10 @@ pub(crate) async fn deploy_route(
     }
 }
 
-/// Back to the version before the active one: the latest that succeeded there. After a
-/// deployment that failed in its middle, back to the active one, which it began to replace;
-/// after a rollback that failed, the same one again.
-pub(crate) fn rollback(inner: &mut Inner, name: &str) -> Result<Deployment, Refusal> {
+/// What a rollback goes back to: the version before the active one, the latest that
+/// succeeded there. After a deployment that failed in its middle, the active one, which it
+/// began to replace; after a rollback that failed, the same one again.
+pub(crate) fn before(inner: &Inner, name: &str) -> Result<(Environment, String), Refusal> {
     let env = inner
         .environments
         .iter()
@@ -1241,11 +1269,28 @@ pub(crate) fn rollback(inner: &mut Inner, name: &str) -> Result<Deployment, Refu
         _ => before(),
     }
     .ok_or_else(|| refuse(StatusCode::CONFLICT, format!("no version before on {name}")))?;
+    Ok((env, previous))
+}
+
+/// Back to the version [`before`].
+pub(crate) fn rollback(inner: &mut Inner, name: &str) -> Result<Deployment, Refusal> {
+    let (env, previous) = before(inner, name)?;
     let index = record(inner, &env, &previous, Kind::Rollback, None);
     start_or_fail(inner, index);
     let what = asked(&inner.deployments[index], "asked by hand");
     incident(inner, name, what, None);
     Ok(inner.deployments[index].clone())
+}
+
+/// No deployment there until it is unlocked; or unlocks it.
+pub(crate) fn lock(inner: &mut Inner, name: &str, locked: bool) -> Result<Environment, Refusal> {
+    let env = (inner.environments.iter_mut())
+        .find(|e| e.name == name)
+        .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no such environment"))?;
+    env.locked = locked;
+    let env = env.clone();
+    inner.deploys_changed = true;
+    Ok(env)
 }
 
 /// `POST /api/v1/environments/{name}/{action}`: rollback, lock, unlock.
@@ -1267,15 +1312,9 @@ pub(crate) async fn action(
             }
             result.map(|d| Json(deployment_view(&inner, &d)).into_response())
         }
-        "lock" | "unlock" => match inner.environments.iter_mut().find(|e| e.name == name) {
-            Some(env) => {
-                env.locked = action == "lock";
-                let env = env.clone();
-                inner.deploys_changed = true;
-                Ok(Json(env).into_response())
-            }
-            None => Err(refuse(StatusCode::NOT_FOUND, "no such environment")),
-        },
+        "lock" | "unlock" => {
+            lock(&mut inner, &name, action == "lock").map(|env| Json(env).into_response())
+        }
         _ => Err(refuse(StatusCode::NOT_FOUND, "no such action")),
     };
     server.persist(&mut inner).await;

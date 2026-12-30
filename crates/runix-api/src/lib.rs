@@ -2122,6 +2122,17 @@ fn routes(server: Server) -> Router {
         .route("/logout", post(ui::logout))
         .route("/pipelines/{pipeline}", get(ui::pipeline))
         .route("/pipelines/{pipeline}/replay", post(ui::replay))
+        .route(
+            "/pipelines/{pipeline}/cancel",
+            get(ui::pipeline_cancel_sure).post(ui::pipeline_cancel),
+        )
+        .route("/pipelines/{pipeline}/pause", post(ui::pipeline_pause))
+        .route("/pipelines/{pipeline}/resume", post(ui::pipeline_resume))
+        .route("/pipelines/{pipeline}/approve", post(ui::pipeline_approve))
+        .route(
+            "/pipelines/{pipeline}/jobs/{job}/cancel",
+            get(ui::job_cancel_sure).post(ui::job_cancel),
+        )
         .route("/tests", get(ui::tests))
         .route("/measures", get(measured::page))
         .route("/start", get(startpage::form).post(startpage::start))
@@ -2138,6 +2149,14 @@ fn routes(server: Server) -> Router {
             post(organisations::revoke),
         )
         .route("/environments", get(ui::environments))
+        .route(
+            "/environments/{name}/deploy",
+            get(ui::environment_deploy_sure).post(ui::environment_deploy),
+        )
+        .route(
+            "/environments/{name}/{action}",
+            get(ui::environment_turn_sure).post(ui::environment_turn),
+        )
         .route("/deployments/{id}/{action}", post(ui::deployment_decide))
         .route("/releases", get(ui::releases))
         .route("/releases/{version}", get(ui::release))

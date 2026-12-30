@@ -199,10 +199,13 @@ fn what_is_too_old_goes(name: &str, database: Option<&str>) {
     let workflow = format!(
         "name: app\njobs:\n  build:\n    runner: {os}\n    steps:\n      - run: echo said by it\n  ship:\n    runner: {os}\n    needs: [build]\n    manual: true\n    steps:\n      - run: echo shipped\n"
     );
-    let body = json!({ "workflow": workflow, "source": source, "branch": "main" });
-    let waits = sent(&server, "/api/v1/pipelines", &body)["pipeline"].as_u64();
-    let waits = waits.unwrap();
-    assert_eq!(ended(&server, waits)["outcome"], "Waiting");
+    // Unless another came after it on its branch.
+    let [passed_by, waits] = ["main", "waits"].map(|branch| {
+        let body = json!({ "workflow": workflow, "source": source, "branch": branch });
+        let id = sent(&server, "/api/v1/pipelines", &body)["pipeline"].as_u64();
+        assert_eq!(ended(&server, id.unwrap())["outcome"], "Waiting");
+        id.unwrap()
+    });
     let (older, _) = run("main", "");
     let (passed, how) = run("main", "");
     assert_eq!(how, "Passed");
@@ -226,7 +229,7 @@ fn what_is_too_old_goes(name: &str, database: Option<&str>) {
     let stays = [released, artifacts, replayed, again, waits, passed, last];
     let check = |server: &str| {
         assert_eq!(kept(server), stays);
-        for id in [old, older] {
+        for id in [old, passed_by, older] {
             let (code, why) = ask(server, &format!("/api/v1/pipelines/{id}"), None);
             assert_eq!(code, 404);
             assert!(
@@ -248,7 +251,7 @@ fn what_is_too_old_goes(name: &str, database: Option<&str>) {
         assert_eq!(done["pipelines_removed"], 0);
         assert_eq!(done["logs_removed"], 0);
     };
-    assert_eq!(pipelines, 2);
+    assert_eq!(pipelines, 3);
     assert_eq!(logs, 2);
     check(&server);
 

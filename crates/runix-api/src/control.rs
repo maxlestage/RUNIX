@@ -44,30 +44,114 @@ fn cancel_job(pipeline: &mut Pipeline, job: usize, why: &str) -> bool {
     open
 }
 
-async fn act(
-    server: &crate::Server,
-    headers: &HeaderMap,
-    id: u64,
-    what: impl FnOnce(&mut Pipeline) -> Result<(), Refusal>,
-) -> Response {
+/// What is asked of a pipeline as a whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Act {
+    Cancel,
+    Pause,
+    Resume,
+    /// One of a pull request from a fork, that waits for it, runs.
+    Approve,
+}
+
+/// The answer of the API: the pipeline as it is now.
+async fn act(server: &crate::Server, headers: &HeaderMap, id: u64, what: Act) -> Response {
     if let Err(refusal) = server.user(headers) {
         return refusal.into_response();
     }
+    match turned(server, id, what).await {
+        Ok(view) => Json(view).into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+/// Does it: the pipeline as it is then.
+pub(crate) async fn turned(
+    server: &crate::Server,
+    id: u64,
+    what: Act,
+) -> Result<runix_runner::protocol::PipelineView, Refusal> {
+    changed(server, id, |pipeline| match what {
+        Act::Cancel => {
+            done(pipeline)?;
+            for job in 0..pipeline.jobs.len() {
+                cancel_job(pipeline, job, "cancelled with its pipeline");
+            }
+            Ok(())
+        }
+        Act::Pause => {
+            done(pipeline)?;
+            pipeline.paused = true;
+            Ok(())
+        }
+        Act::Resume => resumed(pipeline),
+        Act::Approve => {
+            if !pipeline.held {
+                return Err(refuse(
+                    StatusCode::CONFLICT,
+                    format!("pipeline {id} does not wait for an approval"),
+                ));
+            }
+            pipeline.held = false;
+            pipeline.paused = false;
+            no_longer(pipeline, crate::HELD);
+            Ok(())
+        }
+    })
+    .await
+}
+
+/// Cancels one of its jobs.
+pub(crate) async fn cancelled(
+    server: &crate::Server,
+    id: u64,
+    job: usize,
+) -> Result<runix_runner::protocol::PipelineView, Refusal> {
+    changed(server, id, |pipeline| {
+        if job >= pipeline.jobs.len() {
+            return Err(refuse(StatusCode::NOT_FOUND, "no such job"));
+        }
+        if cancel_job(pipeline, job, "cancelled") {
+            Ok(())
+        } else {
+            Err(refuse(
+                StatusCode::CONFLICT,
+                format!(
+                    "job {} has ended: nothing to cancel",
+                    pipeline.plan.jobs[job].id
+                ),
+            ))
+        }
+    })
+    .await
+}
+
+async fn changed(
+    server: &crate::Server,
+    id: u64,
+    what: impl FnOnce(&mut Pipeline) -> Result<(), Refusal>,
+) -> Result<runix_runner::protocol::PipelineView, Refusal> {
     let mut inner = server.inner.lock().await;
     let Some(pipeline) = inner.pipelines.iter_mut().find(|p| p.id == id) else {
-        return refuse(StatusCode::NOT_FOUND, "no such pipeline").into_response();
+        return Err(refuse(StatusCode::NOT_FOUND, "no such pipeline"));
     };
     let before = server.db.as_ref().map(|_| pipeline.clone());
-    if let Err(refusal) = what(pipeline) {
-        return refusal.into_response();
-    }
+    what(pipeline)?;
     settle(pipeline);
-    let paused = pipeline.paused;
-    if let (Some(db), Some(before)) = (&server.db, before)
-        && let Err(e) = db.set_paused(id, paused).await
-    {
-        *pipeline = before;
-        return refuse(StatusCode::SERVICE_UNAVAILABLE, format!("database: {e}")).into_response();
+    let (paused, held) = (pipeline.paused, pipeline.held);
+    if let (Some(db), Some(before)) = (&server.db, before) {
+        let written = if before.held == held {
+            db.set_paused(id, paused).await
+        } else {
+            db.set_held(id, held, paused).await
+        };
+        if let Err(e) = written {
+            *pipeline = before;
+            return Err(refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("database: {e}"),
+            ));
+        }
     }
     inner.explain();
     server.persist(&mut inner).await;
@@ -76,7 +160,31 @@ async fn act(
         .iter()
         .find(|p| p.id == id)
         .expect("found above");
-    Json(view(pipeline)).into_response()
+    Ok(view(pipeline))
+}
+
+/// Its jobs that waited for that reason wait for it no more.
+fn no_longer(pipeline: &mut Pipeline, why: &str) {
+    for job in &mut pipeline.jobs {
+        if job.waiting.as_deref() == Some(why) {
+            job.waiting = None;
+        }
+    }
+}
+
+fn resumed(pipeline: &mut Pipeline) -> Result<(), Refusal> {
+    if pipeline.held {
+        let id = pipeline.id;
+        return Err(refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "pipeline {id} is of a pull request from a fork and waits for an approval, not a resume: `runix pipeline approve {id}`, by someone with the approve permission"
+            ),
+        ));
+    }
+    pipeline.paused = false;
+    no_longer(pipeline, "the pipeline is paused");
+    Ok(())
 }
 
 fn done(pipeline: &Pipeline) -> Result<(), Refusal> {
@@ -96,14 +204,7 @@ pub(crate) async fn cancel(
     headers: HeaderMap,
     Path(id): Path<u64>,
 ) -> Response {
-    act(&server, &headers, id, |pipeline| {
-        done(pipeline)?;
-        for job in 0..pipeline.jobs.len() {
-            cancel_job(pipeline, job, "cancelled with its pipeline");
-        }
-        Ok(())
-    })
-    .await
+    act(&server, &headers, id, Act::Cancel).await
 }
 
 /// `POST /api/v1/pipelines/{pipeline}/jobs/{job}/cancel`.
@@ -112,23 +213,13 @@ pub(crate) async fn cancel_one(
     headers: HeaderMap,
     crate::JobAt(id, job): crate::JobAt,
 ) -> Response {
-    act(&server, &headers, id, |pipeline| {
-        if job >= pipeline.jobs.len() {
-            return Err(refuse(StatusCode::NOT_FOUND, "no such job"));
-        }
-        if cancel_job(pipeline, job, "cancelled") {
-            Ok(())
-        } else {
-            Err(refuse(
-                StatusCode::CONFLICT,
-                format!(
-                    "job {} has ended: nothing to cancel",
-                    pipeline.plan.jobs[job].id
-                ),
-            ))
-        }
-    })
-    .await
+    if let Err(refusal) = server.user(&headers) {
+        return refusal.into_response();
+    }
+    match cancelled(&server, id, job).await {
+        Ok(view) => Json(view).into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
 }
 
 /// The jobs that go with job `job` when it is queued again: those left out because of it
@@ -394,12 +485,7 @@ pub(crate) async fn pause(
     headers: HeaderMap,
     Path(id): Path<u64>,
 ) -> Response {
-    act(&server, &headers, id, |pipeline| {
-        done(pipeline)?;
-        pipeline.paused = true;
-        Ok(())
-    })
-    .await
+    act(&server, &headers, id, Act::Pause).await
 }
 
 /// `POST /api/v1/pipelines/{pipeline}/approve`: a pipeline of a pull request from a
@@ -409,43 +495,7 @@ pub(crate) async fn approve_pipeline(
     headers: HeaderMap,
     Path(id): Path<u64>,
 ) -> Response {
-    if let Err(refusal) = server.user(&headers) {
-        return refusal.into_response();
-    }
-    let mut inner = server.inner.lock().await;
-    let Some(pipeline) = inner.pipelines.iter_mut().find(|p| p.id == id) else {
-        return refuse(StatusCode::NOT_FOUND, "no such pipeline").into_response();
-    };
-    if !pipeline.held {
-        return refuse(
-            StatusCode::CONFLICT,
-            format!("pipeline {id} does not wait for an approval"),
-        )
-        .into_response();
-    }
-    let before = server.db.as_ref().map(|_| pipeline.clone());
-    pipeline.held = false;
-    pipeline.paused = false;
-    for job in &mut pipeline.jobs {
-        if job.waiting.as_deref() == Some(crate::HELD) {
-            job.waiting = None;
-        }
-    }
-    settle(pipeline);
-    if let (Some(db), Some(before)) = (&server.db, before)
-        && let Err(e) = db.set_held(id, false, false).await
-    {
-        *pipeline = before;
-        return refuse(StatusCode::SERVICE_UNAVAILABLE, format!("database: {e}")).into_response();
-    }
-    inner.explain();
-    server.persist(&mut inner).await;
-    let pipeline = inner
-        .pipelines
-        .iter()
-        .find(|p| p.id == id)
-        .expect("found above");
-    Json(view(pipeline)).into_response()
+    act(&server, &headers, id, Act::Approve).await
 }
 
 /// `POST /api/v1/pipelines/{pipeline}/resume`.
@@ -454,24 +504,7 @@ pub(crate) async fn resume(
     headers: HeaderMap,
     Path(id): Path<u64>,
 ) -> Response {
-    act(&server, &headers, id, |pipeline| {
-        if pipeline.held {
-            return Err(refuse(
-                StatusCode::CONFLICT,
-                format!(
-                    "pipeline {id} is of a pull request from a fork and waits for an approval, not a resume: `runix pipeline approve {id}`, by someone with the approve permission"
-                ),
-            ));
-        }
-        pipeline.paused = false;
-        for job in &mut pipeline.jobs {
-            if job.waiting.as_deref() == Some("the pipeline is paused") {
-                job.waiting = None;
-            }
-        }
-        Ok(())
-    })
-    .await
+    act(&server, &headers, id, Act::Resume).await
 }
 
 #[cfg(test)]

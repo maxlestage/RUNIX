@@ -62,12 +62,21 @@ fn serving(inner: &Inner, branches: &Branches) -> HashSet<u64> {
     let mut kept: HashSet<u64> = (inner.releases.iter())
         .map(|r| r.provenance.pipeline)
         .collect();
-    // Those that wait for somebody to approve one of their jobs are not over.
-    kept.extend(
-        (inner.pipelines.iter())
-            .filter(|p| outcome(p) == Some(Outcome::Waiting))
-            .map(|p| p.id),
-    );
+    // Those that wait for somebody to approve one of their jobs are not over, unless
+    // another came after them in the same place: that one is approved.
+    let mut last = HashSet::new();
+    for p in inner.pipelines.iter().rev() {
+        let place = (
+            &p.source.repository,
+            &p.branch,
+            &p.tag,
+            p.pull_request,
+            &p.plan.name,
+        );
+        if last.insert(place) && outcome(p) == Some(Outcome::Waiting) {
+            kept.insert(p.id);
+        }
+    }
     // What each environment, each preview, runs, and the last thing asked of it.
     let (mut last, mut runs) = (HashSet::new(), HashSet::new());
     for d in inner.deployments.iter().rev() {

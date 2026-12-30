@@ -660,6 +660,78 @@ fn a_manual_job_is_approved_from_its_page() {
 }
 
 #[test]
+fn a_pipeline_is_paused_resumed_and_cancelled_from_its_page() {
+    let server = start("commands");
+    let (_, cookie) = sign_in(&server, TOKEN);
+    let session = cookie.unwrap().split(';').next().unwrap().to_owned();
+    let response = browser()
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(Submit {
+            workflow: "jobs:\n  one:\n    runner: linux\n    steps:\n      - run: one\n  two:\n    runner: linux\n    steps:\n      - run: two\n".into(),
+            source: Source {
+                repository: "https://example.org/app.git".into(),
+                revision: "0123456789abcdef".into(),
+            },
+            branch: None,
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+            parameters: Default::default(),
+        })
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let page = |path: &str| get(&format!("{server}{path}"), Some(&session)).1;
+    let send = |path: &str| {
+        let mut r = browser()
+            .post(format!("{server}{path}"))
+            .header("Cookie", &session)
+            .send_empty()
+            .unwrap();
+        let to = r.headers().get("location").cloned();
+        let to = to.map_or(String::new(), |l| l.to_str().unwrap().to_owned());
+        (
+            r.status().as_u16(),
+            to,
+            r.body_mut().read_to_string().unwrap(),
+        )
+    };
+    let asks = |html: &str, what: &str| html.contains(&format!("/pipelines/1/{what}\""));
+    let html = page("/pipelines/1");
+    assert!(asks(&html, "pause") && asks(&html, "cancel"), "{html}");
+    assert!(!asks(&html, "resume") && !asks(&html, "approve"), "{html}");
+    // Paused, then resumed.
+    let done = (303, "/pipelines/1".to_owned(), String::new());
+    assert_eq!(send("/pipelines/1/pause"), done);
+    let html = page("/pipelines/1");
+    assert!(html.contains("the pipeline is paused"), "{html}");
+    assert!(asks(&html, "resume") && !asks(&html, "pause"), "{html}");
+    assert_eq!(send("/pipelines/1/resume"), done);
+    assert!(!page("/pipelines/1").contains("the pipeline is paused"));
+    // It waits for no approval: refused, with the way back.
+    let (code, _, html) = send("/pipelines/1/approve");
+    assert_eq!(code, 409);
+    assert!(html.contains("does not wait for an approval"), "{html}");
+    assert!(html.contains("href=\"/pipelines/1\">Back</a>"), "{html}");
+    // One of its jobs, asked once more; then the whole of it.
+    assert!(page("/pipelines/1/jobs/0").contains("/pipelines/1/jobs/0/cancel\""));
+    assert!(page("/pipelines/1/jobs/0/cancel").contains("Cancel one of #1"));
+    assert!(page("/pipelines/1/jobs/0").contains("badge off\">queued"));
+    let (code, to, _) = send("/pipelines/1/jobs/0/cancel");
+    assert_eq!((code, to.as_str()), (303, "/pipelines/1/jobs/0"));
+    let html = page("/pipelines/1/jobs/0");
+    assert!(
+        html.contains("cancelled") && !html.contains("Cancel this job"),
+        "{html}"
+    );
+    assert!(page("/pipelines/1/cancel").contains("Cancel pipeline #1"));
+    assert_eq!(send("/pipelines/1/cancel"), done);
+    let html = page("/pipelines/1");
+    assert!(!asks(&html, "cancel") && !asks(&html, "pause"), "{html}");
+    assert_eq!(send("/pipelines/1/cancel").0, 409);
+}
+
+#[test]
 fn a_failed_job_runs_again_from_its_page() {
     let server = start("retry");
     let (_, cookie) = sign_in(&server, TOKEN);
