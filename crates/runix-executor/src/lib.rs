@@ -2184,6 +2184,11 @@ fn run_attempt(
             let value = |name: &str| secrets.iter().find(|(n, _)| n == name).map(|s| s.1.clone());
             match signing::Signing::prepare(asked, value) {
                 Ok((signing, lines)) => {
+                    if let Some(sandbox) = &sandbox
+                        && let Err(e) = sandbox.share(signing.folder())
+                    {
+                        output.line(Stream::Runix, &format!("signing: {e}"));
+                    }
                     for line in lines {
                         output.line(Stream::Runix, &line);
                     }

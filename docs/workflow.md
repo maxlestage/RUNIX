@@ -1475,7 +1475,8 @@ and `xcodebuild` search, and the profiles where Xcode looks for them. The steps 
 `CODE_SIGN_IDENTITY`) and `RUNIX_SIGNING_KEYCHAIN`. The log names the certificate, and what
 macOS reproaches it (expired, not trusted). When the job ends, whatever its end, the keychain
 and the profiles go; those of an agent that was killed go with the next job that signs. The
-keychains of the user are not opened, nor changed. While the job runs, another job of the
+keychains of the user are not opened, nor changed; an agent that runs with `--isolate`
+([a Mac](operations.md#on-a-mac)) keeps its jobs from reading them too. While the job runs, another job of the
 same user on the same Mac could sign with it: a Mac that releases runs those jobs alone
 (`--capacity 1`, `--projects acme/app`).
 

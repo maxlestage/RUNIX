@@ -108,6 +108,8 @@ pub struct Install {
     pub most: crate::JobMost,
     /// Its jobs are kept apart from the machine.
     pub isolate: bool,
+    /// On macOS, they use the simulators all the same.
+    pub simulators: bool,
     pub container_runtime: Option<String>,
     pub container_apparmor: Option<String>,
     /// A unit of the system (Linux, as root) rather than of the user.
@@ -242,6 +244,9 @@ fn arguments(install: &Install, exe: &Path) -> Vec<String> {
     out.extend(install.most.options());
     if install.isolate {
         out.push("--isolate".into());
+    }
+    if install.simulators {
+        out.push("--simulators".into());
     }
     if let Some(runtime) = &install.container_runtime {
         out.extend(["--container-runtime".into(), runtime.clone()]);
@@ -732,6 +737,7 @@ fn enrol(
             projects: install.projects.clone(),
             tags: install.tags.clone(),
             isolate: install.isolate,
+            simulators: install.simulators,
             container_runtime: install.container_runtime.clone(),
             container_apparmor: install.container_apparmor.clone(),
             most: install.most.clone(),
@@ -1099,6 +1105,7 @@ mod tests {
                 ..Default::default()
             },
             isolate: true,
+            simulators: false,
             container_runtime: Some("runsc".into()),
             container_apparmor: Some("ci-jobs".into()),
             system: false,

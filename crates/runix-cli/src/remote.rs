@@ -705,6 +705,8 @@ pub struct AgentRun {
     pub tags: Vec<String>,
     /// Its jobs are kept apart from the machine.
     pub isolate: bool,
+    /// On macOS, its jobs kept apart use the simulators all the same.
+    pub simulators: bool,
     pub container_runtime: Option<String>,
     pub container_apparmor: Option<String>,
     /// The most a job gets.
@@ -810,6 +812,10 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from),
     );
+    let isolate = runix_runner::Isolate {
+        more: besides,
+        simulators: options.simulators,
+    };
     // Its identity, kept in its folder: registered before, it needs no token.
     let identity = work.join(runix_runner::IDENTITY);
     let given = options
@@ -836,7 +842,7 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
     if options.isolate
         && let Err(why) = std::fs::create_dir_all(&work)
             .map_err(|e| format!("{}: {e}", work.display()))
-            .and_then(|()| runix_runner::private(&work, &besides))
+            .and_then(|()| runix_runner::private(&work, &isolate))
             .and_then(|view| runix_sandbox::can_keep_apart(&view))
     {
         eprintln!(
@@ -980,7 +986,7 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
     }
     runix_runner::halted_by(crate::interrupt::heard());
     let play = runix_runner::real(
-        options.isolate.then_some(besides),
+        options.isolate.then_some(isolate),
         profile.most,
         runix_executor::docker::Apart {
             runtime: options.container_runtime,

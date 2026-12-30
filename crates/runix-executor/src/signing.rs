@@ -66,6 +66,7 @@ impl Signing {
             COUNT.fetch_add(1, Ordering::Relaxed)
         ));
         let failed = |e: std::io::Error| format!("{}: {e}", folder.display());
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut made = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut made, 0o700);
@@ -178,6 +179,11 @@ impl Signing {
             }
         }
         Ok((id, title))
+    }
+
+    /// Where its keychain is.
+    pub(crate) fn folder(&self) -> &Path {
+        &self.folder
     }
 
     /// What its steps are told.

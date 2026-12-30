@@ -55,9 +55,15 @@
 //! enforced, and why.
 
 pub mod egress;
+mod seatbelt;
 #[cfg(target_os = "linux")]
 pub mod seccomp;
 pub mod view;
+
+#[cfg(target_os = "macos")]
+use seatbelt::Apart;
+#[cfg(not(target_os = "macos"))]
+use view::Apart;
 
 pub use view::{AUTHORITIES, GIVEN, View, homes, remove};
 
@@ -212,7 +218,7 @@ pub struct Sandbox {
     #[cfg_attr(not(windows), allow(dead_code))]
     name: String,
     /// Its view of the files and the processes, when it is kept apart and that holds.
-    apart: Option<view::Apart>,
+    apart: Option<Apart>,
 }
 
 /// The watcher of the process groups of a job: its memory and processes, read every
@@ -521,6 +527,14 @@ impl Sandbox {
         }
         if let Some(view) = &limits.view {
             match sandbox.keep_apart(name, view) {
+                Ok(()) if cfg!(target_os = "macos") => sandbox.enforced.push(
+                    "kept apart (a Seatbelt profile): it only reads the machine, but its \
+                     workspace, the temporary folders and those of Xcode; it does not see \
+                     the home of its user, their keychains, nor the folder of its agent, \
+                     and has a home of its own; it starts nothing outside of its profile, \
+                     and what it leaves running ends with its step"
+                        .into(),
+                ),
                 Ok(()) => sandbox.enforced.push(
                     "kept apart (namespaces of its own): it only reads the machine, but its \
                      workspace; the home of its user, /run, /dev and the temporary folders \
@@ -605,9 +619,30 @@ impl Sandbox {
 
     /// Lets a job kept apart (Linux) write in `path`, a folder of the machine it would
     /// only read: what it changes there is kept beside, seen by it alone from one of its
-    /// commands to the next, and goes with it. For the others, nothing to do.
+    /// commands to the next, and goes with it. An error on macOS, which has nothing of
+    /// the kind: it only reads it. For the others, nothing to do.
     pub fn over(&mut self, path: &std::path::Path) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = path;
+            match self.apart {
+                Some(_) => Err("macOS has no way to keep the changes of a job beside".into()),
+                None => Ok(()),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
         self.apart.as_mut().map_or(Ok(()), |apart| apart.over(path))
+    }
+
+    /// Lets a job kept apart on macOS read and write in `folder`, made for it outside of
+    /// its workspace (the keychain it signs with). Elsewhere, nothing to do.
+    pub fn share(&self, folder: &std::path::Path) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        if let Some(apart) = &self.apart {
+            return apart.share(folder);
+        }
+        let _ = folder;
+        Ok(())
     }
 
     /// Whether its commands are started by a launcher, only to cut their network through
@@ -625,14 +660,14 @@ impl Sandbox {
     /// nothing in its workspace once its command is over, however it ended.
     /// An error when it does not end.
     pub fn settled(&self) -> Result<(), String> {
-        self.apart.as_ref().map_or(Ok(()), view::Apart::settled)
+        self.apart.as_ref().map_or(Ok(()), Apart::settled)
     }
 
     /// The name a variable of the job has on its commands: when a launcher starts them,
     /// one it does not read ([`view::GIVEN`]), since it starts outside of what the job
     /// is held to (`LD_PRELOAD` would run in it).
     pub fn variable(&self, name: &str) -> String {
-        if self.apart.is_some() || self.cut() {
+        if (cfg!(target_os = "linux") && self.apart.is_some()) || self.cut() {
             format!("{}{name}", view::GIVEN)
         } else {
             name.to_owned()
@@ -680,9 +715,16 @@ impl Sandbox {
         Err(why)
     }
 
-    #[cfg(not(target_os = "linux"))]
+    /// Makes the profile of the job ready; it is tried there.
+    #[cfg(target_os = "macos")]
+    fn keep_apart(&mut self, name: &str, view: &View) -> Result<(), String> {
+        self.apart = Some(Apart::new(name, view)?);
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn keep_apart(&mut self, _name: &str, _view: &View) -> Result<(), String> {
-        Err("only on Linux (namespaces): on this system, a container does it".into())
+        Err("only on Linux and macOS: on this system, a container does it".into())
     }
 
     /// The program that starts its commands in its namespaces.
@@ -769,6 +811,13 @@ impl Sandbox {
             imp::apply(&mut command, self.groups.as_ref(), None, None);
             use std::os::unix::process::CommandExt;
             command.process_group(0);
+            return command;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(apart) = &self.apart {
+            use std::os::unix::process::CommandExt;
+            let mut command = apart.command(program, self.network.is_some());
+            command.args(args).process_group(0);
             return command;
         }
         let mut command = if self.network == Some(Isolation::Seatbelt) {

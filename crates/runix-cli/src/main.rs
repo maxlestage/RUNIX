@@ -2954,13 +2954,19 @@ pub(crate) enum AgentCommand {
         tags: Vec<String>,
         #[command(flatten)]
         most: JobMost,
-        /// Keep its jobs apart from this machine (Linux): one that runs on the machine
-        /// itself sees neither the folder of the agent (its identity, its other jobs),
-        /// nor the credentials of its user (SSH keys, tokens), nor the temporary folder
-        /// of the machine, nor Docker, nor any process but its own; it has those of its
-        /// own, removed with it. The agent does not start where that cannot hold.
+        /// Keep its jobs apart from this machine (Linux, macOS): one that runs on the
+        /// machine itself sees neither the folder of the agent (its identity, its other
+        /// jobs), nor the credentials of its user (SSH keys, tokens, keychains), nor what
+        /// was in the temporary folder of the machine, nor Docker, nor any process but its
+        /// own; it has a home of its own, removed with it. The agent does not start where
+        /// that cannot hold.
         #[arg(long)]
         isolate: bool,
+        /// With --isolate on a Mac: its jobs use the simulators all the same (the tests of
+        /// an iOS app). A simulator runs what it is given as the user of the agent, out of
+        /// what holds the job: for the jobs of people you know.
+        #[arg(long, requires = "isolate")]
+        simulators: bool,
         /// Run the containers of its jobs, services included, with this runtime of Docker
         /// rather than its usual one: `runsc` (gVisor), or one that gives each a virtual
         /// machine (`io.containerd.kata.v2`), for the jobs of people you do not know. The
@@ -3055,13 +3061,19 @@ pub(crate) enum AgentCommand {
         tags: Vec<String>,
         #[command(flatten)]
         most: JobMost,
-        /// Keep its jobs apart from this machine (Linux): one that runs on the machine
-        /// itself sees neither the folder of the agent (its identity, its other jobs),
-        /// nor the credentials of its user (SSH keys, tokens), nor the temporary folder
-        /// of the machine, nor Docker, nor any process but its own; it has those of its
-        /// own, removed with it. The agent does not start where that cannot hold.
+        /// Keep its jobs apart from this machine (Linux, macOS): one that runs on the
+        /// machine itself sees neither the folder of the agent (its identity, its other
+        /// jobs), nor the credentials of its user (SSH keys, tokens, keychains), nor what
+        /// was in the temporary folder of the machine, nor Docker, nor any process but its
+        /// own; it has a home of its own, removed with it. The agent does not start where
+        /// that cannot hold.
         #[arg(long)]
         isolate: bool,
+        /// With --isolate on a Mac: its jobs use the simulators all the same (the tests of
+        /// an iOS app). A simulator runs what it is given as the user of the agent, out of
+        /// what holds the job: for the jobs of people you know.
+        #[arg(long, requires = "isolate")]
+        simulators: bool,
         /// Run the containers of its jobs, services included, with this runtime of Docker
         /// rather than its usual one: `runsc` (gVisor), or one that gives each a virtual
         /// machine (`io.containerd.kata.v2`), for the jobs of people you do not know. The
@@ -6484,6 +6496,7 @@ fn main() -> ExitCode {
                     tags,
                     most,
                     isolate,
+                    simulators,
                     container_runtime,
                     container_apparmor,
                     system,
@@ -6502,6 +6515,7 @@ fn main() -> ExitCode {
                 tags,
                 most,
                 isolate,
+                simulators,
                 container_runtime,
                 container_apparmor,
                 system,
@@ -6532,6 +6546,7 @@ fn main() -> ExitCode {
                     tags,
                     most,
                     isolate,
+                    simulators,
                     container_runtime,
                     container_apparmor,
                     ephemeral,
@@ -6549,6 +6564,7 @@ fn main() -> ExitCode {
                 tags,
                 most,
                 isolate,
+                simulators,
                 container_runtime,
                 container_apparmor,
                 ephemeral,
@@ -6581,6 +6597,7 @@ fn main() -> ExitCode {
                 tags,
                 most,
                 isolate: false,
+                simulators: false,
                 container_runtime: None,
                 container_apparmor: None,
                 ephemeral: false,

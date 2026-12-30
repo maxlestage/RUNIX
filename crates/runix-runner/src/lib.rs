@@ -2807,16 +2807,33 @@ fn flush(
 ///
 /// Its containers are kept `apart` from the machine as its owner chose.
 pub fn real(
-    isolate: Option<Vec<PathBuf>>,
+    isolate: Option<Isolate>,
     most: runix_executor::Most,
     apart: runix_executor::docker::Apart,
 ) -> Play {
     Arc::new(move |assignment, dir, keep, lines, cancel, input, client| {
-        let isolate = isolate.as_deref();
         execute(
-            assignment, dir, keep, isolate, most, &apart, lines, cancel, input, client,
+            assignment,
+            dir,
+            keep,
+            isolate.as_ref(),
+            most,
+            &apart,
+            lines,
+            cancel,
+            input,
+            client,
         )
     })
+}
+
+/// How an agent keeps its jobs apart from its machine.
+#[derive(Clone, Debug, Default)]
+pub struct Isolate {
+    /// What it hides from them besides what every agent does.
+    pub more: Vec<PathBuf>,
+    /// On macOS, its jobs use the simulators all the same.
+    pub simulators: bool,
 }
 
 /// What a job kept apart sees of the machine of its agent: all of it, read-only, but
@@ -2830,17 +2847,17 @@ pub fn real(
 /// of keys, each of them a way out. Shown there, read-only: the tools of its `PATH` and
 /// the toolchains RUNIX installed.
 ///
-/// Hidden too: what the agent itself has besides (`more`: the folder it shares with
+/// Hidden too: what the agent itself has besides ([`Isolate::more`]: the folder it shares with
 /// others, its keys), the data of the daemons that are the machine for who may speak to
 /// them (Docker, LXD, Incus), and every socket something listens on.
 ///
 /// An error when the home of the user is not known: there is no telling what to hide.
-pub fn private(work: &Path, more: &[PathBuf]) -> Result<runix_executor::View, String> {
+pub fn private(work: &Path, isolate: &Isolate) -> Result<runix_executor::View, String> {
     let homes = runix_executor::homes()?;
     let temp = std::env::temp_dir();
     std::fs::create_dir_all(&temp).map_err(|e| format!("{}: {e}", temp.display()))?;
     let mut hide = vec![work.to_path_buf(), temp.clone()];
-    hide.extend_from_slice(more);
+    hide.extend_from_slice(&isolate.more);
     hide.extend(homes.iter().cloned());
     for path in [
         "/tmp",
@@ -2857,7 +2874,10 @@ pub fn private(work: &Path, more: &[PathBuf]) -> Result<runix_executor::View, St
         "/var/snap/lxd",
         "/var/snap/docker",
     ] {
-        hide.push(path.into());
+        // On macOS, `/var/run` holds what names are resolved with; its sockets are closed.
+        if !(cfg!(target_os = "macos") && path.ends_with("/run")) {
+            hide.push(path.into());
+        }
     }
     let folder = |name: &str| {
         std::env::var_os(name)
@@ -2911,6 +2931,7 @@ pub fn private(work: &Path, more: &[PathBuf]) -> Result<runix_executor::View, St
         read,
         write: Vec::new(),
         home: homes.into_iter().next(),
+        simulators: isolate.simulators,
         // With the working folders: what a killed agent leaves is found there.
         scratch: Some(temp),
     })
@@ -2955,7 +2976,7 @@ fn execute(
     assignment: &Assignment,
     dir: &Path,
     keep: bool,
-    isolate: Option<&[PathBuf]>,
+    isolate: Option<&Isolate>,
     most: runix_executor::Most,
     apart: &runix_executor::docker::Apart,
     lines: Arc<Mutex<Vec<Line>>>,
@@ -3065,7 +3086,7 @@ fn execute(
     let cache = cache_dir(dir, &assignment.source.repository);
     let _used = runix_executor::room::using(&cache);
     // Kept apart, or not run: an agent that promised it does not run a job otherwise.
-    let view = match isolate.map(|more| private(dir.parent().unwrap_or(dir), more)) {
+    let view = match isolate.map(|isolate| private(dir.parent().unwrap_or(dir), isolate)) {
         None => None,
         Some(Ok(view)) => Some(view),
         Some(Err(e)) => return lost(format!("its agent keeps its jobs apart (--isolate): {e}")),

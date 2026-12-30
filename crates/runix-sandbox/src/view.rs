@@ -33,7 +33,8 @@
 //! come under [`GIVEN`], and are given their names back to the command alone. Whatever
 //! fails on the way ends the command before it starts.
 
-// Only Linux makes such a view: elsewhere, what prepares one is there, unused.
+// Only Linux makes such a view (macOS: [`crate::seatbelt`]): elsewhere, what prepares one
+// is there, unused.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::path::{Path, PathBuf};
@@ -50,8 +51,12 @@ pub struct View {
     pub read: Vec<PathBuf>,
     /// The folders it sees as they are, and writes in: its workspace.
     pub write: Vec<PathBuf>,
-    /// The home of its user, as its `HOME`.
+    /// The home of its user, as its `HOME`; on macOS, the one its tools look in whatever
+    /// `HOME` says.
     pub home: Option<PathBuf>,
+    /// On macOS, whether it speaks to the simulators: their service runs what it is
+    /// given as the user, outside of what the job is held to.
+    pub simulators: bool,
     /// Where its empty folders are made (a folder of the agent, hidden from every job);
     /// the temporary folder when there is none.
     pub scratch: Option<PathBuf>,
@@ -1185,7 +1190,7 @@ pub fn homes() -> Result<Vec<PathBuf>, String> {
 
 #[cfg(not(unix))]
 pub fn homes() -> Result<Vec<PathBuf>, String> {
-    Err("only on Linux".into())
+    Err("only on Linux and macOS".into())
 }
 
 #[cfg(all(test, target_os = "linux"))]

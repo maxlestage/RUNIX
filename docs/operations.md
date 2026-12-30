@@ -916,8 +916,8 @@ and checks out into its workspace, follows no link that leads out of it, for a j
 apart as for a job in a container: the step fails and says so. It reads them once
 nothing of the command before is left running.
 
-Its log says `kept apart (namespaces of its own)`. Where the machine cannot (another
-system than Linux, a kernel before 5.12, namespaces forbidden), the agent says why and
+Its log says `kept apart (namespaces of its own)`. On a Mac, [Seatbelt](#on-a-mac) does it.
+Where the machine cannot (Windows, a kernel before 5.12, namespaces forbidden), the agent says why and
 does not start, and a job never runs unprotected on an agent that promised it. A job in
 a container (`container:`) is apart by its container, which has few of the privileges of
 root and reaches no other job (see [workflows](workflow.md#what-a-container-may-do)).
@@ -936,6 +936,45 @@ an address of a private network, of the loopback, link-local (the metadata of a 
 the workflow, decides which networks inside its jobs may reach: `RUNIX_INTERNAL_NETWORKS`
 in its environment, addresses and networks separated by commas (`10.1.2.0/24,
 10.0.0.7`), for an internal registry or mirror (see [workflows](workflow.md#network)).
+
+### On a Mac
+
+macOS has no namespaces: with `--isolate`, each command of a job runs under a profile of
+Seatbelt (`sandbox-exec`), the sandbox of the system, which holds whatever it starts:
+
+- it does not see the home of the user (their keys, their documents, `~/Library/Keychains`),
+  the folder of the agent, nor what was in the temporary folders before it. The folders of
+  the `PATH`, `~/.rustup` and the toolchains of RUNIX are still read there;
+- it changes nothing of the machine (`/opt/homebrew`, `/usr/local`, `/Applications`): `brew
+  install` fails, install beforehand or use `toolchains:`, which it only reads (`npm install
+  -g` fails too);
+- it has a `HOME` and a `TMPDIR` of its own, removed with it, and writes in the temporary
+  folders of the system (`/tmp`, those `mktemp` uses): what it leaves there is seen by the
+  jobs that run at the same time, not by the next ones;
+- `~/Library/Developer` and the caches of Xcode and Swift are those of the user, read and
+  written by every job (`DerivedData`, the profiles): Xcode looks for them there whatever
+  `HOME` says;
+- it starts nothing outside of its profile, through `launchctl`, `open` or Apple events,
+  and `sudo` does nothing; it neither signals the processes of others nor reads their
+  arguments (`ps` does not run). What a step leaves running ends with that step;
+- it opens none of the sockets of the machine (Docker, the agents of keys), and reads
+  neither the clipboard nor the preferences of the applications;
+- the simulators are closed to it: what runs in a simulator runs as the user, out of the
+  profile. A Mac that tests the iOS apps of people you know opens them again:
+
+```sh
+runix agent run --server https://ci.example.org --isolate --simulators
+```
+
+`signing:` works as elsewhere: the job signs with its certificate, and reaches no other
+keychain ([workflows](workflow.md#signing-for-apple)).
+
+macOS runs no sandbox inside another: a tool that starts its own is told not to (`swift
+build --disable-sandbox`; for `xcodebuild`, the packages of a project need
+`-IDEPackageSupportDisableManifestSandbox=YES -IDEPackageSupportDisablePluginExecutionSandbox=YES`).
+What the job still shares with the Mac is what every program of its user does: the network,
+the services of the system, and what is outside of the home and anybody may read. For code
+that is not trusted at all, give the agent a user of its own besides.
 
 ### A kernel of their own for its containers
 
@@ -1175,8 +1214,9 @@ pool `mac-native` too. No token is left on it: only its own credential, in `~/.r
 - **Its Xcode** is the one selected on it (`xcode-select -p`). Open it once after each
   update, or run `sudo xcodebuild -runFirstLaunch`: until its licence is accepted, it
   builds nothing.
-- **Its jobs run as its user**: they read what that user reads. Give the agent a user of its
-  own on a Mac that is also yours, and reserve it (`--projects acme/app`).
+- **Its jobs run as its user**: they read what that user reads, unless the agent keeps them
+  [apart](#on-a-mac) (`agent install --isolate`): neither your files nor your keychains are
+  then seen. On a Mac that is also yours, do it, and reserve it (`--projects acme/app`).
 
 ### Behind a firewall
 

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use runix_executor::{Event, Options, Outcome, Report, run};
+use runix_executor::{Event, Options, Outcome, Report, Single, Status, View, homes, run, run_one};
 use runix_workflow::{Context, parse, plan};
 
 /// With all that a shell, or `security`, could read its own way.
@@ -61,6 +61,50 @@ fn go(workflow: &str, secrets: &[(&str, String)]) -> (Report, String) {
     .unwrap();
     let said = lines.lock().unwrap().join("\n");
     (report, said)
+}
+
+/// The same job, handed to an agent that keeps its jobs apart from its machine.
+fn apart(workflow: &str, secrets: &[(&str, String)]) -> (Status, String) {
+    let project = folder("apart");
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = lines.clone();
+    let single = Single {
+        run: 1,
+        pipeline: "1".into(),
+        variables: Vec::new(),
+        dir: project.join("logs"),
+        project,
+        keep: false,
+        on_event: Arc::new(move |event| {
+            if let Event::Line { text, .. } = event {
+                sink.lock().unwrap().push(text.to_string());
+            }
+        }),
+        secrets: (secrets.iter())
+            .map(|(name, value)| ((*name).to_owned(), runix_secrets::Value(value.clone())))
+            .collect(),
+        cancel: Arc::default(),
+        cache: None,
+        source: None,
+        peers: Vec::new(),
+        received: Vec::new(),
+        usual: Vec::new(),
+        input: None,
+        internal: Vec::new(),
+        private: Some(View {
+            hide: homes().unwrap(),
+            home: homes().unwrap().into_iter().next(),
+            ..View::default()
+        }),
+        cloned: true,
+        most: runix_executor::Most::default(),
+        apart: runix_executor::docker::Apart::default(),
+    };
+    std::fs::create_dir_all(&single.dir).unwrap();
+    let plan = plan(&parse(workflow).unwrap(), &Context::default());
+    let result = run_one(&plan.jobs[0], &single);
+    let said = lines.lock().unwrap().join("\n");
+    (result.status, said)
 }
 
 #[test]
@@ -153,8 +197,11 @@ fn a_job_signs_with_the_certificate_of_its_secrets_and_leaves_nothing() {
           codesign --display --verbose=2 tool 2>&1
           codesign --verify --verbose tool && ./tool && echo signed
       - run: security list-keychains -d user && ls \"$RUNIX_SIGNING_KEYCHAIN\"
-      - run: ls \"$HOME/Library/MobileDevice/Provisioning Profiles\" \"$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles\"
+      - run: ls \"HOME_OF_USER/Library/MobileDevice/Provisioning Profiles\" \"HOME_OF_USER/Library/Developer/Xcode/UserData/Provisioning Profiles\"
 ";
+    // Kept apart, a job has another `HOME`.
+    let home = homes().unwrap().remove(0);
+    let workflow = &workflow.replace("HOME_OF_USER", home.to_str().unwrap());
     let before = searched();
     // One of an agent that was killed: no process has this number.
     let left = std::env::temp_dir().join("runix-signing-99999999-0");
@@ -199,6 +246,14 @@ fn a_job_signs_with_the_certificate_of_its_secrets_and_leaves_nothing() {
             assert!(!profile.exists(), "{}", profile.display());
         }
     };
+    nothing_left();
+
+    // The same on an agent that keeps its jobs apart: it signs, and does not see the
+    // other keychains.
+    let (status, said) = apart(workflow, &secrets);
+    assert_eq!(status, Status::Passed, "{said}");
+    assert!(said.contains("kept apart (a Seatbelt profile)"), "{said}");
+    assert!(said.contains("Authority=RUNIX Test Signer"), "{said}");
     nothing_left();
 
     // Another password: no step runs, and the log says why.
