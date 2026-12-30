@@ -117,7 +117,7 @@ textarea{resize:vertical}textarea.code{font:13px/1.55 var(--mono);white-space:pr
 button{padding:10px 16px;border:0;border-radius:12px;background:var(--green);color:#02130c;font:inherit;font-weight:600;cursor:pointer}
 .quiet.button{display:inline-block;border-radius:12px;text-decoration:none}.quiet.button,button.quiet{padding:8px 12px;background:transparent;color:var(--muted);border:1px solid var(--line)}
 .error{color:var(--red)}
-.dag{margin:0;padding:8px;border:1px solid var(--line);border-radius:14px;background:#030506;overflow-x:auto}.dag svg{display:block}.dag rect{fill:var(--panel);stroke:currentColor;stroke-width:1.5}.dag .opt rect{stroke-dasharray:5 4}.dag text{fill:var(--fg);font:600 13px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}.dag text.t2{fill:var(--dim);font-weight:400;font-size:11px}.dag .e{fill:none;stroke:#3a4a55;stroke-width:1.5}.dag .head{fill:#3a4a55}.dag a:hover rect,.dag a:focus rect{fill:#15202a}
+.dag{margin:0;padding:8px;border:1px solid var(--line);border-radius:14px;background:#030506;overflow-x:auto}.dag svg{display:block}.dag.fit svg{max-width:100%;height:auto}.zoom{margin-left:auto}.dag rect{fill:var(--panel);stroke:currentColor;stroke-width:1.5}.dag .opt rect{stroke-dasharray:5 4}.dag text{fill:var(--fg);font:600 13px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}.dag text.t2{fill:var(--dim);font-weight:400;font-size:11px}.dag .e{fill:none;stroke:#3a4a55;stroke-width:1.5}.dag .head{fill:#3a4a55}.dag a:hover rect,.dag a:focus rect{fill:#15202a}
 .log .ln{display:inline-block;min-width:5ch;margin-right:12px;color:var(--dim);text-align:right;text-decoration:none;user-select:none}.log>span{display:block;padding-left:calc(5ch + 12px);text-indent:calc(-5ch - 12px)}.log .ln{text-indent:0}.log>span:target{background:#15202a}.log .ts{margin-right:10px;color:var(--dim);font-size:.92em;user-select:none}.log mark{background:#5c4a00;color:inherit;border-radius:3px}
 .a-b{font-weight:700}.a-d{opacity:.7}.a-i{font-style:italic}.a-u{text-decoration:underline}.f0{color:#5c6a72}.f1{color:#ff5468}.f2{color:#00e08a}.f3{color:#ffc24b}.f4{color:#5aa9ff}.f5{color:#d07cff}.f6{color:#19e3d2}.f7{color:#cfd8dc}.f8{color:#7a8c96}.f9{color:#ff8a98}.f10{color:#5dffb8}.f11{color:#ffd98a}.f12{color:#93c5ff}.f13{color:#e2a8ff}.f14{color:#7ff3e8}.f15{color:#fff}.g0{background:#1a252c}.g1{background:#5a1420}.g2{background:#0b4a30}.g3{background:#5c4a00}.g4{background:#123a66}.g5{background:#4a1f66}.g6{background:#0b4a46}.g7{background:#55626a}
 form.logs{display:grid;gap:10px;margin:8px 0 0}@media (min-width:720px){form.logs{grid-template-columns:1fr 11rem 12rem auto;align-items:end}}.log .lv-error{box-shadow:inset 3px 0 var(--red)}.log .lv-warning{box-shadow:inset 3px 0 var(--amber)}.log .lv-debug{opacity:.7}.log .kv{margin-left:12px;color:var(--muted);overflow-wrap:anywhere}.log .kv .k{color:var(--violet)}.log .ts+wbr+.kv{margin-left:0}.levels{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 0}.levels a{padding:2px 10px;border-radius:999px;font-size:.85rem;text-decoration:none}.levels .lv-error{color:var(--red);border:1px solid var(--red)}.levels .lv-warning{color:var(--amber);border:1px solid var(--amber)}select{width:100%;padding:12px 14px;border:1px solid #27353e;border-radius:12px;background:var(--panel);color:var(--fg);font:inherit}.pages{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:10px;color:var(--dim);font-size:.85rem}.pages a{color:var(--teal)}
@@ -2369,11 +2369,68 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+/// How the page of a pipeline shows it: in its address, so that it stays when the page
+/// comes again by itself, as one that runs does.
+#[derive(serde::Deserialize)]
+pub(crate) struct Shown {
+    zoom: Option<String>,
+}
+
+/// The size its graph is drawn at.
+#[derive(Clone, Copy, PartialEq)]
+enum Zoom {
+    /// At most as wide as the page.
+    Fit,
+    /// Percent.
+    At(usize),
+}
+
+impl Zoom {
+    const SIZES: [usize; 7] = [25, 50, 75, 100, 150, 200, 300];
+
+    fn of(asked: Option<&str>) -> Zoom {
+        match asked {
+            Some("fit") => Zoom::Fit,
+            Some(n) => (n.parse().ok())
+                .filter(|n| Self::SIZES.contains(n))
+                .map_or(Zoom::At(100), Zoom::At),
+            None => Zoom::At(100),
+        }
+    }
+
+    /// The title of the graph, with what makes it smaller, larger, or as wide as the page.
+    fn title(self, id: u64) -> String {
+        let now = match self {
+            Zoom::Fit => 100,
+            Zoom::At(size) => size,
+        };
+        let to = |size: Option<&usize>, sign: &str, says: &str| {
+            size.map_or(String::new(), |size| {
+                format!(
+                    "<a class=\"quiet button\" href=\"/pipelines/{id}?zoom={size}#graph\" aria-label=\"{says}\">{sign}</a>"
+                )
+            })
+        };
+        let smaller = Self::SIZES.iter().rev().find(|s| **s < now);
+        let larger = Self::SIZES.iter().find(|s| **s > now);
+        let (fit, whole) = if self == Zoom::Fit {
+            ("100", "Full size")
+        } else {
+            ("fit", "Fit")
+        };
+        format!(
+            "<div class=\"row\" id=\"graph\"><h2>Graph</h2><span class=\"row zoom\">{}<a class=\"quiet button\" href=\"/pipelines/{id}?zoom={fit}#graph\">{whole}</a>{}</span></div>",
+            to(smaller, "−", "Smaller"),
+            to(larger, "+", "Larger")
+        )
+    }
+}
+
 /// The jobs of a pipeline as a graph, drawn by the server: a column per stage (a job
 /// stands one column after the last job it needs), an arrow from each job it needs, its
 /// state by its colour and in words, how long it ran (or runs), and a link to it. A job
 /// allowed to fail is dashed; a running one pulses.
-fn graph(id: u64, v: &PipelineView, plan: &runix_workflow::Plan) -> String {
+fn graph(id: u64, v: &PipelineView, plan: &runix_workflow::Plan, zoom: Zoom) -> String {
     const MOST_ARROWS: usize = 5_000;
     const W: usize = 184;
     const H: usize = 52;
@@ -2434,8 +2491,14 @@ fn graph(id: u64, v: &PipelineView, plan: &runix_workflow::Plan) -> String {
             }
         }
     }
+    let (class, size) = match zoom {
+        Zoom::Fit => ("dag fit", 100),
+        Zoom::At(size) => ("dag", size),
+    };
     let mut svg = format!(
-        "<div class=\"dag\"><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\" role=\"img\" aria-label=\"The jobs of the pipeline and what each needs\"><defs><marker id=\"head\" viewBox=\"0 0 8 8\" refX=\"8\" refY=\"4\" markerWidth=\"8\" markerHeight=\"8\" orient=\"auto\"><path class=\"head\" d=\"M0 0L8 4L0 8z\"/></marker></defs>"
+        "<div class=\"{class}\"><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"0 0 {width} {height}\" role=\"img\" aria-label=\"The jobs of the pipeline and what each needs\"><defs><marker id=\"head\" viewBox=\"0 0 8 8\" refX=\"8\" refY=\"4\" markerWidth=\"8\" markerHeight=\"8\" orient=\"auto\"><path class=\"head\" d=\"M0 0L8 4L0 8z\"/></marker></defs>",
+        width * size / 100,
+        height * size / 100
     );
     svg.push_str(&edges);
     let now = now_ms();
@@ -2487,7 +2550,9 @@ pub(crate) async fn pipeline(
     State(server): State<Shared>,
     headers: HeaderMap,
     Path(id): Path<u64>,
+    Query(shown): Query<Shown>,
 ) -> Response {
+    let zoom = Zoom::of(shown.zoom.as_deref());
     let mut inner = server.inner.lock().await;
     let Some(who) = session(&server, &mut inner, &headers) else {
         return to_login();
@@ -2526,7 +2591,7 @@ pub(crate) async fn pipeline(
     badge(&mut body, outcome_badge(v.outcome));
     let _ = write!(
         body,
-        "</div><p class=\"sub\">{} @ {}{}{}{}{}</p>{}{}<h2>Graph</h2>{}<h2>Jobs</h2><ul class=\"list\">",
+        "</div><p class=\"sub\">{} @ {}{}{}{}{}</p>{}{}{}{}<h2>Jobs</h2><ul class=\"list\">",
         esc(&v.source.repository),
         esc(short(&v.source.revision)),
         runs_for(v.pull_request, v.tag.as_deref(), v.branch.as_deref()),
@@ -2555,7 +2620,8 @@ pub(crate) async fn pipeline(
             "<p class=\"sub\">Provenance signed: {}</p>",
             origin.says()
         )),
-        graph(id, &v, &plan)
+        zoom.title(id),
+        graph(id, &v, &plan, zoom)
     );
     for (index, job) in v.jobs.iter().enumerate() {
         let _ = write!(

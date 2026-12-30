@@ -349,7 +349,7 @@ In `/api/v1/pipelines/{pipeline}/jobs/{job}/…`, `{job}` is the id of the job i
 | `GET` | `/pipelines/{pipeline}/jobs/{job}/log.txt` | web session | The whole log of a job, as a file to save; `?timestamps=true` with when each line was written, `?level=` only the lines of that level or worse, `?format=jsonl` as JSON Lines |
 | `POST` | `/pipelines/{pipeline}/jobs/{job}/approve` | web session (`approve`) | Approve a manual job that waits, then show it |
 | `POST` | `/pipelines/{pipeline}/jobs/{job}/retry` | web session (`run`) | Run a job that did not pass again, then show it |
-| `GET` | `/pipelines/{pipeline}` | web session | A pipeline: the graph of its jobs (drawn by the server, in SVG), then its jobs with what each waits for |
+| `GET` | `/pipelines/{pipeline}` | web session | A pipeline: the graph of its jobs (drawn by the server, in SVG; `?zoom=`: `25`, `50`, `75`, `100`, `150`, `200` or `300` percent, or `fit`, as wide as the page), then its jobs with what each waits for |
 | `POST` | `/pipelines/{pipeline}/replay` | web session | Replay it |
 | `GET` | `/pipelines/{pipeline}/cancel` | web session | Asks once more before it is cancelled |
 | `POST` | `/pipelines/{pipeline}/cancel` | web session (`run`) | Cancel it, then show it |

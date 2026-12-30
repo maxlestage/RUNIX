@@ -432,7 +432,7 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
 const WRITTEN: [(&str, &str); 9] = [
     (
         "run",
-        "`run: COMMAND`, with `name`, `with` and `when` when needed",
+        "`run: COMMAND`, with `name`, `with` and `when` when needed; a command that is only `true` or a number is given between quotes: `run: \"true\"`",
     ),
     (
         "artifact",

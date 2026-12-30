@@ -428,6 +428,31 @@ fn the_pipeline_page_draws_its_jobs_as_a_graph() {
     // The list says what each waits for, by name.
     assert!(html.contains("after test, lint"), "{html}");
     assert!(html.contains("after build"), "{html}");
+    // Larger, smaller, or as wide as the page: in the address, that a page which comes
+    // again by itself keeps.
+    let to = |zoom: &str| format!("href=\"/pipelines/1?zoom={zoom}#graph\"");
+    assert!(html.contains(&to("75")) && html.contains(&to("150")) && html.contains(&to("fit")));
+    let at = |zoom: &str| get(&format!("{server}/pipelines/1?zoom={zoom}"), Some(&session)).1;
+    let half = at("50");
+    assert!(
+        half.contains("width=\"344\" height=\"71\" viewBox=\"0 0 688 142\""),
+        "{half}"
+    );
+    assert!(
+        half.contains(&to("25")) && half.contains(&to("75")),
+        "{half}"
+    );
+    let largest = at("300");
+    assert!(largest.contains("width=\"2064\"") && !largest.contains("aria-label=\"Larger\""));
+    let fit = at("fit");
+    assert!(
+        fit.contains("class=\"dag fit\"") && fit.contains(&to("100")),
+        "{fit}"
+    );
+    // What is no size is the usual one.
+    for odd in ["7", "-1", "99999999999999999999", "%22%3E"] {
+        assert!(at(odd).contains("width=\"688\""), "{odd}");
+    }
 }
 
 #[test]
